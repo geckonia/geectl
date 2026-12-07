@@ -5977,7 +5977,7 @@ mod tests {
     const FORWARD_SHOW_URL: &str = "https://api.opensuse.org/request/1398492?withhistory=1";
     const FORWARD_DIR_URL: &str =
         "https://api.opensuse.org/source/devel:languages:python/foo?rev=latest";
-    const FORWARD_FACTORY_SEARCH_URL: &str = "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3AFactory%27";
+
     const FORWARD_CREATE_URL: &str = "https://api.opensuse.org/request?cmd=create";
     const FORWARD_DIR_FACTORY: &str =
         "<directory><linkinfo project=\"openSUSE:Factory\" package=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>";
@@ -6078,7 +6078,7 @@ mod tests {
         .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
         .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
         .with_get(
-            FORWARD_FACTORY_SEARCH_URL,
+            &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
             "<collection matches=\"0\"></collection>",
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -6159,7 +6159,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -6213,7 +6213,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -6256,7 +6256,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             // The dry-run runs the new-dependency check before the
@@ -6313,7 +6313,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             // The dry-run runs the new-dependency check before the
@@ -6412,7 +6412,7 @@ mod tests {
         .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
         .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
         .with_get(
-            FORWARD_FACTORY_SEARCH_URL,
+            &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
             "<collection matches=\"0\"></collection>",
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -6634,7 +6634,7 @@ mod tests {
             )
             .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
@@ -6693,7 +6693,7 @@ mod tests {
             )
             .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
@@ -6745,7 +6745,7 @@ mod tests {
         .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
         .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
         .with_get(
-            FORWARD_FACTORY_SEARCH_URL,
+            &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
             "<collection matches=\"0\"></collection>",
         )
         .with_get(
@@ -6798,7 +6798,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(
@@ -6825,7 +6825,7 @@ mod tests {
             )
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             // The dry-run runs the new-dependency check before the
@@ -6873,7 +6873,7 @@ mod tests {
             )
             .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             );
         let client = forward_client(&http);
@@ -6983,7 +6983,7 @@ mod tests {
         .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
         .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
         .with_get(
-            FORWARD_FACTORY_SEARCH_URL,
+            &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
             "<collection matches=\"0\"></collection>",
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -7041,7 +7041,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             // The dry-run runs the new-dependency check before the
@@ -7202,7 +7202,7 @@ mod tests {
         .with_get(FORWARD_FACTORY_PUBLIC_META_URL, FORWARD_FACTORY_META)
         .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
         .with_get(
-            FORWARD_FACTORY_SEARCH_URL,
+            &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
             "<collection matches=\"0\"></collection>",
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -7303,7 +7303,7 @@ mod tests {
             )
             .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
@@ -7362,7 +7362,7 @@ mod tests {
             )
             .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
@@ -7421,7 +7421,7 @@ mod tests {
             )
             .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
@@ -7465,7 +7465,7 @@ mod tests {
             )
             .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
@@ -7510,7 +7510,7 @@ mod tests {
             )
             .with_get(FORWARD_LEAP_META_URL, FORWARD_LEAP_META)
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
@@ -7544,7 +7544,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             );
         let client = forward_client(&http);
@@ -7778,7 +7778,7 @@ mod tests {
         .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
         .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
         .with_get(
-            FORWARD_FACTORY_SEARCH_URL,
+            &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
             "<collection matches=\"0\"></collection>",
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -7844,7 +7844,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -7862,7 +7862,7 @@ mod tests {
                 "<package name=\"bar\" project=\"openSUSE:Leap:15.6:Update\"><devel project=\"devel:languages:python\" package=\"bar\"/></package>",
             )
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
@@ -7934,7 +7934,7 @@ mod tests {
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
-                FORWARD_FACTORY_SEARCH_URL,
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
                 "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -7952,7 +7952,7 @@ mod tests {
                 "<package name=\"bar\" project=\"openSUSE:Leap:15.6:Update\"><devel project=\"devel:languages:python\" package=\"bar\"/></package>",
             )
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+                &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Leap:15.6:Update"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
             )
             .with_get(&dedup_url, "<collection matches=\"0\"></collection>")

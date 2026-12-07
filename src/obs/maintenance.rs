@@ -1611,7 +1611,7 @@ mod tests {
     fn create_incident_resolves_the_maintenance_project_when_unnamed() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3AMaintenanceProject%27",
+                &FakeHttp::maintenance_project_search_url("https://api.opensuse.org", "OBS:MaintenanceProject"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance\"/></collection>",
             )
             .with_post(
@@ -1638,7 +1638,7 @@ mod tests {
     fn create_incident_uses_the_attribute_override_to_resolve_the_project() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3ACustomMaintenance%27",
+                &FakeHttp::maintenance_project_search_url("https://api.opensuse.org", "OBS:CustomMaintenance"),
                 "<collection matches=\"1\"><project name=\"openSUSE:Maintenance\"/></collection>",
             )
             .with_post(

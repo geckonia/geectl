@@ -17872,7 +17872,10 @@ mod tests {
     #[test]
     fn maintenance_project_for_returns_the_maintaining_project() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27",
+            &FakeHttp::maintenance_search_url(
+                "https://api.opensuse.org",
+                "openSUSE:Leap:15.6:Update",
+            ),
             "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -17887,7 +17890,10 @@ mod tests {
     #[test]
     fn maintenance_project_returns_the_attribute_carrier() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3AMaintenanceProject%27",
+            &FakeHttp::maintenance_project_search_url(
+                "https://api.opensuse.org",
+                "OBS:MaintenanceProject",
+            ),
             "<collection matches=\"1\"><project name=\"openSUSE:Maintenance\"/></collection>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -17900,7 +17906,10 @@ mod tests {
     #[test]
     fn maintenance_project_uses_the_attribute_override() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3ACustomMaintenance%27",
+            &FakeHttp::maintenance_project_search_url(
+                "https://api.opensuse.org",
+                "OBS:CustomMaintenance",
+            ),
             "<collection matches=\"1\"><project name=\"openSUSE:Maintenance\"/></collection>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -17937,7 +17946,10 @@ mod tests {
     #[test]
     fn maintenance_project_errors_without_a_carrier() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/project/id?match=attribute%2F%40name%3D%27OBS%3AMaintenanceProject%27",
+            &FakeHttp::maintenance_project_search_url(
+                "https://api.opensuse.org",
+                "OBS:MaintenanceProject",
+            ),
             "<collection matches=\"0\"></collection>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -17952,7 +17964,7 @@ mod tests {
     #[test]
     fn maintenance_project_for_returns_none_when_unmaintained() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3AFactory%27",
+            &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
             "<collection matches=\"0\"></collection>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
