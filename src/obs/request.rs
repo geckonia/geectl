@@ -11107,6 +11107,23 @@ description</description>
     }
 
     #[test]
+    fn change_state_dry_run_with_force_and_comment_names_both() {
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        obs.change_state("42", RequestState::Accepted, "ok", true, &dry)
+            .expect("dry-run accept records");
+        assert!(http.post_calls().is_empty());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would: change state of submit request 42 to accepted (force, comment ok) (unverified: dry-run does not read the request back)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn change_state_without_credentials_fails_closed() {
         let http = FakeHttp::new();
         let obs = ObsClient::new(&http);
