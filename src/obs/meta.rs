@@ -93,7 +93,7 @@ fn validate_roles(persons: &[NamedRole], groups: &[NamedRole]) -> Result<(), Gee
             if !valid {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
-                    format!("invalid OBS role name: {:?}", role.name),
+                    format!("invalid OBS {label} name: {:?}", role.name),
                 ));
             }
             validate_role(&role.role, &format!("{label} {:?}", role.name))?;
@@ -1766,7 +1766,7 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let role = grant.role.as_str();
-        validate_role(role, &format!("project {project}"))?;
+        validate_role(role, &format!("project {project:?}"))?;
         let grantees = grantee_phrase(grant)?;
         // The read needs credentials, like the live path's read:
         // without them the plan fails as a configuration error
@@ -1846,7 +1846,7 @@ impl<'a> ObsClient<'a> {
             }
         }
         let role = grant.role.as_str();
-        validate_role(role, &format!("package {project}/{package}"))?;
+        validate_role(role, &format!("package {project:?}/{package:?}"))?;
         let grantees = grantee_phrase(grant)?;
         // The read needs credentials, like the live path's read:
         // without them the plan fails as a configuration error
@@ -1934,7 +1934,7 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let role = grant.role.as_str();
-        validate_role(role, &format!("project {project}"))?;
+        validate_role(role, &format!("project {project:?}"))?;
         let grantees = grantee_phrase(grant)?;
         // Live only: refuse without force before any credential
         // check or server read — a no-force live call must report
@@ -2021,7 +2021,7 @@ impl<'a> ObsClient<'a> {
             }
         }
         let role = grant.role.as_str();
-        validate_role(role, &format!("package {project}/{package}"))?;
+        validate_role(role, &format!("package {project:?}/{package:?}"))?;
         let grantees = grantee_phrase(grant)?;
         // Live only: refuse without force before any credential
         // check or server read — a no-force live call must report
@@ -2448,6 +2448,34 @@ mod tests {
             err.context,
             "invalid OBS role \"\" for person \"alice\"; roles are maintainer, bugowner, reviewer, downloader, reader"
         );
+    }
+
+    #[test]
+    fn validate_roles_refuses_an_invalid_name() {
+        let err = validate_roles(
+            &[NamedRole {
+                name: "alice!".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.context, "invalid OBS person name: \"alice!\"");
+        let err = validate_roles(
+            &[],
+            &[NamedRole {
+                name: "team!".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.context, "invalid OBS group name: \"team!\"");
     }
 
     #[test]
