@@ -207,10 +207,11 @@ mod tests {
 
     #[test]
     fn dry_run_skip_result_line_reads_only_the_scoped_plan() {
-        // A would-do line about another sub-operation must not veto
-        // the skip: the caller passes only the meta operation's own
-        // lines, so the headline names the meta skip even though
-        // the full command plan also grants a role.
+        // The caller passes only the meta operation's own lines,
+        // so a would-do-free slice names the skip here; a grant
+        // would-do in the full plan vetoes the headline at the
+        // call site (the meta-slice skip gate) instead of hiding
+        // behind the scoped slice.
         let meta_plan = Some(vec![
             "[dry-run] would skip: project meta of home:alice already matches".to_string(),
         ]);
