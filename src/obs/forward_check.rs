@@ -1048,14 +1048,54 @@ impl<'a> Checker<'a> {
                 if near.is_empty() {
                     return Ok(None);
                 }
+                // The detail is capped at 160 characters: take
+                // whole names only, so a long list ends on a full
+                // name — with an ellipsis when names were dropped —
+                // instead of cutting one mid-name.
+                const DETAIL_WIDTH: usize = 160;
+                let prefix = format!("NOT IN {FACTORY_PROJECT} as {}, but it has ", self.package);
+                let suffix = " — the same package under another spelling: work on that one, never package it anew";
+                // Shown names are a prefix of the list, so the
+                // ellipsis means "more follow"; the first name is
+                // always kept in the list, even when prefix and
+                // suffix alone already exceed the width — the
+                // detail shows it whole while package and name
+                // together fit in 119 chars, and `clean_text`
+                // truncates the tail beyond that.
+                let mut shown: Vec<&str> = Vec::new();
+                let mut shown_len = 0;
+                for name in &near {
+                    let add = name.chars().count() + usize::from(!shown.is_empty());
+                    if !shown.is_empty()
+                        && prefix.chars().count() + shown_len + add + suffix.chars().count()
+                            > DETAIL_WIDTH
+                    {
+                        break;
+                    }
+                    shown.push(name);
+                    shown_len += add;
+                }
+                let mut names = shown.join(" ");
+                if shown.len() < near.len() {
+                    // Make room for the marker by dropping whole
+                    // names from the end, never by cutting one —
+                    // and never the last one: the detail always
+                    // shows at least one spelling.
+                    while shown.len() > 1
+                        && prefix.chars().count() + shown_len + suffix.chars().count() + 2
+                            > DETAIL_WIDTH
+                    {
+                        let Some(last) = shown.pop() else {
+                            break;
+                        };
+                        shown_len -= last.chars().count() + usize::from(!shown.is_empty());
+                    }
+                    names = shown.join(" ");
+                    names.push_str(" …");
+                }
                 return Ok(Some(clean_text(
-                    &format!(
-                        "NOT IN {} as {}, but it has {} — the same package under another spelling: work on that one, never package it anew",
-                        FACTORY_PROJECT,
-                        self.package,
-                        near.join(" ")
-                    ),
-                    Some(160),
+                    &format!("{prefix}{names}{suffix}"),
+                    Some(DETAIL_WIDTH),
                 )));
             }
             Err(err) => return Err(err),
@@ -2231,6 +2271,119 @@ mod tests {
             calls.iter().filter(|(url, _)| url == &listing).count(),
             1,
             "Factory listing reads: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn forward_check_wrong_devel_spelling_list_ends_on_a_whole_name() {
+        // Factory lists a dozen spellings of the package: the
+        // detail is capped at 160 characters, and the cut falls
+        // between names — the last token before the suffix is a
+        // whole name, never a cut-off one.
+        let near: Vec<&str> = vec![
+            "python_Authlib",
+            "python.Authlib",
+            "Python-Authlib",
+            "python--Authlib",
+            "python3-authlib",
+            "python3.authlib",
+            "PYTHON_AUTHLIB",
+            "python3.11-authlib",
+            "python3-Authlib",
+            "python3_Authlib",
+            "Python_Authlib",
+            "python3.10-Authlib",
+        ];
+        let entries: Vec<(&str, &str)> = near.iter().map(|name| (*name, SPEC_MD5)).collect();
+        let one_url = search_url(
+            &RequestSearch::new()
+                .creators(vec![USER.to_string()])
+                .target_projects(vec![PROJECT.to_string()])
+                .target_packages(vec!["python-authlib".to_string()])
+                .states(vec![
+                    RequestState::New,
+                    RequestState::Review,
+                    RequestState::Declined,
+                    RequestState::Accepted,
+                    RequestState::Revoked,
+                    RequestState::Superseded,
+                ])
+                .types(vec!["submit".to_string()]),
+        );
+        let http = FakeHttp::new()
+            .with_get(&one_url, &collection(&[]))
+            .with_get_error(
+                &package_meta_url(FACTORY_PROJECT, "python-authlib"),
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &format!("{BASE}/public/source/{FACTORY_PROJECT}"),
+                &directory_xml(OTHER_MD5, &entries),
+            );
+        let client = obs_client(&http);
+        let result = client
+            .forward_check(PROJECT, "python-authlib", USER, None)
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
+        assert!(result.detail.chars().count() <= 160);
+        let head = result.detail.split(" — ").next().unwrap();
+        let mut tokens = head.split_whitespace().rev();
+        let last = tokens.next().unwrap();
+        // When names were dropped the head ends in an ellipsis;
+        // the token before it is the last name shown.
+        let shown = if last == "…" {
+            tokens.next().unwrap()
+        } else {
+            last
+        };
+        assert!(
+            near.iter().any(|name| name == &shown),
+            "detail ends mid-name: {shown}"
+        );
+    }
+
+    #[test]
+    fn forward_check_wrong_devel_spelling_list_keeps_one_name_for_a_long_package() {
+        // The package name is long enough that prefix and suffix
+        // alone exceed the 160-character detail: the detail still
+        // shows the one spelling Factory lists, with the suffix
+        // truncated — never an empty name list.
+        let package = "python-authlib-long-name";
+        let one_url = search_url(
+            &RequestSearch::new()
+                .creators(vec![USER.to_string()])
+                .target_projects(vec![PROJECT.to_string()])
+                .target_packages(vec![package.to_string()])
+                .states(vec![
+                    RequestState::New,
+                    RequestState::Review,
+                    RequestState::Declined,
+                    RequestState::Accepted,
+                    RequestState::Revoked,
+                    RequestState::Superseded,
+                ])
+                .types(vec!["submit".to_string()]),
+        );
+        let http = FakeHttp::new()
+            .with_get(&one_url, &collection(&[]))
+            .with_get_error(
+                &package_meta_url(FACTORY_PROJECT, package),
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &format!("{BASE}/public/source/{FACTORY_PROJECT}"),
+                &directory_xml(OTHER_MD5, &[("python_Authlib_Long_Name", SPEC_MD5)]),
+            );
+        let client = obs_client(&http);
+        let result = client
+            .forward_check(PROJECT, package, USER, None)
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
+        assert!(result.detail.chars().count() <= 160);
+        assert!(
+            result.detail.contains("python_Authlib_Long_Name"),
+            "detail shows no spelling: {}",
+            result.detail
         );
     }
 
