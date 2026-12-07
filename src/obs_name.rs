@@ -101,7 +101,10 @@ pub fn valid_obs_name(name: &str) -> bool {
 
 /// True when `name` is an OBS login name, against the server's
 /// format: 2-100 characters, from `[A-Za-z0-9_ space $ ^ -. # * +
-/// & ' "]`. The one rule every OBS person name follows — the
+/// & ' "]`, with at least one non-space character: a
+/// whitespace-only login is never a real login, so it fails up
+/// front instead of reaching a write. The one rule every OBS
+/// person name follows — the
 /// forward check, the meta leaves, the person read — so a login
 /// the server accepts is never refused by a narrower local shape:
 /// `_alice`, `a+b` and `.alice` are server-valid, while a
@@ -111,6 +114,7 @@ pub fn valid_obs_name(name: &str) -> bool {
 pub fn valid_obs_login(name: &str) -> bool {
     let len = name.chars().count();
     (2..=100).contains(&len)
+        && name.chars().any(|c| c != ' ')
         && name.chars().all(|c| {
             c.is_ascii_alphanumeric()
                 || c == '_'
@@ -177,6 +181,9 @@ mod tests {
         // Too short, empty, or carrying a separator no login holds.
         assert!(!valid_obs_login("a"));
         assert!(!valid_obs_login(""));
+        // Whitespace-only is never a login.
+        assert!(!valid_obs_login("  "));
+        assert!(!valid_obs_login("   "));
         assert!(!valid_obs_login("a/b"));
         assert!(!valid_obs_login("a?b"));
         assert!(!valid_obs_login("a:b"));
