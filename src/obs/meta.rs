@@ -102,6 +102,40 @@ fn validate_roles(persons: &[NamedRole], groups: &[NamedRole]) -> Result<(), Gee
     Ok(())
 }
 
+/// Validate only the roles a meta write actually changes: a role the
+/// server already holds is never re-validated, like every other
+/// retained value — the set-meta entry points used to validate the
+/// whole merged list up front, so a retained role outside the local
+/// five refused a write that left the role alone. A changed role is
+/// judged by (name, role) pair within its own kind, so a person role
+/// is never excused by a same-named group role.
+fn validate_changed_roles(
+    current_persons: &[NamedRole],
+    current_groups: &[NamedRole],
+    persons: &[NamedRole],
+    groups: &[NamedRole],
+) -> Result<(), GeectlError> {
+    let held_persons: Vec<(&str, &str)> = current_persons
+        .iter()
+        .map(|role| (role.name.as_str(), role.role.as_str()))
+        .collect();
+    let held_groups: Vec<(&str, &str)> = current_groups
+        .iter()
+        .map(|role| (role.name.as_str(), role.role.as_str()))
+        .collect();
+    let changed_persons: Vec<NamedRole> = persons
+        .iter()
+        .filter(|role| !held_persons.contains(&(role.name.as_str(), role.role.as_str())))
+        .cloned()
+        .collect();
+    let changed_groups: Vec<NamedRole> = groups
+        .iter()
+        .filter(|role| !held_groups.contains(&(role.name.as_str(), role.role.as_str())))
+        .cloned()
+        .collect();
+    validate_roles(&changed_persons, &changed_groups)
+}
+
 /// The roles the server grants on projects and packages.
 const LOCAL_ROLES: [&str; 5] = ["maintainer", "bugowner", "reviewer", "downloader", "reader"];
 
@@ -123,14 +157,17 @@ pub fn validate_role(role: &str, what: &str) -> Result<(), GeectlError> {
 
 /// Validate the person/group elements of a meta *file*: every
 /// `<person>` must carry `userid` and `role`, every `<group>`
-/// `groupid` and `role`, every person name must be a valid OBS login,
-/// against the server's format, and every group name a valid OBS name,
-/// and every role must be one of the roles the server grants. A missing
-/// attribute, an invalid name, or an unknown role is an input error
-/// naming the element. Server responses stay lenient: `parse_*_meta`
-/// reads roles through `meta_roles`, which skips a role-less element
-/// instead of failing — only a file is held to this shape.
-pub fn validate_meta_file_roles(text: &str) -> Result<(), GeectlError> {
+/// `groupid` and `role`, and every person name must be a valid OBS login,
+/// against the server's format, and every group name a valid OBS name.
+/// A missing attribute or an invalid name is an input error naming
+/// the element. The role value is NOT judged here: a role the server
+/// already holds is never re-validated, so only the write can tell a
+/// retained role from a changed one — `validate_changed_roles`
+/// judges the roles a set actually changes. Server responses stay
+/// lenient: `parse_*_meta` reads roles through `meta_roles`, which
+/// skips a role-less element instead of failing — only a file is
+/// held to this shape.
+pub fn validate_meta_file_grantees(text: &str) -> Result<(), GeectlError> {
     for (tag, attr) in [("person", "userid"), ("group", "groupid")] {
         // An unterminated element is a file error, not a server
         // response error: strip the response prefix the element
@@ -148,7 +185,11 @@ pub fn validate_meta_file_roles(text: &str) -> Result<(), GeectlError> {
             let name = tag_attr(&element, attr).ok_or_else(|| {
                 GeectlError::new(ErrorKind::InvalidInput, format!("<{tag}> without {attr}"))
             })?;
-            let role = tag_attr(&element, "role").ok_or_else(|| {
+            // A missing role is a file error, not a silent skip:
+            // the parse skips a role-less element, so the presence
+            // check runs here. The value itself is not judged: only
+            // the write can tell a retained role from a changed one.
+            tag_attr(&element, "role").ok_or_else(|| {
                 GeectlError::new(ErrorKind::InvalidInput, format!("<{tag}> without role"))
             })?;
             let kind = if tag == "person" {
@@ -161,15 +202,6 @@ pub fn validate_meta_file_roles(text: &str) -> Result<(), GeectlError> {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
                     format!("invalid OBS {tag} name: {name:?}"),
-                ));
-            }
-            if !LOCAL_ROLES.contains(&role.as_str()) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "invalid OBS role {role:?} for {tag} {name:?}; roles are {}",
-                        LOCAL_ROLES.join(", ")
-                    ),
                 ));
             }
         }
@@ -945,7 +977,6 @@ impl<'a> ObsClient<'a> {
                 format!("project meta is for {:?}, not {project:?}", meta.name),
             ));
         }
-        validate_roles(&meta.persons, &meta.groups)?;
         // The read needs credentials, like the live write's read:
         // without them the plan fails as a configuration error
         // instead of printing a write it cannot verify.
@@ -983,7 +1014,6 @@ impl<'a> ObsClient<'a> {
                 format!("project meta is for {:?}, not {project:?}", meta.name),
             ));
         }
-        validate_roles(&meta.persons, &meta.groups)?;
         // The read needs credentials, like the live write's read:
         // without them the plan fails as a configuration error
         // instead of printing a write it cannot verify.
@@ -1130,6 +1160,12 @@ impl<'a> ObsClient<'a> {
             }
         }
         if current.persons != meta.persons || current.groups != meta.groups {
+            validate_changed_roles(
+                &current.persons,
+                &current.groups,
+                &meta.persons,
+                &meta.groups,
+            )?;
             set_roles(&mut doc, &meta.persons, &meta.groups)?;
         }
         if current.repositories != meta.repositories {
@@ -1195,7 +1231,6 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        validate_roles(&meta.persons, &meta.groups)?;
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a write the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
@@ -1243,7 +1278,6 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        validate_roles(&meta.persons, &meta.groups)?;
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a write the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
@@ -1383,6 +1417,12 @@ impl<'a> ObsClient<'a> {
             }
         }
         if current.persons != meta.persons || current.groups != meta.groups {
+            validate_changed_roles(
+                &current.persons,
+                &current.groups,
+                &meta.persons,
+                &meta.groups,
+            )?;
             set_roles(&mut doc, &meta.persons, &meta.groups)?;
         }
         if current.build != meta.build {
@@ -1636,7 +1676,6 @@ impl<'a> ObsClient<'a> {
             "update-package-meta-from-spec",
             bypass,
         )?;
-        let spec_part = spec.map(|spec| format!(" ({spec})")).unwrap_or_default();
         // The reads need credentials, like the live path's reads:
         // without them the plan fails as a configuration error
         // instead of printing a write it cannot verify.
@@ -1646,6 +1685,14 @@ impl<'a> ObsClient<'a> {
                 "cannot update package meta from spec without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
+        // The spec name the plan names is the one the update reads —
+        // a named spec or the auto-discovered one — so the plan says
+        // which file the fields come from either way.
+        let spec = match spec {
+            Some(spec) => spec.to_string(),
+            None => self.discover_spec_file(project, package)?,
+        };
+        let spec_part = format!(" ({spec})");
         // Detection: a dry run discovers and reads the spec and the
         // current meta, and plans the update only when the spec
         // fields would change something — a meta that already
@@ -1653,10 +1700,6 @@ impl<'a> ObsClient<'a> {
         // says what the dry run in fact does. The comparison is
         // the write's own.
         if dry_run.enabled() {
-            let spec = match spec {
-                Some(spec) => spec.to_string(),
-                None => self.discover_spec_file(project, package)?,
-            };
             let text = self.authed_cat(project, package, &spec)?;
             let parsed = parse_spec_meta(&text);
             let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
@@ -1679,10 +1722,6 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
-        let spec = match spec {
-            Some(spec) => spec.to_string(),
-            None => self.discover_spec_file(project, package)?,
-        };
         let text = self.authed_cat(project, package, &spec)?;
         let parsed = parse_spec_meta(&text);
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
@@ -1984,9 +2023,16 @@ impl<'a> ObsClient<'a> {
             ));
         }
         // The dry-run plan needs no force: the plan is recorded and the call succeeds — the
-        // live-only force guard above already refused a live call without force.
+        // live-only force guard above already refused a live call without force. The
+        // qualifier names that refusal, so it reads only when force is off: with force the
+        // live call would not refuse.
+        let force_qualifier = if force {
+            ""
+        } else {
+            " (unverified: live refuses this removal without force)"
+        };
         if !dry_run.allow(&format!(
-            "remove {role} role for {grantees} from project {project}"
+            "remove {role} role for {grantees} from project {project}{force_qualifier}"
         )) {
             return Ok(());
         }
@@ -2055,9 +2101,16 @@ impl<'a> ObsClient<'a> {
             &format!("package {project}/{package}"),
         )?;
         // The dry-run plan needs no force: the plan is recorded and the call succeeds — the
-        // live-only force guard above already refused a live call without force.
+        // live-only force guard above already refused a live call without force. The
+        // qualifier names that refusal, so it reads only when force is off: with force the
+        // live call would not refuse.
+        let force_qualifier = if force {
+            ""
+        } else {
+            " (unverified: live refuses this removal without force)"
+        };
         if !dry_run.allow(&format!(
-            "remove {role} role for {grantees} from package {project}/{package}"
+            "remove {role} role for {grantees} from package {project}/{package}{force_qualifier}"
         )) {
             return Ok(());
         }
@@ -2495,10 +2548,14 @@ mod tests {
     }
 
     #[test]
-    fn set_project_meta_with_an_unknown_role_fails_before_any_read() {
-        // The role check runs before the auth check and the read, so
-        // an ungrantable role fails without touching the server.
-        let http = FakeHttp::new();
+    fn set_project_meta_with_an_unknown_role_fails_before_any_write() {
+        // A changed role is validated after the detection read, so an
+        // ungrantable role fails before any PUT — the read runs, so
+        // the retained rule can tell a changed role from a held one.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META,
+        );
         let client = project_client(&http);
         let mut meta = parse_project_meta(PROJECT_META).unwrap();
         meta.persons.push(NamedRole {
@@ -2516,7 +2573,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.put_calls().is_empty());
     }
 
@@ -2818,6 +2875,32 @@ mod tests {
             .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
             .is_ok());
         assert!(http.put_calls().is_empty());
+    }
+    #[test]
+    fn set_project_meta_with_a_retained_invalid_role_puts_only_the_title_change() {
+        // Same rule for roles: a retained role is never re-validated —
+        // a role the server holds outside the local five must not block
+        // a write that leaves the role alone.
+        const WITH_RETAINED_ROLE: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><person userid=\"bob\" role=\"admin\"/></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                WITH_RETAINED_ROLE,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(WITH_RETAINED_ROLE).unwrap();
+        meta.title = Some("New title".to_string());
+        assert!(client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].1.contains("New title"));
+        assert!(puts[0].1.contains("userid=\"bob\""));
     }
 
     #[test]
@@ -4508,6 +4591,40 @@ mod tests {
         assert_eq!(puts.len(), 1);
         assert!(puts[0].1.contains("repository=\"bad name\""));
     }
+    #[test]
+    fn set_package_meta_with_a_retained_invalid_role_puts_only_the_title_change() {
+        // Same rule for roles on packages: a retained role outside the
+        // local five must not block a write that leaves the role alone.
+        let with_role = PACKAGE_META.replace(
+            "</package>",
+            "<person userid=\"bob\" role=\"admin\"/></package>",
+        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                &with_role,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        let mut meta = parse_package_meta(&with_role).unwrap();
+        meta.title = Some("New title".to_string());
+        assert!(client
+            .set_package_meta(
+                "home:scarabeus_iv",
+                "foo",
+                &meta,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(puts[0].1.contains("New title"));
+        assert!(puts[0].1.contains("userid=\"bob\""));
+    }
 
     #[test]
     fn set_package_meta_refuses_unmodeled_build_content() {
@@ -5479,7 +5596,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
-                "[dry-run] would: update package meta of home:scarabeus_iv/foo from spec"
+                "[dry-run] would: update package meta of home:scarabeus_iv/foo from spec (foo.spec)"
                     .to_string()
             ]
         );
@@ -5945,6 +6062,34 @@ mod tests {
             .unwrap();
         assert_eq!(
             dry.plan(),
+            vec!["[dry-run] would: remove maintainer role for person alice from project home:scarabeus_iv (unverified: live refuses this removal without force)"
+                .to_string()]
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn role_remove_project_dry_run_with_force_omits_the_qualifier() {
+        // With force the live call would not refuse, so the plan
+        // names no refusal: the qualifier reads only when force is
+        // off.
+        const META: &str = "<project name=\"home:scarabeus_iv\"><person userid=\"alice\" role=\"maintainer\"/><person userid=\"bob\" role=\"maintainer\"/></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            META,
+        );
+        let client = project_client(&http);
+        let dry = DryRun::new(true);
+        client
+            .role_remove_project(
+                "home:scarabeus_iv",
+                &RoleGrant::person("alice", "maintainer"),
+                true,
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(
+            dry.plan(),
             vec!["[dry-run] would: remove maintainer role for person alice from project home:scarabeus_iv"
                 .to_string()]
         );
@@ -6080,7 +6225,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             dry.plan(),
-            vec!["[dry-run] would: remove maintainer role for person alice from package home:scarabeus_iv/foo"
+            vec!["[dry-run] would: remove maintainer role for person alice from package home:scarabeus_iv/foo (unverified: live refuses this removal without force)"
                 .to_string()]
         );
         assert_eq!(http.get_calls().len(), 1);
@@ -6383,19 +6528,19 @@ mod tests {
     }
 
     #[test]
-    fn validate_meta_file_roles_accepts_a_server_login_person() {
+    fn validate_meta_file_grantees_accepts_a_server_login_person() {
         let text =
             "<project name=\"home:alice\"><person userid=\"a b\" role=\"maintainer\"/></project>";
-        assert!(validate_meta_file_roles(text).is_ok());
+        assert!(validate_meta_file_grantees(text).is_ok());
         let text =
             "<project name=\"home:alice\"><person userid=\"a\" role=\"maintainer\"/></project>";
-        assert!(validate_meta_file_roles(text).is_err());
+        assert!(validate_meta_file_grantees(text).is_err());
         // The group half keeps the OBS name shape.
         let text =
             "<project name=\"home:alice\"><group groupid=\"a\" role=\"maintainer\"/></project>";
-        assert!(validate_meta_file_roles(text).is_ok());
+        assert!(validate_meta_file_grantees(text).is_ok());
         let text =
             "<project name=\"home:alice\"><group groupid=\"a b\" role=\"maintainer\"/></project>";
-        assert!(validate_meta_file_roles(text).is_err());
+        assert!(validate_meta_file_grantees(text).is_err());
     }
 }

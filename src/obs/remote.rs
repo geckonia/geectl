@@ -6608,6 +6608,12 @@ impl<'a> ObsClient<'a> {
             plan.push_str(" with all its packages");
         }
         plan.push_str(&delete_project_option_suffix(options));
+        // The qualifier names the empty check live runs — with
+        // `recursive` live skips that check, so the plan claims no
+        // gap there.
+        if !options.recursive {
+            plan.push_str(" (unverified: dry-run does not check the project is empty)");
+        }
         // The dry-run guard: in dry-run the delete is recorded in
         // the plan and nothing is deleted — not even the credentials
         // check runs, and the package list is not read. The plan
@@ -9173,7 +9179,7 @@ mod tests {
             .is_ok());
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: delete project test:factory".to_string()]
+            vec!["[dry-run] would: delete project test:factory (unverified: dry-run does not check the project is empty)".to_string()]
         );
         assert!(http.get_calls().is_empty());
         assert!(http.delete_calls().is_empty());
@@ -9306,7 +9312,7 @@ mod tests {
         assert_eq!(
             dry_run.plan(),
             vec![format!(
-                "[dry-run] would: delete project test:factory (comment {}…)",
+                "[dry-run] would: delete project test:factory (comment {}…) (unverified: dry-run does not check the project is empty)",
                 "x".repeat(80)
             )]
         );
@@ -9336,7 +9342,7 @@ mod tests {
         assert_eq!(
             dry_run.plan(),
             vec![format!(
-                "[dry-run] would: delete project test:factory (comment {}…)",
+                "[dry-run] would: delete project test:factory (comment {}…) (unverified: dry-run does not check the project is empty)",
                 "x".repeat(80)
             )]
         );
@@ -9354,7 +9360,7 @@ mod tests {
         assert_eq!(
             dry_run.plan(),
             vec![format!(
-                "[dry-run] would: delete project test:factory (comment {})",
+                "[dry-run] would: delete project test:factory (comment {}) (unverified: dry-run does not check the project is empty)",
                 "x".repeat(80)
             )]
         );
@@ -9374,7 +9380,7 @@ mod tests {
         assert_eq!(
             dry_run.plan(),
             vec![format!(
-                "[dry-run] would: delete project test:factory (comment {}…)",
+                "[dry-run] would: delete project test:factory (comment {}…) (unverified: dry-run does not check the project is empty)",
                 "x".repeat(80)
             )]
         );

@@ -5160,6 +5160,55 @@ fn remote_set_project_meta_from_file_dry_run() {
 }
 
 #[test]
+fn remote_set_project_meta_from_file_retained_invalid_role_dry_run() {
+    // A file-based set carrying a retained role outside the local
+    // five must not fail at file read: the write judges only what
+    // changes, so the retained `admin` rides along with the title
+    // change.
+    let dir = TempDir::new();
+    let addr = serve_routes(&[(
+        "/source/home:alice/_meta",
+        "<project name=\"home:alice\"><title>Old title</title><person userid=\"bob\" role=\"admin\"/></project>",
+    )]);
+    let file = dir.0.join("meta.xml");
+    fs::write(
+        &file,
+        "<project name=\"home:alice\">\
+         <title>New title</title>\
+         <person userid=\"bob\" role=\"admin\"/></project>",
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "remote",
+            "set-project-meta",
+            "home:alice",
+            "--from-file",
+            file.to_str().unwrap(),
+        ])
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .env("GEECTL_OBS_USERNAME", "alice")
+        .env("GEECTL_OBS_PASSWORD", "test-password")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["title"], "New title");
+    assert_eq!(value["persons"][0]["name"], "bob");
+    assert_eq!(value["persons"][0]["role"], "admin");
+    assert_eq!(
+        value["plan"],
+        serde_json::json!(["[dry-run] would: set project meta of home:alice"])
+    );
+}
+
+#[test]
 fn remote_set_project_meta_from_file_json_dry_run() {
     // The whole-file write takes the typed JSON `remote
     // project-meta` emits: title, description, URL, devel project,
@@ -11234,7 +11283,7 @@ fn pull_request_merge_gitea_dry_run_cleanup_plans_the_deletes() {
     assert!(
         plan.iter()
             .any(|p| p.as_str().unwrap()
-                == "[dry-run] would: delete project home:alice:branches:pool"),
+                == "[dry-run] would: delete project home:alice:branches:pool (unverified: dry-run does not check the project is empty)"),
         "cleanup plan: {plan:?}"
     );
     {

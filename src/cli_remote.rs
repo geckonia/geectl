@@ -106,7 +106,7 @@ use crate::obs::remote::{
 };
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_devel_package,
-    validate_meta_devel_project, validate_meta_file_roles, validate_meta_scmsync,
+    validate_meta_devel_project, validate_meta_file_grantees, validate_meta_scmsync,
     validate_meta_url, validate_project_kind, validate_role, AddChannelsOptions,
     AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag, CreatePackageOptions,
     CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass,
@@ -3650,7 +3650,7 @@ pub(crate) fn read_project_meta_file(path: &PathBuf) -> Result<ProjectMeta, Geec
         // The parse reads roles leniently, as for a server response:
         // a role-less element is skipped there, so the file check runs
         // here, on the file text, and names the file.
-        validate_meta_file_roles(&text).map_err(|err| {
+        validate_meta_file_grantees(&text).map_err(|err| {
             GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("cannot parse meta file {}: {}", path.display(), err.context),
@@ -3705,7 +3705,7 @@ pub(crate) fn read_package_meta_file(path: &PathBuf) -> Result<PackageMeta, Geec
     // The parse reads roles leniently, as for a server response:
     // a role-less element is skipped there, so the file check runs
     // here, on the file text, and names the file.
-    validate_meta_file_roles(&text).map_err(|err| {
+    validate_meta_file_grantees(&text).map_err(|err| {
         GeectlError::new(
             ErrorKind::InvalidInput,
             format!("cannot parse meta file {}: {}", path.display(), err.context),
@@ -3894,10 +3894,12 @@ fn json_named_role(value: &Value, what: &str) -> Result<NamedRole, GeectlError> 
     json_check_keys(obj, &["name", "role", "email"], what)?;
     let name = json_required_attr_string(obj, "name", what)?;
     let role = json_required_attr_string(obj, "role", what)?;
-    // The XML file path validates names and roles before any write;
-    // the JSON path must not let an invalid name or an ungrantable
-    // role reach the PUT. A person is an OBS login, against the
-    // server's format; a group keeps the OBS name shape.
+    // The XML file path validates names before any write, and
+    // the JSON path must not let an invalid name reach the PUT. The
+    // role value is not judged here: only the write can tell a
+    // retained role from a changed one, so `validate_changed_roles`
+    // judges the roles a set actually changes. A person is an OBS login,
+    // against the server's format; a group keeps the OBS name shape.
     let kind = if what == "person" {
         RoleKind::Person
     } else {
@@ -3909,7 +3911,6 @@ fn json_named_role(value: &Value, what: &str) -> Result<NamedRole, GeectlError> 
             "invalid OBS {what} name: {name:?}"
         )));
     }
-    validate_role(&role, &format!("{what} {name:?}"))?;
     // OBS meta carries no email on a role: the XML writer never
     // persists one, so a JSON file carrying one is not a faithful
     // typed-meta document.
@@ -10513,40 +10514,36 @@ mod tests {
     }
 
     #[test]
-    fn read_project_meta_file_rejects_an_unknown_role() {
+    fn read_project_meta_file_carries_an_unknown_role() {
+        // The read judges shape only: an unknown role is carried
+        // through, and the write refuses it only when the set
+        // actually changes it.
         let path = write_temp_meta_file(
             "<project name=\"home:alice\">\
              <person userid=\"alice\" role=\"wizard\"/></project>",
         );
-        let err = read_project_meta_file(&path).unwrap_err();
+        let meta = read_project_meta_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert_eq!(
-            err.context,
-            format!(
-                "cannot parse meta file {}: invalid OBS role \"wizard\" for person \"alice\"; roles are maintainer, bugowner, reviewer, downloader, reader",
-                path.display()
-            )
-        );
+        assert_eq!(meta.persons.len(), 1);
+        assert_eq!(meta.persons[0].name, "alice");
+        assert_eq!(meta.persons[0].role, "wizard");
     }
 
     #[test]
-    fn read_project_meta_file_rejects_an_unknown_json_role() {
+    fn read_project_meta_file_carries_an_unknown_json_role() {
+        // The read judges shape only: an unknown role is carried
+        // through, and the write refuses it only when the set
+        // actually changes it.
         let path = write_temp_meta_file(
             r#"{"name": "home:alice",
             "persons": [{"name": "alice", "role": "wizard", "email": null}],
             "groups": []}"#,
         );
-        let err = read_project_meta_file(&path).unwrap_err();
+        let meta = read_project_meta_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert_eq!(
-            err.context,
-            format!(
-                "cannot parse meta file {}: invalid OBS role \"wizard\" for person \"alice\"; roles are maintainer, bugowner, reviewer, downloader, reader",
-                path.display()
-            )
-        );
+        assert_eq!(meta.persons.len(), 1);
+        assert_eq!(meta.persons[0].name, "alice");
+        assert_eq!(meta.persons[0].role, "wizard");
     }
 
     #[test]
@@ -11898,21 +11895,20 @@ mod tests {
     }
 
     #[test]
-    fn read_package_meta_file_rejects_an_ungrantable_json_role() {
-        // The XML file path refuses role="admin"; the JSON path
-        // must refuse it too instead of letting it reach the PUT.
+    fn read_package_meta_file_carries_an_ungrantable_json_role() {
+        // The read judges shape only: an ungrantable role is carried
+        // through, and the write refuses it only when the set
+        // actually changes it.
         let path = write_temp_meta_file(
             r#"{"name": "vim", "project": "home:alice",
             "persons": [{"name": "alice", "role": "admin", "email": null}],
             "groups": [], "build": []}"#,
         );
-        let err = read_package_meta_file(&path).unwrap_err();
+        let meta = read_package_meta_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert!(
-            err.context.contains("invalid OBS role \"admin\""),
-            "{}",
-            err.context
-        );
+        assert_eq!(meta.persons.len(), 1);
+        assert_eq!(meta.persons[0].name, "alice");
+        assert_eq!(meta.persons[0].role, "admin");
     }
 
     #[test]

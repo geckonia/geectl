@@ -13163,7 +13163,7 @@ description</description>
             vec![
                 "[dry-run] would: delete package home:scarabeus_iv:branches:games/descent3 (unverified: dry-run does not check for open requests or a devel-package use)"
                     .to_string(),
-                "[dry-run] would: delete project home:scarabeus_iv:branches:games".to_string(),
+                "[dry-run] would: delete project home:scarabeus_iv:branches:games (unverified: dry-run does not check the project is empty)".to_string(),
             ]
         );
         assert!(http.delete_calls().is_empty());

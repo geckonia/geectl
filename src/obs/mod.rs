@@ -209,7 +209,7 @@ pub use self::forward_check::ForwardCheckResult;
 pub use self::forward_check::ForwardCheckVerdict;
 pub(crate) use self::meta::validate_meta_devel_package;
 pub(crate) use self::meta::validate_meta_devel_project;
-pub use self::meta::validate_meta_file_roles;
+pub use self::meta::validate_meta_file_grantees;
 pub(crate) use self::meta::validate_meta_scmsync;
 pub(crate) use self::meta::validate_meta_url;
 pub(crate) use self::meta::validate_project_kind;
