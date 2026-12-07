@@ -81,6 +81,11 @@ jobs:
       # python3, so a validation regression fails the PR.
       - name: Run the scmsync harness unit tests
         run: python3 -m unittest discover -s tests/live -p "test_*.py" -v
+      # The lockfile crate-list parser is an awk program, not Rust:
+      # its tests run here, next to the scmsync harness tests, so a
+      # parser regression fails the PR.
+      - name: Run the lockfile crate-list parser tests
+        run: bash .github/workflows/lockfile-crates-test.sh
       # The generator binary is feature-gated, so the default test
       # run never builds it: its tests run here, with the feature on.
       - name: Run the generator tests
