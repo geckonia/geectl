@@ -401,6 +401,26 @@ fn valid_git_repo(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
 }
 
+/// Lowercase the scheme and host of a URL base, keeping the path
+/// case: `HTTPS://SRC.OPENSUSE.ORG/owner/repo` matches the gate's
+/// `https://src.opensuse.org/` prefix, while the owner and repo —
+/// Gitea names — stay as written.
+fn lowercase_scheme_and_host(base: &str) -> String {
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return base.to_string();
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((host, path)) => (host, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    format!(
+        "{}://{}{}",
+        scheme.to_ascii_lowercase(),
+        host.to_ascii_lowercase(),
+        path
+    )
+}
+
 /// A git ref the gate reads: a plain name with no `..` in it.
 fn valid_git_ref(name: &str) -> bool {
     valid_login(name) && !name.contains("..")
@@ -822,13 +842,13 @@ impl<'a> Checker<'a> {
                 // wrong devel when one is recorded.
                 Ok(self.result(ForwardCheckVerdict::WrongDevel, String::new(), None))
             }
-            ForwardRole::Blocked { .. } => Ok(self.result(
+            ForwardRole::Blocked { reviewers } => Ok(self.result(
                 ForwardCheckVerdict::Maintainers,
-                "reviewer role set".to_string(),
+                format!("reviewer role set: {}", reviewers.join(", ")),
                 None,
             )),
-            ForwardRole::NotYours { .. } => {
-                Ok(self.result(ForwardCheckVerdict::Maintainers, String::new(), None))
+            ForwardRole::NotYours { why } => {
+                Ok(self.result(ForwardCheckVerdict::Maintainers, why, None))
             }
             ForwardRole::Unreadable { why } => Ok(ForwardCheckResult::unknown(
                 self.project,
@@ -1310,17 +1330,20 @@ impl<'a> Checker<'a> {
                     .map(|group| group.name.clone()),
             );
         }
+        // OBS reviewers Block regardless of the git read, so they
+        // are checked before it: a failed git read must not hide
+        // a known reviewer behind UNKNOWN.
+        if !reviewers.is_empty() {
+            return Ok(ForwardRole::Blocked {
+                reviewers: reviewers.iter().cloned().collect(),
+            });
+        }
         if let Some(url) = project_meta
             .scmsync
             .as_deref()
             .filter(|url| !url.is_empty())
         {
             return self.git_role(url, &reviewers);
-        }
-        if !reviewers.is_empty() {
-            return Ok(ForwardRole::Blocked {
-                reviewers: reviewers.into_iter().collect(),
-            });
         }
         if maints.contains(self.user) {
             return Ok(ForwardRole::Eligible {
@@ -1366,8 +1389,15 @@ impl<'a> Checker<'a> {
         // scheme, a path past the repo — its maintainers cannot be
         // read. The base is everything before the first `?` or
         // `#`; the ref is the `#fragment` alone.
+        // Normalise before matching: a trailing slash, an
+        // uppercase scheme or host, and a `.git` suffix all name
+        // the same repo. The `.git` strip runs after the slash
+        // strip, so `repo.git/` normalises too. Owner and repo
+        // keep their case.
         let base = url.split(['?', '#']).next().unwrap_or("");
+        let base = base.trim_end_matches('/');
         let base = base.strip_suffix(".git").unwrap_or(base);
+        let base = lowercase_scheme_and_host(base);
         let Some(rest) = base.strip_prefix("https://src.opensuse.org/") else {
             return Ok(unreadable(format!(
                 "{} is kept in {url}, whose maintainers this cannot read",
@@ -1405,9 +1435,9 @@ impl<'a> Checker<'a> {
         let maintainership = match gitea.raw_file(owner, repo, "_maintainership.json", git_ref) {
             Ok(body) => match parse_maintainership(&body, owner, repo) {
                 Ok(maintainership) => maintainership,
-                Err(_) => {
+                Err(err) => {
                     return Ok(unreadable(format!(
-                        "{owner}/{repo}'s _maintainership.json{at} did not parse"
+                        "{owner}/{repo}'s _maintainership.json{at}: {err}"
                     )));
                 }
             },
@@ -1425,9 +1455,9 @@ impl<'a> Checker<'a> {
         let workflow = match gitea.raw_file(owner, repo, "workflow.config", git_ref) {
             Ok(body) => match parse_json_with_comments(&body) {
                 Ok(value) => Some(value),
-                Err(_) => {
+                Err(err) => {
                     return Ok(unreadable(format!(
-                        "{owner}/{repo}'s workflow.config{at} did not parse"
+                        "{owner}/{repo}'s workflow.config{at}: {err}"
                     )));
                 }
             },
@@ -2102,7 +2132,7 @@ mod tests {
             );
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::Maintainers);
-        assert_eq!(result.detail, "reviewer role set");
+        assert_eq!(result.detail, "reviewer role set: carol");
     }
 
     #[test]
@@ -2114,7 +2144,7 @@ mod tests {
             );
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::Maintainers);
-        assert_eq!(result.detail, "");
+        assert_eq!(result.detail, "maintained by someone else");
     }
 
     #[test]
@@ -3340,7 +3370,7 @@ mod tests {
             .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Maintainers);
-        assert_eq!(result.detail, "reviewer role set");
+        assert_eq!(result.detail, "reviewer role set: carol");
     }
 
     #[test]
@@ -3368,6 +3398,200 @@ mod tests {
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
         assert!(result.detail.contains("has no _maintainership.json"));
+    }
+
+    #[test]
+    fn forward_check_maintainers_when_reviewer_set_and_git_read_fails() {
+        // S2: the OBS reviewer Blocks before the git read is ever
+        // attempted, so a failing maintainership read cannot hide
+        // it behind UNKNOWN. The 404 stub is what the old code
+        // would have hit.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(
+            base_http(),
+        )))
+        .with_get(
+            &package_meta_url(PROJECT, PACKAGE),
+            &package_meta_xml(PROJECT, PACKAGE, None, &[("carol", "reviewer")], &[], None),
+        )
+        .with_get(
+            &project_meta_url(PROJECT),
+            &project_meta_xml(
+                PROJECT,
+                &[],
+                &[],
+                Some("https://src.opensuse.org/openSUSE/factory#factory"),
+            ),
+        )
+        .with_get_error(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/_maintainership.json?ref=factory",
+            ErrorKind::NotFound,
+        );
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Maintainers);
+        assert_eq!(result.detail, "reviewer role set: carol");
+    }
+
+    #[test]
+    fn forward_check_maintainers_when_reviewer_set_and_no_gitea_client() {
+        // S2, the no-client half: the role never gets a Gitea
+        // client, and the known reviewer still Blocks.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &package_meta_url(PROJECT, PACKAGE),
+                &package_meta_xml(PROJECT, PACKAGE, None, &[("carol", "reviewer")], &[], None),
+            )
+            .with_get(
+                &project_meta_url(PROJECT),
+                &project_meta_xml(
+                    PROJECT,
+                    &[],
+                    &[],
+                    Some("https://src.opensuse.org/openSUSE/factory#factory"),
+                ),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Maintainers);
+        assert_eq!(result.detail, "reviewer role set: carol");
+    }
+
+    #[test]
+    fn forward_check_maintainers_when_package_unmaintained() {
+        // The NotYours why is rendered, not discarded.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &package_meta_url(PROJECT, PACKAGE),
+                &package_meta_xml(PROJECT, PACKAGE, None, &[], &[], None),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Maintainers);
+        assert_eq!(
+            result.detail,
+            "package unmaintained, not a project maintainer either"
+        );
+    }
+
+    /// The git-role scenario with the project's scmsync URL
+    /// varied: alice maintains the package in the project git,
+    /// no workflow.config.
+    fn git_role_http(scmsync: &str) -> FakeHttp {
+        no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &project_meta_url(PROJECT),
+                &project_meta_xml(PROJECT, &[], &[], Some(scmsync)),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/_maintainership.json?ref=factory",
+                "{\"header\": {\"document\": \"obs-maintainers\", \"version\": \"1.0\"}, \"project\": {\"users\": [\"carol\"], \"groups\": []}, \"packages\": {\"python-foo\": {\"users\": [\"alice\"], \"groups\": []}}}",
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/workflow.config?ref=factory",
+                ErrorKind::NotFound,
+            )
+    }
+
+    #[test]
+    fn forward_check_git_role_reads_trailing_slash_url() {
+        // V4: `.../factory/` names the same repo as `.../factory`.
+        let http = git_role_http("https://src.opensuse.org/openSUSE/factory/#factory");
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Due);
+    }
+
+    #[test]
+    fn forward_check_git_role_reads_uppercase_scheme_and_host_url() {
+        // V4: the scheme and host match case-insensitively; the
+        // owner and repo keep their case.
+        let http = git_role_http("HTTPS://SRC.OPENSUSE.ORG/openSUSE/factory#factory");
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Due);
+    }
+
+    #[test]
+    fn forward_check_git_role_reads_git_suffix_slash_url() {
+        // V4: the `.git` strip runs after the slash strip, so
+        // `.../factory.git/` normalises too.
+        let http = git_role_http("https://src.opensuse.org/openSUSE/factory.git/#factory");
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Due);
+    }
+
+    #[test]
+    fn forward_check_git_role_unreadable_names_the_maintainership_parse_error() {
+        // N2: the parse error is threaded into the reason instead
+        // of swallowed.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(
+            base_http(),
+        )))
+        .with_get(
+            &project_meta_url(PROJECT),
+            &project_meta_xml(
+                PROJECT,
+                &[],
+                &[],
+                Some("https://src.opensuse.org/openSUSE/factory#factory"),
+            ),
+        )
+        .with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/_maintainership.json?ref=factory",
+            "not json at all",
+        );
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(result
+            .detail
+            .contains("unexpected _maintainership.json content"));
+    }
+
+    #[test]
+    fn forward_check_git_role_workflow_unreadable_names_the_parse_error() {
+        // N2, the workflow.config half.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(
+            base_http(),
+        )))
+        .with_get(
+            &project_meta_url(PROJECT),
+            &project_meta_xml(
+                PROJECT,
+                &[],
+                &[],
+                Some("https://src.opensuse.org/openSUSE/factory#factory"),
+            ),
+        )
+        .with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/_maintainership.json?ref=factory",
+            "{\"header\": {\"document\": \"obs-maintainers\", \"version\": \"1.0\"}, \"project\": {\"users\": [\"carol\"], \"groups\": []}, \"packages\": {\"python-foo\": {\"users\": [\"alice\"], \"groups\": []}}}",
+        )
+        .with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/workflow.config?ref=factory",
+            "{invalid",
+        );
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(result.detail.contains("workflow.config did not parse"));
     }
 
     #[test]
