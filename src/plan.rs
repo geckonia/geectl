@@ -1,9 +1,5 @@
-//! One plan module: the shared plan-text helpers every leaf and CLI
-//! result line reuses, so the next option added to one copy reaches
-//! the others — exactly how S19 happened (delete-package's suffix
-//! was updated, the others were not). The suffix encoders live with
-//! their options structs in `obs`; the CLI reuses them for result
-//! lines instead of keeping its own copies.
+//! Shared plan-text helpers every leaf and CLI result line reuses.
+//! Option suffixes live with their option structs in `obs`.
 
 use serde_json::{json, Value};
 
