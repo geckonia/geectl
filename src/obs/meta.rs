@@ -76,20 +76,20 @@ fn set_roles(
 }
 
 /// Validate the roles of a meta write: every name must be an OBS
-/// name and every role non-empty.
+/// name and every role one of the roles the server grants on
+/// projects and packages, checked with the same validate_role
+/// the direct role grants use — a meta write must not reach the
+/// PUT with an ungrantable role.
 fn validate_roles(persons: &[NamedRole], groups: &[NamedRole]) -> Result<(), GeectlError> {
-    for role in persons.iter().chain(groups.iter()) {
-        if !valid_obs_name(&role.name) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS role name: {:?}", role.name),
-            ));
-        }
-        if role.role.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("role must not be empty for {:?}", role.name),
-            ));
+    for (label, roles) in [("person", persons), ("group", groups)] {
+        for role in roles {
+            if !valid_obs_name(&role.name) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS role name: {:?}", role.name),
+                ));
+            }
+            validate_role(&role.role, &format!("{label} {:?}", role.name))?;
         }
     }
     Ok(())
@@ -2368,6 +2368,105 @@ mod tests {
             ]
         );
         assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn validate_roles_refuses_an_unknown_role() {
+        let err = validate_roles(
+            &[NamedRole {
+                name: "alice".to_string(),
+                role: "admin".to_string(),
+                email: None,
+                realname: None,
+            }],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            err.context,
+            "invalid OBS role \"admin\" for person \"alice\"; roles are maintainer, bugowner, reviewer, downloader, reader"
+        );
+    }
+
+    #[test]
+    fn validate_roles_refuses_an_unknown_group_role() {
+        let err = validate_roles(
+            &[],
+            &[NamedRole {
+                name: "team".to_string(),
+                role: "wizard".to_string(),
+                email: None,
+                realname: None,
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            err.context,
+            "invalid OBS role \"wizard\" for group \"team\"; roles are maintainer, bugowner, reviewer, downloader, reader"
+        );
+    }
+
+    #[test]
+    fn validate_roles_refuses_an_empty_role() {
+        let err = validate_roles(
+            &[NamedRole {
+                name: "alice".to_string(),
+                role: String::new(),
+                email: None,
+                realname: None,
+            }],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            err.context,
+            "invalid OBS role \"\" for person \"alice\"; roles are maintainer, bugowner, reviewer, downloader, reader"
+        );
+    }
+
+    #[test]
+    fn validate_roles_accepts_the_local_roles() {
+        for role in ["maintainer", "bugowner", "reviewer", "downloader", "reader"] {
+            assert!(validate_roles(
+                &[NamedRole {
+                    name: "alice".to_string(),
+                    role: role.to_string(),
+                    email: None,
+                    realname: None,
+                }],
+                &[],
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn set_project_meta_with_an_unknown_role_fails_before_any_read() {
+        // The role check runs before the auth check and the read, so
+        // an ungrantable role fails without touching the server.
+        let http = FakeHttp::new();
+        let client = project_client(&http);
+        let mut meta = parse_project_meta(PROJECT_META).unwrap();
+        meta.persons.push(NamedRole {
+            name: "bob".to_string(),
+            role: "admin".to_string(),
+            email: None,
+            realname: None,
+        });
+        let err = client
+            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("invalid OBS role \"admin\""),
+            "{}",
+            err.context
+        );
+        assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
     }
 
