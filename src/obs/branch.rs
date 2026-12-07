@@ -836,6 +836,22 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // A self-copy with nothing to copy from: the server dies
+        // with "need a revision to copy", so refuse it here with the
+        // reason instead of failing on the server. Pure validation
+        // runs before the guards below: an invalid request must
+        // not cost an authenticated lookup, and a transient guard
+        // failure must not shadow the actionable InvalidInput.
+        if source_project == target_project
+            && source_package == target_package
+            && !options.expand
+            && options.revision.is_none()
+        {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "copying a package onto itself needs expand or a revision",
+            ));
+        }
         // A maintained product is never written into directly:
         // the route is `maintenance maintenance-branch` plus a
         // maintenance incident request.
@@ -858,19 +874,6 @@ impl<'a> ObsClient<'a> {
             "copy-package",
             options.force,
         )?;
-        // A self-copy with nothing to copy from: the server dies
-        // with "need a revision to copy", so refuse it here with the
-        // reason instead of failing on the server.
-        if source_project == target_project
-            && source_package == target_package
-            && !options.expand
-            && options.revision.is_none()
-        {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "copying a package onto itself needs expand or a revision",
-            ));
-        }
         let mut query: Vec<(&str, &str)> = vec![
             ("cmd", "copy"),
             ("oproject", source_project),
@@ -1005,35 +1008,13 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // A maintained product is never written into directly:
-        // the route is `maintenance maintenance-branch` plus a
-        // maintenance incident request.
-        refuse_maintained_product_target(
-            target,
-            target_project,
-            "copy-package",
-            dry_run,
-            GuardRoute::ServerMediated,
-        )?;
-        // The opt-in devel-project guard, like the refusal above:
-        // it runs before the target package is created, so a
-        // refused copy leaves nothing behind. The mapping is
-        // resolved on the target client: the write lands on the
-        // target instance, so the target's devel mapping decides
-        // — the source instance's mapping may name a different
-        // devel project. The per-file uploads below are guarded
-        // again with the same force, so a bypassed copy does not
-        // trip its own uploads.
-        refuse_devel_project_target(
-            target,
-            target_project,
-            target_package,
-            "copy-package",
-            options.force,
-        )?;
         // The server-side copy options have no meaning for a
         // client-side copy: refuse them with the reason instead of
-        // silently dropping a flag the caller explicitly set.
+        // silently dropping a flag the caller explicitly set. Pure
+        // validation runs before the guards below: an invalid
+        // request must not cost an authenticated lookup, and a
+        // transient guard failure must not shadow the actionable
+        // InvalidInput.
         if options.keep_link {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -1064,10 +1045,43 @@ impl<'a> ObsClient<'a> {
                 "with-vrev is a server-side copy option and has no meaning for a client-side copy",
             ));
         }
-        // The dry-run guard runs before any server read: a dry-run
-        // copy needs neither credentials nor a server, like every
-        // other dry-run operation. The plan line names both
-        // instances, so the dry-run reads what the copy would span.
+        // A maintained product is never written into directly:
+        // the route is `maintenance maintenance-branch` plus a
+        // maintenance incident request. The lookup runs on the
+        // target client, like the devel mapping below: the write
+        // lands on the target instance, so the target's
+        // maintenance attribute decides.
+        refuse_maintained_product_target(
+            target,
+            target_project,
+            "copy-package",
+            dry_run,
+            GuardRoute::ServerMediated,
+        )?;
+        // The opt-in devel-project guard, like the refusal above:
+        // it runs before the target package is created, so a
+        // refused copy leaves nothing behind. The mapping is
+        // resolved on the target client: the write lands on the
+        // target instance, so the target's devel mapping decides
+        // — the source instance's mapping may name a different
+        // devel project. The per-file uploads below are guarded
+        // again with the same force, so a bypassed copy does not
+        // trip its own uploads.
+        refuse_devel_project_target(
+            target,
+            target_project,
+            target_package,
+            "copy-package",
+            options.force,
+        )?;
+        // The dry-run guard runs before any server read of the
+        // copy itself: a dry-run copy needs neither credentials
+        // nor a server for the copy — the maintained-product guard
+        // above does one attribute read first when credentials
+        // exist, falling back to the name when the read fails,
+        // and decides from the name alone without them.
+        // The plan line names both instances, so the dry-run reads
+        // what the copy would span.
         if !dry_run.allow(&format!(
             "copy package {source_project}/{source_package} to {target_project}/{target_package} on {}",
             target.base,
@@ -3979,8 +3993,10 @@ mod tests {
     #[test]
     fn copy_package_self_copy_without_flags_is_refused() {
         // A self-copy with nothing to copy from is refused
-        // client-side, before any request: no canned response exists,
-        // so reaching the HTTP client would error differently.
+        // client-side, before the guards: pure validation runs
+        // first, so no attribute lookup is spent on an invalid
+        // request — no canned responses exist, and reaching the
+        // HTTP client would error differently.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
@@ -3995,6 +4011,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -4732,7 +4749,7 @@ mod tests {
         // Each flag is a server-side copy parameter with no meaning
         // for a client-side copy: refused with the reason, never
         // silently dropped. A fresh fixture per case proves no read
-        // happens before the refusal.
+        // happens before the refusal: pure validation runs first.
         let cases: Vec<(&str, CopyOptions)> = vec![
             (
                 "keep_link",
@@ -4771,6 +4788,8 @@ mod tests {
             ),
         ];
         for (label, options) in cases {
+            // No canned responses: the refusal runs before any
+            // read, so reaching the HTTP client would error.
             let http = FakeHttp::new();
             let (source, target) = cross_instance_clients(&http);
             let err = source
