@@ -3629,6 +3629,8 @@ mod tests {
         assert!(validate_forward_check_user("a b").is_ok());
         assert!(validate_forward_check_user("a").is_err());
         assert!(validate_forward_check_user("").is_err());
+        // Whitespace-only is never a login.
+        assert!(validate_forward_check_user("  ").is_err());
         assert!(validate_forward_check_user("a/b").is_err());
         assert!(validate_forward_check_user("a:b").is_err());
     }
