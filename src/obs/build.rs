@@ -3348,6 +3348,39 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// The job currency for one judged cell: None when no job is
+    /// recorded for it. An error when the recorded job's currency
+    /// cannot be told — an unknown source never reads as current.
+    fn cell_currency(
+        &self,
+        project: &str,
+        package: &str,
+        cell: &VerdictCell,
+        sources: &VerdictSources,
+    ) -> Result<Option<JobCurrency>, GeectlError> {
+        let jobs = self.job_history(
+            project,
+            &cell.repository,
+            &cell.arch,
+            Some(&format!("{package}{}", cell.flavor)),
+            Some(1),
+            None,
+        )?;
+        let Some(job) = jobs.first() else {
+            return Ok(None);
+        };
+        match JobCurrency::from_job(job, sources) {
+            Some(currency) => Ok(Some(currency)),
+            None => Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!(
+                    "cannot tell whether the last build job for {} built the current sources",
+                    cell.label()
+                ),
+            )),
+        }
+    }
+
     /// One judgement of the verdict: read the build results, the
     /// link origin when the scope compares against it, the current
     /// sources and the last jobs when the verdict needs them. Never
@@ -3453,6 +3486,7 @@ impl<'a> ObsClient<'a> {
             ));
         }
         if classification.failed.is_empty()
+            && classification.red_cells.is_empty()
             && classification.ok.is_empty()
             && classification.pending.is_empty()
             && classification.pre_existing.is_empty()
@@ -3495,30 +3529,14 @@ impl<'a> ObsClient<'a> {
         // package and for a succeeded cell with no recorded job.
         let mut failed = Vec::new();
         for cell in classification.failed {
-            let jobs = self.job_history(
-                project,
-                &cell.repository,
-                &cell.arch,
-                Some(&format!("{package}{}", cell.flavor)),
-                Some(1),
-                None,
-            )?;
-            let currency = match jobs.first() {
-                None => None,
-                Some(job) => match JobCurrency::from_job(job, &read.sources) {
-                    Some(currency) => Some(currency),
-                    None => {
-                        return Err(GeectlError::new(
-                            ErrorKind::NotFound,
-                            format!(
-                                "cannot tell whether the last build job for {} built the current sources",
-                                cell.label()
-                            ),
-                        ));
-                    }
-                },
-            };
+            let currency = self.cell_currency(project, package, &cell, &read.sources)?;
             failed.push((cell, currency));
+        }
+        // Red-code cells read the same currency as `failed`.
+        let mut red_cells = Vec::new();
+        for cell in classification.red_cells {
+            let currency = self.cell_currency(project, package, &cell, &read.sources)?;
+            red_cells.push((cell, currency));
         }
         let mut ok = Vec::new();
         for cell in classification.ok {
@@ -3587,6 +3605,7 @@ impl<'a> ObsClient<'a> {
         finish_verdict(VerdictFinish {
             red: classification.red,
             failed,
+            red_cells,
             ok,
             pending: classification.pending,
             pre_existing: classification.pre_existing,
@@ -5782,15 +5801,20 @@ fn origin_result_cells(
     cells
 }
 
-/// The classified judged cells: reds this change introduced,
-/// `failed` and `succeeded` cells awaiting job currency, cells
-/// still in flight, reds the link origin has too, and rows outside
-/// the judged scope. A red the origin has too is pre-existing,
-/// never this change's failure. A judged cell the origin marks
-/// `disabled` is not judged: the origin does not build it.
+/// The classified judged cells: unknown-code reds this change
+/// introduced, red-code cells awaiting job currency, `failed` and
+/// `succeeded` cells awaiting job currency, cells still in flight,
+/// reds the link origin has too, and rows outside the judged scope.
+/// A red the origin has too is pre-existing, never this change's
+/// failure. A judged cell the origin marks `disabled` is not
+/// judged: the origin does not build it.
 struct VerdictClassification {
     /// (code, label, detail) reds that are this change's failure.
     red: Vec<(String, String, String)>,
+    /// Red-code (`unresolvable` / `broken`) cells, awaiting job
+    /// currency like `failed`: a stale red waits, a current red —
+    /// or one with no recorded job — is this change's failure.
+    red_cells: Vec<VerdictCell>,
     /// `failed` cells, awaiting job currency.
     failed: Vec<VerdictCell>,
     /// `succeeded` cells, awaiting job currency.
@@ -5813,6 +5837,7 @@ fn classify_verdict_cells(
 ) -> VerdictClassification {
     let mut classification = VerdictClassification {
         red: Vec::new(),
+        red_cells: Vec::new(),
         failed: Vec::new(),
         ok: Vec::new(),
         pending: Vec::new(),
@@ -5884,7 +5909,10 @@ fn classify_verdict_cells(
                     });
                 }
                 _ => {
-                    classification.red.push((cell.code, label, detail));
+                    // Not pre-existing: the red awaits its job
+                    // currency, like `failed` — a stale red waits
+                    // instead of failing the verdict at once.
+                    classification.red_cells.push(cell);
                 }
             }
             continue;
@@ -6043,9 +6071,13 @@ impl JobCurrency {
 /// and the times for the QUEUED-STUCK check.
 struct VerdictFinish {
     /// (code, label, detail) reds the classification already
-    /// judged this change's failure: a verdict over them needs no
-    /// job currency.
+    /// judged this change's failure: unknown codes, which fail
+    /// fast without a job read. A verdict over them needs no job
+    /// currency.
     red: Vec<(String, String, String)>,
+    /// Red-code cells with their job currency: None when no job
+    /// is recorded for the cell.
+    red_cells: Vec<(VerdictCell, Option<JobCurrency>)>,
     /// `failed` cells with their job currency: None when no job
     /// is recorded for the cell.
     failed: Vec<(VerdictCell, Option<JobCurrency>)>,
@@ -6120,6 +6152,27 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
                         red.push(("failed".to_string(), cell.label(), detail));
                     }
                 }
+            }
+        }
+    }
+    // Red-code cells through the same currency check as `failed`:
+    // a stale red waits, a current red — or one with no recorded
+    // job — is this change's failure. Pre-existing was already
+    // decided in classification, so a red here is red at once.
+    for (cell, currency) in input.red_cells {
+        match currency {
+            Some(currency) if !currency.current => pending.push(VerdictPending {
+                state: "built from older sources".to_string(),
+                label: cell.label(),
+                detail: currency.older_reason(&cell.code),
+                repository: cell.repository,
+                arch: cell.arch,
+                flavor: cell.flavor,
+            }),
+            _ => {
+                let detail = clean_detail(cell.details.as_deref());
+                let label = cell.label();
+                red.push((cell.code, label, detail));
             }
         }
     }
@@ -7613,6 +7666,11 @@ mod tests {
     ) -> Result<VerdictOutcome, GeectlError> {
         finish_verdict(VerdictFinish {
             red: classification.red,
+            red_cells: classification
+                .red_cells
+                .into_iter()
+                .map(|cell| (cell, Some(currency(true))))
+                .collect(),
             failed,
             ok,
             pending: classification.pending,
@@ -7620,6 +7678,27 @@ mod tests {
             not_judged: classification.not_judged,
             origin_codes,
             origin,
+            who: "testproject/testpkg sources 0123456789ab".to_string(),
+            last_commit: Some(1_700_000_000),
+            last_job_ends: HashMap::new(),
+            now: 1_700_003_600,
+        })
+    }
+
+    fn finish_with_red_cells(
+        classification: VerdictClassification,
+        red_cells: Vec<(VerdictCell, Option<JobCurrency>)>,
+    ) -> Result<VerdictOutcome, GeectlError> {
+        finish_verdict(VerdictFinish {
+            red: classification.red,
+            red_cells,
+            failed: vec![],
+            ok: vec![],
+            pending: classification.pending,
+            pre_existing: classification.pre_existing,
+            not_judged: classification.not_judged,
+            origin_codes: HashMap::new(),
+            origin: None,
             who: "testproject/testpkg sources 0123456789ab".to_string(),
             last_commit: Some(1_700_000_000),
             last_job_ends: HashMap::new(),
@@ -7637,6 +7716,11 @@ mod tests {
     ) -> Result<VerdictOutcome, GeectlError> {
         finish_verdict(VerdictFinish {
             red: classification.red,
+            red_cells: classification
+                .red_cells
+                .into_iter()
+                .map(|cell| (cell, Some(currency(true))))
+                .collect(),
             failed,
             ok,
             pending: classification.pending,
@@ -7805,13 +7889,15 @@ mod tests {
         let (cells, not_judged, _) =
             verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
         let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        assert_eq!(classification.red_cells.len(), 1);
+        assert_eq!(classification.red_cells[0].code, "unresolvable");
         assert_eq!(
-            classification.red,
-            vec![(
-                "unresolvable".to_string(),
-                "openSUSE_Factory/x86_64".to_string(),
-                "nothing provides libfoo".to_string(),
-            )]
+            classification.red_cells[0].label(),
+            "openSUSE_Factory/x86_64"
+        );
+        assert_eq!(
+            classification.red_cells[0].details.as_deref(),
+            Some("nothing provides libfoo")
         );
         let outcome = finish_simple(classification, vec![], vec![]).unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Failed);
@@ -8033,13 +8119,15 @@ mod tests {
             let classification =
                 classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
             assert!(classification.pre_existing.is_empty());
+            assert_eq!(classification.red_cells.len(), 1);
+            assert_eq!(classification.red_cells[0].code, "unresolvable");
             assert_eq!(
-                classification.red,
-                vec![(
-                    "unresolvable".to_string(),
-                    "openSUSE_Factory/x86_64".to_string(),
-                    "nothing provides libfoo".to_string(),
-                )]
+                classification.red_cells[0].label(),
+                "openSUSE_Factory/x86_64"
+            );
+            assert_eq!(
+                classification.red_cells[0].details.as_deref(),
+                Some("nothing provides libfoo")
             );
         }
     }
@@ -8072,13 +8160,15 @@ mod tests {
         );
         let classification = classify_against(&origin);
         assert!(classification.pre_existing.is_empty());
+        assert_eq!(classification.red_cells.len(), 1);
+        assert_eq!(classification.red_cells[0].code, "unresolvable");
         assert_eq!(
-            classification.red,
-            vec![(
-                "unresolvable".to_string(),
-                "openSUSE_Factory/x86_64".to_string(),
-                "nothing provides libfoo".to_string(),
-            )]
+            classification.red_cells[0].label(),
+            "openSUSE_Factory/x86_64"
+        );
+        assert_eq!(
+            classification.red_cells[0].details.as_deref(),
+            Some("nothing provides libfoo")
         );
         // Same capabilities: pre-existing, with the origin cell.
         let origin = origin_cell(
@@ -8140,7 +8230,7 @@ mod tests {
         let classification =
             classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
         assert!(classification.pre_existing.is_empty());
-        assert_eq!(classification.red.len(), 1);
+        assert_eq!(classification.red_cells.len(), 1);
     }
 
     #[test]
@@ -8172,7 +8262,7 @@ mod tests {
         );
         let classification = classify_against(&origin);
         assert!(classification.pre_existing.is_empty());
-        assert_eq!(classification.red.len(), 1);
+        assert_eq!(classification.red_cells.len(), 1);
         // Same capability across phrasings: pre-existing.
         let origin = origin_cell(
             "openSUSE_Factory",
@@ -8246,14 +8336,13 @@ mod tests {
             verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
         let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
         assert!(classification.pre_existing.is_empty());
+        assert_eq!(classification.red_cells.len(), 1);
+        assert_eq!(classification.red_cells[0].code, "broken");
         assert_eq!(
-            classification.red,
-            vec![(
-                "broken".to_string(),
-                "openSUSE_Factory/x86_64".to_string(),
-                String::new(),
-            )]
+            classification.red_cells[0].label(),
+            "openSUSE_Factory/x86_64"
         );
+        assert_eq!(classification.red_cells[0].details, None);
     }
 
     #[test]
@@ -8408,6 +8497,43 @@ mod tests {
             )]
         );
         assert!(outcome.line.contains("succeeded on 0123456789ab"));
+    }
+
+    #[test]
+    fn finish_verdict_stale_unresolvable_is_pending() {
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "unresolvable",
+            false,
+            Some("nothing provides libfoo"),
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let red_cells = classification
+            .red_cells
+            .clone()
+            .into_iter()
+            .map(|cell| {
+                (
+                    cell,
+                    Some(currency_with(false, "0123456789abcdef0123456789abcdef")),
+                )
+            })
+            .collect();
+        let outcome = finish_with_red_cells(classification, red_cells).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(
+            outcome.pending,
+            vec![(
+                "built from older sources".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "unresolvable on 0123456789ab".to_string()
+            )]
+        );
+        assert!(outcome.line.contains("unresolvable on 0123456789ab"));
     }
 
     #[test]
@@ -9184,7 +9310,7 @@ mod tests {
         );
         let classification = classify_against(&origin);
         assert!(classification.pre_existing.is_empty());
-        assert_eq!(classification.red.len(), 1);
+        assert_eq!(classification.red_cells.len(), 1);
         // The same unknown cause on both sides: pre-existing.
         let origin = origin_cell(
             "openSUSE_Factory",
@@ -9389,6 +9515,8 @@ mod tests {
 
     #[test]
     fn build_verdict_failed_on_unresolvable() {
+        // A red from the current sources is red at once — but only
+        // after the currency read proves it current, like `failed`.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
@@ -9397,6 +9525,14 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/public/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"unresolvable\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let outcome = client
@@ -9411,7 +9547,99 @@ mod tests {
                 "nothing provides libfoo".to_string(),
             )]
         );
-        // The red verdict needs no source listing and no job reads.
+        // Results, directory, history, job history: the red verdict
+        // reads the currency before judging.
+        assert_eq!(http.get_calls().len(), 4);
+    }
+
+    #[test]
+    fn build_verdict_stale_unresolvable_is_pending() {
+        // A bump fixes the missing dependency, but the matrix still
+        // shows the old sources' `unresolvable`: stale red reads
+        // PENDING, like a stale `failed` cell.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"><details>nothing provides libfoo</details></status></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"unresolvable\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.line.contains("built from older sources"));
+        assert!(outcome.line.contains("unresolvable on aaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn build_verdict_unresolvable_without_a_job_is_red() {
+        // A recorded red with no job to prove it stale is red at
+        // once, like a `failed` cell with no recorded job.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"><details>nothing provides libfoo</details></status></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "unresolvable".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "nothing provides libfoo".to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn build_verdict_unknown_code_fails_fast_without_reads() {
+        // A code nobody knows still fails fast: it never reads the
+        // sources or a job, so it must not hold the wait open. The
+        // origin read still runs (the default scope compares
+        // against it), so the two reads are the results and the
+        // directory only.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"weird\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
         assert_eq!(http.get_calls().len(), 2);
     }
 
@@ -9592,11 +9820,29 @@ mod tests {
     fn build_verdict_unscoped_red_is_failed_even_when_origin_has_it() {
         // An unscoped verdict judges the cell on its own codes:
         // no origin is read, so a red the origin has too is still
-        // this change's failure.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
-            "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result><result project=\"testproject\" repository=\"openSUSE_Leap_16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
-        );
+        // this change's failure. The red still reads its currency
+        // first, like a scoped one.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result><result project=\"testproject\" repository=\"openSUSE_Leap_16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"unresolvable\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Leap_16.0/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"succeeded\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
+            );
         let scope = VerdictScope {
             all: true,
             ..VerdictScope::default()
@@ -9614,7 +9860,9 @@ mod tests {
                 String::new(),
             )]
         );
-        assert_eq!(http.get_calls().len(), 1);
+        // Results, directory, history, and one job history per
+        // judged cell.
+        assert_eq!(http.get_calls().len(), 5);
     }
 
     #[test]
