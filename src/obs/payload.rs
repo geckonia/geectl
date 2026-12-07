@@ -3018,14 +3018,14 @@ fn new_hard_dep_names(source: &SpecInfo, target: &SpecInfo) -> Vec<NewHardDep> {
 }
 
 /// The kind of request being filed on the shared filing path, for
-/// the dedup policy table: one variant per caller of
-/// [`SrFiling::file_with_supersede`]. Only these two leaves share
-/// the path, so only these two rows exist — the incident and the
-/// refuse-any leaves (release, change-devel, add-role, delete)
-/// enforce their own dedup with their own checks and have no row
-/// here. The shared path always supersedes the filer's own open
-/// requests for the hop; a row varies only the foreign handling
-/// and whether the post-create sweep runs.
+/// the dedup policy table: one variant per dedup behaviour, not per
+/// caller — `Submit` serves `file` and `refile`, `Forward` serves
+/// `file_forward`, so three call sites share the path and only these
+/// two rows exist. The incident and the refuse-any leaves (release,
+/// change-devel, add-role, delete) enforce their own dedup with their
+/// own checks and have no row here. The shared path always supersedes
+/// the filer's own open requests for the hop; a row varies only the
+/// foreign handling and whether the post-create sweep runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DedupAction {
     Submit,
