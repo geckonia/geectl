@@ -2368,11 +2368,15 @@ mod tests {
     }
 
     #[test]
-    fn forward_check_wrong_devel_spelling_list_keeps_one_name_for_a_long_package() {
-        // The package name is long enough that prefix and suffix
-        // alone exceed the 160-character detail: the detail still
-        // shows the one spelling Factory lists, with the suffix
-        // truncated — never an empty name list.
+    fn forward_check_wrong_devel_spelling_list_never_drops_the_only_name_for_a_long_package() {
+        // Guard for the keep-one-name invariant, not a regression
+        // test: with a single spelling the loop emits the same
+        // string as the old straight format, so this passes on the
+        // old code too. It pins that the detail shows the one
+        // spelling Factory lists — whole here, since package and
+        // name together fit in 119 chars — with only the suffix
+        // truncated. The 12-name sibling test is the one that
+        // fails on the old code.
         let package = "python-authlib-long-name";
         let one_url = search_url(
             &RequestSearch::new()
