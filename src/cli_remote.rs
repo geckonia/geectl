@@ -107,15 +107,14 @@ use crate::obs::remote::{
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_devel_package,
     validate_meta_devel_project, validate_meta_file_grantees, validate_meta_scmsync,
-    validate_meta_url, validate_project_kind, validate_role, AddChannelsOptions,
-    AddContainersOptions, AddRepositoryOutcome, AggregateOptions, BuildFlag, CreatePackageOptions,
-    CreateTokenOptions, CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass,
-    DownloadMaster, DryRun, ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
-    ObsClient, Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person,
-    ProductVersion, ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository,
-    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
-    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
-    FACTORY_PROJECT,
+    validate_meta_url, validate_role, AddChannelsOptions, AddContainersOptions,
+    AddRepositoryOutcome, AggregateOptions, BuildFlag, CreatePackageOptions, CreateTokenOptions,
+    CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass, DownloadMaster,
+    DryRun, ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
+    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
+    ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload,
+    RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile,
+    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
 };
 use crate::obs_name::{valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
 use crate::plan::{
@@ -1635,24 +1634,13 @@ pub fn run_remote(
             remove_person,
             from_file,
         } => {
-            // Dry-run only: a dry run never reaches the write, so the
-            // flag value is checked as typed; in live the write path
-            // judges only a kind it would change.
-            if !live {
-                if let Some(kind) = &kind {
-                    validate_project_kind(kind)?;
-                }
-                // Same dry-run-only rule for --devel-project: the
-                // write path judges only a devel it would change.
-                if let Some(devel) = &devel_project {
-                    if !valid_obs_name(devel) {
-                        return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            format!("invalid OBS project name: {devel:?}"),
-                        ));
-                    }
-                }
-            }
+            // No up-front check of --kind or --devel-project here:
+            // both are validated behind the would-change comparison
+            // — in `merge_project_meta` and in the write path's
+            // `edit_project_meta_doc` — so a flag naming the held
+            // value is a no-op even when the held value is outside
+            // the local set. Checking as typed would refuse a
+            // dry-run live would no-op on.
             if let Some(path) = from_file {
                 let meta = read_project_meta_file(&path)?;
                 let fields = vec![format!("from-file: {}", path.display())];
