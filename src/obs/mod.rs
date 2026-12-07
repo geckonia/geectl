@@ -317,6 +317,7 @@ pub use self::types::DirectoryListing;
 pub use self::types::DownloadMaster;
 pub use self::types::DryRun;
 pub use self::types::ExpandedLink;
+pub use self::types::ExpandedLinkLevel;
 pub use self::types::FilePatch;
 pub use self::types::FilePatchStatus;
 pub use self::types::HistoryEntry;

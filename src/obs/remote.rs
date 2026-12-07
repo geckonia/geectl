@@ -38,6 +38,7 @@ use super::DirectoryListing;
 use super::DownloadMaster;
 use super::DryRun;
 use super::ExpandedLink;
+use super::ExpandedLinkLevel;
 use super::FilePatch;
 use super::FilePatchStatus;
 use super::HistoryEntry;
@@ -5914,8 +5915,14 @@ impl<'a> ObsClient<'a> {
             ),
             None => (None, None, false),
         };
+        let mut levels = vec![ExpandedLinkLevel {
+            project: project.to_string(),
+            package: package.to_string(),
+            rev: rev.cloned(),
+            files: listing.clone(),
+        }];
         let files = self
-            .expand_link_merged(listing, link, project, package, 0)?
+            .expand_link_merged(listing, link, project, package, 0, &mut levels)?
             .into_iter()
             .map(|(name, md5)| SourceFile {
                 name,
@@ -5929,10 +5936,16 @@ impl<'a> ObsClient<'a> {
             target,
             baserev,
             branch,
+            levels,
         })
     }
 
     /// Shared with forward-check: its expansion calls this directly, so one merge serves both.
+    /// `levels` collects the chain's levels, outermost first — the
+    /// caller records the own level before this call, and the target
+    /// reads below record theirs. The base read of a branch link
+    /// records into a scratch vec instead: the base is the branch's
+    /// base, not a step of the chain.
     pub(crate) fn expand_link_merged(
         &self,
         listing: BTreeMap<String, Option<String>>,
@@ -5940,6 +5953,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         depth: usize,
+        levels: &mut Vec<ExpandedLinkLevel>,
     ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
         let Some(link_ref) = link else {
             return Ok(listing
@@ -5967,6 +5981,7 @@ impl<'a> ObsClient<'a> {
             depth + 1,
             "target listing",
             target_at,
+            levels,
         )?;
         let own: BTreeMap<String, Option<String>> = listing
             .into_iter()
@@ -5981,6 +5996,7 @@ impl<'a> ObsClient<'a> {
                     depth + 1,
                     "base listing",
                     "baserev",
+                    &mut Vec::new(),
                 )?;
                 Ok(Self::merge_branch_files(&own, &base, &target))
             } else {
@@ -6001,6 +6017,7 @@ impl<'a> ObsClient<'a> {
 
     /// A nested read failure keeps its kind: a dangling link still reads as
     /// NotFound, so the changelog probe keeps working.
+    #[allow(clippy::too_many_arguments)]
     fn expand_link_at(
         &self,
         project: &str,
@@ -6009,14 +6026,21 @@ impl<'a> ObsClient<'a> {
         depth: usize,
         what: &str,
         at: &str,
+        levels: &mut Vec<ExpandedLinkLevel>,
     ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
         let files = self.listed_files(project, package, rev).map_err(|err| {
             let pinned = rev.map(|rev| format!(" at {at} {rev}")).unwrap_or_default();
             let context = format!("cannot read the {what} of {project}/{package}{pinned}: {err}");
             err.with_context(context)
         })?;
+        levels.push(ExpandedLinkLevel {
+            project: project.to_string(),
+            package: package.to_string(),
+            rev: rev.cloned(),
+            files: files.clone(),
+        });
         let link = self.read_link_ref(project, package, rev, &files)?;
-        self.expand_link_merged(files, link, project, package, depth)
+        self.expand_link_merged(files, link, project, package, depth, levels)
     }
 
     /// (files, link) of a package at a revision: the files as
@@ -18960,6 +18984,48 @@ mod tests {
                 ("foo.conf", Some("88888888888888888888888888888888")),
                 ("foo.spec", Some("11111111111111111111111111111111")),
                 ("newfile", Some("77777777777777777777777777777777")),
+            ]
+        );
+        // The levels are the two chain steps, outermost first: the
+        // branch's own listing, then the target's current listing.
+        // The base listing at baserev is not a level — it is the
+        // branch's base, not a step of the chain.
+        assert_eq!(
+            expanded
+                .levels
+                .iter()
+                .map(|level| (level.project.as_str(), level.package.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("home:alice", "foo"), ("openSUSE:Factory", "foo")]
+        );
+        assert_eq!(expanded.levels[0].rev, None);
+        assert_eq!(expanded.levels[1].rev, None);
+        assert_eq!(
+            expanded.levels[0]
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "_link",
+                "foo-2.0.tar.gz",
+                "foo.changes",
+                "foo.conf",
+                "foo.spec"
+            ]
+        );
+        assert_eq!(
+            expanded.levels[1]
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "foo-1.0.tar.gz",
+                "foo.changes",
+                "foo.conf",
+                "foo.spec",
+                "newfile"
             ]
         );
         assert_eq!(
