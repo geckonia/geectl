@@ -22,6 +22,7 @@ pub mod news;
 pub mod spec;
 pub mod upstream;
 pub mod validate;
+pub mod version;
 
 pub use upstream::{Release, UpstreamReleases, UpstreamSource};
 pub use validate::{Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationReport};

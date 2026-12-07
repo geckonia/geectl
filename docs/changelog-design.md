@@ -31,6 +31,12 @@ resolve credentials, even with `--instance`. A target that
 does not exist is a new package: the target-relative rules are
 skipped. Any other fetch failure is a hard error.
 
+Versions order by RPM comparison (`rpmvercmp`, the ordering OBS
+itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
+1.0.0`), a `-rc.1` sorts after its release (`1.0.1-rc.1 >
+1.0.1`), and an upstream release `v1.2` does not match a spec
+`1.2.0` (`1.2 < 1.2.0`, after stripping the prose `v`).
+
 - SpecHasChangesFile — every spec has a matching `<stem>.changes` file. (The
   reverse — every `.changes` file matching a subpackage or a
   `Source:` — is ChangesFileBelongsToPackage.)

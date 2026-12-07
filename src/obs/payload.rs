@@ -19,12 +19,12 @@ use super::RequestState;
 use super::FACTORY_PROJECT;
 use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::changelog::spec::{parse_spec, SpecInfo};
+use crate::changelog::version::compare_versions;
 use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_home_project, is_plausible_devel_target, valid_obs_name};
 use crate::xml::xml_escape;
-use sandogasa_rpmvercmp::rpmvercmp;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -4031,7 +4031,8 @@ impl<'a> SrFiling<'a> {
     /// Refuse a version downgrade at file time: the filed Version
     /// — the source package's spec — must not be older than the
     /// target package's current Version, compared with RPM version
-    /// comparison semantics (`rpmvercmp`, the `sandogasa-rpmvercmp` crate), not string comparison:
+    /// comparison semantics (`compare_versions`, the one `Version`
+    /// ordering), not string comparison:
     /// `1.0.1-rc.1` files over `1.0.1` (a further segment is newer
     /// to rpm), while `1.0~rc1` refuses under `1.0` (a tilde sorts
     /// before the release). The guard compares only when both sides
@@ -4121,7 +4122,7 @@ impl<'a> SrFiling<'a> {
                 ),
             ));
         }
-        match rpmvercmp(&filed, &current) {
+        match compare_versions(&filed, &current) {
             Ordering::Less => Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(

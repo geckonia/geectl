@@ -22,6 +22,7 @@
 //! reason, never passed silently. A failed lookup (the target cannot
 //! be read at all) is the caller's error, not a skip — see the CLI.
 
+use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
     added_entry_spans, header_line_has_timestamp_shape, normalize_changes_content, parse_changes,
     ChangesFile, Entry,
@@ -1603,7 +1604,7 @@ fn check_spec_change_coverage(
         if file.entries.len() <= target_file.entries.len() {
             continue;
         }
-        if spec.version != target_spec.version {
+        if !same_version(spec.version.as_deref(), target_spec.version.as_deref()) {
             continue;
         }
         let new_entries: Vec<&Entry> = file
@@ -1827,33 +1828,12 @@ fn check_entry_claims(
 fn claimed_update_version(text: &str) -> Option<String> {
     let rest = update_line(text)?;
     let first = rest.split_whitespace().next()?;
-    let claimed = claimed_version(first);
-    if is_version_like(&claimed) {
+    let claimed = normalize_version_token(first);
+    if is_version_token(&claimed) {
         Some(claimed)
     } else {
         None
     }
-}
-
-/// A version token, normalised: a leading `v` stripped, trailing
-/// punctuation stripped.
-fn claimed_version(token: &str) -> String {
-    let token = token.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | ')' | ']'));
-    token
-        .strip_prefix('v')
-        .or_else(|| token.strip_prefix('V'))
-        .unwrap_or(token)
-        .to_string()
-}
-
-/// Whether a token looks like a version: a digit, or `v` plus a
-/// digit.
-fn is_version_like(token: &str) -> bool {
-    let token = token
-        .strip_prefix('v')
-        .or_else(|| token.strip_prefix('V'))
-        .unwrap_or(token);
-    token.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
 /// EntryClaimsMatchDiff, version direction: the new entry's update line must name
@@ -1876,9 +1856,11 @@ fn check_version_claim(
         let Some(claimed) = claimed_update_version(&text) else {
             continue;
         };
-        // Versions compare by the script's ordering, like UpstreamReleases: a
-        // leading `v` — or a trailing `.0` — is not a difference.
-        if version_key(&claimed) != version_key(local_version) {
+        // Versions compare by the one RPM ordering: the claimed
+        // version is normalised first (a leading `v` is not a
+        // difference), but a trailing `.0` is — rpmvercmp orders
+        // `1.0 < 1.0.0`.
+        if VersionKey::new(&claimed) != VersionKey::new(local_version) {
             report.findings.push(Finding {
                 rule: Rule::EntryClaimsMatchDiff,
                 file: changes_name.to_string(),
@@ -1888,7 +1870,7 @@ fn check_version_claim(
                     "entry claims an update to {claimed} but the spec Version: is {local_version}"
                 ),
             });
-        } else if version_key(local_version) == version_key(target_version) {
+        } else if VersionKey::new(local_version) == VersionKey::new(target_version) {
             report.findings.push(Finding {
                 rule: Rule::EntryClaimsMatchDiff,
                 file: changes_name.to_string(),
@@ -2151,7 +2133,9 @@ fn check_bare_update(
     // The version moved (target) or the entry is an update line at
     // all (local-only: the newest entry is presumed this SR's).
     let version_moved = match (spec, target_spec) {
-        (Some(spec), Some(target)) => spec.version != target.version,
+        (Some(spec), Some(target)) => {
+            !same_version(spec.version.as_deref(), target.version.as_deref())
+        }
         _ => true,
     };
     if !version_moved {
@@ -2183,11 +2167,10 @@ fn check_bare_update(
         let names_version = update_lines.iter().any(|(_, text, _)| {
             update_line(text).is_some_and(|rest| {
                 let first = rest.split_whitespace().next().unwrap_or("");
-                let first = first
-                    .strip_prefix('v')
-                    .or_else(|| first.strip_prefix('V'))
-                    .unwrap_or(first);
-                first.chars().next().is_some_and(|c| c.is_ascii_digit())
+                // The same strict read the claim check uses: a
+                // token the claim check rejects must not message
+                // as version-named here.
+                is_version_token(&normalize_version_token(first))
             })
         });
         let message = if names_version {
@@ -2255,12 +2238,15 @@ fn update_line(text: &str) -> Option<&str> {
     }
     // A bare `update` only names an update when the next token
     // looks like a version (`Update 2.0`); `Update the docs` is a
-    // plain bullet, not an update line.
+    // plain bullet, not an update line. The token is normalized
+    // first, as `claimed_update_version` normalizes it: `- Update
+    // 2.0,` names `2.0`, and the trailing punctuation must not
+    // unmake the update line.
     if let Some(after) = lower.strip_prefix("update") {
         if after.is_empty() || after.starts_with(' ') {
             let rest = rest["update".len()..].trim_start();
             let first = rest.split_whitespace().next().unwrap_or("");
-            if is_version_like(first) {
+            if is_version_token(&normalize_version_token(first)) {
                 return Some(rest);
             }
         }
@@ -2992,7 +2978,7 @@ pub(crate) fn has_version_delta(local: &PackageSnapshot, target: &PackageSnapsho
         matches!((pair.old, pair.new), (Some(old), Some(new))
             if !old.contains('%')
                 && !new.contains('%')
-                && version_key(new) > version_key(old)
+                && VersionKey::new(new) > VersionKey::new(old)
                 && !is_snapshot(old)
                 && !is_snapshot(new)
                 && !pair.file.entries.is_empty())
@@ -3085,8 +3071,8 @@ fn check_release_range(
     releases: Option<&UpstreamReleases>,
     report: &mut ValidationReport,
 ) {
-    let old_key = version_key(old);
-    let new_key = version_key(new);
+    let old_key = VersionKey::new(old);
+    let new_key = VersionKey::new(new);
     if old_key == new_key {
         return;
     }
@@ -3208,7 +3194,7 @@ fn check_release_range(
     // `MISSING`: a crossed release the new entries never name.
     let covered = named_versions(&entries_text(&fresh));
     for release in crossed {
-        if covered.contains(&version_key(&release.version)) {
+        if covered.contains(&VersionKey::new(&release.version)) {
             continue;
         }
         let how = if !release.object {
@@ -3283,73 +3269,6 @@ fn is_snapshot(version: &str) -> bool {
             }
         }
         i += 1;
-    }
-    false
-}
-
-/// The script's version ordering: the release numbers with trailing
-/// zeros dropped, `0` for a pre-release and `1` otherwise, then the
-/// numbers after the release for the tiebreak. It orders
-/// `1.0 == 1.0.0 < 1.0.1-rc.1 < 1.0.1 < 1.1`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct VersionKey(Vec<u64>, u8, Vec<u64>);
-
-fn version_key(version: &str) -> VersionKey {
-    let stripped = version.trim_start_matches(|c: char| !c.is_ascii_digit());
-    let bytes = stripped.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    while i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    let mut numbers: Vec<u64> = stripped[..i]
-        .split('.')
-        .map(|part| part.parse().unwrap_or(u64::MAX))
-        .collect();
-    while numbers.last() == Some(&0) {
-        numbers.pop();
-    }
-    let rest = &stripped[i..];
-    let pre = u8::from(!is_pre_release_rest(rest));
-    let rest_numbers: Vec<u64> = rest
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse().unwrap_or(u64::MAX))
-        .collect();
-    VersionKey(numbers, pre, rest_numbers)
-}
-
-/// The script's `PRE`, matched against the part after the release
-/// numbers: a leading `-`/`~`, or a pre-release marker (optionally
-/// after `.`/`_`) followed by digits and then the end or `.`/`+`.
-fn is_pre_release_rest(rest: &str) -> bool {
-    let bytes = rest.as_bytes();
-    if bytes.first().is_some_and(|b| matches!(b, b'-' | b'~')) {
-        return true;
-    }
-    let after_dot = if bytes.first().is_some_and(|b| matches!(b, b'.' | b'_')) {
-        &rest[1..]
-    } else {
-        rest
-    };
-    // The script's PRE is `re.I`: `1.0.1.RC1` is a pre-release.
-    let after_dot = after_dot.to_ascii_lowercase();
-    let after_dot = after_dot.as_str();
-    for marker in [
-        "rc", "alpha", "beta", "pre", "preview", "dev", "a", "b", "c",
-    ] {
-        if let Some(after) = after_dot.strip_prefix(marker) {
-            let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
-            let tail = &after[digits..];
-            if tail.is_empty() || tail.starts_with(['.', '+']) {
-                return true;
-            }
-        }
     }
     false
 }
@@ -3486,13 +3405,13 @@ fn heading_prefix_with_rest(line: &str, bullet_required: bool) -> Option<(String
 }
 
 /// All versions a text's heading lines carry, keyed by
-/// [`version_key`]; a later heading for the same key wins, as in
+/// [`VersionKey`]; a later heading for the same key wins, as in
 /// the script's dict.
 fn heading_versions(text: &str) -> BTreeMap<VersionKey, String> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
         if let Some(version) = heading_version(line) {
-            out.insert(version_key(&version), version);
+            out.insert(VersionKey::new(&version), version);
         }
     }
     out
@@ -3579,7 +3498,7 @@ fn named_versions(text: &str) -> BTreeSet<VersionKey> {
     for item in items {
         if lead_version(item.lines().next().unwrap_or("")).is_some() {
             for mention in find_mentions(&item) {
-                out.insert(version_key(&mention));
+                out.insert(VersionKey::new(&mention));
             }
         }
     }
@@ -3605,8 +3524,8 @@ fn crossed_releases(
     };
     let mut by_key: BTreeMap<VersionKey, &Release> = BTreeMap::new();
     for release in &releases {
-        let key = version_key(&release.version);
-        if key.0.is_empty() {
+        let key = VersionKey::new(&release.version);
+        if !key.has_numeric_release() {
             continue;
         }
         match by_key.get(&key) {
@@ -3616,8 +3535,8 @@ fn crossed_releases(
             }
         }
     }
-    let lo = version_key(old);
-    let hi = version_key(new);
+    let lo = VersionKey::new(old);
+    let hi = VersionKey::new(new);
     let Some(top) = by_key.get(&hi) else {
         return Err(format!(
             "{new} is not an upstream release there (a pre-release, a draft, or a tag outside \
@@ -3654,10 +3573,10 @@ fn tag_lead<'a>(tag: &'a str, version: &str) -> &'a str {
 }
 
 fn in_scheme(releases: &[Release], new: &str) -> Vec<Release> {
-    let new_key = version_key(new);
+    let new_key = VersionKey::new(new);
     let mut own: Vec<(bool, usize, String)> = releases
         .iter()
-        .filter(|r| version_key(&r.version) == new_key)
+        .filter(|r| VersionKey::new(&r.version) == new_key)
         .map(|r| {
             let lead = tag_lead(&r.tag, &r.version).to_string();
             (!r.object, lead.len(), lead)
@@ -4035,6 +3954,61 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("submit request")));
+    }
+
+    #[test]
+    fn entry_needs_detail_does_not_fire_when_only_the_v_spelling_moved() {
+        // Local `Version: v2.0` against target `Version: 2.0`:
+        // the version did not move, so a bare update line in the
+        // new entry needs no detail.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let local_spec = SPEC.replace("Version:        2.0", "Version:        v2.0");
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            ("foo.changes", &changes_file_with_newest("- Update to v2.0")),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn entry_needs_detail_uses_the_generic_message_for_a_token_the_claim_check_rejects() {
+        // `- Update to 2.0!junk` is an update line, but the token
+        // is not a version the claim check reads — the message
+        // must not call it version-named.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0!junk", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::EntryNeedsDetail
+                    && f.message.starts_with("bare update line"))
+        );
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::EntryNeedsDetail
+                && f.message.contains("bare 'Update to <version>'")));
     }
 
     #[test]
@@ -5791,6 +5765,48 @@ mod tests {
     }
 
     #[test]
+    fn spec_change_coverage_treats_a_v_prefixed_version_as_unchanged() {
+        // `Version: v2.0` and `Version: 2.0` name the same
+        // release, so a spec-only change on top of it is still a
+        // same-version change needing coverage — the string
+        // comparison used to read it as a bump and skip the check
+        // entirely.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local_spec = SPEC
+            .replace("Version:        2.0", "Version:        v2.0")
+            .replace(
+                "Patch0:         fix-crash.patch\n",
+                "Patch0:         fix-crash.patch\nRequires:       libfoo >= 2.0\n",
+            );
+        let local = snapshot(&[
+            ("foo.spec", &local_spec),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Fix the crash on startup"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::SpecChangeCoverage),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
     fn spec_change_coverage_flags_an_uncovered_requires_floor() {
         // a same-version spec change that alters the built
         // package needs coverage in the new entry. A Requires floor
@@ -6233,6 +6249,38 @@ mod tests {
             "skipped: {:?}",
             report.skipped
         );
+    }
+
+    #[test]
+    fn claimed_update_version_reads_a_bare_update_with_trailing_punctuation() {
+        assert_eq!(
+            claimed_update_version("- Update 2.0,").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            claimed_update_version("- Update 2.0)").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            claimed_update_version("- Update v2.0,").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            claimed_update_version("- Update 2.0!").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            claimed_update_version("- Update 2.0?").as_deref(),
+            Some("2.0")
+        );
+        // A leading dot is not trimmed, so the token names no
+        // version: the claim reader rejects it.
+        assert_eq!(claimed_update_version("- Update to .2.0"), None);
+        assert_eq!(
+            claimed_update_version("- Update to 2.0").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(claimed_update_version("- Update the docs"), None);
     }
 
     #[test]
@@ -7790,14 +7838,20 @@ mod tests {
     }
 
     #[test]
-    fn version_key_orders_releases_like_the_script() {
-        assert_eq!(version_key("1.0"), version_key("1.0.0"));
-        assert!(version_key("1.0.0") < version_key("1.0.1-rc.1"));
-        assert!(version_key("1.0.1-rc.1") < version_key("1.0.1"));
-        assert!(version_key("1.0.1") < version_key("1.1"));
-        assert!(version_key("1.2rc1") < version_key("1.2"));
-        // The script's PRE is `re.I`.
-        assert!(version_key("1.0.1.RC1") < version_key("1.0.1"));
+    fn version_key_orders_releases_like_rpm() {
+        // The one ordering is rpmvercmp: a trailing `.0` is a
+        // difference, and a further segment is newer — only `~`
+        // sorts before the release. The script's old ordering
+        // (trailing zeros dropped, `-rc` a pre-release) disagreed
+        // with RPM on all three.
+        assert!(VersionKey::new("1.0") < VersionKey::new("1.0.0"));
+        assert!(VersionKey::new("1.0.0") < VersionKey::new("1.0.1-rc.1"));
+        assert!(VersionKey::new("1.0.1-rc.1") > VersionKey::new("1.0.1"));
+        assert!(VersionKey::new("1.0.1") < VersionKey::new("1.1"));
+        assert!(VersionKey::new("1.2rc1") > VersionKey::new("1.2"));
+        assert!(VersionKey::new("1.0.1.RC1") > VersionKey::new("1.0.1"));
+        assert!(VersionKey::new("1.0~rc1") < VersionKey::new("1.0"));
+        assert_eq!(VersionKey::new("1.0"), VersionKey::new("1.00"));
     }
 
     #[test]
@@ -7825,7 +7879,7 @@ mod tests {
         assert!(heading_versions("- Update to 2:").is_empty());
         assert!(named_versions("- Update to 2:").is_empty());
         assert!(
-            named_versions("- Update to 1.3 (with 2):").contains(&version_key("2")),
+            named_versions("- Update to 1.3 (with 2):").contains(&VersionKey::new("2")),
             "a dotless mention inside a dotted lead still counts"
         );
     }

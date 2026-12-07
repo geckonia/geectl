@@ -10,6 +10,7 @@
 //! line. `generate` never files anything; `--write` prepends the
 //! draft into the `.changes` file, and refuses an incomplete draft.
 
+use super::version::{is_version_token, normalize_version_token, VersionKey};
 use crate::changelog::changes::{
     normalize_changes_content_checked, parse_changes, separator_line, weekday_abbr, Header,
 };
@@ -171,7 +172,7 @@ pub fn message_bullets(text: &str) -> Vec<String> {
     lines
 }
 
-/// The version a bullet documents, if it documents one: `- Update to`, `- Version`, or `- <name> <version>:` — gated so prose cannot read as a baseline.
+/// The version a bullet documents, if it documents one: `- Update to`, `- Version`, or `- <name> <version>:` — gated so prose cannot read as a baseline. Normalised the way the validator's claim reader normalises it, so the same bullet reads as the same version on both sides.
 fn update_bullet_version(text: &str) -> Option<String> {
     let rest = ["- update to ", "- updated to "].iter().find_map(|marker| {
         text.get(..marker.len())
@@ -184,12 +185,15 @@ fn update_bullet_version(text: &str) -> Option<String> {
         if version.eq_ignore_ascii_case("version") {
             version = words.next()?;
         }
-        let version = version.trim_end_matches(['.', ',', ')', ';', ':']);
+        // Normalised like the validator's claim reader, so the
+        // same bullet reads as the same version on both sides
+        // (`- Update to 2.0!` names `2.0` here too).
+        let version = normalize_version_token(version);
         // A leading word is not a version: `- Update to release 2026` names none.
-        if !is_version_token(version) {
+        if !is_version_token(&version) {
             return None;
         }
-        return Some(version.to_string());
+        return Some(version);
     }
     let body = text.strip_prefix("- ")?;
     // `- Version X` (trailing colon tolerated), nothing after it: `- Version 2.0 branch is EOL` is prose, not a record.
@@ -202,12 +206,12 @@ fn update_bullet_version(text: &str) -> Option<String> {
             .unwrap_or(&body["version".len()..]);
         let rest = rest.trim_start();
         let token = rest.split_whitespace().next()?;
-        let version = token.trim_end_matches(['.', ',', ')', ';', ':']);
+        let version = normalize_version_token(token);
         if !rest[token.len()..].trim().is_empty() {
             return None;
         }
-        if is_version_token(version) {
-            return Some(version.to_string());
+        if is_version_token(&version) {
+            return Some(version);
         }
         return None;
     }
@@ -217,8 +221,8 @@ fn update_bullet_version(text: &str) -> Option<String> {
     // only those words are excluded, any other single token still reads as a package name.
     let without_colon = text.trim_end().strip_suffix(':')?.trim_end();
     let token = without_colon.split_whitespace().last()?;
-    let version = token.trim_end_matches(['.', ',', ')', ';', ':']);
-    if !is_version_token(version) {
+    let version = normalize_version_token(token);
+    if !is_version_token(&version) {
         return None;
     }
     let name = without_colon
@@ -245,15 +249,6 @@ fn update_bullet_version(text: &str) -> Option<String> {
     None
 }
 
-/// A token that reads as a version: a leading digit, then version characters only.
-fn is_version_token(token: &str) -> bool {
-    let mut chars = token.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '~' | '_'))
-}
-
 /// Whether the local version is new relative to the baseline: the target spec when given, else the version the local `.changes` already documents.
 pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>) -> bool {
     let spec_names = local.spec_names();
@@ -271,7 +266,7 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
                 .map(|name| parse_spec(&target.files[*name]));
             let old_version = target_spec.as_ref().and_then(|spec| spec.version.clone());
             match old_version {
-                Some(old) => old != new_version,
+                Some(old) => VersionKey::new(&old) != VersionKey::new(&new_version),
                 None => true,
             }
         }
@@ -294,7 +289,14 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
                 for entry in &file.entries {
                     for (_, text, _) in entry.bullets() {
                         if let Some(documented) = update_bullet_version(&text) {
-                            return documented != new_version;
+                            // Both sides compare by the one RPM
+                            // ordering through VersionKey: the
+                            // documented version is normalised by
+                            // `update_bullet_version` and the spec
+                            // version by the key, so `v2.0` and
+                            // `2.0` name the same release on both
+                            // sides.
+                            return VersionKey::new(&documented) != VersionKey::new(&new_version);
                         }
                     }
                 }
@@ -1165,6 +1167,57 @@ mod tests {
         let err = generate(&local, None, "Jane Packager <jane@example.com>", None, &[])
             .expect_err("nothing to generate");
         assert!(err.context.contains("nothing to generate"));
+    }
+
+    #[test]
+    fn version_is_new_treats_a_v_prefixed_spec_as_the_same_release() {
+        // The spec `Version: v2.0` and the target spec `Version:
+        // 2.0` name the same release — the generator must agree
+        // with the validator, which compares VersionKeys.
+        let spec_v = SPEC_V2.replace("Version:        2.0", "Version:        v2.0");
+        let local = snapshot(&[("foo.spec", &spec_v)]);
+        let target = snapshot(&[("foo.spec", SPEC_V2)]);
+        assert!(!version_is_new(&local, Some(&target)));
+        let local = snapshot(&[("foo.spec", SPEC_V2)]);
+        let target = snapshot(&[("foo.spec", &spec_v)]);
+        assert!(!version_is_new(&local, Some(&target)));
+    }
+
+    #[test]
+    fn version_is_new_normalises_both_sides_of_a_documented_version() {
+        // A bullet documenting `v2.0` or `2.0!` names the spec's
+        // `2.0`: the prose side and the spec side compare by the
+        // same key.
+        for bullet in [
+            "- Update to v2.0",
+            "- Update to 2.0!",
+            "- Update to 2.0?",
+            "- Testpkg v2.0:",
+        ] {
+            let changes = format!(
+                "{}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n{bullet}\n\n",
+                "-".repeat(67)
+            );
+            let local = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &changes)]);
+            assert!(!version_is_new(&local, None), "bullet {bullet}");
+        }
+    }
+
+    #[test]
+    fn update_bullet_version_normalises_like_the_claim_reader() {
+        assert_eq!(
+            update_bullet_version("- Update to v2.0").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            update_bullet_version("- Update to 2.0!").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(update_bullet_version("- Foo 2.0!:").as_deref(), Some("2.0"));
+        assert_eq!(
+            update_bullet_version("- Testpkg v2.0:").as_deref(),
+            Some("2.0")
+        );
     }
 
     #[test]
