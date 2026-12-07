@@ -65,6 +65,7 @@ use super::SourceFile;
 use super::TokenEntry;
 use super::{FACTORY_PROJECT, SUPPORTED_PRODUCTS};
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
+use crate::changelog::spec::extract_spec_version;
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -438,26 +439,6 @@ fn parse_token_list(body: &str) -> Result<Vec<TokenEntry>, GeectlError> {
         });
     }
     Ok(tokens)
-}
-
-/// Extract the Version field from a spec file. Returns None if absent.
-///
-/// Matches rpm tag parsing on the two points that matter here:
-/// leading whitespace before the tag is skipped, and the value is
-/// a single token — rpm rejects a
-/// multi-token Version: (Tag takes single token only) and any # in
-/// the value, so the first token is the version on every spec rpm
-/// accepts, and a trailing comment never reaches the comparison.
-pub(crate) fn parse_spec_version(spec_text: &str) -> Option<String> {
-    for line in spec_text.lines() {
-        let line = line.trim_start();
-        if let Some(rest) = line.strip_prefix("Version:") {
-            if let Some(version) = rest.split_whitespace().next() {
-                return Some(version.to_string());
-            }
-        }
-    }
-    None
 }
 
 /// A package's spec Version, as read from the server: the package
@@ -2785,7 +2766,7 @@ impl<'a> ObsClient<'a> {
             &[],
         );
         let spec = self.http.get_with(&url, &Credentials::None)?;
-        Ok(parse_spec_version(&spec))
+        Ok(extract_spec_version(&spec))
     }
 
     /// Return the `Version:` of package `package` in project
@@ -2816,7 +2797,7 @@ impl<'a> ObsClient<'a> {
         }
         let spec_name = format!("{package}.spec");
         match self.cat_routed(project, package, &spec_name) {
-            Ok(spec) => Ok(SpecVersion::Present(parse_spec_version(&spec))),
+            Ok(spec) => Ok(SpecVersion::Present(extract_spec_version(&spec))),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 self.spec_version_from_listing(project, package)
             }
@@ -2865,7 +2846,7 @@ impl<'a> ObsClient<'a> {
             [] => Ok(SpecVersion::NoSpec),
             [spec_name] => {
                 let spec = self.cat_routed(project, package, spec_name)?;
-                Ok(SpecVersion::Present(parse_spec_version(&spec)))
+                Ok(SpecVersion::Present(extract_spec_version(&spec)))
             }
             _ => Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -2899,7 +2880,7 @@ impl<'a> ObsClient<'a> {
         let mut versions = Vec::with_capacity(SUPPORTED_PRODUCTS.len());
         for product in SUPPORTED_PRODUCTS {
             let version = match self.cat_expanded(product, package, &spec_file, None) {
-                Ok(spec) => parse_spec_version(&spec),
+                Ok(spec) => extract_spec_version(&spec),
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     self.renamed_spec_version(product, package)?
                 }
@@ -2958,7 +2939,7 @@ impl<'a> ObsClient<'a> {
         match specs.as_slice() {
             [] => Ok(None),
             [spec_name] => match self.cat_expanded(product, package, spec_name, None) {
-                Ok(spec) => Ok(parse_spec_version(&spec)),
+                Ok(spec) => Ok(extract_spec_version(&spec)),
                 Err(e) if e.kind() == ErrorKind::NotFound => Err(GeectlError::new(
                     ErrorKind::ServerError,
                     format!(
@@ -8596,14 +8577,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_spec_version_variants() {
+    fn extract_spec_version_variants() {
         assert_eq!(
-            parse_spec_version("Name: foo\nVersion: 1.2.3\nRelease: 1\n"),
+            extract_spec_version("Name: foo\nVersion: 1.2.3\nRelease: 1\n"),
             Some("1.2.3".to_string())
         );
-        assert_eq!(parse_spec_version("Name: foo\nRelease: 1\n"), None);
+        assert_eq!(extract_spec_version("Name: foo\nRelease: 1\n"), None);
         assert_eq!(
-            parse_spec_version("Version: 2.0~rc1\n"),
+            extract_spec_version("Version: 2.0~rc1\n"),
             Some("2.0~rc1".to_string())
         );
         // rpm tag parsing, verified with rpmspec on rpm 6.1.0: rpm
@@ -8611,23 +8592,37 @@ mod tests {
         // Version: outright — so the parser takes the first token
         // and a trailing comment never reaches the comparison.
         assert_eq!(
-            parse_spec_version("Name: foo\n  Version: 1.2.3\nRelease: 1\n"),
+            extract_spec_version("Name: foo\n  Version: 1.2.3\nRelease: 1\n"),
             Some("1.2.3".to_string())
         );
         assert_eq!(
-            parse_spec_version("Version: 1.2.3 # trailing comment\n"),
+            extract_spec_version("Version: 1.2.3 # trailing comment\n"),
             Some("1.2.3".to_string())
         );
         // A macro Version: is reported literally: the leaf reads
         // the spec text without expanding macros, so `%{version}`
         // stays `%{version}` instead of resolving to a version.
         assert_eq!(
-            parse_spec_version("Version: %{version}\n"),
+            extract_spec_version("Version: %{version}\n"),
             Some("%{version}".to_string())
         );
         assert_eq!(
-            parse_spec_version("Version:\t1.2.3\n"),
+            extract_spec_version("Version:\t1.2.3\n"),
             Some("1.2.3".to_string())
+        );
+        // A `Version:` inside `%changelog` prose is not a version:
+        // the extractor stops where the spec ends.
+        assert_eq!(
+            extract_spec_version(
+                "Name: foo\nVersion: 1.0\n%changelog\n* Mon Jan 01 2026 A <a@b.c>\n- Update to Version: 9.9\n"
+            ),
+            Some("1.0".to_string())
+        );
+        assert_eq!(extract_spec_version("%changelog\n- Version: 9.9\n"), None);
+        // First occurrence wins.
+        assert_eq!(
+            extract_spec_version("Version: 1.0\nVersion: 2.0\n"),
+            Some("1.0".to_string())
         );
     }
 

@@ -395,7 +395,7 @@ pub fn validate(
     }
 
     // SpecHasChangelog: every spec contains a `%changelog` line. VersionTag: `Version:` is
-    // present and a single token at line start.
+    // present and a single token (leading whitespace before the tag is skipped, like rpm).
     for (spec_name, spec) in &parsed.specs {
         if !spec.has_changelog {
             report.findings.push(Finding {
@@ -406,13 +406,16 @@ pub fn validate(
                 message: "no %changelog line in this spec".to_string(),
             });
         }
-        match &spec.version {
+        // The check reads the raw remainder: `version` already
+        // holds the first token, so a multi-token line is only
+        // visible here.
+        match &spec.version_raw {
             None => report.findings.push(Finding {
                 rule: Rule::VersionTag,
                 file: spec_name.clone(),
                 line: 0,
                 upper_line: None,
-                message: "no Version: tag at line start in this spec".to_string(),
+                message: "no Version: tag in this spec".to_string(),
             }),
             Some(version) if version.split_whitespace().count() != 1 => {
                 report.findings.push(Finding {

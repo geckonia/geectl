@@ -8308,8 +8308,8 @@ fn render_project_diff(packages: &[PackageDiff]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changelog::spec::extract_spec_version;
     use crate::cli::{Cli, Command};
-    use crate::obs::remote::parse_spec_version;
     use crate::obs::test_support::{
         basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, TestTempDir,
         GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
@@ -15275,7 +15275,7 @@ mod tests {
         // must not survive into the table: the strip at the render
         // leaves its marker where the run was removed. The payload
         // keeps the version raw, like the other builders.
-        let version = parse_spec_version("Name: foo\nVersion: 1.0\u{202e}2.0\nRelease: 1\n");
+        let version = extract_spec_version("Name: foo\nVersion: 1.0\u{202e}2.0\nRelease: 1\n");
         let (payload, text) = versions_result(
             "foo",
             vec![ProductVersion {
