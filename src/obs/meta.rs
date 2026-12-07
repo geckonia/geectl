@@ -2455,6 +2455,36 @@ mod tests {
     }
 
     #[test]
+    fn set_project_meta_from_snapshot_dry_run_skips_an_unchanged_held_kind_outside_the_local_set() {
+        // A kind the server holds outside the local set (gained
+        // after the local list was written) round-trips: the flag
+        // naming the held value is a no-op, never re-validated —
+        // the same rule the devel check follows. Only a kind the
+        // write would change is validated.
+        const HELD: &str = "<project name=\"home:scarabeus_iv\" kind=\"bogus-kind\"><title>Old title</title><devel project=\"not a project\"/></project>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            HELD,
+        );
+        let client = project_client(&http);
+        let (body, meta) = client.read_project_meta("home:scarabeus_iv").unwrap();
+        assert_eq!(meta.kind.as_deref(), Some("bogus-kind"));
+        assert_eq!(meta.devel.as_deref(), Some("not a project"));
+        let dry = DryRun::new(true);
+        assert!(client
+            .set_project_meta_from_snapshot("home:scarabeus_iv", &meta, &dry, &body)
+            .is_ok());
+        assert_eq!(
+            dry.plan(),
+            vec![
+                "[dry-run] would skip: project meta of home:scarabeus_iv already matches"
+                    .to_string()
+            ]
+        );
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
     fn validate_roles_refuses_an_unknown_role() {
         let err = validate_roles(
             &[NamedRole {

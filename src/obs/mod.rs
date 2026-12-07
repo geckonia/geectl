@@ -212,7 +212,6 @@ pub(crate) use self::meta::validate_meta_devel_project;
 pub use self::meta::validate_meta_file_grantees;
 pub(crate) use self::meta::validate_meta_scmsync;
 pub(crate) use self::meta::validate_meta_url;
-pub(crate) use self::meta::validate_project_kind;
 pub(crate) use self::meta::validate_repository_entry;
 pub use self::meta::validate_role;
 pub use self::payload::AddRolePayload;
