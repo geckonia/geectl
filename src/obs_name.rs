@@ -99,6 +99,28 @@ pub fn valid_obs_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':'))
 }
 
+/// True when `name` is an OBS login name, against the server's
+/// format: 2-100 characters, from `[A-Za-z0-9_ space $ ^ -. # * +
+/// & ' "]`. The one rule every OBS person name follows — the
+/// forward check, the meta leaves, the person read — so a login
+/// the server accepts is never refused by a narrower local shape:
+/// `_alice`, `a+b` and `.alice` are server-valid, while a
+/// single-character login is not. A login is not a package or
+/// project name, and not a git owner or ref: those keep their own
+/// shapes and never share this one.
+pub fn valid_obs_login(name: &str) -> bool {
+    let len = name.chars().count();
+    (2..=100).contains(&len)
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || c == '_'
+                || matches!(
+                    c,
+                    ' ' | '$' | '^' | '-' | '.' | '#' | '*' | '+' | '&' | '\'' | '"'
+                )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +140,27 @@ mod tests {
         assert!(!valid_obs_name(".."));
         assert!(valid_obs_name("..."));
         assert!(valid_obs_name("15.6"));
+    }
+
+    #[test]
+    fn valid_obs_login_accepts_server_logins() {
+        // The forward-check cases: server-valid, refused by the old
+        // narrower shapes.
+        assert!(valid_obs_login("_alice"));
+        assert!(valid_obs_login("a+b"));
+        assert!(valid_obs_login(".alice"));
+        assert!(valid_obs_login("Admin"));
+        assert!(valid_obs_login("ab"));
+        assert!(valid_obs_login("a b"));
+        assert!(valid_obs_login("a$b^c-d.e#f*g+h&i'j\"k"));
+        assert!(valid_obs_login(&"a".repeat(100)));
+        // Too short, empty, or carrying a separator no login holds.
+        assert!(!valid_obs_login("a"));
+        assert!(!valid_obs_login(""));
+        assert!(!valid_obs_login("a/b"));
+        assert!(!valid_obs_login("a?b"));
+        assert!(!valid_obs_login("a:b"));
+        assert!(!valid_obs_login(&"a".repeat(101)));
     }
 
     #[test]

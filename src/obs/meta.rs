@@ -20,7 +20,7 @@ use super::Repository;
 use super::RoleGrant;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{valid_obs_login, valid_obs_name};
 use crate::plan::plan_bypass_suffix;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
@@ -75,15 +75,21 @@ fn set_roles(
     Ok(())
 }
 
-/// Validate the roles of a meta write: every name must be an OBS
-/// name and every role one of the roles the server grants on
-/// projects and packages, checked with the same validate_role
-/// the direct role grants use — a meta write must not reach the
-/// PUT with an ungrantable role.
+/// Validate the roles of a meta write: every person name must be
+/// an OBS login, against the server's format, and every group name
+/// an OBS name; every role must be one of the roles the server
+/// grants on projects and packages, checked with the same
+/// validate_role the direct role grants use — a meta write must
+/// not reach the PUT with an ungrantable role.
 fn validate_roles(persons: &[NamedRole], groups: &[NamedRole]) -> Result<(), GeectlError> {
     for (label, roles) in [("person", persons), ("group", groups)] {
         for role in roles {
-            if !valid_obs_name(&role.name) {
+            let valid = if label == "person" {
+                valid_obs_login(&role.name)
+            } else {
+                valid_obs_name(&role.name)
+            };
+            if !valid {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
                     format!("invalid OBS role name: {:?}", role.name),
@@ -116,8 +122,9 @@ pub fn validate_role(role: &str, what: &str) -> Result<(), GeectlError> {
 
 /// Validate the person/group elements of a meta *file*: every
 /// `<person>` must carry `userid` and `role`, every `<group>`
-/// `groupid` and `role`, every name must be a valid OBS name, and
-/// every role must be one of the roles the server grants. A missing
+/// `groupid` and `role`, every person name must be a valid OBS login,
+/// against the server's format, and every group name a valid OBS name,
+/// and every role must be one of the roles the server grants. A missing
 /// attribute, an invalid name, or an unknown role is an input error
 /// naming the element. Server responses stay lenient: `parse_*_meta`
 /// reads roles through `meta_roles`, which skips a role-less element
@@ -143,7 +150,12 @@ pub fn validate_meta_file_roles(text: &str) -> Result<(), GeectlError> {
             let role = tag_attr(&element, "role").ok_or_else(|| {
                 GeectlError::new(ErrorKind::InvalidInput, format!("<{tag}> without role"))
             })?;
-            if !valid_obs_name(&name) {
+            let valid = if tag == "person" {
+                valid_obs_login(&name)
+            } else {
+                valid_obs_name(&name)
+            };
+            if !valid {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
                     format!("invalid OBS {tag} name: {name:?}"),
@@ -164,15 +176,22 @@ pub fn validate_meta_file_roles(text: &str) -> Result<(), GeectlError> {
 }
 
 /// Validate the grantees of a role change in `grant`: at least one
-/// of `person` and `group` must name someone, and every name must be
-/// a valid OBS name. Returns the grantee phrase for the dry-run plan.
+/// of `person` and `group` must name someone, and every person name
+/// must be a valid OBS login, against the server's format, and every
+/// group name a valid OBS name. Returns the grantee phrase for the
+/// dry-run plan.
 fn grantee_phrase(grant: &RoleGrant) -> Result<String, GeectlError> {
     for (label, name) in [
         ("person", grant.person.as_deref()),
         ("group", grant.group.as_deref()),
     ] {
         if let Some(name) = name {
-            if !valid_obs_name(name) {
+            let valid = if label == "person" {
+                valid_obs_login(name)
+            } else {
+                valid_obs_name(name)
+            };
+            if !valid {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
                     format!("invalid OBS {label} name: {name:?}"),
@@ -6256,5 +6275,96 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(err.context.contains("not found"), "{}", err.context);
         assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn validate_roles_accepts_server_logins_for_persons() {
+        // Persons follow the shared login rule; groups keep the OBS
+        // name shape.
+        let persons = vec![
+            NamedRole {
+                name: "_alice".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+            NamedRole {
+                name: "a+b".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+            NamedRole {
+                name: "a b".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            },
+        ];
+        let groups = vec![NamedRole {
+            name: "editors".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        assert!(validate_roles(&persons, &groups).is_ok());
+        let short = vec![NamedRole {
+            name: "a".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        assert!(validate_roles(&short, &[]).is_err());
+        let slashed = vec![NamedRole {
+            name: "a/b".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        assert!(validate_roles(&slashed, &[]).is_err());
+        // The group half: groups keep the OBS name shape, so a
+        // spaced group is refused and a 1-char group accepted.
+        let spaced_group = vec![NamedRole {
+            name: "a b".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        assert!(validate_roles(&[], &spaced_group).is_err());
+        let short_group = vec![NamedRole {
+            name: "a".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }];
+        assert!(validate_roles(&[], &short_group).is_ok());
+    }
+
+    #[test]
+    fn grantee_phrase_accepts_a_server_login_person() {
+        let phrase = grantee_phrase(&RoleGrant::new(Some("a b"), None, "maintainer")).unwrap();
+        assert_eq!(phrase, "person a b");
+        assert!(grantee_phrase(&RoleGrant::new(Some("a"), None, "maintainer")).is_err());
+        // The group half keeps the OBS name shape.
+        assert!(grantee_phrase(&RoleGrant::new(None, Some("a b"), "maintainer")).is_err());
+        let phrase = grantee_phrase(&RoleGrant::new(None, Some("a"), "maintainer")).unwrap();
+        assert_eq!(phrase, "group a");
+    }
+
+    #[test]
+    fn validate_meta_file_roles_accepts_a_server_login_person() {
+        let text =
+            "<project name=\"home:alice\"><person userid=\"a b\" role=\"maintainer\"/></project>";
+        assert!(validate_meta_file_roles(text).is_ok());
+        let text =
+            "<project name=\"home:alice\"><person userid=\"a\" role=\"maintainer\"/></project>";
+        assert!(validate_meta_file_roles(text).is_err());
+        // The group half keeps the OBS name shape.
+        let text =
+            "<project name=\"home:alice\"><group groupid=\"a\" role=\"maintainer\"/></project>";
+        assert!(validate_meta_file_roles(text).is_ok());
+        let text =
+            "<project name=\"home:alice\"><group groupid=\"a b\" role=\"maintainer\"/></project>";
+        assert!(validate_meta_file_roles(text).is_err());
     }
 }

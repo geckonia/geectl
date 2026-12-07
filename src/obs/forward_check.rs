@@ -72,7 +72,7 @@ use super::RevisionSpec;
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{parse_maintainership, GiteaClient};
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{valid_obs_login, valid_obs_name};
 
 /// The Factory project: every forward targets it.
 const FACTORY_PROJECT: &str = "openSUSE:Factory";
@@ -359,11 +359,11 @@ impl<'a> ObsClient<'a> {
     }
 }
 
-/// The account a forward check is judged for: a plain OBS login,
-/// as the gate's names are — never empty, never carrying a
-/// separator a name cannot hold.
+/// The account a forward check is judged for: an OBS login, against
+/// the server's format — the shared rule, so a login the server
+/// accepts (`_alice`, `a+b`, `.alice`) is never refused here.
 fn validate_forward_check_user(user: &str) -> Result<(), GeectlError> {
-    if valid_login(user) {
+    if valid_obs_login(user) {
         Ok(())
     } else {
         Err(GeectlError::new(
@@ -373,20 +373,17 @@ fn validate_forward_check_user(user: &str) -> Result<(), GeectlError> {
     }
 }
 
-/// A plain name: `[A-Za-z0-9][A-Za-z0-9_.-]*` — the gate's `NAME`
-/// for logins, reviewers and refs.
-fn valid_login(name: &str) -> bool {
+/// A git owner on src.opensuse.org: the gate's owner shape — the
+/// first character a letter or digit, the rest also `_`, `.`, `-`.
+/// A git path component, not an OBS login: it never shares the
+/// login rule.
+fn valid_git_owner(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(first) if first.is_ascii_alphanumeric() => {}
         _ => return false,
     }
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-}
-
-/// A git owner on src.opensuse.org: the gate's owner shape.
-fn valid_git_owner(name: &str) -> bool {
-    valid_login(name)
 }
 
 /// A git repository on src.opensuse.org: the gate's repo shape —
@@ -1470,8 +1467,8 @@ impl<'a> Checker<'a> {
         };
         // The package list when the package has one, else the
         // project list: the file's `""` entry. A list that is not
-        // plain logins, or a workflow Reviewers that is not plain
-        // names, did not parse.
+        // plain logins and `@`-prefixed groups, or a workflow
+        // Reviewers that is not plain names, did not parse.
         let package_list = maintainership
             .packages
             .get(self.package)
@@ -1480,7 +1477,15 @@ impl<'a> Checker<'a> {
         let project_list = maintainership.project_maintainers();
         for name in package_list.iter().chain(project_list.iter()) {
             let bare = name.strip_prefix('@').unwrap_or(name.as_str());
-            if !valid_login(bare) {
+            // A `@`-prefixed name is a group, which keeps the OBS
+            // name shape; a bare name is a login, against the
+            // server's format.
+            let valid = if name.starts_with('@') {
+                valid_obs_name(bare)
+            } else {
+                valid_obs_login(bare)
+            };
+            if !valid {
                 return Ok(unreadable(format!(
                     "{owner}/{repo}'s _maintainership.json{at} did not parse"
                 )));
@@ -1527,7 +1532,7 @@ impl<'a> Checker<'a> {
             };
             for name in &names {
                 let stripped = name.trim_start_matches(['+', '-', '*', '~']);
-                if !valid_login(stripped) {
+                if !valid_obs_login(stripped) {
                     return Ok(unreadable(format!(
                         "{owner}/{repo}'s workflow.config{at} did not parse"
                     )));
@@ -3594,6 +3599,18 @@ mod tests {
         assert!(result.detail.contains("workflow.config did not parse"));
     }
 
+    #[test]
+    fn validate_forward_check_user_accepts_server_logins() {
+        // The V1 cases: server-valid, refused by the old narrower shape.
+        assert!(validate_forward_check_user("_alice").is_ok());
+        assert!(validate_forward_check_user("a+b").is_ok());
+        assert!(validate_forward_check_user(".alice").is_ok());
+        assert!(validate_forward_check_user("alice").is_ok());
+        assert!(validate_forward_check_user("a b").is_ok());
+        assert!(validate_forward_check_user("a").is_err());
+        assert!(validate_forward_check_user("").is_err());
+        assert!(validate_forward_check_user("a/b").is_err());
+        assert!(validate_forward_check_user("a:b").is_err());
     #[test]
     fn forward_check_mine_lists_accepted_targets() {
         let http = FakeHttp::new().with_get(
