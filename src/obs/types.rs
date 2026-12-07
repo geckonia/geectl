@@ -6,6 +6,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use clap::ValueEnum;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 /// A CVE identifier, e.g. `CVE-2026-12345`. Stored in canonical
 /// uppercase form.
@@ -442,6 +443,24 @@ pub struct ExpandedLink {
     pub baserev: Option<String>,
     /// Whether the link carries a `<branch/>` patch.
     pub branch: bool,
+    /// The levels the expansion walked, outermost first: the
+    /// listing the merge already read at each step, so a caller
+    /// that needs per-level files does not list the chain a second
+    /// time. The base listing a branch merge reads at baserev is
+    /// not a level: it is the branch's base, not a step of the chain.
+    pub levels: Vec<ExpandedLinkLevel>,
+}
+
+/// One level of a link chain: where it points, the revision it was
+/// listed at, and the md5 each of its files carries. The revision
+/// is the one the link pointing at the level pins; the link package
+/// itself is read at latest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedLinkLevel {
+    pub project: String,
+    pub package: String,
+    pub rev: Option<RevisionSpec>,
+    pub files: BTreeMap<String, Option<String>>,
 }
 
 /// A service run's state, from `<serviceinfo>` in the directory

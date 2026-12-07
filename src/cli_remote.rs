@@ -14711,6 +14711,7 @@ mod tests {
             target: Some(("openSUSE:Factory".to_string(), "foo".to_string())),
             baserev: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
             branch: true,
+            levels: vec![],
         };
         let (payload, text) = expand_link_result("home:alice", "foo", None, &expanded);
         assert_eq!(payload["target"]["project"], "openSUSE:Factory");
@@ -14733,6 +14734,7 @@ mod tests {
             target: None,
             baserev: None,
             branch: false,
+            levels: vec![],
         };
         let (payload, text) = expand_link_result("openSUSE:Factory", "foo", None, &plain);
         assert_eq!(payload["target"], Value::Null);

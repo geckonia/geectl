@@ -1175,7 +1175,7 @@ impl<'a> Checker<'a> {
         };
         let files = self
             .obs
-            .expand_link_merged(files, link, project, package, 0)
+            .expand_link_merged(files, link, project, package, 0, &mut Vec::new())
             .map_err(|mut err| {
                 err.kind = ErrorKind::ServerError;
                 err.with_status_opt(None)

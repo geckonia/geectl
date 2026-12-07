@@ -34,9 +34,7 @@ use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::obs::remote::parse_link;
-use crate::obs::remote::MAX_LINK_DEPTH;
-use crate::obs::{DirectoryListing, ObsClient, Person, RevisionSpec};
+use crate::obs::{ExpandedLinkLevel, ObsClient, Person, RevisionSpec};
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -646,21 +644,12 @@ struct ChainLevel {
 }
 
 impl ChainLevel {
-    fn from_listing(
-        project: &str,
-        package: &str,
-        rev: Option<RevisionSpec>,
-        listing: &DirectoryListing,
-    ) -> Self {
+    fn from_level(level: &ExpandedLinkLevel) -> Self {
         ChainLevel {
-            project: project.to_string(),
-            package: package.to_string(),
-            rev,
-            files: listing
-                .entries
-                .iter()
-                .map(|entry| (entry.name.clone(), entry.md5.clone()))
-                .collect(),
+            project: level.project.clone(),
+            package: level.package.clone(),
+            rev: level.rev.clone(),
+            files: level.files.clone(),
         }
     }
 }
@@ -779,56 +768,16 @@ fn fetch_target_with_client(
         }
         Err(err) => return Err(err),
     };
-    // Each level is listed at its link's target_rev pin: a level listed at latest would carry md5s the merged listing never names.
-    // A level failing mid-walk existed moments ago inside the first expansion: a delete race, never a new package — fail closed.
-    let mut levels = Vec::new();
-    let mut current_project = project.to_string();
-    let mut current_package = package.to_string();
-    let mut current_rev: Option<RevisionSpec> = None;
-    let mut final_target;
-    let mut depth = 0;
-    loop {
-        let listing = client.list_files(
-            &current_project,
-            &current_package,
-            current_rev.as_ref(),
-            false,
-        )?;
-        let is_link = listing.linkinfo.is_some();
-        levels.push(ChainLevel::from_listing(
-            &current_project,
-            &current_package,
-            current_rev.clone(),
-            &listing,
-        ));
-        final_target = (current_project.clone(), current_package.clone());
-        if !is_link {
-            break;
-        }
-        // Same boundary as `expand_link_merged`: `depth` counts the
-        // links followed so far, so the sixth link is refused.
-        if depth >= MAX_LINK_DEPTH {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "the link chain for {project}/{package} is deeper than {MAX_LINK_DEPTH} levels: the links likely form a cycle; check the _link files"
-                ),
-            )
-            .with_remediation("check the _link files for a cycle"));
-        }
-        depth += 1;
-        let link_text = client.cat(
-            &current_project,
-            &current_package,
-            "_link",
-            current_rev.clone(),
-        )?;
-        let link = parse_link(&link_text, &current_project, &current_package)?;
-        let target_rev = link.target_rev().0.cloned();
-        current_project = link.project;
-        current_package = link.package;
-        current_rev = target_rev;
-    }
+    // The levels are the expansion's own: each was listed at
+    // its link's target_rev pin inside the first expansion, so a
+    // second walk would list every level twice for the same md5s.
+    // The depth boundary is the expansion's — it refuses a chain
+    // past five there, before this point is reached.
+    let levels: Vec<ChainLevel> = expanded.levels.iter().map(ChainLevel::from_level).collect();
+    let final_target = levels
+        .last()
+        .map(|level| (level.project.clone(), level.package.clone()))
+        .unwrap_or_else(|| (project.to_string(), package.to_string()));
     let candidates: Vec<&ChainLevel> = levels.iter().rev().collect();
     let mut snapshot = PackageSnapshot::default();
     for file in expanded.files {
@@ -2731,8 +2680,9 @@ mod tests {
 
     #[test]
     fn fetch_target_refuses_a_link_chain_deeper_than_five_as_a_server_error() {
-        // A chain past five is a server-side cycle, not a caller error; the first expansion succeeds
-        // on a two-level chain, so the error below is the walk's own guard, not the expansion's.
+        // A chain past five is a server-side cycle, not a caller
+        // error: the expansion refuses it at its own depth guard,
+        // before any file is read.
         let listing = |pkg: &str, target: Option<&str>| -> String {
             match target {
                 Some(t) => format!(
@@ -2754,15 +2704,7 @@ mod tests {
             ("l4", Some("l5")),
             ("l5", Some("l6")),
             ("l6", Some("l7")),
-            ("l7", None),
         ] {
-            if pkg == "l2" {
-                // l2's expansion read answers plain, its walk read answers linked; the sequence covers only the first GET.
-                http = http.with_get_sequence(
-                    "https://api.opensuse.org/public/source/home:alice/l2",
-                    &[&listing("l2", None)],
-                );
-            }
             http = http.with_get(
                 &format!("https://api.opensuse.org/public/source/home:alice/{pkg}"),
                 &listing(pkg, target),
@@ -2784,18 +2726,20 @@ mod tests {
             "got {}",
             err.context
         );
-        // The walk refused: it listed l6 but never read l6/_link (the expansion reads it when it refuses instead).
+        // The expansion refused at depth five: it listed l6 but
+        // never reached l7.
         let calls = http.get_calls();
         assert!(
             calls
                 .iter()
                 .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/l6"),
-            "walk never listed l6: {calls:?}"
+            "expansion never listed l6: {calls:?}"
         );
         assert!(
-            !calls.iter().any(|(url, _)| url
-                == "https://api.opensuse.org/public/source/home:alice/l6/_link"),
-            "l6/_link was read, so the expansion refused first: {calls:?}"
+            !calls
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/l7"),
+            "l7 was listed, so the expansion did not refuse at depth five: {calls:?}"
         );
     }
 
@@ -3268,25 +3212,12 @@ mod tests {
         assert_eq!(snapshot.files["foo.changes"], TARGET_CHANGES);
         assert_eq!(snapshot.files["foo.spec"], LINK_SPEC);
         assert_eq!(snapshot.files["foo.patch"], "");
-        // The link package and target listings are each read twice:
-        // once inside expand_link, once to walk the chain and collect
-        // the levels' md5s — and the walk reads the link package's
-        // `_link` again for the revision it pins.
+        // The link package and target listings are each read once,
+        // inside the expansion: the levels come from the expansion,
+        // not a second walk of the chain.
         assert_eq!(
             http.get_calls(),
             vec![
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
-                ),
                 (
                     "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
                     false
@@ -3318,10 +3249,10 @@ mod tests {
     #[test]
     fn fetch_target_reads_a_rev_pinned_link_at_the_pin() {
         // A plain link pinning its target at a revision: the
-        // merged listing is the pin's files, so the walk lists
+        // merged listing is the pin's files, so the expansion lists
         // and reads the target at the pin, not latest — the
         // target's current files carry md5s the merged listing
-        // never names, so a walk at latest would skip the
+        // never names, so reading at latest would skip the
         // .spec/.changes as on no level of the chain.
         const PINNED_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\" rev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/>";
         const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
@@ -3369,19 +3300,6 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                        .to_string(),
-                    false
-                ),
                 (
                     "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
                     false
@@ -3466,19 +3384,6 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                        .to_string(),
-                    false
-                ),
                 (
                     "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
                     false
@@ -3594,18 +3499,6 @@ mod tests {
                 (
                     "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
                     false
                 ),
                 (
@@ -3768,18 +3661,6 @@ mod tests {
                     false
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
-                ),
-                (
                     "https://api.opensuse.org/public/source/home:alice/foo/bar.spec".to_string(),
                     false
                 ),
@@ -3876,11 +3757,13 @@ mod tests {
 
     #[test]
     fn fetch_target_fails_closed_when_an_intermediate_link_vanishes() {
-        // A chained link whose middle level is deleted between the
-        // first expansion and the chain walk: the level existed
-        // moments ago, so this is a delete race, never a new
-        // package — the validation fails instead of reading the
-        // merged files as no target at all.
+        // A file the merged listing names is deleted between the
+        // expansion and the file read: the level existed moments
+        // ago, so this is a delete race, never a new package —
+        // the validation fails instead of reading the target as
+        // complete without it. The mid-walk window the old test
+        // pinned is gone by construction: each level is listed
+        // once, inside the expansion.
         const LINK_A: &str = "<link project=\"home:alice\" package=\"bar\"><patches><apply name=\"foo.patch\"/></patches></link>";
         const LISTING_A: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"home:alice\" package=\"bar\"/></directory>";
         const LINK_B: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
@@ -3907,16 +3790,20 @@ mod tests {
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
                 LISTING_C,
             )
-            .with_get_error_after(
-                "https://api.opensuse.org/public/source/home:alice/bar",
-                1,
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+                "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n".as_bytes(),
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
                 ErrorKind::NotFound,
             );
         let client = ObsClient::new(&http);
         let (debug, _) = Debug::captured(true, false);
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo")
-            .expect_err("a level that vanishes mid-walk fails closed");
-        assert_eq!(err.kind, ErrorKind::NotFound);
+            .expect_err("a file that vanishes after the expansion fails closed");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(err.context.contains("could not be read"), "{}", err.context);
     }
 
     #[test]
@@ -3984,26 +3871,6 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/bar".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/bar/_link".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
-                ),
                 (
                     "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
                     false
