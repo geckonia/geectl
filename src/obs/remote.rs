@@ -7,6 +7,7 @@ use super::elements;
 use super::filter_history;
 use super::maintenance::{
     refuse_delete_of_devel_package, refuse_devel_project_target, refuse_maintained_product_target,
+    GuardRoute,
 };
 use super::meta_envelope;
 use super::meta_roles;
@@ -3220,9 +3221,9 @@ impl<'a> ObsClient<'a> {
     /// /source/<project>/<package>/<filename>`). Requires credentials;
     /// without them the call fails loudly before any request. In
     /// dry-run the upload is recorded in the plan and nothing is
-    /// uploaded — the guard runs before the credentials check, like
-    /// `delete_package` — and the result is `None`, like
-    /// `SrFiling::file` in dry-run.
+    /// uploaded — the guard refuses up front, before the plan (see
+    /// [`refuse_maintained_product_target`]) — and the result is
+    /// `None`, like `SrFiling::file` in dry-run.
     ///
     /// An agent uploads the files it submits — the spec, the
     /// `.changes` entry — into the branch package before filing, so
@@ -3263,7 +3264,13 @@ impl<'a> ObsClient<'a> {
         // A maintained product is never written into directly: the
         // refusal runs before the dry-run plan, so the plan refuses
         // an upload the live path would refuse.
-        refuse_maintained_product_target(project, "upload-file")?;
+        refuse_maintained_product_target(
+            self,
+            project,
+            "upload-file",
+            dry_run,
+            GuardRoute::ServerMediated,
+        )?;
         // The opt-in devel-project guard, like the refusal above:
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it.
@@ -3331,7 +3338,13 @@ impl<'a> ObsClient<'a> {
         // A maintained product is never written into directly: the
         // refusal runs before the dry-run plan, so the plan refuses
         // an upload the live path would refuse.
-        refuse_maintained_product_target(project, "upload-file")?;
+        refuse_maintained_product_target(
+            self,
+            project,
+            "upload-file",
+            dry_run,
+            GuardRoute::ServerMediated,
+        )?;
         // The opt-in devel-project guard, like the refusal above:
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it.
