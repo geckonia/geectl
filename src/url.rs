@@ -145,7 +145,13 @@ impl UrlBuilder {
 /// printing a URL.
 pub fn sanitize_url_for_error(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
+        // An scp-like URL (`user@host:path`) carries no scheme, so
+        // the authority strip below never runs: strip its user the
+        // same way, or the two SSH forms render inconsistently in
+        // error context (one keeps `user@`, the other loses it).
+        // A string with no `@` before its first `:` is not scp-like
+        // and passes through unchanged.
+        return strip_scp_like_user(url);
     };
     let after_scheme = scheme_end + 3;
     let rest = &url[after_scheme..];
@@ -168,6 +174,24 @@ pub fn sanitize_url_for_error(url: &str) -> String {
         None => url.to_string(),
     };
     redact_credential_query_values(&stripped)
+}
+
+/// The user of an scp-like `user@host:path` URL, stripped; anything
+/// else passes through unchanged. The `:` must come after the `@`
+/// with no `/` before it, so a local path or a `host:port` never
+/// loses a segment.
+fn strip_scp_like_user(url: &str) -> String {
+    let Some(colon) = url.find(':') else {
+        return url.to_string();
+    };
+    let before = &url[..colon];
+    if before.contains('/') || before.is_empty() {
+        return url.to_string();
+    }
+    match before.rfind('@') {
+        Some(at) => url[at + 1..].to_string(),
+        None => url.to_string(),
+    }
 }
 
 /// Strip only the password from a URL for display (clone URLs in
@@ -685,6 +709,17 @@ mod tests {
         assert_eq!(
             sanitize_url_for_error("https://user@example.com/"),
             "https://example.com/"
+        );
+        // An scp-like URL has no scheme, so its user strips the
+        // same way: the two SSH forms must not render differently
+        // in error context.
+        assert_eq!(
+            sanitize_url_for_error("git@src.opensuse.org:pool/systemd.git"),
+            "src.opensuse.org:pool/systemd.git"
+        );
+        assert_eq!(
+            sanitize_url_for_error("example.com:pool/repo.git"),
+            "example.com:pool/repo.git"
         );
     }
 
