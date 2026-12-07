@@ -1432,6 +1432,28 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_branch_transport_failure_writes_nothing() {
+        // The target-project guard runs before the branch POST:
+        // when its maintenance lookup fails on transport, the
+        // composite fails closed and posts nothing — a transient
+        // outage at guard time that recovers before the POST must
+        // not let an attribute-maintained target through.
+        let http = FakeHttp::new().with_get_error(
+            &FakeHttp::maintenance_search_url("https://api.opensuse.org", "openSUSE:Factory"),
+            ErrorKind::NetworkError,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let options = MaintenanceBranchOptions::new()
+            .with_target_project("openSUSE:Factory")
+            .unwrap();
+        let err = client
+            .maintenance_branch("foo", &options, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn maintenance_branch_dry_run_returns_none_and_posts_nothing() {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
