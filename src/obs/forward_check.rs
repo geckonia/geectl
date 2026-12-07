@@ -205,11 +205,6 @@ enum ForwardRole {
         /// Why: who maintains it instead, or that nobody does.
         why: String,
     },
-    /// Factory develops the package elsewhere.
-    WrongDevel {
-        /// The devel project Factory takes it from.
-        detail: String,
-    },
     /// The roles could not be read: the meta, the project git, or
     /// the git files.
     Unreadable {
@@ -711,7 +706,12 @@ impl<'a> Checker<'a> {
                 ));
             }
         }
-        if let Some(wrong) = self.factory_devel()? {
+        // The Factory devel record is read once here, and a wrong
+        // devel returns before the role step: the role step never
+        // re-reads it, so it can never name a wrong devel this
+        // check never saw.
+        let wrong_devel = self.factory_devel()?;
+        if let Some(wrong) = wrong_devel {
             return Ok(self.result(ForwardCheckVerdict::WrongDevel, wrong, None));
         }
         let devel = match self.expanded_tree(self.project, self.package, None)? {
@@ -828,7 +828,9 @@ impl<'a> Checker<'a> {
         self.role(factory.is_none(), &accepted, &older)
     }
 
-    /// The verdict once the role step has decided it.
+    /// The verdict once the role step has decided it. A wrong
+    /// devel never reaches this step: `decide()` returns it
+    /// before the role step runs.
     fn role(
         &self,
         factory_absent: bool,
@@ -836,12 +838,6 @@ impl<'a> Checker<'a> {
         older: &[(&HopRequest, String)],
     ) -> Result<ForwardCheckResult, GeectlError> {
         match self.resolve_role()? {
-            ForwardRole::WrongDevel { .. } => {
-                // The script's role() returns an empty detail here;
-                // the early factory_devel check already names the
-                // wrong devel when one is recorded.
-                Ok(self.result(ForwardCheckVerdict::WrongDevel, String::new(), None))
-            }
             ForwardRole::Blocked { reviewers } => Ok(self.result(
                 ForwardCheckVerdict::Maintainers,
                 format!("reviewer role set: {}", reviewers.join(", ")),
@@ -858,8 +854,12 @@ impl<'a> Checker<'a> {
             ForwardRole::Eligible { .. } => {
                 let mut notes: Vec<String> = Vec::new();
                 if factory_absent {
-                    if !self.yours_new(accepted)? {
-                        if self.factory_held()? == FactoryHeld::Deleted {
+                    // `yours_new` reads what Factory ever held
+                    // once and carries it back: the Deleted check
+                    // below never re-reads it.
+                    let (created_by_you, held) = self.yours_new(accepted)?;
+                    if !created_by_you {
+                        if held == FactoryHeld::Deleted {
                             return Ok(self.result(
                                 ForwardCheckVerdict::NewInFactory,
                                 "deleted from openSUSE:Factory: ask before submitting it again"
@@ -1235,28 +1235,31 @@ impl<'a> Checker<'a> {
 
     /// Whether an accepted request of yours created the devel
     /// package (its first revision's request) and Factory never
-    /// held it.
-    fn yours_new(&self, accepted: &HashSet<u64>) -> Result<bool, GeectlError> {
+    /// held it — with what Factory ever held, read once, so the
+    /// caller never re-reads it to tell a deleted package from
+    /// a new one.
+    fn yours_new(&self, accepted: &HashSet<u64>) -> Result<(bool, FactoryHeld), GeectlError> {
+        let held = self.factory_held()?;
         if accepted.is_empty() {
-            return Ok(false);
+            return Ok((false, held));
         }
         let entries = self
             .obs
             .package_log(self.project, self.package, None, None)?;
         let Some(first) = entries.last() else {
-            return Ok(false);
+            return Ok((false, held));
         };
         let Some(request_id) = first
             .request_id
             .as_deref()
             .and_then(|id| id.parse::<u64>().ok())
         else {
-            return Ok(false);
+            return Ok((false, held));
         };
         if !accepted.contains(&request_id) {
-            return Ok(false);
+            return Ok((false, held));
         }
-        Ok(self.factory_held()? == FactoryHeld::NeverHeld)
+        Ok((held == FactoryHeld::NeverHeld, held))
     }
 
     /// What Factory ever held of the package: the meta says when
@@ -1293,11 +1296,6 @@ impl<'a> Checker<'a> {
                 });
             }
         };
-        if self.project != FACTORY_PROJECT {
-            if let Some(detail) = self.factory_devel()? {
-                return Ok(ForwardRole::WrongDevel { detail });
-            }
-        }
         let project_meta = match self.obs.project_meta(self.project) {
             Ok(meta) => meta,
             Err(err) => {
@@ -2198,6 +2196,31 @@ mod tests {
             );
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::NewInFactory);
+    }
+
+    #[test]
+    fn forward_check_reads_the_factory_devel_record_once() {
+        // The Factory devel record is evaluated once per check:
+        // the Factory meta is read by the early check and once
+        // more by the held read, and the Factory listing once —
+        // never twice each by a second evaluation in the role step.
+        let http = factory_deleted_absent(factory_tree_absent(factory_meta_absent(base_http())));
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::NewInFactory);
+        assert_eq!(result.detail, "ask before submitting a new package");
+        let calls = http.get_calls();
+        let meta = package_meta_url(FACTORY_PROJECT, PACKAGE);
+        let listing = format!("{BASE}/public/source/{FACTORY_PROJECT}");
+        assert_eq!(
+            calls.iter().filter(|(url, _)| url == &meta).count(),
+            2,
+            "Factory meta reads: {calls:?}"
+        );
+        assert_eq!(
+            calls.iter().filter(|(url, _)| url == &listing).count(),
+            1,
+            "Factory listing reads: {calls:?}"
+        );
     }
 
     #[test]
