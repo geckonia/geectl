@@ -1167,10 +1167,21 @@ impl<'a> Checker<'a> {
         let Some(rev) = rev.filter(|rev| !rev.is_empty()) else {
             return Ok(false);
         };
-        if Some(rev) == devel.srcmd5.as_deref() {
+        // The specifier normalises to lowercase on parse, so the
+        // shortcut and the cache key use the lowercase form: an
+        // uppercase-md5 forward rev is the same revision as the
+        // one the listing shows, and the listing's srcmd5 may
+        // itself be uppercase — `is_md5` accepts either case —
+        // so the shortcut compares case-insensitively.
+        let rev_key = rev.to_ascii_lowercase();
+        if devel
+            .srcmd5
+            .as_deref()
+            .is_some_and(|srcmd5| srcmd5.eq_ignore_ascii_case(&rev_key))
+        {
             return Ok(true);
         }
-        if let Some(tree) = self.rev_trees.get(rev) {
+        if let Some(tree) = self.rev_trees.get(rev_key.as_str()) {
             return Ok(tree
                 .as_ref()
                 .is_some_and(|tree| expanded_files_match(&tree.files, &devel.files)));
@@ -1205,7 +1216,7 @@ impl<'a> Checker<'a> {
         let current = tree
             .as_ref()
             .is_some_and(|tree| expanded_files_match(&tree.files, &devel.files));
-        self.rev_trees.insert(rev.to_string(), tree);
+        self.rev_trees.insert(rev_key, tree);
         Ok(current)
     }
 
@@ -2466,6 +2477,47 @@ mod tests {
             .forward_check(PROJECT, PACKAGE, USER, None)
             .expect_err("out-of-range history time fails closed");
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn forward_check_uppercase_md5_rev_takes_the_carries_shortcut() {
+        // The forward's revision is the devel srcmd5 in
+        // uppercase: it is the same revision, so `carries`
+        // takes the shortcut — no listing read at the
+        // uppercase revision is registered, and the forward
+        // reads current.
+        let http = factory_meta_absent(base_http()).with_get(
+            &open_forwards_url(),
+            &collection(&[open_forward(1008, "bob", &DEVEL_SRCMD5.to_uppercase())]),
+        );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
+        assert_eq!(result.detail, "1008 by bob review current");
+    }
+
+    #[test]
+    fn forward_check_uppercase_listing_srcmd5_takes_the_carries_shortcut() {
+        // The mirror of the uppercase-rev case: the listing's
+        // srcmd5 is uppercase while the forward's revision is
+        // lowercase — the same revision, so `carries` takes the
+        // shortcut. A verbatim compare misses it, and the
+        // fallback reads the listing at that revision — unstubbed
+        // here, so the check errors instead of reading current.
+        let http = factory_meta_absent(base_http())
+            .with_get(
+                &directory_url(PROJECT, PACKAGE),
+                &directory_xml(
+                    &DEVEL_SRCMD5.to_uppercase(),
+                    &[("python-foo.spec", SPEC_MD5)],
+                ),
+            )
+            .with_get(
+                &open_forwards_url(),
+                &collection(&[open_forward(1008, "bob", DEVEL_SRCMD5)]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
+        assert_eq!(result.detail, "1008 by bob review current");
     }
 
     #[test]
