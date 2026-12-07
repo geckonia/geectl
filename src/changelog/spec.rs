@@ -10,6 +10,12 @@
 pub struct SpecInfo {
     pub name: Option<String>,
     pub version: Option<String>,
+    /// The full remainder of the `Version:` line the version came
+    /// from, for the VersionTag rule: rpm rejects a multi-token
+    /// `Version:` outright, so the rule flags it — and the rule
+    /// can only see it in the raw remainder, since `version`
+    /// already holds the first token.
+    pub version_raw: Option<String>,
     pub license: Option<String>,
     pub has_changelog: bool,
     /// Whether the spec carries a `%check` section.
@@ -45,6 +51,51 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest.trim())
 }
 
+/// Whether this (already left-trimmed) line starts the `%changelog`
+/// section: the prose after it carries no tags.
+fn is_changelog_line(trimmed: &str) -> bool {
+    trimmed == "%changelog"
+        || trimmed.starts_with("%changelog ")
+        || trimmed.starts_with("%changelog\t")
+}
+
+/// The remainder of a `Version:` line, if this line is one: leading
+/// whitespace is skipped, like rpm tag parsing — an indented tag
+/// still counts.
+fn version_line_value(line: &str) -> Option<&str> {
+    line.trim_start()
+        .strip_prefix("Version:")
+        .map(|rest| rest.trim())
+}
+
+/// Extract the Version field from a spec file: the first token of
+/// the first `Version:` line, up to `%changelog` — the prose after
+/// it carries no tags, so a `Version:` line inside a changelog
+/// entry is not a version. The one extractor for the filing guard
+/// and the changelog checks: both read the same value from the
+/// same spec, so a spec counts as versioned (or not) the same way
+/// on both sides.
+///
+/// Matches rpm tag parsing on the two points that matter here:
+/// leading whitespace before the tag is skipped, and the value is
+/// a single token — rpm rejects a multi-token Version: (Tag takes
+/// single token only) and any # in the value, so the first token
+/// is the version on every spec rpm accepts, and a trailing
+/// comment never reaches the comparison.
+pub(crate) fn extract_spec_version(spec_text: &str) -> Option<String> {
+    for line in spec_text.lines() {
+        if is_changelog_line(line.trim_start()) {
+            break;
+        }
+        if let Some(rest) = version_line_value(line) {
+            if let Some(version) = rest.split_whitespace().next() {
+                return Some(version.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Parse a spec file's text, up to `%changelog`: the prose after
 /// it carries no tags.
 pub fn parse_spec(text: &str) -> SpecInfo {
@@ -68,9 +119,10 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             }
         }
         if info.version.is_none() {
-            if let Some(value) = tag_value(line, "Version") {
-                if !value.is_empty() {
-                    info.version = Some(value.to_string());
+            if let Some(rest) = version_line_value(line) {
+                if !rest.is_empty() {
+                    info.version_raw = Some(rest.to_string());
+                    info.version = rest.split_whitespace().next().map(str::to_string);
                 }
             }
         }
@@ -82,10 +134,7 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             }
         }
         let trimmed = line.trim_start();
-        if trimmed == "%changelog"
-            || trimmed.starts_with("%changelog ")
-            || trimmed.starts_with("%changelog\t")
-        {
+        if is_changelog_line(trimmed) {
             // The changelog prose is not spec: a `Requires:` line
             // or a `%if` mention in an entry must not leak into
             // the tag lists, so collection stops here.
@@ -160,6 +209,7 @@ impl SpecInfo {
         }
         if self.version.is_none() {
             self.version = other.version.clone();
+            self.version_raw = other.version_raw.clone();
         }
         if self.license.is_none() {
             self.license = other.license.clone();
@@ -487,6 +537,26 @@ mod tests {
         assert_eq!(info.requires_conditional, [false]);
         assert_eq!(info.provides, Vec::<String>::new());
         assert_eq!(info.subpackages, ["foo-doc", "foo-devel"]);
+    }
+
+    #[test]
+    fn parse_spec_version_reads_the_first_token_and_keeps_the_raw_line() {
+        // One extractor for filing and changelog: an indented tag
+        // counts, a trailing comment never reaches the version, and
+        // a `Version:` inside `%changelog` prose is not a version.
+        // The raw remainder stays on the record for the VersionTag
+        // rule, which flags a multi-token line rpm would reject.
+        let info = parse_spec("Name: foo\n  Version: 1.2.3 # trailing comment\n");
+        assert_eq!(info.version.as_deref(), Some("1.2.3"));
+        assert_eq!(
+            info.version_raw.as_deref(),
+            Some("1.2.3 # trailing comment")
+        );
+        let info = parse_spec("Name: foo\nVersion: 1.0\n%changelog\n- Update to Version: 9.9\n");
+        assert_eq!(info.version.as_deref(), Some("1.0"));
+        let info = parse_spec("Name: foo\n%changelog\n- Version: 9.9\n");
+        assert_eq!(info.version, None);
+        assert_eq!(info.version_raw, None);
     }
 
     #[test]
