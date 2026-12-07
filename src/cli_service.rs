@@ -576,7 +576,7 @@ mod tests {
         };
         assert_eq!(
             render_service_state(&Some(state)),
-            "code: failed\nerror: bad…[2Jline…with…bell\nand…bidi"
+            "code: failed\nerror: bad…line…with…bell\nand…bidi"
         );
     }
 

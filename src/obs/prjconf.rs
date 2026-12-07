@@ -82,6 +82,7 @@ use super::parse_status_ok;
 use super::DryRun;
 use super::ObsClient;
 use super::Owner;
+use crate::debug::is_terminal_safe;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::valid_obs_name;
@@ -3486,10 +3487,15 @@ pub fn format_prjconf_report(findings: &[PrjconfFinding], skipped: &[PrjconfSkip
     format!("{} finding(s):\n{}", findings.len(), lines.join("\n"))
 }
 
-/// Make a string safe for text output: control characters are
-/// escaped (`\u{...}`), and a line longer than the cap is cut with
-/// a note. JSON output keeps the raw strings (JSON escaping already
-/// covers it); this is only for the human-readable rendering.
+/// Make a string safe for text output: the characters the shared
+/// terminal-safety helper strips ([`is_terminal_safe`]) are escaped
+/// (`\u{...}`) instead, as are tab and newline, which the helper
+/// keeps but this policy escapes via `is_control()`. A crafted
+/// config cannot inject terminal escapes into the output, and the
+/// evidence stays visible. A line
+/// longer than the cap is cut with a note. JSON output keeps the raw
+/// strings (JSON escaping already covers it); this is only for the
+/// human-readable rendering.
 pub fn sanitize_text_output(text: &str) -> String {
     const MAX_TEXT_LINE: usize = 500;
     let mut out = String::with_capacity(text.len());
@@ -3499,7 +3505,7 @@ pub fn sanitize_text_output(text: &str) -> String {
             out.push_str("… (truncated)");
             break;
         }
-        if c.is_control() {
+        if c.is_control() || !is_terminal_safe(c) {
             let escaped = format!("\\u{{{:x}}}", c as u32);
             count += escaped.chars().count();
             out.push_str(&escaped);

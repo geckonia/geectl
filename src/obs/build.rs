@@ -6782,7 +6782,7 @@ mod tests {
             "<resultlist state=\"abc\"><result project=\"p\" repository=\"standard\" arch=\"x86_64\" code=\"broken\" state=\"broken\" details=\"repo\u{1b}[2J broken\"><status package=\"foo\" code=\"failed\"><details>miss\u{7}ing foo\u{202e}</details></status></result></resultlist>",
         )
         .unwrap();
-        assert_eq!(parsed.results[0].details.as_deref(), Some("repo[2J broken"));
+        assert_eq!(parsed.results[0].details.as_deref(), Some("repo broken"));
         assert_eq!(
             parsed.results[0].statuses[0].details.as_deref(),
             Some("missing foo")
@@ -6797,7 +6797,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(parsed.details.as_deref(), Some("build[2Jing"));
+        assert_eq!(parsed.details.as_deref(), Some("building"));
     }
 
     #[test]
@@ -11392,10 +11392,7 @@ mod tests {
             "<buildinfo project=\"p\" repository=\"r\" package=\"foo\" arch=\"x86_64\"><error>unresolvable:\u{1b}[2J\u{1b}]8;;http://x\u{7}DOES-NOT-EXIST</error></buildinfo>",
         )
         .unwrap();
-        assert_eq!(
-            parsed.error.as_deref(),
-            Some("unresolvable:[2J]8;;http://xDOES-NOT-EXIST")
-        );
+        assert_eq!(parsed.error.as_deref(), Some("unresolvable:DOES-NOT-EXIST"));
     }
 
     #[test]
@@ -12368,7 +12365,7 @@ mod tests {
             "<fileinfo filename=\"foo-1.0-1.x86_64.rpm\"><summary>Fo\u{1b}[2Jo tool</summary><description>Does\u{7} foo.\nMore\u{202e} text</description></fileinfo>",
         )
         .unwrap();
-        assert_eq!(parsed.summary.as_deref(), Some("Fo[2Jo tool"));
+        assert_eq!(parsed.summary.as_deref(), Some("Foo tool"));
         assert_eq!(parsed.description.as_deref(), Some("Does foo.\nMore text"));
     }
 

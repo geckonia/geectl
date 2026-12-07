@@ -506,31 +506,26 @@ pub fn format_body_preview(body: &str) -> String {
     )
 }
 
-/// Whether a character may reach the terminal: a newline, or any
-/// character that is neither a control character nor a
-/// bidirectional / format character that reorders displayed text
-/// (U+061C, U+200E-U+200F, U+202A-U+202E, U+2066-U+2069, U+FEFF).
-fn is_terminal_safe(c: char) -> bool {
-    c == '\n'
-        || (!c.is_control()
-            && !matches!(
-                c,
-                '\u{061c}'
-                    | '\u{200e}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}'
-            ))
+/// True when `c` may reach the terminal: everything outside the classes [`strip_terminal_controls`] removes — tab and newline survive, and `prjconf` escapes (rather than strips) the same classes.
+pub(crate) fn is_terminal_safe(c: char) -> bool {
+    !is_sanitize_stripped(c)
 }
 
-/// Strip the characters that must not reach the terminal from a
-/// string: C0/C1 control characters (except newline) and the
-/// bidirectional / format characters that reorder displayed text
-/// (U+061C, U+200E-U+200F, U+202A-U+202E, U+2066-U+2069, U+FEFF). Stored
-/// `_service` files, error bodies, and service run errors are untrusted
-/// input, and all are printed raw to the terminal.
+/// A stripped character: C0 controls except tab/newline, DEL, C1 controls, bidi/directional marks, zero-width characters, and the Unicode Tags block — the same classes the script's `_sanitize.sanitize` strips.
+fn is_sanitize_stripped(c: char) -> bool {
+    matches!(c,
+        '\u{00}'..='\u{08}' | '\u{0b}'..='\u{1f}'
+        | '\u{7f}'
+        | '\u{80}'..='\u{9f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        | '\u{200e}' | '\u{200f}' | '\u{061c}'
+        | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'
+        | '\u{e0000}'..='\u{e007f}')
+}
+
+/// The script's `_sanitize.sanitize`, the one terminal-safety helper: escape sequences (CSI, OSC, C1 forms, any two-character ESC sequence) are consumed whole — anything else ESC-initiated is not a sequence, the two-character rule takes ESC plus one byte and leaves the payload inert — and the stripped classes ([`is_terminal_safe`]) go; a sequence counts only once it completes, so a failed one leaves its bytes behind the way the script's regex fails atomically, because the input is untrusted and printed raw to the terminal.
 pub fn strip_terminal_controls(text: &str) -> String {
-    text.chars().filter(|c| is_terminal_safe(*c)).collect()
+    strip_terminal_impl(text, false)
 }
 
 /// The marker left where [`strip_terminal_controls_marked`] removed
@@ -538,25 +533,169 @@ pub fn strip_terminal_controls(text: &str) -> String {
 /// reader of the text output can tell that something was there.
 pub const STRIP_MARKER: char = '\u{2026}';
 
-/// Strip the characters [`strip_terminal_controls`] removes, leaving
-/// a marker ([`STRIP_MARKER`]) at each removal spot: one marker per
-/// run of removed characters. Text renders use this; the parse keeps
-/// the silent form, so the payload — and the JSON output — never
-/// carry the marker, and values that round-trip to the server are
-/// filed unstripped.
+/// Like [`strip_terminal_controls`], but one [`STRIP_MARKER`] per run of removed characters (a whole escape sequence is one run), so a reader can tell something was there; the parse keeps the silent form, so payloads and JSON output never carry the marker and values that round-trip to the server are filed unstripped.
 pub fn strip_terminal_controls_marked(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_removed_run = false;
-    for c in text.chars() {
-        if is_terminal_safe(c) {
-            out.push(c);
-            in_removed_run = false;
-        } else if !in_removed_run {
-            out.push(STRIP_MARKER);
-            in_removed_run = true;
+    strip_terminal_impl(text, true)
+}
+
+/// Output sink for the stripper: kept characters pass through, removed content vanishes — or leaves one [`STRIP_MARKER`] per run when `marked`.
+struct StripSink {
+    out: String,
+    marked: bool,
+    in_removed_run: bool,
+}
+
+impl StripSink {
+    fn new(text: &str, marked: bool) -> Self {
+        Self {
+            out: String::with_capacity(text.len()),
+            marked,
+            in_removed_run: false,
         }
     }
-    out
+
+    fn keep(&mut self, c: char) {
+        self.out.push(c);
+        self.in_removed_run = false;
+    }
+
+    /// One unit of removed content — a stripped character, a whole escape sequence, or the pair the two-character rule eats — collapsing adjacent removals to a single marker.
+    fn drop(&mut self) {
+        if self.marked && !self.in_removed_run {
+            self.out.push(STRIP_MARKER);
+        }
+        self.in_removed_run = true;
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
+}
+
+fn strip_terminal_impl(text: &str, marked: bool) -> String {
+    let mut chars = text.chars().peekable();
+    let mut sink = StripSink::new(text, marked);
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    strip_csi(&mut chars, &mut sink);
+                }
+                Some(']') => {
+                    chars.next();
+                    strip_osc(&mut chars, &mut sink, true);
+                }
+                // The two-character rule eats the next character, except a newline, which survives.
+                Some('\n') => sink.drop(),
+                Some(_) => {
+                    chars.next();
+                    sink.drop();
+                }
+                // A lone trailing ESC.
+                None => sink.drop(),
+            },
+            // C1 single-byte forms of CSI and OSC; the C1 OSC has no ESC-ST terminator, so an ESC inside it is payload and the sequence runs to the end of the text.
+            '\u{9b}' => strip_csi(&mut chars, &mut sink),
+            '\u{9d}' => strip_osc(&mut chars, &mut sink, false),
+            c if is_sanitize_stripped(c) => sink.drop(),
+            c => sink.keep(c),
+        }
+    }
+    sink.finish()
+}
+
+/// Consume a CSI sequence (parameters, intermediates, final byte in `@`..=`~`, `:` sub-parameter separator included), buffering its bytes until the final byte arrives: a character that is not a parameter, intermediate or final byte — a newline, or the end of the text — gives them back, the way the script's regex fails atomically, and the character that ends the sequence survives for the outer loop.
+fn strip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, sink: &mut StripSink) {
+    // The introducer is removed, whatever follows — one marker for the run.
+    sink.drop();
+    let mut kept = String::new();
+    while let Some(&c) = chars.peek() {
+        match c {
+            // Parameter and intermediate bytes: part of the sequence.
+            '0'..='9' | ';' | ':' | '<' | '=' | '>' | '?' | ' '..='/' => {
+                kept.push(c);
+                chars.next();
+            }
+            // The final byte ends the sequence: it goes, with the bytes it consumed.
+            '@'..='~' => {
+                chars.next();
+                return;
+            }
+            // Not a CSI after all: the buffered bytes survive.
+            _ => {
+                rescue(sink, &kept);
+                return;
+            }
+        }
+    }
+    // Unterminated at the end of the text: the bytes survive.
+    rescue(sink, &kept);
+}
+
+/// Consume an OSC payload up to BEL, ST (ESC backslash) or the C1 ST; a sequence reaching the end of the line or text ends there (payload goes, newline survives) so one crafted line cannot hide the lines after it, while only a stray ESC that is not an ST breaks it — then the payload survives, the way the script's regex fails atomically, and the two-character rule eats the ESC and the next character; `esc_st` is false for the C1 OSC, which has no ESC-ST terminator, so an ESC inside it is payload.
+fn strip_osc(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    sink: &mut StripSink,
+    esc_st: bool,
+) {
+    // The introducer is removed, whatever follows — one marker for the run.
+    sink.drop();
+    let mut kept = String::new();
+    while let Some(&c) = chars.peek() {
+        match c {
+            '\x07' | '\u{9c}' => {
+                chars.next();
+                return;
+            }
+            '\x1b' if esc_st => {
+                chars.next();
+                match chars.peek() {
+                    Some('\\') => {
+                        chars.next();
+                        return;
+                    }
+                    Some('\n') => {
+                        // Not an ST: the payload survives, the ESC goes, and the newline survives.
+                        rescue(sink, &kept);
+                        sink.drop();
+                        return;
+                    }
+                    Some(_) => {
+                        // Not an ST: the payload survives, and the two-character rule eats the ESC and the character after it.
+                        rescue(sink, &kept);
+                        chars.next();
+                        sink.drop();
+                        return;
+                    }
+                    // A lone trailing ESC: the payload survives.
+                    None => {
+                        rescue(sink, &kept);
+                        sink.drop();
+                        return;
+                    }
+                }
+            }
+            // The end of the line terminates the sequence: the payload goes, the newline survives.
+            '\n' => return,
+            _ => {
+                kept.push(c);
+                chars.next();
+            }
+        }
+    }
+    // The end of the text terminates the sequence: the payload goes.
+}
+
+/// The bytes a failed sequence leaves behind, filtered the way the outer loop filters them.
+fn rescue(sink: &mut StripSink, kept: &str) {
+    for c in kept.chars() {
+        if is_sanitize_stripped(c) {
+            sink.drop();
+        } else {
+            sink.keep(c);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -904,13 +1043,17 @@ Host: api.opensuse.org";
 
     #[test]
     fn strip_terminal_controls_removes_escapes_and_bidi_marks() {
-        // The filter is a pure function: control characters
-        // (except newline) and bidirectional / format characters
-        // are removed, everything else survives.
-        assert_eq!(strip_terminal_controls("a\u{1b}[2Jb"), "a[2Jb");
+        // The stripper is a pure function: escape sequences are
+        // consumed whole, control characters (except tab and
+        // newline) and bidirectional / format characters are
+        // removed, everything else survives.
+        assert_eq!(strip_terminal_controls("a\u{1b}[2Jb"), "ab");
+        assert_eq!(strip_terminal_controls("a\u{1b}]0;title\u{7}b"), "ab");
+        assert_eq!(strip_terminal_controls("a\u{9b}31mb"), "ab");
         assert_eq!(strip_terminal_controls("a\u{7}b"), "ab");
         assert_eq!(strip_terminal_controls("a\rb"), "ab");
         assert_eq!(strip_terminal_controls("a\nb"), "a\nb");
+        assert_eq!(strip_terminal_controls("a\tb"), "a\tb");
         assert_eq!(strip_terminal_controls("a\u{061c}b"), "ab");
         assert_eq!(strip_terminal_controls("a\u{200e}b"), "ab");
         assert_eq!(strip_terminal_controls("a\u{200f}b"), "ab");
@@ -919,7 +1062,10 @@ Host: api.opensuse.org";
         assert_eq!(strip_terminal_controls("a\u{2066}b"), "ab");
         assert_eq!(strip_terminal_controls("a\u{2069}b"), "ab");
         assert_eq!(strip_terminal_controls("a\u{feff}b"), "ab");
-        assert_eq!(strip_terminal_controls("a\tb"), "ab");
+        assert_eq!(strip_terminal_controls("a\u{200b}b"), "ab");
+        assert_eq!(strip_terminal_controls("a\u{e0001}b"), "ab");
+        // A lone ESC eats one character.
+        assert_eq!(strip_terminal_controls("a\u{1b}Xb"), "ab");
     }
 
     #[test]
@@ -927,16 +1073,23 @@ Host: api.opensuse.org";
         // The marked form removes the same characters, leaving one
         // ellipsis per run of removed characters: a lone removal
         // marks once, adjacent removals collapse to one marker, and
-        // a clean string carries no marker at all. Newlines survive.
-        assert_eq!(strip_terminal_controls_marked("a\u{1b}[2Jb"), "a…[2Jb");
+        // a clean string carries no marker at all. A whole escape
+        // sequence is one run. Newlines and tabs survive.
+        assert_eq!(strip_terminal_controls_marked("a\u{1b}[2Jb"), "a…b");
+        assert_eq!(
+            strip_terminal_controls_marked("a\u{1b}]0;title\u{7}b"),
+            "a…b"
+        );
+        assert_eq!(strip_terminal_controls_marked("a\u{9b}31mb"), "a…b");
         assert_eq!(strip_terminal_controls_marked("a\u{7}b"), "a…b");
         assert_eq!(strip_terminal_controls_marked("a\rb"), "a…b");
         assert_eq!(strip_terminal_controls_marked("a\nb"), "a\nb");
+        assert_eq!(strip_terminal_controls_marked("a\tb"), "a\tb");
         assert_eq!(strip_terminal_controls_marked("a\u{202e}b"), "a…b");
         assert_eq!(strip_terminal_controls_marked("a\u{feff}b"), "a…b");
-        assert_eq!(strip_terminal_controls_marked("a\tb"), "a…b");
+        assert_eq!(strip_terminal_controls_marked("a\u{200b}b"), "a…b");
         assert_eq!(strip_terminal_controls_marked("a\u{1b}\u{7}b"), "a…b");
-        assert_eq!(strip_terminal_controls_marked("\u{1b}ab\u{202e}"), "…ab…");
+        assert_eq!(strip_terminal_controls_marked("\u{1b}ab\u{202e}"), "…b…");
         assert_eq!(strip_terminal_controls_marked("plain"), "plain");
         assert_eq!(strip_terminal_controls_marked(""), "");
     }
@@ -951,13 +1104,14 @@ Host: api.opensuse.org";
     fn body_preview_marks_stripped_terminal_controls() {
         // A raw C1 control character is not caught by the binary
         // check (it only looks at C0 bytes), so the preview must
-        // strip it; a bidirectional mark is stripped too. The
+        // strip it; a bidirectional mark is stripped too. The C1
+        // CSI eats its final byte, so the `t` goes with it. The
         // preview is printed raw to the terminal, so each removed
         // run leaves a marker where characters were removed.
         let preview = format_body_preview("ok\u{9b}te\u{202e}xt");
         assert!(!preview.chars().any(|c| c.is_control() && c != '\n'));
         assert!(!preview.contains('\u{202e}'));
-        assert_eq!(preview, "ok…te…xt");
+        assert_eq!(preview, "ok…e…xt");
     }
 
     #[test]

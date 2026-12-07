@@ -69,6 +69,7 @@ use super::RequestAction;
 use super::RequestSearch;
 use super::RequestState;
 use super::RevisionSpec;
+use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{parse_maintainership, GiteaClient};
 use crate::obs_name::valid_obs_name;
@@ -412,7 +413,7 @@ fn valid_git_ref(name: &str) -> bool {
 /// reason never splits the one-line verdict, and never runs past
 /// the width.
 pub(crate) fn clean_text(text: &str, width: Option<usize>) -> String {
-    let sanitized = sanitize_text(text);
+    let sanitized = strip_terminal_controls(text);
     let collapsed: String = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     let Some(width) = width else {
         return collapsed;
@@ -423,172 +424,6 @@ pub(crate) fn clean_text(text: &str, width: Option<usize>) -> String {
     let mut out: String = collapsed.chars().take(width.saturating_sub(1)).collect();
     out.push('\u{2026}');
     out
-}
-
-/// Strip the terminal-escape and Unicode-smuggling characters
-/// from third-party text — the script's `_sanitize.sanitize`:
-/// ANSI/ECMA-48 escape sequences (CSI, OSC, the C1 single-byte
-/// forms, any remaining two-character ESC sequence), C0 controls
-/// except tab and newline, DEL, C1 controls, bidi controls and
-/// directional marks, zero-width characters, and the Unicode Tags
-/// block. Everything else — including non-ASCII names — passes
-/// through unchanged. Rust strings cannot hold the
-/// surrogateescape C1 bytes, so that class has no counterpart
-/// here. An unterminated OSC ends at the end of the line, like
-/// the script's, so one crafted line cannot hide the lines
-/// after it. A sequence that fails — a CSI with no final byte,
-/// an OSC broken by a stray ESC — leaves the bytes it consumed
-/// behind, the way the script's regex fails atomically.
-fn sanitize_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    strip_csi(&mut chars, &mut out);
-                }
-                Some(']') => {
-                    chars.next();
-                    strip_osc(&mut chars, &mut out, true);
-                }
-                // The two-character rule eats the next character
-                // except a newline, which survives.
-                Some('\n') => {}
-                Some(_) => {
-                    chars.next();
-                }
-                // A lone trailing ESC.
-                None => {}
-            },
-            // The C1 single-byte forms of CSI and OSC. The C1 OSC
-            // has no ESC-ST terminator: an ESC inside it is
-            // payload, and the sequence runs to the end of the
-            // text.
-            '\u{9b}' => strip_csi(&mut chars, &mut out),
-            '\u{9d}' => strip_osc(&mut chars, &mut out, false),
-            c if is_sanitize_stripped(c) => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Consume a CSI sequence's parameters, intermediates and final
-/// byte: the final byte is in `@`..=`~`, and the parameter bytes
-/// include the `:` sub-parameter separator. The sequence is only
-/// a sequence once its final byte arrives: while it is still
-/// open, the bytes it consumed are buffered, and a character
-/// that is not a parameter, intermediate or final byte — a
-/// newline, or the end of the text — gives them back, the way
-/// the script's regex fails atomically and leaves the bytes for
-/// the next alternative. The character that ends the sequence
-/// survives for the outer loop.
-fn strip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
-    let mut kept = String::new();
-    while let Some(&c) = chars.peek() {
-        match c {
-            // Parameter and intermediate bytes: part of the sequence.
-            '0'..='9' | ';' | ':' | '<' | '=' | '>' | '?' | ' '..='/' => {
-                kept.push(c);
-                chars.next();
-            }
-            // The final byte ends the sequence: it goes, with the
-            // bytes it consumed.
-            '@'..='~' => {
-                chars.next();
-                return;
-            }
-            // Not a CSI after all: the buffered bytes survive.
-            _ => {
-                rescue(out, &kept);
-                return;
-            }
-        }
-    }
-    // Unterminated at the end of the text: the bytes survive.
-    rescue(out, &kept);
-}
-
-/// Consume an OSC sequence's payload up to its terminator: BEL,
-/// ST (ESC backslash), or the C1 ST. A sequence that reaches the
-/// end of the line or the end of the text is terminated there —
-/// its payload goes, and the newline survives — so one crafted
-/// line cannot hide the lines after it. Only a stray ESC that is
-/// not an ST breaks the sequence: then the payload survives, the
-/// way the script's regex fails atomically, and the two-character
-/// rule eats the ESC and the character after it. `esc_st` is
-/// false for the C1 OSC, which has no ESC-ST terminator: an ESC
-/// inside it is payload.
-fn strip_osc(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String, esc_st: bool) {
-    let mut kept = String::new();
-    while let Some(&c) = chars.peek() {
-        match c {
-            '\x07' | '\u{9c}' => {
-                chars.next();
-                return;
-            }
-            '\x1b' if esc_st => {
-                chars.next();
-                match chars.peek() {
-                    Some('\\') => {
-                        chars.next();
-                        return;
-                    }
-                    Some('\n') => {
-                        // Not an ST: the payload survives, the ESC
-                        // goes, and the newline survives.
-                        rescue(out, &kept);
-                        return;
-                    }
-                    Some(_) => {
-                        // Not an ST: the payload survives, and the
-                        // two-character rule eats the ESC and the
-                        // character after it.
-                        rescue(out, &kept);
-                        chars.next();
-                        return;
-                    }
-                    // A lone trailing ESC: the payload survives.
-                    None => {
-                        rescue(out, &kept);
-                        return;
-                    }
-                }
-            }
-            // The end of the line terminates the sequence: the
-            // payload goes, the newline survives.
-            '\n' => return,
-            _ => {
-                kept.push(c);
-                chars.next();
-            }
-        }
-    }
-    // The end of the text terminates the sequence: the payload
-    // goes.
-}
-
-/// The bytes a failed sequence leaves behind, filtered the way
-/// the outer loop filters them.
-fn rescue(out: &mut String, kept: &str) {
-    out.extend(kept.chars().filter(|c| !is_sanitize_stripped(*c)));
-}
-
-/// One of the characters `_sanitize.py` strips outright: C0
-/// controls except tab and newline, DEL, C1 controls, bidi
-/// controls and directional marks, zero-width characters, and
-/// the Unicode Tags block.
-fn is_sanitize_stripped(c: char) -> bool {
-    matches!(c,
-        '\u{00}'..='\u{08}' | '\u{0b}'..='\u{1f}'
-        | '\u{7f}'
-        | '\u{80}'..='\u{9f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        | '\u{200e}' | '\u{200f}' | '\u{061c}'
-        | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}'
-        | '\u{e0000}'..='\u{e007f}')
 }
 
 /// The spelling key devel-of.sh compares package names by:

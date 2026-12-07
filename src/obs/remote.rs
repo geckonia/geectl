@@ -17035,7 +17035,7 @@ mod tests {
             "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"><title>Fo\u{1b}[2Jo package</title><description>A test package</description></package></collection>",
         )
         .unwrap();
-        assert_eq!(matches[0].title.as_deref(), Some("Fo[2Jo package"));
+        assert_eq!(matches[0].title.as_deref(), Some("Foo package"));
         assert_eq!(matches[0].description.as_deref(), Some("A test package"));
         let matches = parse_project_search(
             "<collection matches=\"1\"><project name=\"devel:languages:python\"><title>Py\u{7}thon\u{202e}</title><description>Python packages</description></project></collection>",
@@ -18300,7 +18300,7 @@ mod tests {
             "<collection><owner rootproject=\"openSUSE:Factory\" project=\"devel:languages:python\"><person name=\"Ad\u{1b}[2Jmin\" role=\"maintainer\"/><group name=\"factory\u{7}-maintainers\" role=\"maintainer\"/></owner></collection>",
         )
         .unwrap();
-        assert_eq!(owners[0].persons[0].name, "Ad[2Jmin");
+        assert_eq!(owners[0].persons[0].name, "Admin");
         assert_eq!(owners[0].groups[0].name, "factory-maintainers");
     }
 
@@ -18346,7 +18346,7 @@ mod tests {
             "<person><login>Admin</login><email>ad\u{1b}[2Jmin@example.com</email><realname>Ad\u{7}min\u{202e} User</realname><state>confirmed</state></person>",
         )
         .unwrap();
-        assert_eq!(person.email.as_deref(), Some("ad[2Jmin@example.com"));
+        assert_eq!(person.email.as_deref(), Some("admin@example.com"));
         assert_eq!(person.realname.as_deref(), Some("Admin User"));
     }
 

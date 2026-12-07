@@ -3483,10 +3483,10 @@ mod tests {
         reviews[0].body = Some("re\u{1b}]8;;http://x\u{7}view".to_string());
         let pr =
             PullRequest::from_gitea("openSUSE", "geectl", &pr, &reviews).expect("fixture PR maps");
-        assert_eq!(pr.title, "ti[2Jtle");
+        assert_eq!(pr.title, "title");
         assert_eq!(pr.description, "body\nline");
         assert_eq!(pr.labels, vec!["label".to_string()]);
-        assert_eq!(pr.reviews[0].comment, "re]8;;http://xview");
+        assert_eq!(pr.reviews[0].comment, "review");
     }
 
     #[test]
@@ -3505,7 +3505,7 @@ mod tests {
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\r'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
-        assert!(text.contains("title: ti…[2Jtle"), "text: {text}");
+        assert!(text.contains("title: ti…tle"), "text: {text}");
         assert!(text.contains("description: de…sc\nription"), "text: {text}");
         assert!(text.contains("review 1 comment: re…view"), "text: {text}");
         assert!(text.contains("labels: la…bel"), "text: {text}");
@@ -3559,7 +3559,7 @@ mod tests {
         pr.merge_base = Some("0123456789abcdef\u{1b}[31m01234567".to_string());
         let text = render_pull_request_text(&pr);
         assert!(
-            text.contains("merge-base: 0123456789abcdef[31m01234567"),
+            text.contains("merge-base: 0123456789abcdef01234567"),
             "the text must name the stripped merge base:\n{text}"
         );
         assert!(
@@ -3943,7 +3943,7 @@ mod tests {
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(
-            text.contains("comment 7 by plusky at 2026-11-22T19:52:58Z: fi…[2Jx…ed\nline…two"),
+            text.contains("comment 7 by plusky at 2026-11-22T19:52:58Z: fi…x…ed\nline…two"),
             "text: {text}"
         );
     }
@@ -3986,7 +3986,7 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(
-            text.contains("comment 7 by plusky at 2026-11-22T19:52:58Z on open\u{2026}[2JSUSE:Factory/vim src/vim\u{2026}.c:42: please fix this"),
+            text.contains("comment 7 by plusky at 2026-11-22T19:52:58Z on open\u{2026}SUSE:Factory/vim src/vim\u{2026}.c:42: please fix this"),
             "text: {text}"
         );
     }

@@ -9976,7 +9976,7 @@ mod tests {
             )]),
         );
         let users = client(&http).user_search("alice").unwrap();
-        assert_eq!(users[0].full_name, "Al[2Jice");
+        assert_eq!(users[0].full_name, "Alice");
         assert_eq!(users[0].email, "alice@example.com");
     }
 

@@ -1770,7 +1770,7 @@ mod tests {
         // request dumps.
         let dry = DryRun::new(true);
         dry.note("description: a\x1bb\nc");
-        assert_eq!(dry.plan(), vec!["[dry-run] description: ab\nc"]);
+        assert_eq!(dry.plan(), vec!["[dry-run] description: a\nc"]);
     }
 
     #[test]

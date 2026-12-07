@@ -6157,14 +6157,16 @@ fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     // Server text reaches the terminal through these tables, and
     // `xml_unescape` decodes numeric references such as `&#27;`
     // into real control characters: strip them from every cell
-    // before measuring or printing, so a crafted name cannot move
-    // the cursor or inject terminal sequences. JSON output is
+    // with the shared terminal-safety helper before measuring or
+    // printing, so a crafted name cannot move the cursor or inject
+    // terminal sequences, and flatten newlines and tabs to spaces
+    // so one cell cannot break the row layout. JSON output is
     // unaffected — it escapes structurally.
     let rows: Vec<Vec<String>> = rows
         .iter()
         .map(|row| {
             row.iter()
-                .map(|cell| cell.chars().filter(|c| !c.is_control()).collect())
+                .map(|cell| strip_terminal_controls_marked(cell).replace(['\n', '\t'], " "))
                 .collect()
         })
         .collect();
@@ -8728,7 +8730,7 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
-        assert_eq!(text, "group: reviewers\na…[2Jlice…\nb…ob forged");
+        assert_eq!(text, "group: reviewers\na…lice…\nb…ob forged");
     }
 
     #[test]
@@ -13865,11 +13867,27 @@ mod tests {
     #[test]
     fn table_strips_control_characters_from_cells() {
         // An escape sequence smuggled in through a server string
-        // must not reach the terminal: the ESC goes, the printable
+        // must not reach the terminal: the sequence is consumed
+        // whole, a marker shows where it was, and the printable
         // remainder stays.
         let text = render_table(&["NAME"], &[vec!["a\x1b[31mred".to_string()]]);
-        assert_eq!(text, "NAME\na[31mred");
+        assert_eq!(text, "NAME\na…red");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
+    }
+
+    #[test]
+    fn table_strips_smuggled_marks_and_flattens_line_breaks() {
+        // The shared helper strips bidi, zero-width and Tag
+        // characters the old control-only filter let through, and
+        // newlines and tabs flatten to spaces so one cell cannot
+        // break the row layout.
+        let text = render_table(
+            &["NAME"],
+            &[vec!["a\u{202e}b\u{200b}c\u{e0001}d".to_string()]],
+        );
+        assert_eq!(text, "NAME\na…b…c…d");
+        let text = render_table(&["NAME"], &[vec!["a\nb\tc".to_string()]]);
+        assert_eq!(text, "NAME\na b c");
     }
 
     #[test]
@@ -13881,7 +13899,8 @@ mod tests {
         };
         let text = render_scmsync_projects("https://github.com/openSUSE/", &list);
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
-        assert!(text.contains("home:alice[31m"));
+        assert!(text.contains("home:alice"));
+        assert!(!text.contains("[31m"));
     }
 
     #[test]
@@ -14072,7 +14091,7 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
-        assert!(text.contains("title: Fa…[2Jctory"), "text: {text}");
+        assert!(text.contains("title: Fa…ctory"), "text: {text}");
         assert!(
             text.contains("description: The… rolling\ndistri…bution"),
             "text: {text}"
@@ -14265,7 +14284,7 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\r'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
-        assert!(text.contains("title: Vi…[2J IMproved"), "text: {text}");
+        assert!(text.contains("title: Vi… IMproved"), "text: {text}");
         assert!(
             text.contains("description: A…very long… description"),
             "text: {text}"
@@ -14422,7 +14441,7 @@ mod tests {
         }];
         let text = render_package_matches("vim", &packages);
         assert!(!text.contains('\u{1b}'), "text: {text}");
-        assert!(text.contains("Vi…[2J IMproved"), "text: {text}");
+        assert!(text.contains("Vi… IMproved"), "text: {text}");
         assert!(!text.contains("A very long description"), "text: {text}");
         let projects = vec![ProjectMatch {
             name: "devel:languages:python".to_string(),
@@ -14473,10 +14492,7 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
-        assert!(
-            text.contains("email: alice…[2J@example.com"),
-            "text: {text}"
-        );
+        assert!(text.contains("email: alice…@example.com"), "text: {text}");
         assert!(text.contains("realname: Al…ice…"), "text: {text}");
         let role = NamedRole {
             name: "al\u{1b}[2Jice".to_string(),
@@ -14487,7 +14503,7 @@ mod tests {
         let text = render_named_role(&role);
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
-        assert_eq!(text, "al…[2Jice (maintainer) <alice…@example.com>");
+        assert_eq!(text, "al…ice (maintainer) <alice…@example.com>");
     }
 
     #[test]
@@ -14513,10 +14529,7 @@ mod tests {
         let text = render_project_meta(&meta);
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
-        assert!(
-            text.contains("person al…[2Jice (maintainer)"),
-            "text: {text}"
-        );
+        assert!(text.contains("person al…ice (maintainer)"), "text: {text}");
         assert!(text.contains("group ed…itors (bugowner)"), "text: {text}");
     }
 
@@ -14542,7 +14555,7 @@ mod tests {
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(
-            text.contains("persons: alice (Al…ice… <alice…[2J@example.com>)"),
+            text.contains("persons: alice (Al…ice… <alice…@example.com>)"),
             "text: {text}"
         );
     }
@@ -14561,7 +14574,7 @@ mod tests {
         let text = render_maintainers(&maintainers);
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
-        assert!(text.contains("al…[2Jice"), "text: {text}");
+        assert!(text.contains("al…ice"), "text: {text}");
         assert!(text.contains("alice…@example.com"), "text: {text}");
     }
 

@@ -4163,10 +4163,10 @@ mod tests {
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\r'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
-        assert!(text.contains("title: ti…[2Jtle"), "text: {text}");
+        assert!(text.contains("title: ti…tle"), "text: {text}");
         assert!(text.contains("description: de…sc\nription"), "text: {text}");
         assert!(text.contains("state comment: st…ate"), "text: {text}");
-        assert!(text.contains(" — re…]8;;http://x…view"), "text: {text}");
+        assert!(text.contains(" — re…view"), "text: {text}");
         assert!(
             text.contains("history 1: creator 2010-12-11T00:00:00 hi…story — co…mment"),
             "text: {text}"
@@ -4285,7 +4285,7 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(
-            text.contains("comment 2 by user1 at 2010-12-29T10:00:00 on open\u{2026}[2JSUSE:Factory/vim src/vim\u{2026}.c:7: please fix this"),
+            text.contains("comment 2 by user1 at 2010-12-29T10:00:00 on open\u{2026}SUSE:Factory/vim src/vim\u{2026}.c:7: please fix this"),
             "text: {text}"
         );
         let payload = comment_json(&comments[0]);
@@ -4326,7 +4326,7 @@ mod tests {
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(
-            text.contains("comment 1 by user1 at 2010-12-29T10:00:00: fix…[2Jit…now line…two"),
+            text.contains("comment 1 by user1 at 2010-12-29T10:00:00: fix…it…now line…two"),
             "text: {text}"
         );
     }
