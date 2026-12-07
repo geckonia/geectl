@@ -5022,7 +5022,7 @@ fn remote_set_project_meta_remove_person_with_invalid_login_fails() {
             "set-project-meta",
             "home:alice",
             "--remove-person",
-            "bad login",
+            "a/b",
         ])
         .output()
         .unwrap();
@@ -5032,7 +5032,7 @@ fn remote_set_project_meta_remove_person_with_invalid_login_fails() {
     assert_eq!(value["error"]["code"], "invalid_input");
     assert_eq!(
         value["error"]["context"],
-        "invalid OBS person name: \"bad login\""
+        "invalid OBS person name: \"a/b\""
     );
 }
 

@@ -117,7 +117,7 @@ use crate::obs::{
     SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
     FACTORY_PROJECT,
 };
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{valid_obs_login, valid_obs_name};
 use crate::plan::{
     dry_run_skip_result_line, dry_run_would_change, mutation_result, plan_bypass_suffix,
 };
@@ -3893,8 +3893,14 @@ fn json_named_role(value: &Value, what: &str) -> Result<NamedRole, GeectlError> 
     let role = json_required_attr_string(obj, "role", what)?;
     // The XML file path validates names and roles before any write;
     // the JSON path must not let an invalid name or an ungrantable
-    // role reach the PUT.
-    if !valid_obs_name(&name) {
+    // role reach the PUT. A person is an OBS login, against the
+    // server's format; a group keeps the OBS name shape.
+    let valid = if what == "person" {
+        valid_obs_login(&name)
+    } else {
+        valid_obs_name(&name)
+    };
+    if !valid {
         return Err(json_meta_error(format!(
             "invalid OBS {what} name: {name:?}"
         )));
@@ -5137,8 +5143,9 @@ fn parse_repo_paths(paths: &[String]) -> Result<Vec<(String, String)>, GeectlErr
 /// Parse `--add-person LOGIN:ROLE` values into role grants: the
 /// two sides split on the first `:`. A value with no `:`, or an
 /// empty side, is an input error naming the expected form. The
-/// login is validated here, up front: a login is an OBS name, so
-/// a value whose login side is not one fails as a login error,
+/// login is validated here, up front: a login is an OBS login name,
+/// against the server's format, so a value whose login side is not
+/// one fails as a login error,
 /// not as a confusing role error for the text after the colon.
 /// The role itself is validated by the library call, which runs
 /// before the dry-run guard, so an invalid role fails in dry-run
@@ -5149,7 +5156,7 @@ fn parse_person_roles(values: &[String]) -> Result<Vec<RoleGrant>, GeectlError> 
     for value in values {
         let grant = match value.split_once(':') {
             Some((login, role)) if !login.is_empty() && !role.is_empty() => {
-                if !valid_obs_name(login) {
+                if !valid_obs_login(login) {
                     return Err(GeectlError::new(
                         ErrorKind::InvalidInput,
                         format!("invalid OBS person name: {login:?}"),
@@ -5174,15 +5181,14 @@ fn parse_person_roles(values: &[String]) -> Result<Vec<RoleGrant>, GeectlError> 
 }
 
 /// Validate `--remove-person LOGIN` values: every login must be a
-/// valid OBS name. A login is a single name: `:` separates project
-/// segments, so it can never appear in one — `valid_obs_name`
-/// allows it for project names, so it is rejected here. The
-/// library validates the login too, but only on the live path —
-/// dry-run never reaches it — so the CLI validates up front and
-/// both modes reject a bad login.
+/// valid OBS login name, against the server's format — which already
+/// refuses `:`, so no separate check is needed. The library
+/// validates the login too, but only on the live path — dry-run
+/// never reaches it — so the CLI validates up front and both modes
+/// reject a bad login.
 fn validate_person_logins(values: &[String]) -> Result<(), GeectlError> {
     for login in values {
-        if !valid_obs_name(login) || login.contains(':') {
+        if !valid_obs_login(login) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("invalid OBS person name: {login:?}"),
@@ -10119,8 +10125,14 @@ mod tests {
     #[test]
     fn validate_person_logins_rejects_an_invalid_login() {
         assert!(validate_person_logins(&["alice".to_string()]).is_ok());
+        // The server-valid logins the old narrower shape refused.
+        assert!(validate_person_logins(&["_alice".to_string()]).is_ok());
+        assert!(validate_person_logins(&["a+b".to_string()]).is_ok());
+        assert!(validate_person_logins(&[".alice".to_string()]).is_ok());
+        // A space is server-valid, so "bad login" is a login now.
+        assert!(validate_person_logins(&["bad login".to_string()]).is_ok());
         assert!(validate_person_logins(&["".to_string()]).is_err());
-        assert!(validate_person_logins(&["bad login".to_string()]).is_err());
+        assert!(validate_person_logins(&["a".to_string()]).is_err());
         assert!(validate_person_logins(&["a/b".to_string()]).is_err());
         assert!(validate_person_logins(&["a:b".to_string()]).is_err());
     }
@@ -11898,13 +11910,42 @@ mod tests {
     fn read_package_meta_file_rejects_an_invalid_json_role_name() {
         let path = write_temp_meta_file(
             r#"{"name": "vim", "project": "home:alice",
-            "persons": [{"name": "not a name", "role": "maintainer", "email": null}],
+            "persons": [{"name": "a/b", "role": "maintainer", "email": null}],
             "groups": [], "build": []}"#,
         );
         let err = read_package_meta_file(&path).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(
             err.context.contains("invalid OBS person name"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn read_package_meta_file_accepts_a_server_login_person() {
+        let path = write_temp_meta_file(
+            r#"{"name": "vim", "project": "home:alice",
+            "persons": [{"name": "a b", "role": "maintainer", "email": null}],
+            "groups": [], "build": []}"#,
+        );
+        let meta = read_package_meta_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(meta.persons.len(), 1);
+        assert_eq!(meta.persons[0].name, "a b");
+    }
+
+    #[test]
+    fn read_package_meta_file_rejects_an_invalid_json_group_name() {
+        let path = write_temp_meta_file(
+            r#"{"name": "vim", "project": "home:alice",
+            "persons": [], "groups": [{"name": "a b", "role": "maintainer", "email": null}],
+            "build": []}"#,
+        );
+        let err = read_package_meta_file(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            err.context.contains("invalid OBS group name"),
             "{}",
             err.context
         );

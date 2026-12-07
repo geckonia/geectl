@@ -68,7 +68,7 @@ use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
 use crate::debug::strip_terminal_controls;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{valid_obs_login, valid_obs_name};
 use crate::plan::{plan_bypass_suffix, truncate_plan_text};
 use crate::text::decode_legacy_text;
 use crate::url::build_url;
@@ -2614,32 +2614,19 @@ pub(crate) fn parse_group_members(body: &str) -> Option<Vec<String>> {
     Some(members)
 }
 
-/// Validate a login name against the server's format: 2–100
-/// characters, from `[\w $\^\-.#*+&'"]` (word characters plus space,
-/// `$`, `^`, `-`, `.`, `#`, `*`, `+`, `&`, `'`, `"`).
+/// Validate a login name against the server's format: the shared
+/// rule in [`crate::obs_name::valid_obs_login`], applied here on
+/// the person read. The rule lives in one place so the forward
+/// check, the meta leaves and this read never diverge again.
 fn validate_login(login: &str) -> Result<(), GeectlError> {
-    let invalid = || {
-        GeectlError::new(
+    if valid_obs_login(login) {
+        Ok(())
+    } else {
+        Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("invalid OBS login name: {login:?}"),
-        )
-    };
-    let len = login.chars().count();
-    if !(2..=100).contains(&len) {
-        return Err(invalid());
+        ))
     }
-    let allowed = |c: char| {
-        c.is_ascii_alphanumeric()
-            || c == '_'
-            || matches!(
-                c,
-                ' ' | '$' | '^' | '-' | '.' | '#' | '*' | '+' | '&' | '\'' | '"'
-            )
-    };
-    if !login.chars().all(allowed) {
-        return Err(invalid());
-    }
-    Ok(())
 }
 
 /// Refuse a revision no `?rev=` read can carry: a git SHA is not
@@ -18389,6 +18376,9 @@ mod tests {
     #[test]
     fn login_validation_matches_the_server_format() {
         assert!(validate_login("Admin").is_ok());
+        assert!(validate_login("_alice").is_ok());
+        assert!(validate_login("a+b").is_ok());
+        assert!(validate_login(".alice").is_ok());
         assert!(validate_login("ab").is_ok());
         assert!(validate_login("a b").is_ok());
         assert!(validate_login("a$b^c-d.e#f*g+h&i'j\"k").is_ok());
