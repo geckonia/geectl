@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-remote-expand-link 1  "geectl-remote-expand-link 0.3.4" 
+.TH geectl-remote-expand-link 1  "geectl-remote-expand-link 0.3.5" 
 .SH NAME
 geectl\-remote\-expand\-link \- Expand a link three ways against its baserev: the merged file listing OBS holds for the package. A branch link (a `<branch/>` patch and a baserev) merges as OBS does: a file the branch changed, added or removed against the target at baserev is the branch\*(Aqs; any other is the target\*(Aqs as it is now, or at the link\*(Aqs rev. A plain link overlays the package\*(Aqs own files on the target\*(Aqs. A package that is not a link lists its own files
 .SH SYNOPSIS
@@ -21,4 +21,4 @@ The project the package lives in
 <\fIPACKAGE\fR>
 The package to expand
 .SH VERSION
-v0.3.4
+v0.3.5
