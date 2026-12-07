@@ -71,7 +71,7 @@ use super::RequestState;
 use super::RevisionSpec;
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
-use crate::gitea::{parse_maintainership, GiteaClient};
+use crate::gitea::{parse_maintainership, percent_decode, validate_git_branch_name, GiteaClient};
 use crate::obs_name::{valid_obs_login, valid_obs_name};
 
 /// The Factory project: every forward targets it.
@@ -416,11 +416,6 @@ fn lowercase_scheme_and_host(base: &str) -> String {
         host.to_ascii_lowercase(),
         path
     )
-}
-
-/// A git ref the gate reads: a plain name with no `..` in it.
-fn valid_git_ref(name: &str) -> bool {
-    valid_login(name) && !name.contains("..")
 }
 
 /// Collapse the whitespace runs in third-party text to single
@@ -1413,9 +1408,26 @@ impl<'a> Checker<'a> {
                 self.project
             )));
         }
-        let git_ref = url.split_once('#').map(|(_, fragment)| fragment);
-        if let Some(git_ref) = git_ref {
-            if !valid_git_ref(git_ref) {
+        let fragment = url.split_once('#').map(|(_, fragment)| fragment);
+        if let Some(fragment) = fragment {
+            // A literal `/` is not the wire form — a slashed branch
+            // travels percent-encoded (`#feature%2Fx`) — so it stays
+            // refused.
+            if fragment.contains('/') {
+                return Ok(unreadable(format!(
+                    "{} is kept in {url}, whose ref this cannot read",
+                    self.project
+                )));
+            }
+        }
+        // The fragment carries the branch percent-encoded on the
+        // wire; decode it with the shared helper, then validate the
+        // decoded ref against git's ref rules — the same rule the
+        // raw-file leaf applies — so `#feature%2Fx` reads the
+        // branch `feature/x`.
+        let git_ref: Option<String> = fragment.map(percent_decode);
+        if let Some(git_ref) = git_ref.as_deref() {
+            if validate_git_branch_name(git_ref).is_err() {
                 return Ok(unreadable(format!(
                     "{} is kept in {url}, whose ref this cannot read",
                     self.project
@@ -1428,28 +1440,31 @@ impl<'a> Checker<'a> {
                 self.project
             )));
         };
-        let at = git_ref.map_or(String::new(), |git_ref| format!(" at {git_ref}"));
-        let maintainership = match gitea.raw_file(owner, repo, "_maintainership.json", git_ref) {
-            Ok(body) => match parse_maintainership(&body, owner, repo) {
-                Ok(maintainership) => maintainership,
-                Err(err) => {
+        let at = git_ref
+            .as_deref()
+            .map_or(String::new(), |git_ref| format!(" at {git_ref}"));
+        let maintainership =
+            match gitea.raw_file(owner, repo, "_maintainership.json", git_ref.as_deref()) {
+                Ok(body) => match parse_maintainership(&body, owner, repo) {
+                    Ok(maintainership) => maintainership,
+                    Err(err) => {
+                        return Ok(unreadable(format!(
+                            "{owner}/{repo}'s _maintainership.json{at}: {err}"
+                        )));
+                    }
+                },
+                Err(err) if err.kind() == ErrorKind::NotFound => {
                     return Ok(unreadable(format!(
-                        "{owner}/{repo}'s _maintainership.json{at}: {err}"
+                        "{owner}/{repo} has no _maintainership.json{at}"
                     )));
                 }
-            },
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Ok(unreadable(format!(
-                    "{owner}/{repo} has no _maintainership.json{at}"
-                )));
-            }
-            Err(err) => {
-                return Ok(unreadable(format!(
-                    "cannot read {owner}/{repo}/_maintainership.json{at}: {err}"
-                )));
-            }
-        };
-        let workflow = match gitea.raw_file(owner, repo, "workflow.config", git_ref) {
+                Err(err) => {
+                    return Ok(unreadable(format!(
+                        "cannot read {owner}/{repo}/_maintainership.json{at}: {err}"
+                    )));
+                }
+            };
+        let workflow = match gitea.raw_file(owner, repo, "workflow.config", git_ref.as_deref()) {
             Ok(body) => match parse_json_with_comments(&body) {
                 Ok(value) => Some(value),
                 Err(err) => {
@@ -3611,6 +3626,120 @@ mod tests {
         assert!(validate_forward_check_user("").is_err());
         assert!(validate_forward_check_user("a/b").is_err());
         assert!(validate_forward_check_user("a:b").is_err());
+    }
+
+    #[test]
+    fn forward_check_git_role_reads_a_percent_encoded_branch() {
+        // S4: the scmsync fragment carries the branch percent-encoded
+        // on the wire (`#feature%2Fx` is the branch `feature/x`);
+        // the role read decodes it before validating, and reads the
+        // maintainership at the decoded ref.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(
+            base_http(),
+        )))
+            .with_get(
+                &project_meta_url(PROJECT),
+                &project_meta_xml(
+                    PROJECT,
+                    &[],
+                    &[],
+                    Some("https://src.opensuse.org/openSUSE/factory#feature%2Fx"),
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/_maintainership.json?ref=feature%2Fx",
+                "{\"header\": {\"document\": \"obs-maintainers\", \"version\": \"1.0\"}, \"project\": {\"users\": [\"carol\"], \"groups\": []}, \"packages\": {\"python-foo\": {\"users\": [\"alice\"], \"groups\": []}}}",
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/workflow.config?ref=feature%2Fx",
+                ErrorKind::NotFound,
+            );
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Due);
+    }
+
+    #[test]
+    fn forward_check_git_role_accepts_a_short_group() {
+        // A `@`-prefixed group keeps the OBS name shape: a 1-char
+        // group is legal there, even though a 1-char login is not.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(
+            base_http(),
+        )))
+            .with_get(
+                &project_meta_url(PROJECT),
+                &project_meta_xml(
+                    PROJECT,
+                    &[],
+                    &[],
+                    Some("https://src.opensuse.org/openSUSE/factory#feature%2Fx"),
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/_maintainership.json?ref=feature%2Fx",
+                "{\"header\": {\"document\": \"obs-maintainers\", \"version\": \"1.0\"}, \"project\": {\"users\": [\"carol\"], \"groups\": [\"x\"]}, \"packages\": {\"python-foo\": {\"users\": [\"alice\"], \"groups\": []}}}",
+            )
+            .with_get_error(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/factory/raw/workflow.config?ref=feature%2Fx",
+                ErrorKind::NotFound,
+            );
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Due);
+    }
+
+    #[test]
+    fn forward_check_git_role_refuses_a_literal_slash_fragment() {
+        // A literal `/` is not the wire form — slashed branches
+        // travel percent-encoded — so the ref stays unreadable.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &project_meta_url(PROJECT),
+                &project_meta_xml(
+                    PROJECT,
+                    &[],
+                    &[],
+                    Some("https://src.opensuse.org/openSUSE/factory#factory/standard"),
+                ),
+            );
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(result.detail.contains("whose ref this cannot read"));
+    }
+
+    #[test]
+    fn forward_check_git_role_refuses_an_encoded_dotdot_ref() {
+        // Decoding must not smuggle a `..` past the ref rules:
+        // `#feature%2F..%2Fevil` decodes to `feature/../evil`.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &project_meta_url(PROJECT),
+                &project_meta_xml(
+                    PROJECT,
+                    &[],
+                    &[],
+                    Some("https://src.opensuse.org/openSUSE/factory#feature%2F..%2Fevil"),
+                ),
+            );
+        let client = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, Some(&gitea))
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(result.detail.contains("whose ref this cannot read"));
+    }
+
     #[test]
     fn forward_check_mine_lists_accepted_targets() {
         let http = FakeHttp::new().with_get(
