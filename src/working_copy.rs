@@ -7814,6 +7814,17 @@ pub fn push(
     // The client must be the checkout's own instance before the
     // plan reads the server or the push moves the base.
     wc.check_apiurl(&client.base)?;
+    // No maintained-product or devel guard here, unlike `commit`:
+    // neither guard applies to this leaf as written. The
+    // maintained-product guard on the git-backed route fails
+    // closed without OBS credentials, while a live push proceeds
+    // credential-less — its OBS reads are public-route reads — so
+    // wiring it would refuse every credential-less live push into
+    // a non-`home:` project. The devel guard needs a bypass flag
+    // the push leaf has no way to receive, so wiring it would
+    // leave opt-in users no way to push into devel. Either guard
+    // needs a credential-less route (or a bypass flag on push)
+    // before this leaf can adopt it.
     if !dry_run.allow(&format!("push working copy {}/{}", wc.project, wc.package)) {
         record_push_plan(wc, dry_run)?;
         return Ok(None);
