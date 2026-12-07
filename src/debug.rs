@@ -523,7 +523,7 @@ fn is_sanitize_stripped(c: char) -> bool {
         | '\u{e0000}'..='\u{e007f}')
 }
 
-/// The script's `_sanitize.sanitize`, the one terminal-safety helper: escape sequences (CSI, OSC, C1 forms, any two-character ESC sequence) are consumed whole — anything else ESC-initiated is not a sequence, the two-character rule takes ESC plus one byte and leaves the payload inert — and the stripped classes ([`is_terminal_safe`]) go; a sequence counts only once it completes, so a failed one leaves its bytes behind the way the script's regex fails atomically, because the input is untrusted and printed raw to the terminal.
+/// Untrusted input printed raw: eat escape sequences whole (a half-stripped one could still execute) and leave a failed sequence's bytes behind (visible text must survive).
 pub fn strip_terminal_controls(text: &str) -> String {
     strip_terminal_impl(text, false)
 }
@@ -538,7 +538,7 @@ pub fn strip_terminal_controls_marked(text: &str) -> String {
     strip_terminal_impl(text, true)
 }
 
-/// Output sink for the stripper: kept characters pass through, removed content vanishes — or leaves one [`STRIP_MARKER`] per run when `marked`.
+/// Accumulates stripper output, collapsing each run of removed content to one [`STRIP_MARKER`] when `marked`.
 struct StripSink {
     out: String,
     marked: bool,
@@ -559,7 +559,7 @@ impl StripSink {
         self.in_removed_run = false;
     }
 
-    /// One unit of removed content — a stripped character, a whole escape sequence, or the pair the two-character rule eats — collapsing adjacent removals to a single marker.
+    /// Record one removed unit; adjacent removals collapse to a single marker.
     fn drop(&mut self) {
         if self.marked && !self.in_removed_run {
             self.out.push(STRIP_MARKER);
@@ -605,7 +605,7 @@ fn strip_terminal_impl(text: &str, marked: bool) -> String {
     sink.finish()
 }
 
-/// Consume a CSI sequence (parameters, intermediates, final byte in `@`..=`~`, `:` sub-parameter separator included), buffering its bytes until the final byte arrives: a character that is not a parameter, intermediate or final byte — a newline, or the end of the text — gives them back, the way the script's regex fails atomically, and the character that ends the sequence survives for the outer loop.
+/// Buffer until the final byte, so a non-sequence gives its bytes back and the terminating character survives for the outer loop.
 fn strip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, sink: &mut StripSink) {
     // The introducer is removed, whatever follows — one marker for the run.
     sink.drop();
@@ -633,7 +633,7 @@ fn strip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, sink: &mut St
     rescue(sink, &kept);
 }
 
-/// Consume an OSC payload up to BEL, ST (ESC backslash) or the C1 ST; a sequence reaching the end of the line or text ends there (payload goes, newline survives) so one crafted line cannot hide the lines after it, while only a stray ESC that is not an ST breaks it — then the payload survives, the way the script's regex fails atomically, and the two-character rule eats the ESC and the next character; `esc_st` is false for the C1 OSC, which has no ESC-ST terminator, so an ESC inside it is payload.
+/// End at the line/text end so one crafted line cannot hide the lines after it; a stray ESC breaks the sequence atomically (payload survives). `esc_st` is false for the C1 OSC, which has no ESC-ST terminator.
 fn strip_osc(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     sink: &mut StripSink,
