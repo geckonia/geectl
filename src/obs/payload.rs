@@ -4800,7 +4800,7 @@ impl<'a> SrFiling<'a> {
             self.dry_run
                 .note("--- end of would-be maintenance incident request ---");
             self.dry_run.note(&format!(
-                "would: supersede the open maintenance incident request for {sources} to {} with the new request",
+                "would: supersede the open maintenance incident request for {sources} to {} with the new request (unverified: dry-run does not check for an open incident for the same identity)",
                 payload.target_project
             ));
             return Ok(None);
@@ -14579,7 +14579,7 @@ mod tests {
                 "[dry-run] description: Maintenance incident for foo".to_string(),
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be maintenance incident request ---".to_string(),
-                "[dry-run] would: supersede the open maintenance incident request for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance with the new request"
+                "[dry-run] would: supersede the open maintenance incident request for home:alice:branches:OBS_Maintained:foo/foo to openSUSE:Maintenance with the new request (unverified: dry-run does not check for an open incident for the same identity)"
                     .to_string(),
             ]
         );

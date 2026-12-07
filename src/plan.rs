@@ -57,7 +57,9 @@ pub(crate) fn dry_run_skip_result_line(plan: &Option<Vec<String>>) -> Option<Str
     Some(format!("dry-run: {skipped}"))
 }
 
-/// Whether a dry-run plan carries a would-do line (single-operation plans only).
+/// Whether a dry-run plan carries a would-do line. Callers pass
+/// the full multi-operation plan — the set-meta gate reads the
+/// headline from it — so a would-do anywhere in the plan counts.
 pub(crate) fn dry_run_would_change(plan: &Option<Vec<String>>) -> bool {
     plan.as_ref()
         .is_some_and(|plan| plan.iter().any(|line| line.contains("would: ")))
