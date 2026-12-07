@@ -2550,14 +2550,32 @@ impl XpathQuery {
     }
 }
 
+/// Render `value` as an XPath string literal. XPath 1.0 has no
+/// string escape, so a value without a single quote reads as a
+/// plain `'...'` literal, while a value carrying one — a
+/// server-valid login like `o'brien` — reads as
+/// `concat('o', "'", 'brien')`: the quote is a separate
+/// double-quoted literal, never a break out of the string. A value
+/// is never refused for carrying a quote; the literal builder owns
+/// quoting, so no caller can interpolate a value raw.
+fn xpath_string_literal(value: &str) -> String {
+    if !value.contains('\'') {
+        return format!("'{value}'");
+    }
+    let parts: Vec<String> = value.split('\'').map(|part| format!("'{part}'")).collect();
+    format!("concat({})", parts.join(", \"'\", "))
+}
+
 impl fmt::Display for XpathQuery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             XpathQuery::Empty => Ok(()),
-            XpathQuery::Eq(path, value) => write!(f, "{path}='{value}'"),
+            XpathQuery::Eq(path, value) => write!(f, "{path}={}", xpath_string_literal(value)),
             XpathQuery::Not(inner) => write!(f, "not({inner})"),
-            XpathQuery::Contains(path, value) => write!(f, "contains({path}, '{value}')"),
-            XpathQuery::Ge(path, value) => write!(f, "{path}>='{value}'"),
+            XpathQuery::Contains(path, value) => {
+                write!(f, "contains({path}, {})", xpath_string_literal(value))
+            }
+            XpathQuery::Ge(path, value) => write!(f, "{path}>={}", xpath_string_literal(value)),
             XpathQuery::And(left, right) => {
                 let rendered_left = render_xpath_child(left, true);
                 let rendered_right = render_xpath_child(right, true);
@@ -2826,14 +2844,13 @@ impl RequestSearch {
 
     /// Build the `match=` expression for this search. Every value is
     /// validated first: project and package names must be valid OBS
-    /// names, user names must be non-empty and quote-free, and action
-    /// types must be ones the server renders. A value that would
-    /// break out of its XPath string literal is refused, because
-    /// XPath has no string escape and a quote in a value would
-    /// rewrite the query. A search with no filter at all — no
-    /// clause, not even a state — is refused too: the server answers
-    /// an empty `match=` with 400 (`empty_match`), so there is no
-    /// unfiltered search.
+    /// names, user names must be non-empty, and action types must be
+    /// ones the server renders. A user name carrying a single quote
+    /// is not refused: the literal renders it with `concat()`, so a
+    /// server-valid login like `o'brien` is checked, never dropped.
+    /// A search with no filter at all — no clause, not even a state —
+    /// is refused too: the server answers an empty `match=` with 400
+    /// (`empty_match`), so there is no unfiltered search.
     pub fn match_expr(&self) -> Result<String, GeectlError> {
         for (label, values) in [
             ("project", &self.projects),
@@ -3098,21 +3115,17 @@ pub(crate) fn parse_since_date(value: &str) -> Result<String, GeectlError> {
     Ok(format!("{date}T{time}"))
 }
 
-/// Validate a value that goes into a single-quoted XPath string
-/// literal: it must be non-empty, and it must not contain a single
-/// quote, which would break out of the literal (XPath has no string
-/// escape).
+/// Validate a value that goes into an XPath string literal: it
+/// must be non-empty. A single quote needs no refusal — the
+/// literal is rendered by [`xpath_string_literal`], which quotes
+/// one with `concat()`, so a quote can never break out of the
+/// string. The empty check stays: an empty value would match
+/// nothing and only ever comes from a caller bug.
 fn validate_xpath_value(label: &str, value: &str) -> Result<(), GeectlError> {
     if value.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("an XPath {label} value must not be empty"),
-        ));
-    }
-    if value.contains('\'') {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("an XPath {label} value must not contain a single quote: {value:?}"),
         ));
     }
     Ok(())
@@ -10839,17 +10852,44 @@ description</description>
     }
 
     #[test]
-    fn search_rejects_a_quoted_reviewer() {
-        let search = search_without_states().reviewers(vec!["o'brien".to_string()]);
-        let err = search.match_expr().unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    fn xpath_string_literal_quotes_with_concat() {
+        assert_eq!(xpath_string_literal("alice"), "'alice'");
+        assert_eq!(
+            xpath_string_literal("o'brien"),
+            "concat('o', \"'\", 'brien')"
+        );
+        assert_eq!(xpath_string_literal("'"), "concat('', \"'\", '')");
+        assert_eq!(
+            xpath_string_literal("a'b'c"),
+            "concat('a', \"'\", 'b', \"'\", 'c')"
+        );
+        // A double quote needs no concat: it is harmless inside a
+        // single-quoted literal.
+        assert_eq!(xpath_string_literal("a\"b"), "'a\"b'");
     }
 
     #[test]
-    fn search_rejects_a_quoted_creator() {
+    fn search_accepts_a_quoted_reviewer() {
+        // A server-valid login carrying a quote is checked, not
+        // refused: the reviewer filter renders the quote with
+        // concat(), so the search runs.
+        let search = search_without_states().reviewers(vec!["o'brien".to_string()]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "review[@by_user=concat('o', \"'\", 'brien') and @state='new']"
+        );
+    }
+
+    #[test]
+    fn search_accepts_a_quoted_creator() {
+        // A server-valid login carrying a quote is checked, not
+        // refused: the creator filter renders the quote with
+        // concat(), so the search runs.
         let search = search_without_states().creators(vec!["o'brien".to_string()]);
-        let err = search.match_expr().unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "@creator=concat('o', \"'\", 'brien')"
+        );
     }
 
     #[test]

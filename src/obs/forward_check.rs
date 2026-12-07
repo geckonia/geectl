@@ -1628,9 +1628,13 @@ mod tests {
     }
 
     fn one_search_url() -> String {
+        one_search_url_for(USER)
+    }
+
+    fn one_search_url_for(user: &str) -> String {
         search_url(
             &RequestSearch::new()
-                .creators(vec![USER.to_string()])
+                .creators(vec![user.to_string()])
                 .target_projects(vec![PROJECT.to_string()])
                 .target_packages(vec![PACKAGE.to_string()])
                 .states(vec![
@@ -3626,6 +3630,28 @@ mod tests {
         assert!(validate_forward_check_user("").is_err());
         assert!(validate_forward_check_user("a/b").is_err());
         assert!(validate_forward_check_user("a:b").is_err());
+    }
+
+    #[test]
+    fn forward_check_checks_a_quoted_login() {
+        // Ondrej's probe, as a test: a server-valid login carrying
+        // a single quote is checked, not refused — the creator
+        // filter renders the quote with concat(), so the search
+        // runs and the check decides.
+        let user = "o'brien";
+        let http = factory_meta_absent(base_http())
+            .with_get(&one_search_url_for(user), &collection(&[]))
+            .with_get_error(&directory_url(PROJECT, PACKAGE), ErrorKind::NotFound)
+            .with_get_error(
+                &authed_package_meta_url(PROJECT, PACKAGE),
+                ErrorKind::NotFound,
+            );
+        let client = obs_client(&http);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, user, None)
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Gone);
+        assert_eq!(result.detail, format!("no longer in {PROJECT}"));
     }
 
     #[test]

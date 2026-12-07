@@ -3942,16 +3942,17 @@ fn request_search_with_unknown_type_fails_before_credentials() {
 }
 
 #[test]
-fn request_search_with_quoted_reviewer_fails_before_credentials() {
-    // As for an unknown type: the reviewer value is validated when
-    // the search is built, before any credential resolution.
+fn request_search_with_quoted_reviewer_reaches_credentials() {
+    // A quoted reviewer is valid now — the filter renders the
+    // quote with concat() — so the run reaches credential
+    // resolution and fails there, with a ConfigError (exit 9).
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "search", "--reviewer", "o'brien"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(error_of(&out)["error"]["code"], "config_error");
 }
 
 #[test]
