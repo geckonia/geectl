@@ -4089,6 +4089,20 @@ mod tests {
     }
 
     #[test]
+    fn repository_renders_scp_like_ssh_url_verbatim() {
+        // The scp form has no `://`, so the display helper passes
+        // it through unchanged: the `ssh:` line keeps the `git@`
+        // username, like the `ssh://` form does.
+        let mut repo = sample_repository();
+        repo.ssh_url = "git@src.opensuse.org/pool/systemd.git".to_string();
+        let text = render_repository(&repo);
+        assert!(
+            text.contains("ssh: git@src.opensuse.org/pool/systemd.git"),
+            "text misses the scp-like ssh URL: {text}"
+        );
+    }
+
+    #[test]
     fn repository_json_permissions_is_null_when_absent() {
         let payload = gitea_repository_json(&sample_repository());
         assert_eq!(payload["permissions"], json!(null));
