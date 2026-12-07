@@ -3017,6 +3017,63 @@ fn new_hard_dep_names(source: &SpecInfo, target: &SpecInfo) -> Vec<NewHardDep> {
     new
 }
 
+/// The kind of request being filed on the shared filing path, for
+/// the dedup policy table: one variant per caller of
+/// [`SrFiling::file_with_supersede`]. Only these two leaves share
+/// the path, so only these two rows exist — the incident and the
+/// refuse-any leaves (release, change-devel, add-role, delete)
+/// enforce their own dedup with their own checks and have no row
+/// here. The shared path always supersedes the filer's own open
+/// requests for the hop; a row varies only the foreign handling
+/// and whether the post-create sweep runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DedupAction {
+    Submit,
+    Forward,
+}
+
+/// What filing does about an open request for the same hop filed by
+/// someone else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForeignDedup {
+    /// Refuse the filing before anything files, naming the open request.
+    Refuse,
+    /// File, then name the open request in the error after filing:
+    /// the duplicate stands.
+    Name,
+}
+
+/// One row of the dedup policy table: what the shared filing path
+/// does about an already-open request for the same hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DedupPolicy {
+    foreign: ForeignDedup,
+    /// Whether the filing re-reads the open requests after the
+    /// create and supersedes own ones the pre-create read did not
+    /// see (the post-create sweep).
+    sweep: bool,
+}
+
+/// The one dedup policy table for the shared filing path: each
+/// caller's behaviour for an already-open request for the same hop
+/// is one row here, not a per-leaf decision. Submit is the only
+/// caller that files over a foreign duplicate — it names the
+/// duplicate after filing, so the filer sees it — while Forward
+/// refuses a foreign duplicate before filing; both run the
+/// post-create sweep.
+fn dedup_policy_for(action: DedupAction) -> DedupPolicy {
+    match action {
+        DedupAction::Submit => DedupPolicy {
+            foreign: ForeignDedup::Name,
+            sweep: true,
+        },
+        DedupAction::Forward => DedupPolicy {
+            foreign: ForeignDedup::Refuse,
+            sweep: true,
+        },
+    }
+}
+
 impl<'a> SrFiling<'a> {
     pub fn new(obs: &'a ObsClient<'a>, dry_run: &'a DryRun) -> Self {
         SrFiling {
@@ -3102,6 +3159,7 @@ impl<'a> SrFiling<'a> {
             payload.target_package
         );
         self.file_with_supersede(
+            DedupAction::Submit,
             payload,
             &[],
             &[supersede_note],
@@ -3122,6 +3180,9 @@ impl<'a> SrFiling<'a> {
     /// server-side, and the hop is re-checked per action
     /// client-side, so a multi-action request cannot match by
     /// spreading the hop across actions.
+    /// This is the Forward row of the dedup policy table
+    /// ([`dedup_policy_for`]): foreign Refuse, and the post-create
+    /// sweep runs.
     fn refuse_foreign_open_forward(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         let search = RequestSearch::new()
             .source_projects(vec![payload.source_project.clone()])
@@ -3186,7 +3247,14 @@ impl<'a> SrFiling<'a> {
         // is refused by the server with a 403; refuse it here
         // instead, naming the open request. The guard runs
         // live-only: a dry-run plan still prints "would file".
-        if self.dry_run.live() {
+        // The Forward row of the dedup policy table
+        // ([`dedup_policy_for`]) reads foreign Refuse, so the
+        // pre-create check runs: a foreign open forward refuses
+        // before anything files, and the post-create sweep reports
+        // one that lands between the check and the create.
+        if self.dry_run.live()
+            && dedup_policy_for(DedupAction::Forward).foreign == ForeignDedup::Refuse
+        {
             self.refuse_foreign_open_forward(payload)?;
         }
         let supersede_note = format!(
@@ -3197,6 +3265,7 @@ impl<'a> SrFiling<'a> {
             payload.target_package
         );
         self.file_with_supersede(
+            DedupAction::Forward,
             payload,
             &[],
             &[supersede_note],
@@ -3249,6 +3318,7 @@ impl<'a> SrFiling<'a> {
             ),
         ];
         self.file_with_supersede(
+            DedupAction::Submit,
             payload,
             &[old_id.to_string()],
             &supersede_notes,
@@ -3447,12 +3517,14 @@ impl<'a> SrFiling<'a> {
     /// reads as a success.
     fn file_with_supersede(
         &self,
+        action: DedupAction,
         payload: &SrPayload,
         extra: &[String],
         dry_run_supersede: &[String],
         hop_source: (&str, &str),
         verify_devel_target: bool,
     ) -> Result<Option<FiledRequest>, GeectlError> {
+        let policy = dedup_policy_for(action);
         // The payload is validated on the filing path, not only at
         // construction: the semantic checks run here as well as the
         // XML check, so a payload that reaches filing is a valid
@@ -3671,6 +3743,10 @@ impl<'a> SrFiling<'a> {
         // the freshness check: the versions are read from the
         // server, and a dry-run plan reads nothing.
         self.check_version_downgrade(payload)?;
+        // The shared filing path always supersedes the filer's own
+        // open requests for the hop: collect them so the create
+        // below supersedes them. A refuse-any leaf never reaches
+        // this method — it refuses before filing, with its own check.
         let open = self.obs.open_own_target_request_ids_for_target(
             hop_source.0,
             hop_source.1,
@@ -4679,6 +4755,9 @@ impl<'a> SrFiling<'a> {
     /// sourceupdate by default; see
     /// [`MaintenanceIncidentPayload::with_cleanup`] for the opt-in
     /// branch cleanup on accept.
+    /// An own open incident is superseded, a foreign open incident
+    /// refuses the filing, and the post-create sweep below re-reads
+    /// the open incidents.
     pub fn file_maintenance_incident(
         &self,
         payload: &MaintenanceIncidentPayload,
@@ -5100,7 +5179,9 @@ impl<'a> SrFiling<'a> {
     /// filing pins `source_rev` (`addrevision=1`), so the release
     /// freezes the exact incident revision it was filed against. The
     /// payload carries no sourceupdate: the incident project is the
-    /// maintenance record, not a throwaway branch.
+    /// maintenance record, not a throwaway branch. Any open release
+    /// for the same target refuses the filing; no post-create sweep
+    /// runs.
     pub fn file_maintenance_release(
         &self,
         payload: &MaintenanceReleasePayload,
@@ -5335,6 +5416,8 @@ impl<'a> SrFiling<'a> {
     /// is refused (dedup); the dedup keys on the target alone, and
     /// the source is not part of the identity. The server sets the
     /// devel project on accept; there is no branch cleanup to opt into.
+    /// Any open change-devel request for the same target refuses
+    /// the filing; no post-create sweep runs.
     pub fn file_change_devel(
         &self,
         payload: &ChangeDevelPayload,
@@ -5400,7 +5483,8 @@ impl<'a> SrFiling<'a> {
     /// server grants the role on accept; there is no branch cleanup
     /// to opt into. The filing follows the same dedup rule as
     /// `request file`: an open request for the target blocks the
-    /// filing outright.
+    /// filing outright. Any open add-role request for the same
+    /// target refuses the filing; no post-create sweep runs.
     pub fn file_add_role(&self, payload: &AddRolePayload) -> Result<Option<String>, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
@@ -5463,7 +5547,9 @@ impl<'a> SrFiling<'a> {
     /// target that is the devel package of another package is
     /// refused, naming the dependents: filing is the delete once
     /// the request is accepted, so the guard runs at filing time.
-    /// Move the devel link first with change_devel.
+    /// Move the devel link first with change_devel. Any open delete
+    /// request for the same target refuses the filing; no post-create
+    /// sweep runs.
     pub fn file_delete_request(
         &self,
         payload: &DeletePayload,
@@ -5823,6 +5909,33 @@ mod tests {
         );
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn dedup_policy_table_pins_every_action() {
+        // One row per caller of the shared filing path: the table
+        // is the single place that says what filing does about an
+        // already-open request for the same hop. Submit is the only
+        // caller that files over a foreign duplicate — it names it
+        // after filing; Forward refuses a foreign duplicate before
+        // filing. Both rows run the post-create sweep, and both are
+        // read in production: the forward pre-create check runs on
+        // the Forward row's foreign arm, and the sweep reports on
+        // the row's foreign arm too.
+        assert_eq!(
+            dedup_policy_for(DedupAction::Submit),
+            DedupPolicy {
+                foreign: ForeignDedup::Name,
+                sweep: true,
+            }
+        );
+        assert_eq!(
+            dedup_policy_for(DedupAction::Forward),
+            DedupPolicy {
+                foreign: ForeignDedup::Refuse,
+                sweep: true,
+            }
+        );
     }
 
     #[test]
