@@ -4627,7 +4627,7 @@ mod tests {
         assert!(!text.contains('\u{202e}'));
         assert!(!text.contains('\x1b'));
         assert!(text.contains("downloaded arpm (10 bytes)"));
-        assert!(text.contains("skipped b[31mrpm (already exists)"));
+        assert!(text.contains("skipped brpm (already exists)"));
     }
 
     #[test]
@@ -5063,7 +5063,7 @@ mod tests {
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(
-            text.contains("standard x86_64: repo…[2J broken"),
+            text.contains("standard x86_64: repo… broken"),
             "text: {text}"
         );
         assert!(text.contains("succeeded (miss…ing foo…)"), "text: {text}");
@@ -5137,7 +5137,7 @@ mod tests {
         let text = render_job_status_text(&job);
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
-        assert!(text.contains("details: build…[2Jing…"), "text: {text}");
+        assert!(text.contains("details: build…ing…"), "text: {text}");
     }
 
     #[test]
@@ -5231,7 +5231,7 @@ mod tests {
         };
         assert_eq!(
             render_buildinfo_text(&blocked),
-            "error: bad…[2Jline…with…bell\nand…bidi\nno dependencies"
+            "error: bad…line…with…bell\nand…bidi\nno dependencies"
         );
     }
 
@@ -5568,7 +5568,7 @@ mod tests {
         assert!(!text.contains('\r'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
-        assert!(text.contains("summary: A…[2J foo"), "text: {text}");
+        assert!(text.contains("summary: A… foo"), "text: {text}");
         assert!(
             text.contains("description: Does…foo….\nMore… text"),
             "text: {text}"
@@ -6098,12 +6098,12 @@ mod tests {
                 "a raw control character must not reach the text render: {text:?}"
             );
         }
-        assert!(text.contains("failed \"build foo.spec\" …[2J"));
+        assert!(text.contains("failed \"build foo.spec\" …"));
         assert!(text.contains("badness 10000 …"));
         assert!(text.contains("RPM build errors:…"));
         assert!(text.contains("2 packages checked; 0 errors, 1 warnings. …"));
-        assert!(text.contains("foo.x86_64: E: bad-thing …[31m"));
-        assert!(text.contains("libfoo …[2J is not allowed as Requires."));
+        assert!(text.contains("foo.x86_64: E: bad-thing …"));
+        assert!(text.contains("libfoo … is not allowed as Requires."));
         assert!(text.contains("note: a truncated log window"));
         assert!(text.contains("(not checked: no built RPMs to query)"));
     }

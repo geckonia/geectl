@@ -10171,8 +10171,8 @@ description</description>
         // the render only.
         let xml = "<request creator=\"creator\" id=\"42\">\n  <action type=\"submit\">\n    <source package=\"bar\" project=\"foo\" rev=\"1\" />\n    <target package=\"bar\" project=\"foobar\" />\n  </action>\n  <state name=\"accepted\" when=\"2010-12-27T01:36:29\" who=\"user1\">\n    <comment>st\u{1b}[2Jate</comment>\n  </state>\n  <review by_group=\"group1\" state=\"new\" when=\"2010-12-28T00:11:22\" who=\"abc\">\n    <comment>re\u{7}view</comment>\n  </review>\n  <history when=\"2010-12-13T13:02:03\" who=\"creator\">\n    <description>hi\u{200e}story</description>\n    <comment>co\u{202e}mment</comment>\n  </history>\n  <title>ti\u{1b}[2Jtle</title>\n  <description>de\u{7}sc\nription</description>\n</request>";
         let request = parse_request(xml).expect("request parses");
-        assert_eq!(request.title.as_deref(), Some("ti[2Jtle"));
-        assert_eq!(request.state.comment, "st[2Jate");
+        assert_eq!(request.title.as_deref(), Some("title"));
+        assert_eq!(request.state.comment, "state");
         assert_eq!(request.reviews[0].comment, "review");
         assert_eq!(request.history[0].description, "history");
         assert_eq!(request.history[0].comment, "comment");

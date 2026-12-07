@@ -3869,7 +3869,7 @@ mod tests {
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert_eq!(
             text,
-            "org: pool\nID NAME             PERMISSION\n7  fa…[2Jctory team o…wner"
+            "org: pool\nID NAME          PERMISSION\n7  fa…ctory team o…wner"
         );
         assert_eq!(text.lines().count(), 3, "text: {text}");
     }
@@ -3918,7 +3918,7 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(!text.contains('\r'), "text: {text}");
-        assert_eq!(text, "team: 7\na…[2Jlice\nb…ob… forged");
+        assert_eq!(text, "team: 7\na…lice\nb…ob… forged");
     }
 
     #[test]
@@ -3949,11 +3949,11 @@ mod tests {
         let (payload, text) = team_member_result(
             7,
             &GiteaOwner {
-                login: "f\u{1b}[2Jbui\nforged".to_string(),
+                login: "f\u{1b}[2Jbar\nforged".to_string(),
             },
         );
-        assert_eq!(payload["login"], json!("f\u{1b}[2Jbui\nforged"));
-        assert_eq!(text, "team: 7 member: f…[2Jbui forged");
+        assert_eq!(payload["login"], json!("f\u{1b}[2Jbar\nforged"));
+        assert_eq!(text, "team: 7 member: f…bar forged");
     }
 
     fn maintainership_fixture() -> Maintainership {
@@ -5311,7 +5311,7 @@ mod tests {
         let text = render_commit_statuses(&[status]);
         assert_eq!(
             text,
-            "CONTEXT STATE   DESCRIPTION     TARGET\nob…[2Js success Build succeeded https://ci.example.org/1"
+            "CONTEXT STATE   DESCRIPTION     TARGET\nob…s    success Build succeeded https://ci.example.org/1"
         );
     }
 
@@ -5329,7 +5329,7 @@ mod tests {
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(text.contains("o…bs"), "text: {text}");
-        assert!(text.contains("bu…[2Jild… ok"), "text: {text}");
+        assert!(text.contains("bu…ild… ok"), "text: {text}");
     }
 
     #[test]
@@ -5660,13 +5660,12 @@ mod tests {
         };
         let text = render_tree(&tree);
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
-        assert!(text.contains("a\u{2026}[31mred x"));
-        assert!(text.contains("10 0\u{2026}[644"));
-        assert!(text.contains("bl\u{2026}[31mob "));
+        assert!(text.contains("a\u{2026}red x"));
+        assert!(text.contains("10 0\u{2026}644"));
+        assert!(text.contains("bl\u{2026}ob "));
         // The newline inside the SHA flattens to a space mid-cell.
-        assert!(text.contains(
-            "d876a935\u{2026}[31m87c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a0 1b0"
-        ));
+        assert!(text
+            .contains("d876a935\u{2026}87c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a0 1b0"));
     }
 
     #[test]

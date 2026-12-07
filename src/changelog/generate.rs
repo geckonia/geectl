@@ -16,6 +16,7 @@ use crate::changelog::changes::{
 use crate::changelog::news::NewsSection;
 use crate::changelog::spec::parse_spec;
 use crate::changelog::validate::{is_mechanical_bullet, PackageSnapshot};
+use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -92,30 +93,6 @@ fn wrap_bullet(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String>
     lines
 }
 
-/// Strip control characters from a `-m` message, keeping newline
-/// and tab: the same hygiene the service text path applies via
-/// `strip_terminal_controls`, except a tab survives — inside a
-/// message it is whitespace the wrapper treats as a space, never
-/// an escape. Applied in `message_bullets` so both the CLI and the
-/// public `generate` entry point render the same bullet.
-fn strip_message_controls(text: &str) -> String {
-    text.chars()
-        .filter(|c| {
-            *c == '\n'
-                || *c == '\t'
-                || (!c.is_control()
-                    && !matches!(
-                        *c,
-                        '\u{061c}'
-                            | '\u{200e}'..='\u{200f}'
-                            | '\u{202a}'..='\u{202e}'
-                            | '\u{2066}'..='\u{2069}'
-                            | '\u{feff}'
-                    ))
-        })
-        .collect()
-}
-
 /// Render one `-m` message into entry lines: one bullet, with
 /// embedded newlines as indented continuation lines of that bullet
 /// and blank lines as paragraph breaks inside it. A leading bullet
@@ -127,7 +104,7 @@ fn strip_message_controls(text: &str) -> String {
 /// empty by the strip is skipped, never wrapped into a bare
 /// marker.
 pub fn message_bullets(text: &str) -> Vec<String> {
-    let text = strip_message_controls(text);
+    let text = strip_terminal_controls(text);
     let mut lines = Vec::new();
     let mut first = true;
     for physical in text.lines() {

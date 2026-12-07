@@ -3601,10 +3601,7 @@ mod tests {
     #[test]
     fn status_summary_strips_controls_and_collapses_to_one_line() {
         let body = "<status code=\"400\"><summary>bad \u{1b}[2J input&#27;[1m line\nnext</summary></status>";
-        assert_eq!(
-            status_summary(body).as_deref(),
-            Some("bad [2J input[1m line next")
-        );
+        assert_eq!(status_summary(body).as_deref(), Some("bad input line next"));
     }
 
     #[test]

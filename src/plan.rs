@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(truncate_plan_text("a\u{2028}b\u{2029}c"), "a b c");
         // Terminal controls are stripped (visibly marked, like
         // `render_whoami`): one marker per removed run.
-        assert_eq!(truncate_plan_text("a\x1bb"), "a…b");
+        assert_eq!(truncate_plan_text("a\x1bb"), "a…");
         // Truncation counts the flattened line, not the raw text.
         let long = format!("{}\nyyyy", "x".repeat(79));
         assert_eq!(truncate_plan_text(&long), format!("{} …", "x".repeat(79)));

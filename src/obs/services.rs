@@ -1076,11 +1076,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(services.len(), 1);
-        assert_eq!(services[0].name, "a[2Jbc");
+        assert_eq!(services[0].name, "abc");
         assert_eq!(services[0].mode, "manual");
         assert_eq!(services[0].params.len(), 1);
-        assert_eq!(services[0].params[0].name, "host");
-        assert_eq!(services[0].params[0].value, "a[2Jb");
+        assert_eq!(services[0].params[0].name, "hot");
+        assert_eq!(services[0].params[0].value, "ab");
         assert!(services[0]
             .params
             .iter()
@@ -1314,7 +1314,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 code: ServiceCode::Failed,
                 xsrcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
                 lsrcmd5: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
-                error: Some("bad[2Jlinewithbell\nandbidi".to_string()),
+                error: Some("badlinewithbell\nandbidi".to_string()),
             })
         );
         let http = fake_with(
@@ -1329,7 +1329,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 .service_state("openSUSE:Factory", "foo")
                 .unwrap()
                 .and_then(|state| state.error),
-            Some("bad[2Jline".to_string())
+            Some("badline".to_string())
         );
     }
 

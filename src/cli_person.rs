@@ -1226,7 +1226,7 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
-        assert!(text.contains("Py…[2Jthon"), "text: {text}");
+        assert!(text.contains("Py…thon"), "text: {text}");
         assert!(text.contains("Al…ice…"), "text: {text}");
         assert!(text.contains("bob"), "text: {text}");
         let query = PersonSearch {
