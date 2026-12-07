@@ -2423,13 +2423,21 @@ fn checkout_file_plan(
     })?;
     let (own_pin, rev_number) = resolve_echoed_rev(client, project, package, rev_text, &srcmd5)?;
     // The levels, outermost first: the own listing, then each
-    // link target's listing in turn.
-    let mut levels: Vec<(String, String, DirectoryListing, RevisionSpec)> =
-        vec![(project.to_string(), package.to_string(), listing, own_pin)];
+    // link target's listing in turn. The fifth element is the names
+    // the level's branch removed: the base at baserev holds them
+    // and the level's own listing lacks them. Empty until the
+    // level's link is resolved below.
+    let mut levels: Vec<(String, String, DirectoryListing, RevisionSpec, Vec<String>)> = vec![(
+        project.to_string(),
+        package.to_string(),
+        listing,
+        own_pin,
+        Vec::new(),
+    )];
     let mut depth = 0;
     loop {
         let (cur_project, cur_package, cur_pin, linkinfo) = {
-            let (project, package, listing, pin) = levels.last().unwrap();
+            let (project, package, listing, pin, _) = levels.last().unwrap();
             (
                 project.clone(),
                 package.clone(),
@@ -2471,6 +2479,36 @@ fn checkout_file_plan(
                 ),
             ));
         }
+        // A branch link removes files: anything the base at
+        // baserev holds that this level's own listing lacks must
+        // not come from the target — the three-way merge drops it,
+        // and the stacking below never would. A branch without a
+        // baserev has no base to merge against, so its own files
+        // overlay the target's. The base read is one listing, not
+        // a recursive expansion: a file the base inherits from its
+        // own link is not in this set, and still comes from the
+        // target as before.
+        if link.branch {
+            if let Some(baserev) = &link.baserev {
+                let (base_listing, _) =
+                    client.directory_listing_rev(&link.project, &link.package, Some(baserev))?;
+                let own_names: std::collections::HashSet<&str> = levels
+                    .last()
+                    .unwrap()
+                    .2
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.as_str())
+                    .collect();
+                let removed: Vec<String> = base_listing
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .filter(|name| name != "_link" && !own_names.contains(name.as_str()))
+                    .collect();
+                levels.last_mut().unwrap().4 = removed;
+            }
+        }
         let (target_listing, pin) = match link.target_rev() {
             (Some(pin), _) => {
                 let (listing, _) =
@@ -2495,7 +2533,7 @@ fn checkout_file_plan(
                 (listing, RevisionSpec::parse(&target_srcmd5)?)
             }
         };
-        levels.push((link.project, link.package, target_listing, pin));
+        levels.push((link.project, link.package, target_listing, pin, Vec::new()));
     }
     // The download list: the deepest content first, each link
     // level's own files over it, the outermost level last. A
@@ -2504,9 +2542,23 @@ fn checkout_file_plan(
     let mut files: Vec<CheckoutFile> = Vec::new();
     let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let outermost = levels.len() - 1;
-    for (rev_index, (level_project, level_package, level_listing, level_pin)) in
+    for (rev_index, (level_project, level_package, level_listing, level_pin, removed)) in
         levels.iter().rev().enumerate()
     {
+        // A branch level drops what the branch removed: the names
+        // its base at baserev holds that its own listing lacks.
+        // Deepest-first order means the target's copies are
+        // already in the list, and an outer level re-adds a name
+        // it holds by stacking below.
+        if !removed.is_empty() {
+            let removed_set: std::collections::HashSet<&str> =
+                removed.iter().map(String::as_str).collect();
+            files.retain(|file| !removed_set.contains(file.name.as_str()));
+            positions.clear();
+            for (index, file) in files.iter().enumerate() {
+                positions.insert(file.name.clone(), index);
+            }
+        }
         let is_outermost = rev_index == outermost;
         for entry in &level_listing.entries {
             if entry.name == "_link" && !is_outermost {
@@ -12359,6 +12411,115 @@ mod tests {
             .get_calls()
             .iter()
             .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/bar"));
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_drops_a_file_the_branch_removed() {
+        // The branch removed `removed.txt`: it is in the base at
+        // baserev and in the target's latest, but not in the
+        // branch's own listing — so the checkout must not download
+        // it. The branch's own listing carries the files it kept:
+        // `bar.spec` is listed there with the base's md5, so it
+        // stays and is read from the target; `extra.txt` is in
+        // the target but not the base, so it stays too. Only
+        // base-but-not-own names drop.
+        let foo_latest = format!(
+            "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
+            <entry md5=\"5fae81bc540074371cfb81145ab9b8d8\" mtime=\"1282047302\" name=\"_link\" size=\"88\" />\
+            <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047302\" name=\"bar.spec\" size=\"10\" />\
+            <entry md5=\"80783c104f8d73dba07eca77249120a2\" mtime=\"1282047302\" name=\"notes.txt\" size=\"11\" />\
+            <linkinfo project=\"home:alice\" package=\"bar\"/>\
+            </directory>"
+        );
+        let bar_latest = format!(
+            "<directory name=\"bar\" rev=\"7\" srcmd5=\"{TARGET_SRCMD5}\" vrev=\"7\">\
+            <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
+            <entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1282047303\" name=\"removed.txt\" size=\"4\" />\
+            <entry md5=\"7b48666b13c02ffd7122df4275adc002\" mtime=\"1282047303\" name=\"extra.txt\" size=\"6\" />\
+            </directory>"
+        );
+        let bar_base = format!(
+            "<directory name=\"bar\" rev=\"7\" srcmd5=\"{TARGET_SRCMD5}\" vrev=\"7\">\
+            <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
+            <entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1282047303\" name=\"removed.txt\" size=\"4\" />\
+            </directory>"
+        );
+        let branch_link =
+            "<link project=\"home:alice\" package=\"bar\" baserev=\"7\"><patches><branch/></patches></link>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                &foo_latest,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?rev=1",
+                &foo_latest,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                branch_link,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar",
+                &bar_latest,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/bar?rev=7",
+                &bar_base,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                branch_link.as_bytes(),
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                b"link notes\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=1",
+                b"Name: bar\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc",
+                b"Name: bar\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/bar/extra.txt?rev=cccccccccccccccccccccccccccccccc",
+                b"extra\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = TempDirGuard::new("checkout-branch-removed-file");
+        let wc = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_file(&wc.root, "bar.spec"), "Name: bar\n");
+        assert_eq!(read_file(&wc.root, "notes.txt"), "link notes\n");
+        assert_eq!(read_file(&wc.root, "extra.txt"), "extra\n");
+        assert!(
+            !wc.root.join("removed.txt").exists(),
+            "a file the branch removed must not be checked out"
+        );
         let _ = dir;
     }
 
