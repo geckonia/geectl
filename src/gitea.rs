@@ -47,7 +47,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
 use crate::http::HttpClient;
-use crate::obs::maintenance::refuse_maintained_product_target;
+use crate::obs::maintenance::{refuse_maintained_product_target, GuardRoute};
 use crate::obs::request::validate_comment_body;
 use crate::obs::BuildResults;
 use crate::obs::CleanupStep;
@@ -5275,10 +5275,10 @@ impl<'a> GiteaClient<'a> {
     /// instance per client).
     ///
     /// In dry-run the fork is recorded in the plan and nothing is
-    /// created — the guard runs before any server read, like
-    /// `branch_package` — and the result is `None`. The plan names
-    /// what is known without a read; the rest is the server
-    /// default.
+    /// created — the guard refuses up front, before the plan (see
+    /// [`refuse_maintained_product_target`]) — and the result is
+    /// `None`. The plan names what is known without a read; the
+    /// rest is the server default.
     /// The fork clone URL is server data: require it to name the verified fork, since the scmsync URL is built from it; when built verbatim, also reject `?`/`#` and pin the URL to this client's Gitea host.
     fn validate_fork_clone_url(
         &self,
@@ -5376,7 +5376,13 @@ impl<'a> GiteaClient<'a> {
         // before the Gitea fork and the target-project creation —
         // a refused fork must litter nothing.
         if let Some(target) = &options.target_project {
-            refuse_maintained_product_target(target, "branch create")?;
+            refuse_maintained_product_target(
+                obs,
+                target,
+                "branch create",
+                dry_run,
+                GuardRoute::GiteaFork,
+            )?;
         }
         // The dry-run guard: in dry-run the fork is recorded in the
         // plan and nothing is created — not even the meta read
@@ -5749,9 +5755,10 @@ impl<'a> GiteaClient<'a> {
     /// from it.
     ///
     /// In dry-run the setup is recorded in the plan and nothing is
-    /// created — the guard runs before any server read, like
-    /// `branch` — and the result is `None`. The plan names what is
-    /// known without a read; the rest is the server default.
+    /// created — the guard refuses up front, before the plan (see
+    /// [`refuse_maintained_product_target`]) — and the result is
+    /// `None`. The plan names what is known without a read; the
+    /// rest is the server default.
     pub fn maintenance_branch(
         &self,
         obs: &ObsClient,
@@ -5790,7 +5797,13 @@ impl<'a> GiteaClient<'a> {
         // and before the Gitea fork and the target-project
         // creation — a refused branch must litter nothing.
         if let Some(target) = &options.target_project {
-            refuse_maintained_product_target(target, "maintenance-branch")?;
+            refuse_maintained_product_target(
+                obs,
+                target,
+                "maintenance-branch",
+                dry_run,
+                GuardRoute::GiteaFork,
+            )?;
         }
         // The dry-run guard: in dry-run the setup is recorded in
         // the plan and nothing is created — not even the pool
@@ -14175,6 +14188,97 @@ mod tests {
     }
 
     #[test]
+    fn branch_refuses_when_the_guard_lookup_fails_with_a_transport_error() {
+        // The composite guards once, with the Gitea-fork route: a transport failure fails
+        // closed instead of falling back to the name — the composites write to OBS after
+        // the guard, so the fork below must not run. The maintenance search is read
+        // exactly once for the whole branch.
+        let fork_body = repo_json_branch(
+            "fbui",
+            "descent3",
+            Some(("jengelh", "descent3")),
+            "master",
+            false,
+        );
+        let gitea_http = fork_fixture(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "fbui"}"#,
+            ),
+            "jengelh",
+            "descent3",
+            "https://src.opensuse.org/api/v1/repos/fbui/descent3",
+            &fork_body,
+        );
+        let meta = package_meta(
+            "games",
+            "descent3",
+            Some("https://src.opensuse.org/jengelh/descent3#master"),
+            None,
+        );
+        let target = "devel:languages:python:test";
+        let obs_http = branch_source_repos_fixture(
+            FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/games/descent3/_meta",
+                    &meta,
+                )
+                .with_get(
+                    "https://api.opensuse.org/public/source/devel:languages:python:test/_meta",
+                    &project_meta("devel:languages:python:test", None, None),
+                )
+                .with_get_error_sequence(
+                    "https://api.opensuse.org/public/source/devel:languages:python:test/_meta",
+                    &[ErrorKind::NotFound],
+                )
+                .with_get_error(
+                    "https://api.opensuse.org/source/devel:languages:python:test/_meta",
+                    ErrorKind::NotFound,
+                )
+                .with_put(
+                    "https://api.opensuse.org/source/devel:languages:python:test/_meta",
+                    "<status code=\"ok\" />",
+                )
+                .with_post(
+                    "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=devel%3Alanguages%3Apython%3Atest",
+                    &fork_status("devel:languages:python:test", "descent3", "games", "descent3"),
+                )
+                .with_get_error(
+                    &FakeHttp::maintenance_search_url("https://api.opensuse.org", target),
+                    ErrorKind::NetworkError,
+                ),
+            "games",
+            "",
+        );
+        let options = ForkOptions {
+            target_project: Some(target.to_string()),
+            ..ForkOptions::default()
+        };
+        let err = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "games",
+                "descent3",
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
+        // Nothing was written: no Gitea fork, no OBS fork POST.
+        assert!(gitea_http.post_calls().is_empty());
+        assert!(obs_http.post_calls().is_empty());
+        let search_url = FakeHttp::maintenance_search_url("https://api.opensuse.org", target);
+        assert_eq!(
+            obs_http
+                .get_calls()
+                .iter()
+                .filter(|(url, _)| url == &search_url)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn branch_refuses_a_fork_clone_url_naming_another_repo() {
         // The fork's clone URL is server data: a URL naming another owner/repo would wire the OBS package to the wrong repo, so the shared check refuses it before the OBS side is touched.
         let fork_body = repo_json_branch(
@@ -20878,7 +20982,7 @@ mod tests {
         assert_eq!(
             dry_run.plan(),
             vec![
-                "[dry-run] would: delete package home:scarabeus_iv:branches:games/descent3"
+                "[dry-run] would: delete package home:scarabeus_iv:branches:games/descent3 (unverified: dry-run does not check for open requests or a devel-package use)"
                     .to_string(),
                 "[dry-run] would: delete project home:scarabeus_iv:branches:games".to_string(),
             ]
