@@ -1973,7 +1973,13 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let role = grant.role.as_str();
-        validate_role(role, &format!("project {project:?}"))?;
+        // No up-front role validation here: the removal matches
+        // what the meta holds and never writes a new role, so a
+        // server-held role outside the local set (an `admin` left
+        // by an older server, for example) is still removable.
+        // The set path keeps its validation: granting an
+        // out-of-range role would write a role the server cannot
+        // hold. A role nobody holds fails below as not present.
         let grantees = grantee_phrase(grant)?;
         // Live only: refuse without force before any credential
         // check or server read — a no-force live call must report
@@ -2067,7 +2073,9 @@ impl<'a> ObsClient<'a> {
             }
         }
         let role = grant.role.as_str();
-        validate_role(role, &format!("package {project:?}/{package:?}"))?;
+        // No up-front role validation here, for the same reason as
+        // the project path above: the removal matches what the
+        // meta holds and never writes a new role.
         let grantees = grantee_phrase(grant)?;
         // Live only: refuse without force before any credential
         // check or server read — a no-force live call must report
@@ -5996,6 +6004,39 @@ mod tests {
             .1
             .contains("<group groupid=\"editors\" role=\"bugowner\"/>"));
         assert!(puts[0].1.contains("<title>Old title</title>"));
+    }
+
+    #[test]
+    fn role_remove_project_removes_a_server_held_role_outside_the_local_set() {
+        // The server may hold a role the local set never grants
+        // (an `admin` left by an older server, for example): the
+        // removal matches what the meta holds, it never writes a
+        // new role, so the up-front validation must not refuse it.
+        const WITH_ADMIN: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><person userid=\"alice\" role=\"maintainer\"/><person userid=\"bob\" role=\"admin\"/></project>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                WITH_ADMIN,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        assert!(client
+            .role_remove_project(
+                "home:scarabeus_iv",
+                &RoleGrant::person("bob", "admin"),
+                true,
+                &DryRun::new(false)
+            )
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(!puts[0].1.contains("bob"));
+        assert!(puts[0]
+            .1
+            .contains("<person userid=\"alice\" role=\"maintainer\"/>"));
     }
 
     #[test]
