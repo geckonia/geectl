@@ -25,6 +25,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The lockfile crate-list parser is an awk program, not Rust:
+      # its tests run first in this job — before the toolchain
+      # install — so a parser regression fails fast instead of after
+      # the Rust suite.
+      - name: Run the lockfile crate-list parser tests
+        run: bash .github/workflows/lockfile-crates-test.sh
       # Pinned to the v1 tag's commit so the action cannot move under us
       # and the SHA cannot be garbage-collected; Dependabot tracks SHA
       # pins and proposes updates. The toolchain is derived from
@@ -81,11 +87,6 @@ jobs:
       # python3, so a validation regression fails the PR.
       - name: Run the scmsync harness unit tests
         run: python3 -m unittest discover -s tests/live -p "test_*.py" -v
-      # The lockfile crate-list parser is an awk program, not Rust:
-      # its tests run here, next to the scmsync harness tests, so a
-      # parser regression fails the PR.
-      - name: Run the lockfile crate-list parser tests
-        run: bash .github/workflows/lockfile-crates-test.sh
       # The generator binary is feature-gated, so the default test
       # run never builds it: its tests run here, with the feature on.
       - name: Run the generator tests
