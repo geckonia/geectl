@@ -7438,6 +7438,14 @@ please fix this</comment></comments>"#,
             .with_get(
                 "https://api.opensuse.org/public/source/home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF",
                 staging_sources_xml(),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/home:autogits_obs_staging_bot:perl:PR:1305/openSUSE_Factory/x86_64/_jobhistory?package=perl-Font-TTF&limit=1",
+                "<jobhistlist><jobhist package=\"perl-Font-TTF\" code=\"unresolvable\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
             );
         let gitea = gitea_client(&http);
         let obs = obs_client(&http);
@@ -7458,9 +7466,10 @@ please fix this</comment></comments>"#,
                 "nothing provides libfoo".to_string(),
             )]
         );
-        // One Gitea read (the comments) and two OBS reads (the
-        // results matrix, then the link-origin directory).
-        assert_eq!(http.get_calls().len(), 3);
+        // One Gitea read (the comments) and four OBS reads: the
+        // results matrix, the link-origin directory, the source
+        // history, and the red cell's job history.
+        assert_eq!(http.get_calls().len(), 5);
     }
 
     #[test]
