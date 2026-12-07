@@ -1988,7 +1988,7 @@ impl<'a> GiteaClient<'a> {
     /// The read the other operations build on: it resolves the
     /// default branch and verifies a fork's parent by re-reading.
     pub fn repo_get(&self, owner: &str, repo: &str) -> Result<GiteaRepository, GeectlError> {
-        validate_gitea_name(owner, "owner")?;
+        validate_scmsync_owner_name(owner)?;
         validate_gitea_name(repo, "repo")?;
         let url = build_url(&self.base, &["api", "v1", "repos", owner, repo], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
@@ -3581,7 +3581,7 @@ impl<'a> GiteaClient<'a> {
         repo: &str,
         branch: &str,
     ) -> Result<GiteaBranch, GeectlError> {
-        validate_gitea_name(owner, "owner")?;
+        validate_scmsync_owner_name(owner)?;
         validate_gitea_name(repo, "repo")?;
         validate_git_branch_name(branch)?;
         let url = build_url(
@@ -3867,7 +3867,7 @@ impl<'a> GiteaClient<'a> {
     /// without the file is `NotFound`, never an empty maintainership
     /// — the caller asked for that repo's maintainers.
     pub fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError> {
-        validate_gitea_name(owner, "owner")?;
+        validate_scmsync_owner_name(owner)?;
         validate_gitea_name(repo, "repo")?;
         let url = build_url(
             &self.base,
@@ -3902,7 +3902,7 @@ impl<'a> GiteaClient<'a> {
         path: &str,
         git_ref: Option<&str>,
     ) -> Result<String, GeectlError> {
-        validate_gitea_name(owner, "owner")?;
+        validate_scmsync_owner_name(owner)?;
         validate_gitea_name(repo, "repo")?;
         validate_raw_file_path(path)?;
         if let Some(git_ref) = git_ref {
@@ -3935,7 +3935,7 @@ impl<'a> GiteaClient<'a> {
         sha: &str,
         recursive: bool,
     ) -> Result<GiteaTree, GeectlError> {
-        validate_gitea_name(owner, "owner")?;
+        validate_scmsync_owner_name(owner)?;
         validate_gitea_name(repo, "repo")?;
         if !looks_like_full_commit_sha(sha) {
             return Err(GeectlError::new(
@@ -6665,6 +6665,9 @@ fn default_branch_target_project(
 /// A Gitea owner, repo, organization, or fork name: non-empty,
 /// ASCII alphanumerics plus `-_.`, never `.` or `..`. The server
 /// validates the rest; this refuses only what is never a name.
+/// The scmsync read path has its own owner rule
+/// (`valid_scmsync_owner_name`) — an OBS project name carries `:`
+/// — so this refuses a colon everywhere else.
 fn valid_gitea_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -6679,6 +6682,34 @@ pub(crate) fn validate_gitea_name(name: &str, label: &str) -> Result<(), GeectlE
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("invalid Gitea {label} name: {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// A Gitea owner name on the scmsync path: like `valid_gitea_name`,
+/// plus `:` — an OBS project name (`devel:foo`) is the Gitea
+/// organization of a project-scmsync repo on src.opensuse.org, so
+/// the colon is a name here. It is legitimate only in the owner
+/// position on the scmsync read path (`repo_get`, `branch_get`,
+/// `maintainership`, `raw_file`, `repo_tree`, and the owner segment
+/// of `parse_scmsync_url`); Gitea usernames, repo names, and every
+/// other call site keep the strict rule, and the server validates
+/// the rest.
+fn valid_scmsync_owner_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+fn validate_scmsync_owner_name(name: &str) -> Result<(), GeectlError> {
+    if !valid_scmsync_owner_name(name) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid Gitea owner name: {name:?}"),
         ));
     }
     Ok(())
@@ -7361,7 +7392,7 @@ pub fn parse_scmsync_url(scmsync: &str) -> Result<ScmsyncUrl, GeectlError> {
     if segments.next().is_some() {
         return Err(invalid("the path must name one owner and one repository"));
     }
-    if !valid_gitea_name(owner) {
+    if !valid_scmsync_owner_name(owner) {
         return Err(invalid("invalid owner name"));
     }
     if !valid_gitea_name(repo) {
@@ -7699,6 +7730,29 @@ mod tests {
             "", ".", "..", "foo/bar", "foo bar", "foo@bar", "foo:bar", "foo?bar",
         ] {
             assert!(!valid_gitea_name(invalid), "{invalid} should be invalid");
+        }
+    }
+
+    #[test]
+    fn scmsync_owner_name_validation() {
+        // An OBS project name is the Gitea organization of a
+        // project-scmsync repo, so the colon is a name here — and
+        // nowhere else: the strict rule still refuses it.
+        for valid in [
+            "devel:foo",
+            "devel:languages:perl",
+            "openSUSE:Factory",
+            "pool",
+            "foo:bar",
+        ] {
+            assert!(valid_scmsync_owner_name(valid), "{valid} should be valid");
+        }
+        assert!(!valid_gitea_name("devel:foo"));
+        for invalid in ["", ".", "..", "foo/bar", "foo bar", "foo@bar", "foo?bar"] {
+            assert!(
+                !valid_scmsync_owner_name(invalid),
+                "{invalid} should be invalid"
+            );
         }
     }
 
@@ -8093,6 +8147,64 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[test]
+    fn repo_get_reads_a_project_scmsync_repo() {
+        // The scmsync read path: an OBS project name as the owner
+        // reaches the server instead of failing client-side.
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/devel:foo/systemd",
+            &repo_json("devel:foo", "systemd", None),
+        );
+        let repo = client(&http).repo_get("devel:foo", "systemd").unwrap();
+        assert_eq!(repo.owner.login, "devel:foo");
+        assert_eq!(repo.name, "systemd");
+        assert_eq!(repo.full_name, "devel:foo/systemd");
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/devel:foo/systemd".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn scmsync_reads_refuse_a_colon_repo() {
+        // The allowance is owner-only: a colon in the repo position
+        // is still refused client-side on every method the fix
+        // touched, before any call.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new();
+        let c = client(&http);
+        for (method, result) in [
+            ("repo_get", c.repo_get("pool", "devel:foo").map(|_| ())),
+            (
+                "branch_get",
+                c.branch_get("pool", "devel:foo", "factory").map(|_| ()),
+            ),
+            (
+                "maintainership",
+                c.maintainership("pool", "devel:foo").map(|_| ()),
+            ),
+            (
+                "raw_file",
+                c.raw_file("pool", "devel:foo", ".obs", None).map(|_| ()),
+            ),
+            (
+                "repo_tree",
+                c.repo_tree("pool", "devel:foo", sha, false).map(|_| ()),
+            ),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.kind(),
+                ErrorKind::InvalidInput,
+                "{method} must refuse a colon repo"
+            );
+        }
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -9499,6 +9611,26 @@ mod tests {
         assert_eq!(tree.entries[1].size, Some(869));
         assert_eq!(tree.entries[2].path, ".gitignore");
         assert_eq!(tree.entries[2].size, Some(33));
+    }
+
+    #[test]
+    fn repo_tree_reads_a_project_scmsync_repo() {
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/devel:foo/systemd/git/trees/{sha}"),
+            &tree_json(false),
+        );
+        let tree = client(&http)
+            .repo_tree("devel:foo", "systemd", sha, false)
+            .unwrap();
+        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                format!("https://src.opensuse.org/api/v1/repos/devel:foo/systemd/git/trees/{sha}"),
+                true
+            )]
+        );
     }
 
     #[test]
@@ -11636,6 +11768,8 @@ mod tests {
             "pool/systemd ",
             "",
             "pool//systemd",
+            "devel:foo/foo",
+            "pool/devel:foo",
         ] {
             assert!(
                 parse_gitea_repo(invalid).is_err(),
@@ -11742,6 +11876,28 @@ mod tests {
             http.get_calls(),
             vec![(
                 "https://src.opensuse.org/api/v1/repos/pool/systemd/branches/factory".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn branch_get_reads_a_project_scmsync_repo() {
+        let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/devel:foo/systemd/branches/factory",
+            &branch_json("factory", sha, "OBS bridge sync", false),
+        );
+        let branch = client(&http)
+            .branch_get("devel:foo", "systemd", "factory")
+            .unwrap();
+        assert_eq!(branch.name, "factory");
+        assert_eq!(branch.commit.id, sha);
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://src.opensuse.org/api/v1/repos/devel:foo/systemd/branches/factory"
+                    .to_string(),
                 true
             )]
         );
@@ -12850,6 +13006,29 @@ mod tests {
     }
 
     #[test]
+    fn maintainership_reads_a_project_scmsync_repo() {
+        // The freshcrab scmsync leg: a project-scmsync repo's
+        // maintainership read must not fail client-side on the
+        // colon in the OBS project name.
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/devel:foo/systemd/raw/_maintainership.json",
+            MAINTAINERSHIP_V1,
+        );
+        let parsed = client(&http)
+            .maintainership("devel:foo", "systemd")
+            .unwrap();
+        assert_eq!(parsed.version, "1.0");
+        assert_eq!(
+            parsed.project_maintainers(),
+            vec![
+                "project_owner1",
+                "project_owner2",
+                "@project-maintainer-group"
+            ]
+        );
+    }
+
+    #[test]
     fn maintainership_missing_file_is_not_found() {
         let http = FakeHttp::new().with_get_error(
             "https://src.opensuse.org/api/v1/repos/pool/systemd/raw/_maintainership.json",
@@ -12867,6 +13046,20 @@ mod tests {
         );
         let content = client(&http)
             .raw_file("pool", "systemd", ".obs", None)
+            .unwrap();
+        assert_eq!(content, "scmsync content\nsecond line\n");
+    }
+
+    #[test]
+    fn raw_file_reads_a_project_scmsync_repo() {
+        // The freshcrab workflow-reviewers read: same colon owner,
+        // same client-side refusal before the fix.
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/devel:foo/systemd/raw/.obs",
+            "scmsync content\nsecond line\n",
+        );
+        let content = client(&http)
+            .raw_file("devel:foo", "systemd", ".obs", None)
             .unwrap();
         assert_eq!(content, "scmsync content\nsecond line\n");
     }
@@ -13937,12 +14130,26 @@ mod tests {
             parse_scmsync_url("https://src.opensuse.org/pool/systemd#feature%2Fx").unwrap();
         assert_eq!(parsed.branch, Some("feature/x".to_string()));
 
+        // A project-scmsync repo keeps its OBS project name as
+        // the owner, colon included: the owner is the project, not
+        // the last colon-free segment.
+        let parsed = parse_scmsync_url("https://src.opensuse.org/devel:foo/foo").unwrap();
+        assert_eq!(parsed.owner, "devel:foo");
+        assert_eq!(parsed.repo, "foo");
+        let parsed =
+            parse_scmsync_url("https://src.opensuse.org/devel:languages:perl/foo.git#main")
+                .unwrap();
+        assert_eq!(parsed.owner, "devel:languages:perl");
+        assert_eq!(parsed.repo, "foo");
+        assert_eq!(parsed.branch, Some("main".to_string()));
+
         for invalid in [
             "https://src.opensuse.org/pool",
             "https://src.opensuse.org/pool/systemd/extra#factory",
             "pool/systemd#factory",
             "ssh://git@src.opensuse.org/pool/systemd#factory",
             "https:///pool/systemd#factory",
+            "https://src.opensuse.org/pool/devel:foo",
         ] {
             assert!(
                 parse_scmsync_url(invalid).is_err(),
