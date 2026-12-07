@@ -3386,10 +3386,12 @@ impl<'a> ObsClient<'a> {
                     out_of_scope_message(&who),
                 ));
             }
-            return Err(GeectlError::new(
-                ErrorKind::NotFound,
-                format!("no build results for {who}{}", no_rows_where(scope)),
-            ));
+            // No rows at all: the build has not scheduled yet, so
+            // the verdict waits — "no status yet", like a dirty
+            // repository — instead of erroring on the first
+            // judgement. The narrowed scope still names where.
+            let message = format!("no status yet{}", no_rows_where(scope));
+            return Ok(VerdictOutcome::pending_message(&who, &message, not_judged));
         }
         // The link origin, when the scope compares against it: for
         // any judged cell that is not skipped. A green cell the
@@ -3435,7 +3437,7 @@ impl<'a> ObsClient<'a> {
             }
             None => HashMap::new(),
         };
-        let classification = classify_verdict_cells(
+        let mut classification = classify_verdict_cells(
             cells,
             not_judged,
             &origin_codes,
@@ -3488,7 +3490,9 @@ impl<'a> ObsClient<'a> {
         let who = read.sources.who(&who);
         // Job currency for the cells that need it: a `failed` cell
         // with no recorded job is red at once (or pre-existing); an
-        // `ok` cell with no recorded job is undecidable.
+        // `ok` cell with no recorded job is undecidable, so it
+        // waits — "no status yet" is one answer for an absent
+        // package and for a succeeded cell with no recorded job.
         let mut failed = Vec::new();
         for cell in classification.failed {
             let jobs = self.job_history(
@@ -3527,13 +3531,18 @@ impl<'a> ObsClient<'a> {
                 None,
             )?;
             let Some(job) = jobs.first() else {
-                return Err(GeectlError::new(
-                    ErrorKind::NotFound,
-                    format!(
-                        "no build job recorded for {}: its sources are unknown",
-                        cell.label()
-                    ),
-                ));
+                // No recorded job: the sources it built are
+                // unknown, so the cell is undecidable — PENDING,
+                // like a never-built package, not a lookup error.
+                classification.pending.push(VerdictPending {
+                    state: "no build job recorded".to_string(),
+                    label: cell.label(),
+                    detail: "its sources are unknown".to_string(),
+                    repository: cell.repository,
+                    arch: cell.arch,
+                    flavor: cell.flavor,
+                });
+                continue;
             };
             let Some(currency) = JobCurrency::from_job(job, &read.sources) else {
                 return Err(GeectlError::new(
@@ -9421,16 +9430,20 @@ mod tests {
     }
 
     #[test]
-    fn build_verdict_lookup_without_rows() {
+    fn build_verdict_pending_without_rows() {
+        // No rows at all: the build has not scheduled yet, so the
+        // verdict waits — "no status yet", like a dirty repository —
+        // instead of erroring on the first judgement.
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
             "<resultlist state=\"abc\"></resultlist>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client
+        let outcome = client
             .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NotFound);
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.line.contains("no status yet"));
     }
 
     #[test]
@@ -9696,7 +9709,10 @@ mod tests {
     }
 
     #[test]
-    fn build_verdict_ok_cell_without_a_job_is_a_lookup() {
+    fn build_verdict_ok_cell_without_a_job_is_pending() {
+        // A succeeded cell with no recorded job is undecidable:
+        // its sources are unknown, so the verdict waits instead
+        // of erroring, like a never-built package.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
@@ -9715,11 +9731,11 @@ mod tests {
                 "<jobhistlist></jobhistlist>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client
+        let outcome = client
             .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NotFound);
-        assert!(err.context.contains("no build job recorded"));
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.line.contains("no build job recorded"));
     }
 
     #[test]
@@ -9835,7 +9851,7 @@ mod tests {
     }
 
     #[test]
-    fn build_verdict_no_rows_names_the_narrowed_repo() {
+    fn build_verdict_pending_without_rows_names_the_narrowed_repo() {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/build/testproject/_result?package=testpkg&repository=openSUSE_Factory&multibuild=1",
             "<resultlist state=\"abc\"></resultlist>",
@@ -9845,13 +9861,11 @@ mod tests {
             ..VerdictScope::default()
         };
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client
+        let outcome = client
             .build_verdict("testproject", "testpkg", &scope, 0, false)
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NotFound);
-        assert!(err
-            .context
-            .contains("no build results for testproject/testpkg on openSUSE_Factory/*"));
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.line.contains("no status yet on openSUSE_Factory/*"));
     }
 
     #[test]
