@@ -1064,9 +1064,10 @@ impl<'a> ObsClient<'a> {
         // resolved on the target client: the write lands on the
         // target instance, so the target's devel mapping decides
         // — the source instance's mapping may name a different
-        // devel project. The per-file uploads below are guarded
-        // again with the same force, so a bypassed copy does not
-        // trip its own uploads.
+        // devel project. The per-file uploads below run unchecked:
+        // the guards above already cleared this target with the
+        // same force, so re-running them per file would read the
+        // same attribute N+1 times for one copy.
         refuse_devel_project_target(
             target,
             target_project,
@@ -1194,7 +1195,7 @@ impl<'a> ObsClient<'a> {
                 listing.srcmd5.as_deref(),
                 &options.revision,
             )?;
-            let revision = target.upload_file_bytes(
+            let revision = target.upload_file_bytes_unchecked(
                 target_project,
                 target_package,
                 &entry.name,
@@ -2635,8 +2636,8 @@ impl<'a> ObsClient<'a> {
         // the detach copies the package inside its own project,
         // so a devel-project branch detaches into its devel
         // project. It runs before the dry-run plan, and the copy
-        // below guards again with the same force, like the
-        // maintained-product refusal it mirrors.
+        // below runs unchecked: the guards above already cleared
+        // this (project, package) with the same force.
         refuse_devel_project_target(self, project, package, "detach-branch", bypass)?;
         // The dry-run guard: in dry-run the detach is recorded in
         // the plan and nothing is detached — not even the credentials
@@ -2653,12 +2654,25 @@ impl<'a> ObsClient<'a> {
                 "cannot detach a branch without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
-        let options = CopyOptions {
-            expand: true,
-            force: bypass,
-            ..CopyOptions::default()
-        };
-        match self.copy_package(project, package, project, package, &options, dry_run) {
+        // The copy underneath is the plain server copy, not the
+        // guarded leaf: the guards above already cleared this
+        // (project, package) with the same force, and the
+        // self-copy check is moot with expand set — calling
+        // `copy_package` here would run both guards a second
+        // time for the same target.
+        let query: Vec<(&str, &str)> = vec![
+            ("cmd", "copy"),
+            ("oproject", project),
+            ("opackage", package),
+            ("expand", "1"),
+        ];
+        match self.copy_to(
+            project,
+            package,
+            &query,
+            &format!("copy package {project}/{package} to {project}/{package} (expand)"),
+            dry_run,
+        ) {
             Ok(rev) => Ok(rev),
             Err(copy_err) => self.detach_branch_on_copy_failure(project, package, copy_err),
         }
@@ -4838,7 +4852,9 @@ mod tests {
         );
         // The expanded listing is read and both files copy: the
         // scmsync marker changes nothing about the transfer.
-        assert_eq!(http.get_calls().len(), 3);
+        // Three reads plus the one guard lookup: the per-file
+        // uploads run unchecked, so the guard reads once per copy.
+        assert_eq!(http.get_calls().len(), 4);
         assert_eq!(http.get_bytes_calls().len(), 2);
         // The target package is created with title and description
         // only: no scmsync marker is carried over, so the target
@@ -7988,8 +8004,16 @@ mod tests {
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].1, "");
         assert!(posts[0].2);
-        // No triage reads: the copy succeeded.
-        assert!(http.get_calls().is_empty());
+        // The guard runs once: the copy underneath runs
+        // unchecked, and no triage read happens, since the copy
+        // succeeded.
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                FakeHttp::maintenance_search_url("https://api.opensuse.org", "osctest"),
+                true
+            )]
+        );
         assert!(http.delete_calls().is_empty());
     }
 

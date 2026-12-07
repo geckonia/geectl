@@ -3349,7 +3349,37 @@ impl<'a> ObsClient<'a> {
         // off by default (`GEECTL_GUARD_DEVEL_WRITES=1` opts in),
         // `--force` bypasses it.
         refuse_devel_project_target(self, project, package, "upload-file", bypass)?;
-        // The dry-run guard: in dry-run the upload is recorded in the
+        self.upload_file_bytes_unchecked(project, package, filename, content, dry_run, bypass)
+    }
+
+    /// Upload file `filename` with binary `content` into package
+    /// `package` in project `project`, without the guards: an
+    /// internal step — the cross-instance copy uploads each file
+    /// after its top-level guards already cleared the same
+    /// (project, package) with the same force — not a public
+    /// operation, so the caller owns the guards. Same dry-run
+    /// guard, credentials check, and revision-document success
+    /// as [`ObsClient::upload_file_bytes`], minus the two guard
+    /// reads: without this the copy would re-run both guards per
+    /// file, N+1 attribute lookups for one copy. The filename is
+    /// validated here — a listing entry such as `_meta` must never
+    /// reach the PUT — while the project and package names are the
+    /// caller's, already validated.
+    pub(crate) fn upload_file_bytes_unchecked(
+        &self,
+        project: &str,
+        package: &str,
+        filename: &str,
+        content: &[u8],
+        dry_run: &DryRun,
+        bypass: DevelGuardBypass,
+    ) -> Result<Option<u64>, GeectlError> {
+        if !valid_obs_filename(filename) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS filename: {filename:?}"),
+            ));
+        }
         // plan and nothing is uploaded — not even the credentials
         // check runs. Without this, a dry-run caller invoking upload
         // directly would mutate the server.
@@ -13124,6 +13154,47 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
         }
         assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn upload_file_bytes_unchecked_refuses_an_invalid_filename_without_http() {
+        // The unchecked path skips the guards, not the filename rule: a listing entry
+        // such as `_meta` would PUT to /source/<project>/<package>/_meta and overwrite
+        // the package meta, so the cheap local check runs here too — before the dry-run
+        // plan, like the checked upload.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        for filename in ["_meta", "a/b", "x", "_log"] {
+            for dry in [DryRun::new(false), DryRun::default()] {
+                let err = client
+                    .upload_file_bytes_unchecked(
+                        "home:alice",
+                        "foo",
+                        filename,
+                        b"x",
+                        &dry,
+                        DevelGuardBypass::Enforce,
+                    )
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput, "{filename}");
+            }
+        }
+        assert!(http.put_calls().is_empty());
+        // A valid name still plans in dry-run: the check refuses only invalid names.
+        let dry = DryRun::default();
+        assert_eq!(
+            client
+                .upload_file_bytes_unchecked(
+                    "home:alice",
+                    "foo",
+                    "foo.spec",
+                    b"x",
+                    &dry,
+                    DevelGuardBypass::Enforce,
+                )
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
