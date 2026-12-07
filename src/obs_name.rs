@@ -120,6 +120,26 @@ pub fn valid_obs_login(name: &str) -> bool {
                 )
         })
 }
+/// Whether a role name belongs to a person or a group: a person
+/// is an OBS login, against the server's format; a group keeps
+/// the OBS name shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleKind {
+    Person,
+    Group,
+}
+
+/// True when `name` is a valid role name of the given kind. The
+/// one place the person/group split lives: every caller routes
+/// through here, so a typo in a `person`/`group` literal at one
+/// call site can never silently send a person through the group
+/// rule.
+pub fn valid_role_name(kind: RoleKind, name: &str) -> bool {
+    match kind {
+        RoleKind::Person => valid_obs_login(name),
+        RoleKind::Group => valid_obs_name(name),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -161,6 +181,20 @@ mod tests {
         assert!(!valid_obs_login("a?b"));
         assert!(!valid_obs_login("a:b"));
         assert!(!valid_obs_login(&"a".repeat(101)));
+    }
+
+    #[test]
+    fn valid_role_name_splits_persons_and_groups() {
+        // The split lives here once: a person follows the login
+        // rule, a group the OBS name shape.
+        assert!(valid_role_name(RoleKind::Person, "a b"));
+        assert!(valid_role_name(RoleKind::Person, "_alice"));
+        assert!(!valid_role_name(RoleKind::Person, "a"));
+        assert!(!valid_role_name(RoleKind::Person, "a/b"));
+        assert!(valid_role_name(RoleKind::Group, "a"));
+        assert!(valid_role_name(RoleKind::Group, "editors"));
+        assert!(!valid_role_name(RoleKind::Group, "a b"));
+        assert!(!valid_role_name(RoleKind::Group, "a/b"));
     }
 
     #[test]

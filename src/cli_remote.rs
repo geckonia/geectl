@@ -117,7 +117,7 @@ use crate::obs::{
     SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
     FACTORY_PROJECT,
 };
-use crate::obs_name::{valid_obs_login, valid_obs_name};
+use crate::obs_name::{valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
 use crate::plan::{
     dry_run_skip_result_line, dry_run_would_change, mutation_result, plan_bypass_suffix,
 };
@@ -3895,11 +3895,12 @@ fn json_named_role(value: &Value, what: &str) -> Result<NamedRole, GeectlError> 
     // the JSON path must not let an invalid name or an ungrantable
     // role reach the PUT. A person is an OBS login, against the
     // server's format; a group keeps the OBS name shape.
-    let valid = if what == "person" {
-        valid_obs_login(&name)
+    let kind = if what == "person" {
+        RoleKind::Person
     } else {
-        valid_obs_name(&name)
+        RoleKind::Group
     };
+    let valid = valid_role_name(kind, &name);
     if !valid {
         return Err(json_meta_error(format!(
             "invalid OBS {what} name: {name:?}"
