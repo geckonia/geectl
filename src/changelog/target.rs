@@ -31,9 +31,8 @@
 use crate::checkout_record::{git_config_get, root_commit};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
-use crate::obs::forward_check::spelling_key;
 use crate::obs::ObsClient;
-use crate::obs_name::valid_obs_name;
+use crate::obs_name::{spelling_key, valid_obs_name};
 use std::path::{Path, PathBuf};
 
 /// Where the target snapshot comes from: an OBS project/package,
