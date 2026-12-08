@@ -42,16 +42,16 @@
 
 use crate::auth::{url_for_alias, Credentials, EnvGiteaAuth};
 use crate::cli_pull_request::payload_json;
-use crate::cli_remote::convert_scmsync_url;
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_gitea_repo, parse_scmsync_url, require_credentials_for_url, validate_gitea_name,
-    validate_scmsync_base, write_permission_denied, CleanupForkEntry, CleanupForkOutcome,
-    CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner,
-    GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, PoolResolution,
-    RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass, POOL_ORG,
+    convert_scmsync_url, parse_gitea_repo, parse_scmsync_url, require_credentials_for_url,
+    validate_gitea_name, validate_scmsync_base, write_permission_denied, CleanupForkEntry,
+    CleanupForkOutcome, CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient,
+    GiteaCommitStatus, GiteaOwner, GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry,
+    GiteaUser, PoolResolution, RepoCreateFromTemplateOptions, RepoCreateOptions,
+    ShippedHistoryGuardBypass, POOL_ORG,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::maintainership::{MaintainerInfo, Maintainership};

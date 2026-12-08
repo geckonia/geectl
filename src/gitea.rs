@@ -41,7 +41,6 @@ use crate::branch_marker::format_branch_marker;
 use crate::branch_marker::parse_branch_marker;
 use crate::branch_marker::validate_git_branch_name;
 use crate::branch_marker::BranchMarker;
-use crate::cli_remote::convert_scmsync_url;
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
@@ -6585,6 +6584,62 @@ pub fn validate_gitea_base(base: &str) -> Result<(), GeectlError> {
 /// applies. Returns the base with trailing slashes stripped.
 pub fn validate_scmsync_base(base: &str) -> Result<String, GeectlError> {
     validate_bare_base(base, "scmsync base URL")
+}
+
+/// Build and validate the scmsync URL from a clone URL, an
+/// optional base, and a branch: the clone URL plus `#branch` by
+/// default, or the base plus `owner/repo#branch` when a base
+/// names one. The push still goes to the clone URL; only the
+/// wire differs, so a backend that reaches Gitea by another name
+/// than the clone URL carries (a test instance: the backend
+/// container fetches the Gitea container by name, while the clone
+/// URL names loopback) syncs the pushed head. Pure, so it is
+/// unit-testable. The branch is validated here, in the one
+/// builder: a `#` in it would truncate the fragment the server
+/// stores verbatim.
+pub(crate) fn convert_scmsync_url(
+    clone_url: &str,
+    scmsync_base: Option<&str>,
+    branch: &str,
+) -> Result<String, GeectlError> {
+    validate_git_branch_name(branch)?;
+    // The userinfo refusal lives ahead of the match, not in one
+    // arm: the Some arm rebuilds the wire from the parsed
+    // owner/repo, but the push wires the clone URL verbatim into
+    // `git remote add origin` either way, so a credential in the
+    // clone URL would reach git config with --scmsync-base set.
+    // The parse strips userinfo for comparison only. The
+    // authority ends at the first '/', '?' or '#', like the
+    // sanitizer's, so a userinfo URL with no path slash is refused
+    // here and not left to the parse's shape error.
+    if let Some(authority) = clone_url.split_once("://").map(|(_, rest)| {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        &rest[..end]
+    }) {
+        if authority.contains('@') {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea clone URL {}: a userinfo part must not reach the scmsync URL",
+                    crate::url::sanitize_url_for_error(clone_url)
+                ),
+            ));
+        }
+    }
+    match scmsync_base {
+        Some(base) => {
+            let base = validate_scmsync_base(base)?;
+            let parsed = parse_scmsync_url(clone_url)?;
+            let url = format!("{base}/{}/{}#{branch}", parsed.owner, parsed.repo);
+            parse_scmsync_url(&url)?;
+            Ok(url)
+        }
+        None => {
+            let url = format!("{clone_url}#{branch}");
+            parse_scmsync_url(&url)?;
+            Ok(url)
+        }
+    }
 }
 
 /// The computed default branch target project for a user: `home:{user}:branches:{middle}` — one behaviour for both leaves, refusing a computed default that is not a valid OBS name, naming the override.
@@ -13621,6 +13676,112 @@ mod tests {
         // No fragment names nothing.
         let parsed = parse_scmsync_url("https://src.opensuse.org/pool/systemd").unwrap();
         assert_eq!(scmsync_ref(&parsed), ScmsyncRef::Unnamed);
+    }
+
+    #[test]
+    fn convert_scmsync_url_refuses_an_invalid_branch() {
+        for branch in ["bad branch", "a#b", ""] {
+            for base in [None, Some("http://geectl-gitea-live:3000")] {
+                let err = convert_scmsync_url("http://127.0.0.1:3002/alice/foo.git", base, branch)
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                assert!(
+                    err.to_string().contains("invalid git branch name"),
+                    "branch {branch:?} must be refused naming it; error: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn convert_scmsync_url_defaults_to_the_clone_url() {
+        assert_eq!(
+            convert_scmsync_url("http://127.0.0.1:3002/alice/foo.git", None, "main").unwrap(),
+            "http://127.0.0.1:3002/alice/foo.git#main"
+        );
+    }
+
+    #[test]
+    fn convert_scmsync_url_uses_the_base_when_set() {
+        // The backend-fetchable base replaces the clone URL's base;
+        // the owner, repo and branch come from the clone URL.
+        assert_eq!(
+            convert_scmsync_url(
+                "http://127.0.0.1:3002/alice/foo.git",
+                Some("http://geectl-gitea-live:3000"),
+                "main"
+            )
+            .unwrap(),
+            "http://geectl-gitea-live:3000/alice/foo#main"
+        );
+    }
+
+    #[test]
+    fn convert_scmsync_url_refuses_a_non_bare_base() {
+        for base in [
+            "http://geectl-gitea-live:3000/extra",
+            "http://user:pass@geectl-gitea-live:3000",
+            "http://geectl-gitea-live:3000?x=1",
+            "http://geectl-gitea-live:3000#frag",
+            "geectl-gitea-live:3000",
+        ] {
+            let err =
+                convert_scmsync_url("http://127.0.0.1:3002/alice/foo.git", Some(base), "main")
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("scmsync base URL"),
+                "a non-bare base must be refused naming it; base: {base}; error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_scmsync_url_refuses_a_clone_url_with_userinfo() {
+        // Both arms refuse: the None arm wires the clone URL
+        // verbatim into the OBS meta, and the push wires it
+        // verbatim into `git remote add origin` with
+        // --scmsync-base set; the parse strips it for comparison
+        // only.
+        for base in [None, Some("http://geectl-gitea-live:3000")] {
+            let err = convert_scmsync_url(
+                "http://user:pass@127.0.0.1:3002/alice/foo.git",
+                base,
+                "main",
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError);
+            assert!(
+                err.to_string().contains("userinfo"),
+                "a userinfo-bearing clone URL must be refused naming it; base: {base:?}; error: {err}"
+            );
+            // The diagnostic names the sanitized URL, never the
+            // password: the refusal fires on the exact path where the
+            // userinfo was just detected.
+            let text = err.to_string();
+            assert!(
+                !text.contains("user:pass") && !text.contains("pass@"),
+                "a userinfo refusal must never echo the credential; base: {base:?}; error: {text}"
+            );
+            assert!(
+                text.contains("http://127.0.0.1:3002/alice/foo.git"),
+                "the refusal names the sanitized URL; base: {base:?}; error: {text}"
+            );
+        }
+        // A userinfo URL with no path slash is refused by this
+        // check itself: the authority ends at '?' here too.
+        for base in [None, Some("http://geectl-gitea-live:3000")] {
+            let err = convert_scmsync_url("http://user:pass@127.0.0.1:3002?x=1", base, "main")
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError);
+            assert!(
+                err.to_string().contains("userinfo"),
+                "a slash-less userinfo URL must be refused naming it; base: {base:?}; error: {err}"
+            );
+            assert!(
+                !err.to_string().contains("user:pass"),
+                "a userinfo refusal must never echo the credential; base: {base:?}; error: {err}"
+            );
+        }
     }
 
     #[test]

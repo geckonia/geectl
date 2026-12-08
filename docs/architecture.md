@@ -24,6 +24,7 @@ The library modules:
 | `cli_check` | Pre-submit checks: the install-conflict file-list diff over built packages, and the `Source:`/`Patch:` cross-check against committed files. |
 | `cli_gitea` | `gitea` — the Gitea command group: repository and branch reads plus the repo mutations. |
 | `cli_local_build` | `local-build` — the podman build vertical's command group. |
+| `cli_maintenance` | `maintenance` — the maintenance command group: the maintained-instances listing, maintenance branching, and maintenance submission. |
 | `cli_meta` | `meta` — the unified meta-write command group. |
 | `cli_person` | Person lookups (`geectl person search`, `geectl person memberships`). |
 | `cli_prjconf` | `prjconf` — the project-config command group: read, validate and clean a project's prjconf. |
@@ -39,7 +40,6 @@ The library modules:
 | `gitea` | The Gitea operations (repo/branch reads and mutations, fork, repo create/delete). |
 | `http` | The HTTP client trait with a bounded timeout, plus a ureq implementation. |
 | `local_build` | The local-build vertical: one podman build for quick debug. |
-| `maintenance` | `maintenance` — the maintenance command group: the maintained-instances listing, maintenance branching, and maintenance submission. |
 | `membership` | Memberships by person: the OBS projects and packages and the Gitea repositories naming a login, each with the login's roles. |
 | `meta` | `meta` — the unified meta write: one operation for both backends. |
 | `obs` | The OBS operations (devel lookup, open-SR check, SR filing, superseding, branch cleanup, request read/act — see below). |

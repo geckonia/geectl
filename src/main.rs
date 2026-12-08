@@ -87,7 +87,7 @@ fn run(
             geectl::cli_branch::run_branch(*command, debug, cli.live, instance)?
         }
         Some(Command::Maintenance { command }) => {
-            let (payload, text) = geectl::maintenance::run(command, debug, cli.live, instance)?;
+            let (payload, text) = geectl::cli_maintenance::run(command, debug, cli.live, instance)?;
             (payload, text)
         }
         Some(Command::Service { command }) => {
