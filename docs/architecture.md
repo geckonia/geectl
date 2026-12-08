@@ -12,17 +12,51 @@ The library modules:
 
 | Module | Contents |
 | ------ | -------- |
-| `error` | The centralized error store (see below). |
-| `url` | The single URL builder (one encoder per context). |
-| `http` | The HTTP client trait with a bounded timeout, plus a ureq implementation. |
 | `auth` | The credential types and resolution (see below). |
-| `config` | The XDG config file (endpoint URLs, output-format default, named instances, local-build tunables) and the secure-write primitive. |
-| `gitea` | The Gitea operations (repo/branch reads and mutations, fork, repo create/delete). |
-| `obs` | The OBS operations (devel lookup, open-SR check, SR filing, superseding, branch cleanup, request read/act — see below). |
-| `debug` | The debug channel (one coherent `--debug` stream on stderr). |
-| `xml` | Minimal XML document editing for the small documents rewritten in place (`_meta`, `_link`). |
 | `branch_marker` | The branch marker line a git-backed branch writes into its test project's description, and its parse. |
+| `changelog` | The `.changes` validation/generation layer. |
+| `checkout_record` | The checkout record: the `geectl.*` git config keys that make a directory a working copy, and the read path over them. |
+| `cli` | The clap CLI definition: the argument types for every command group. |
+| `cli_arms` | The OBS/Gitea arm builders shared by the `pull-request` and `person` commands. |
+| `cli_branch` | `branch` — the branch/copy/link command group. |
+| `cli_build` | `build` commands: the CLI surface for the build-status library batch. |
+| `cli_changelog` | `changelog` CLI commands (`geectl changelog ...`). |
+| `cli_check` | Pre-submit checks: the install-conflict file-list diff over built packages, and the `Source:`/`Patch:` cross-check against committed files. |
+| `cli_gitea` | `gitea` — the Gitea command group: repository and branch reads plus the repo mutations. |
+| `cli_local_build` | `local-build` — the podman build vertical's command group. |
+| `cli_meta` | `meta` — the unified meta-write command group. |
+| `cli_person` | Person lookups (`geectl person search`, `geectl person memberships`). |
+| `cli_prjconf` | `prjconf` — the project-config command group: read, validate and clean a project's prjconf. |
+| `cli_pull_request` | `pull-request` — the unified pull-request command group: read OBS submit requests and Gitea pull requests as one surface. |
+| `cli_remote` | Remote CLI commands (`geectl remote ...`). |
+| `cli_request` | `request` command group: read and act on OBS submit requests, and file new ones. |
+| `cli_service` | `service` — the service command group: a package's source services, their last run state, and the server-side trigger. |
+| `cli_working_copy` | Working-copy CLI leaves (`geectl checkout`, `checkout-pr`, `update`, `status`, `diff`, `add`, `rm`, `addremove`, `commit`, `pull`, `resolve`, `push`, `adopt`). |
+| `config` | The XDG config file (endpoint URLs, output-format default, named instances, local-build tunables) and the secure-write primitive. |
+| `debug` | The debug channel (one coherent `--debug` stream on stderr). |
+| `download` | Safe destinations for server-reported download names. |
+| `error` | The centralized error store (see below). |
+| `gitea` | The Gitea operations (repo/branch reads and mutations, fork, repo create/delete). |
+| `http` | The HTTP client trait with a bounded timeout, plus a ureq implementation. |
+| `local_build` | The local-build vertical: one podman build for quick debug. |
+| `maintenance` | `maintenance` — the maintenance command group: the maintained-instances listing, maintenance branching, and maintenance submission. |
+| `membership` | Memberships by person: the OBS projects and packages and the Gitea repositories naming a login, each with the login's roles. |
+| `meta` | `meta` — the unified meta write: one operation for both backends. |
+| `obs` | The OBS operations (devel lookup, open-SR check, SR filing, superseding, branch cleanup, request read/act — see below). |
 | `obs_name` | The OBS project/package name rule. |
+| `osc_shim` | The `osc` compatibility shim: a compact translation of the daily-driver osc surface into geectl calls. |
+| `oscrc` | One-time import of the osc instance mapping from an oscrc file. |
+| `path_encoding` | One percent-encoding for names that become path segments. |
+| `periodic` | `periodic` — the daily periodic cache cleanup: the scheduler entries that run `local-build prune --apply` once a day. |
+| `person` | A person search across both backends: the OBS person-match and the Gitea user search. |
+| `pull_request` | Unified pull requests: one interface for an OBS submit request and a Gitea pull request. |
+| `rpm` | Reading built RPMs: the RPM header format, and the soname audit. |
+| `url` | The single URL builder (one encoder per context). |
+| `working_copy` | The git working copy: checkout, update, status, diff, add, rm, addremove, commit, pull, and resolve over one OBS package or one git-backed package. |
+| `xml` | Minimal XML document editing for the small documents rewritten in place (`_meta`, `_link`). |
+| `git_runner` | The shared `git` runner: fixed flags, scrubbed environment, spawn-error mapping, pipe draining, timeout, and failure classification for every local `git` call. |
+| `plan` | Shared plan-text helpers every leaf and CLI result line reuses. |
+| `text` | Mixed-encoding text decoding — valid UTF-8 with legacy-encoded runs, transcoded. |
 
 
 ## CLI topology
@@ -163,7 +197,7 @@ Credentials live outside config files. A credential-shaped value in a config fil
 Logs exclude secret values. Any file that can contain a credential is created with mode 0600 from the first byte.
 TLS verification is always on.
 
-## OBS operations (`src/obs.rs`)
+## OBS operations (`src/obs/`)
 
 The library surface a tool uses to move a package update through the
 distribution: `ObsClient` (devel-project lookup, devel version, open
