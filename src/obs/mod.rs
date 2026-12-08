@@ -592,7 +592,7 @@ mod tests {
             token
                 .chars()
                 .next()
-                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                .is_some_and(|first| first.is_alphabetic() || first == '_')
         });
         ends_mid_path || (next_opens_with_separator && ends_with_segment)
     }
@@ -1305,6 +1305,14 @@ mod tests {
         assert!(line_names_crate_changelog(&logical[0].1));
         let joined = "fn probe(_x: crate::changelog::ValidationReport) {}\n";
         assert_eq!(logical_lines(joined).len(), 1);
+    }
+
+    #[test]
+    fn logical_lines_joins_a_path_split_across_lines_after_a_non_ascii_segment() {
+        let text = "fn probe(_x: th\u{e9}\n    ::changelog::ValidationReport) {}\n";
+        let logical = logical_lines(text);
+        assert_eq!(logical.len(), 1);
+        assert_eq!(logical[0].0, 0);
     }
 
     #[test]
