@@ -544,6 +544,18 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to show the maintainers of:_default' \
 && ret=0
 ;;
+(project-maintainers)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':project -- The project to show the maintainers of:_default' \
+&& ret=0
+;;
 (maintainers-union)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -1141,6 +1153,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (maintainers)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(project-maintainers)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4744,6 +4760,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(project-maintainers)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (maintainers-union)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -7463,6 +7483,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'owners-for-binary:Show the owners of a binary package' \
 'owners-for-package:Show the owners of a package by name alone, in the owner root projects' \
 'maintainers:Show the maintainers of a package' \
+'project-maintainers:Show the maintainers of a project\: the owner search for the project alone, filtered to role \`maintainer\`. No package is named, so no package entry is in the list\: a name here maintains the project or an ancestor project, and a name only in \`maintainers\` maintains the package itself' \
 'maintainers-union:Show the maintainers of a package from both indexes at once\: the OBS owners filtered to role \`maintainer\`, and the git \`_maintainership.json\` entry for the package in the repo holding the package'\''s maintainership\: the project repo when the project syncs from one repo, else the package'\''s own repo; read from the repo'\''s default branch, like \`gitea maintainers\`. The two sources are disjoint, so neither alone answers who maintains the package\: a git-backed package has a bare OBS meta, and an OBS-native package has no git file. Each row names the indexes it came from; an OBS row that comes from the project fallback is flagged as project scope, not package scope. A package with no scmsync URL has no git side; a repo without the file, or a file without an entry for the package, contributes nothing. Needs OBS credentials; a scmsync-backed package also needs a Gitea token for the repo'\''s host' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
@@ -7682,6 +7703,11 @@ _geectl__subcmd__help__subcmd__remote__subcmd__package-scmsync_commands() {
 _geectl__subcmd__help__subcmd__remote__subcmd__project-diff_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help remote project-diff commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__project-maintainers_commands] )) ||
+_geectl__subcmd__help__subcmd__remote__subcmd__project-maintainers_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help remote project-maintainers commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__remote__subcmd__project-meta_commands] )) ||
 _geectl__subcmd__help__subcmd__remote__subcmd__project-meta_commands() {
@@ -8644,6 +8670,7 @@ _geectl__subcmd__remote_commands() {
 'owners-for-binary:Show the owners of a binary package' \
 'owners-for-package:Show the owners of a package by name alone, in the owner root projects' \
 'maintainers:Show the maintainers of a package' \
+'project-maintainers:Show the maintainers of a project\: the owner search for the project alone, filtered to role \`maintainer\`. No package is named, so no package entry is in the list\: a name here maintains the project or an ancestor project, and a name only in \`maintainers\` maintains the package itself' \
 'maintainers-union:Show the maintainers of a package from both indexes at once\: the OBS owners filtered to role \`maintainer\`, and the git \`_maintainership.json\` entry for the package in the repo holding the package'\''s maintainership\: the project repo when the project syncs from one repo, else the package'\''s own repo; read from the repo'\''s default branch, like \`gitea maintainers\`. The two sources are disjoint, so neither alone answers who maintains the package\: a git-backed package has a bare OBS meta, and an OBS-native package has no git file. Each row names the indexes it came from; an OBS row that comes from the project fallback is flagged as project scope, not package scope. A package with no scmsync URL has no git side; a repo without the file, or a file without an entry for the package, contributes nothing. Needs OBS credentials; a scmsync-backed package also needs a Gitea token for the repo'\''s host' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'whoami:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
@@ -8811,6 +8838,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'owners-for-binary:Show the owners of a binary package' \
 'owners-for-package:Show the owners of a package by name alone, in the owner root projects' \
 'maintainers:Show the maintainers of a package' \
+'project-maintainers:Show the maintainers of a project\: the owner search for the project alone, filtered to role \`maintainer\`. No package is named, so no package entry is in the list\: a name here maintains the project or an ancestor project, and a name only in \`maintainers\` maintains the package itself' \
 'maintainers-union:Show the maintainers of a package from both indexes at once\: the OBS owners filtered to role \`maintainer\`, and the git \`_maintainership.json\` entry for the package in the repo holding the package'\''s maintainership\: the project repo when the project syncs from one repo, else the package'\''s own repo; read from the repo'\''s default branch, like \`gitea maintainers\`. The two sources are disjoint, so neither alone answers who maintains the package\: a git-backed package has a bare OBS meta, and an OBS-native package has no git file. Each row names the indexes it came from; an OBS row that comes from the project fallback is flagged as project scope, not package scope. A package with no scmsync URL has no git side; a repo without the file, or a file without an entry for the package, contributes nothing. Needs OBS credentials; a scmsync-backed package also needs a Gitea token for the repo'\''s host' \
 'whois:Show a user'\''s full name, email, and account state. Without a login, the authenticated user; any login is accepted. \`whoami\` is an alias\: with no login, the same identity read as \`gitea whoami\`' \
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
@@ -9037,6 +9065,11 @@ _geectl__subcmd__remote__subcmd__help__subcmd__project-diff_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote help project-diff commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__project-maintainers_commands] )) ||
+_geectl__subcmd__remote__subcmd__help__subcmd__project-maintainers_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote help project-maintainers commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__remote__subcmd__help__subcmd__project-meta_commands] )) ||
 _geectl__subcmd__remote__subcmd__help__subcmd__project-meta_commands() {
     local commands; commands=()
@@ -9231,6 +9264,11 @@ _geectl__subcmd__remote__subcmd__package-scmsync_commands() {
 _geectl__subcmd__remote__subcmd__project-diff_commands() {
     local commands; commands=()
     _describe -t commands 'geectl remote project-diff commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__remote__subcmd__project-maintainers_commands] )) ||
+_geectl__subcmd__remote__subcmd__project-maintainers_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl remote project-maintainers commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__remote__subcmd__project-meta_commands] )) ||
 _geectl__subcmd__remote__subcmd__project-meta_commands() {
