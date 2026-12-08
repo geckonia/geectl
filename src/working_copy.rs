@@ -17671,6 +17671,45 @@ mod tests {
         assert!(offending_use_statements(handle, 3, 5).is_empty());
     }
 
+    #[test]
+    fn offending_imports_lists_a_no_space_multiline_grouped_import_once() {
+        let text = "use crate::{pull_request::PullRequestClient,\n    pull_request::PullRequestTarget};\n\n#[cfg(test)]\nmod tests {\n}\n";
+        assert_eq!(
+            offending_imports(text, 4, 6),
+            vec![
+                "1: use crate::{pull_request::PullRequestClient, pull_request::PullRequestTarget};"
+            ]
+        );
+    }
+
+    /// The non-test imports naming `crate::pull_request`, one entry
+    /// per import: the per-line entries first, then one entry per
+    /// multi-line statement. A statement hit replaces any per-line
+    /// hit on the same first line: a no-space multi-line grouped
+    /// import names the module on its first line, so without the
+    /// replacement the same import would be listed twice — once
+    /// partial, once whole.
+    fn offending_imports(text: &str, first_test_line: usize, last_test_line: usize) -> Vec<String> {
+        let mut offending: Vec<String> = text
+            .lines()
+            .enumerate()
+            .filter(|(index, line)| {
+                let line_no = index + 1;
+                (line_no < first_test_line || line_no > last_test_line) && names_pull_request(line)
+            })
+            .map(|(index, line)| format!("{}: {}", index + 1, line.trim()))
+            .collect();
+        for statement in offending_use_statements(text, first_test_line, last_test_line) {
+            if let Some((start, _)) = statement.split_once(": ") {
+                offending.retain(|entry| !entry.starts_with(&format!("{start}: ")));
+            }
+            if !offending.contains(&statement) {
+                offending.push(statement);
+            }
+        }
+        offending
+    }
+
     /// `working_copy` does not depend on `pull_request`: no non-test
     /// line names `crate::pull_request`, in any spelling — a plain
     /// path, a grouped import, or a path with whitespace between its
@@ -17699,20 +17738,7 @@ mod tests {
             &stripped[test_close + 1..]
         );
         let collapsed: String = non_test.chars().filter(|c| !c.is_whitespace()).collect();
-        let mut offending: Vec<String> = text
-            .lines()
-            .enumerate()
-            .filter(|(index, line)| {
-                let line_no = index + 1;
-                (line_no < first_test_line || line_no > last_test_line) && names_pull_request(line)
-            })
-            .map(|(index, line)| format!("{}: {}", index + 1, line.trim()))
-            .collect();
-        for statement in offending_use_statements(&text, first_test_line, last_test_line) {
-            if !offending.contains(&statement) {
-                offending.push(statement);
-            }
-        }
+        let offending = offending_imports(&text, first_test_line, last_test_line);
         assert!(
             !names_pull_request(&collapsed),
             "non-test lines name crate::pull_request:\n{}",
