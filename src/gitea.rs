@@ -712,12 +712,17 @@ pub struct GiteaIssueRepository {
 }
 
 /// A Gitea pull-request review: only the fields the read
-/// operations need are modelled — the reviewer, the state, the
-/// body, the dismissed flag, and when it was submitted. Shaped
+/// operations need are modelled — the id, the reviewer, the
+/// state, the body, the dismissed flag, and when it was submitted. Shaped
 /// like Gitea 1.24.7 answers (`GET
 /// /api/v1/repos/{owner}/{repo}/pulls/{n}/reviews`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GiteaReview {
+    /// The server's numeric id for this review, when the wire
+    /// carries one: the review-event id a consumer records as
+    /// approval evidence. Omitted when the wire carries none.
+    #[serde(default)]
+    pub id: Option<i64>,
     /// The reviewing user, when the review is asked of or given by
     /// one. A review asked of a team carries no user: the server
     /// sends `user: null` and a `team` object instead.
@@ -10382,6 +10387,8 @@ mod tests {
             reviews[0].submitted_at.as_deref(),
             Some("2026-11-22T19:52:58Z")
         );
+        assert_eq!(reviews[0].id, Some(1));
+        assert_eq!(reviews[1].id, Some(1));
         assert_eq!(reviews[1].state, "COMMENT");
     }
 
@@ -10395,6 +10402,17 @@ mod tests {
             .pr_reviews("openSUSE", "geectl", 122)
             .expect_err("a review missing its state must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn pr_reviews_missing_id_reads_as_none() {
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+            r#"[{"user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "dismissed": false}]"#,
+        );
+        let reviews = client(&http).pr_reviews("openSUSE", "geectl", 122).unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].id, None);
     }
 
     #[test]
