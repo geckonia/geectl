@@ -86,6 +86,7 @@ pub mod error;
 pub mod gitea;
 pub mod http;
 pub mod local_build;
+pub mod maintainership;
 pub mod maintenance;
 pub mod membership;
 pub mod meta;

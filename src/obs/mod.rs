@@ -222,6 +222,8 @@ pub use self::payload::FiledMaintenanceIncident;
 pub use self::payload::FiledRequest;
 pub use self::payload::FreshnessOutcome;
 pub use self::payload::MaintainedInstance;
+pub use self::payload::MaintainershipReadError;
+pub use self::payload::MaintainershipReader;
 pub use self::payload::MaintenanceBranchOptions;
 pub use self::payload::MaintenanceBranchResult;
 pub use self::payload::MaintenanceIncidentPayload;
@@ -1305,5 +1307,625 @@ mod tests {
         assert!(!is_test_only_module(&root.join("forward_check.rs")));
         assert!(!is_test_only_module(&root.join("mod.rs")));
         assert!(!is_test_only_module(&root.join("types.rs")));
+    }
+}
+
+#[cfg(test)]
+mod gitea_pin_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// `obs` does not depend on `gitea`: no non-test line under
+    /// `src/obs/` names `crate::gitea` (#618), in any spelling —
+    /// a plain path, a grouped import, a path with whitespace
+    /// between its parts, or one split across lines. The forward
+    /// check reads its git side through `MaintainershipReader`,
+    /// implemented for `GiteaClient` in `gitea.rs`.
+    #[test]
+    fn obs_has_no_gitea_import_outside_tests() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("obs");
+        let mut files = Vec::new();
+        collect_rs_files(&root, &mut files);
+        files.sort();
+        let mut offenders = Vec::new();
+        for file in files {
+            if is_test_only_module(&file) {
+                continue;
+            }
+            let text = fs::read_to_string(&file).expect("obs source reads");
+            let test_ranges = test_module_ranges(&text);
+            let lines: Vec<&str> = text.lines().collect();
+            for index in crate_gitea_lines(&text) {
+                let in_test = test_ranges
+                    .iter()
+                    .any(|(start, end)| index >= *start && index <= *end);
+                if !in_test {
+                    offenders.push(format!(
+                        "{}:{}: {}",
+                        file.display(),
+                        index + 1,
+                        lines[index].trim()
+                    ));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "non-test lines under src/obs/ name crate::gitea:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    fn collect_rs_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("obs dir reads") {
+            let path = entry.expect("obs dir entry reads").path();
+            if path.is_dir() {
+                collect_rs_files(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    /// The (start, end) line ranges of the `#[cfg(test)]` modules
+    /// in a file, 0-based and inclusive: a `mod` opened under a
+    /// `#[cfg(test)]` attribute runs to its closing brace.
+    fn test_module_ranges(text: &str) -> Vec<(usize, usize)> {
+        let lines: Vec<String> = stripped_lines(text);
+        let mut ranges = Vec::new();
+        let mut index = 0;
+        while index < lines.len() {
+            if lines[index].contains("#[cfg(test)]") {
+                let mut j = index;
+                while j < lines.len() {
+                    let code = &lines[j];
+                    if code.contains("mod ") && code.contains('{') {
+                        let mut depth = 0i32;
+                        let mut k = j;
+                        let mut closed = false;
+                        while k < lines.len() {
+                            let code = &lines[k];
+                            depth += code.matches('{').count() as i32;
+                            depth -= code.matches('}').count() as i32;
+                            if depth == 0 {
+                                ranges.push((j, k));
+                                closed = true;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if !closed {
+                            ranges.push((j, lines.len().saturating_sub(1)));
+                        }
+                        index = k;
+                        break;
+                    }
+                    if declared_module(code).is_some() {
+                        ranges.push((j, j));
+                        index = j;
+                        break;
+                    }
+                    // Blank lines, doc comments (empty once stripped)
+                    // and further attributes sit between the attribute
+                    // and its module; any other item ends the scan, so
+                    // a later module is not swept under this attribute.
+                    if is_attribute_only(code) {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            index += 1;
+        }
+        ranges
+    }
+
+    /// A line with its string literals, char literals, `//`
+    /// comment and `/* */` block comment stripped, so a brace or
+    /// a path inside one cannot move the module-depth count or
+    /// trip the pin. A block comment opened on the line is
+    /// stripped to its end on the line.
+    fn strip_strings_and_comments(line: &str) -> String {
+        let mut block_depth = 0;
+        strip_line(line, &mut block_depth)
+    }
+
+    /// The lines of `text` with string literals, char literals
+    /// and comments stripped, tracking `/* */` block comments
+    /// across lines: a comment opened on one line stays stripped
+    /// until its closing `*/`, so a brace or a path inside one
+    /// cannot move the module-depth count or trip the pin.
+    fn stripped_lines(text: &str) -> Vec<String> {
+        let mut block_depth = 0;
+        text.lines()
+            .map(|line| strip_line(line, &mut block_depth))
+            .collect()
+    }
+
+    /// One line stripped as in `strip_strings_and_comments`,
+    /// with `block_depth` tracking a `/* */` comment opened on an
+    /// earlier line; `/*` nests, `*/` closes one level.
+    fn strip_line(line: &str, block_depth: &mut u32) -> String {
+        let bytes = line.as_bytes();
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if *block_depth > 0 {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    *block_depth -= 1;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    *block_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                *block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'r'
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#')
+            {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut h = 0;
+                            while h < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                h += 1;
+                                k += 1;
+                            }
+                            if h == hashes {
+                                j = k;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            if bytes[i] == b'\'' {
+                if let Some(len) = char_literal_len(bytes, i) {
+                    i += len;
+                    continue;
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    }
+
+    /// The byte length of the char literal starting at `bytes[i]`
+    /// (`'`), if it is one: `'x'`, an escape (`'\n'`, `'\x41'`,
+    /// `'\u{41}'`). A lifetime (`&'a`) is not a char literal: the
+    /// character after the quote is not followed by a closing
+    /// quote, so the quote is kept and the tokens after it stay
+    /// visible instead of being swallowed up to a later quote.
+    fn char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
+        let mut j = i + 1;
+        if j >= bytes.len() {
+            return None;
+        }
+        if bytes[j] == b'\\' {
+            j += 1;
+            if j >= bytes.len() {
+                return None;
+            }
+            match bytes[j] {
+                b'n' | b'r' | b't' | b'\\' | b'\'' | b'"' | b'0' => {
+                    j += 1;
+                }
+                b'x' => {
+                    if j + 3 >= bytes.len()
+                        || !bytes[j + 1].is_ascii_hexdigit()
+                        || !bytes[j + 2].is_ascii_hexdigit()
+                    {
+                        return None;
+                    }
+                    j += 3;
+                }
+                b'u' => {
+                    if j + 1 >= bytes.len() || bytes[j + 1] != b'{' {
+                        return None;
+                    }
+                    let mut k = j + 2;
+                    while k < bytes.len() && bytes[k] != b'}' {
+                        if !bytes[k].is_ascii_hexdigit() && bytes[k] != b'_' {
+                            return None;
+                        }
+                        k += 1;
+                    }
+                    if k >= bytes.len() {
+                        return None;
+                    }
+                    j = k + 1;
+                }
+                _ => return None,
+            }
+        } else if bytes[j] == b'\'' {
+            return None;
+        } else {
+            let rest = std::str::from_utf8(&bytes[j..]).ok()?;
+            let ch = rest.chars().next()?;
+            if ch == '\n' {
+                return None;
+            }
+            j += ch.len_utf8();
+        }
+        if j < bytes.len() && bytes[j] == b'\'' {
+            Some(j + 1 - i)
+        } else {
+            None
+        }
+    }
+
+    /// The tokens of a line: identifiers and single punctuation
+    /// characters, whitespace dropped, so a path reads the same
+    /// however it is spaced.
+    fn line_tokens(line: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        for ch in line.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                current.push(ch);
+            } else {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                if !ch.is_whitespace() {
+                    tokens.push(ch.to_string());
+                }
+            }
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+        tokens
+    }
+
+    /// True when a line names `crate::gitea`: a plain path, a
+    /// grouped `crate::{gitea ...}` import, or the same path with
+    /// whitespace between its parts. A `gitea` segment under
+    /// another path (`crate::foo::gitea`) does not count. A mention
+    /// inside a string literal, a `//` comment or a `/* */`
+    /// block comment does not count.
+    fn line_names_crate_gitea(line: &str) -> bool {
+        !crate_gitea_indexes(&line_tokens(&strip_strings_and_comments(line))).is_empty()
+    }
+
+    /// The 0-based lines naming `crate::gitea` in `text`, one per
+    /// occurrence: a plain path, a grouped import, a path with
+    /// whitespace between its parts, or a path split across lines.
+    /// Each entry is the line of the `gitea` token. Strings,
+    /// `//` comments and `/* */` block comments are stripped
+    /// first, so a mention inside one does not count.
+    fn crate_gitea_lines(text: &str) -> Vec<usize> {
+        let mut tokens = Vec::new();
+        let mut token_lines = Vec::new();
+        for (index, line) in stripped_lines(text).iter().enumerate() {
+            for token in line_tokens(line) {
+                tokens.push(token);
+                token_lines.push(index);
+            }
+        }
+        crate_gitea_indexes(&tokens)
+            .into_iter()
+            .map(|token| token_lines[token])
+            .collect()
+    }
+
+    /// The token indexes of every `gitea` named as `crate::gitea`
+    /// in `tokens`: a plain path, or an item of a `crate::{...}`
+    /// group whose first segment is `gitea` (or `self::gitea`).
+    fn crate_gitea_indexes(tokens: &[String]) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i + 2 < tokens.len() {
+            if tokens[i] == "crate" && tokens[i + 1] == ":" && tokens[i + 2] == ":" {
+                if i + 3 < tokens.len() && tokens[i + 3] == "gitea" {
+                    found.push(i + 3);
+                } else if i + 3 < tokens.len() && tokens[i + 3] == "{" {
+                    if let Some(j) = group_gitea_index(tokens, i + 4) {
+                        found.push(j);
+                    }
+                }
+            }
+            i += 1;
+        }
+        found
+    }
+
+    /// The token index of the `gitea` in a `{ ... }` use group
+    /// starting at `tokens[start]` (just past the `{`), if an item
+    /// of the group imports it from `crate`: an item whose first
+    /// segment is `gitea`, or `self::gitea`.
+    fn group_gitea_index(tokens: &[String], start: usize) -> Option<usize> {
+        let mut depth = 1;
+        let mut item_start = true;
+        let mut j = start;
+        while j < tokens.len() && depth > 0 {
+            match tokens[j].as_str() {
+                "{" => {
+                    depth += 1;
+                    item_start = false;
+                }
+                "}" => {
+                    depth -= 1;
+                    item_start = false;
+                }
+                "," if depth == 1 => item_start = true,
+                "gitea" if depth == 1 && item_start => return Some(j),
+                "self"
+                    if depth == 1
+                        && item_start
+                        && tokens.get(j + 1).is_some_and(|t| t == ":")
+                        && tokens.get(j + 2).is_some_and(|t| t == ":")
+                        && tokens.get(j + 3).is_some_and(|t| t == "gitea") =>
+                {
+                    return Some(j + 3);
+                }
+                _ => {
+                    if depth == 1 {
+                        item_start = false;
+                    }
+                }
+            }
+            j += 1;
+        }
+        None
+    }
+
+    /// The module name a `mod <name>;` declaration on the line
+    /// names, if the line is one.
+    fn declared_module(code: &str) -> Option<String> {
+        let tokens = line_tokens(code);
+        let mut k = 0;
+        while k + 2 < tokens.len() {
+            if tokens[k] == "mod" && tokens[k + 2] == ";" {
+                return Some(tokens[k + 1].clone());
+            }
+            k += 1;
+        }
+        None
+    }
+
+    /// True when a stripped line holds nothing but `#[...]`
+    /// attributes (or is blank): such lines sit between a
+    /// `#[cfg(test)]` attribute and the item it covers, while any
+    /// other item ends the attribute's reach. A line sharing its
+    /// attribute with an item (`#[cfg(test)] use ...;`) is not
+    /// attribute-only.
+    fn is_attribute_only(code: &str) -> bool {
+        let mut rest = code.trim();
+        while let Some(after) = rest.strip_prefix("#[") {
+            let mut depth = 1;
+            let mut end = None;
+            for (i, ch) in after.char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = end else {
+                return false;
+            };
+            rest = after[end + 1..].trim_start();
+        }
+        rest.is_empty()
+    }
+
+    /// True when `file` is a test-only module: the module file
+    /// that declares it carries the declaration under
+    /// `#[cfg(test)]` (`#[cfg(test)] mod test_support;` declares
+    /// `test_support.rs` test-only, though the file itself
+    /// carries no attribute).
+    fn is_test_only_module(file: &Path) -> bool {
+        let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) else {
+            return false;
+        };
+        let Some(parent) = file.parent() else {
+            return false;
+        };
+        let declaring = [parent.join("mod.rs"), parent.with_extension("rs")];
+        declaring.iter().any(|candidate| {
+            candidate.as_path() != file
+                && fs::read_to_string(candidate)
+                    .is_ok_and(|text| declares_test_only_module(&text, stem))
+        })
+    }
+
+    /// True when `text` declares `stem` as a module under
+    /// `#[cfg(test)]`. Only the first `mod` declaration after the
+    /// attribute counts: a later `mod` on the following lines is a
+    /// separate item the attribute does not cover. Blank lines,
+    /// doc comments and further attributes between the attribute
+    /// and its module do not end the attribute's reach; any other
+    /// item does.
+    fn declares_test_only_module(text: &str, stem: &str) -> bool {
+        let lines: Vec<String> = stripped_lines(text);
+        let mut index = 0;
+        while index < lines.len() {
+            if lines[index].contains("#[cfg(test)]") {
+                let mut j = index;
+                while j < lines.len() {
+                    let code = &lines[j];
+                    if let Some(name) = declared_module(code) {
+                        if name == stem {
+                            return true;
+                        }
+                        break;
+                    }
+                    if is_attribute_only(code) {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            index += 1;
+        }
+        false
+    }
+
+    #[test]
+    fn line_names_crate_gitea_catches_grouped_and_spaced_paths() {
+        assert!(line_names_crate_gitea("use crate::gitea::GiteaClient;"));
+        assert!(line_names_crate_gitea("use crate::{gitea::GiteaClient};"));
+        assert!(line_names_crate_gitea("use crate::{gitea as g};"));
+        assert!(line_names_crate_gitea("use crate :: gitea :: GiteaClient;"));
+        assert!(line_names_crate_gitea("use crate::{other, gitea};"));
+        assert!(line_names_crate_gitea("use crate::{self::gitea};"));
+        assert!(line_names_crate_gitea("let x = crate::gitea::FOO;"));
+        assert!(!line_names_crate_gitea("use crate::foo::gitea;"));
+        assert!(!line_names_crate_gitea("use crate::{foo::gitea};"));
+        assert!(!line_names_crate_gitea("use crate::gitea_client;"));
+        assert!(!line_names_crate_gitea("let gitea = 1;"));
+        assert!(!line_names_crate_gitea("let s = \"crate::gitea\";"));
+        assert!(!line_names_crate_gitea("// use crate::gitea::GiteaClient;"));
+        assert!(!line_names_crate_gitea(
+            "/* use crate::gitea::GiteaClient; */"
+        ));
+        assert!(!line_names_crate_gitea("/** Doc naming crate::gitea. */"));
+        assert!(!line_names_crate_gitea(
+            "let s = \"x\"; /* use crate::gitea::GiteaClient; */"
+        ));
+        assert!(strip_strings_and_comments("    obs: &'a ObsClient<'a>,").contains("ObsClient"));
+        assert_eq!(strip_strings_and_comments("let c = '{';"), "let c = ;");
+        assert_eq!(strip_strings_and_comments("let c = '\\n';"), "let c = ;");
+        assert_eq!(strip_strings_and_comments("let c = '\\x41';"), "let c = ;");
+        assert_eq!(
+            strip_strings_and_comments("let c = '\\u{41}';"),
+            "let c = ;"
+        );
+        assert_eq!(strip_strings_and_comments("let c = '\\'';"), "let c = ;");
+        assert_eq!(
+            crate_gitea_lines(
+                "struct P<'a, 'b> { f: &'a crate::gitea::GiteaClient<'a>, o: &'b u8 }\n"
+            ),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn crate_gitea_lines_catches_multi_line_imports() {
+        let grouped = "use crate::{\n    branch_marker::validate_git_branch_name_for_clone,\n    gitea::GiteaClient,\n    maintainership::parse_maintainership,\n};\n";
+        assert_eq!(crate_gitea_lines(grouped), vec![2]);
+        let grouped_packed = "use crate::{\n    branch_marker::validate_git_branch_name_for_clone, gitea::GiteaClient,\n    maintainership::parse_maintainership,\n};\n";
+        assert_eq!(crate_gitea_lines(grouped_packed), vec![1]);
+        let grouped_self = "use crate::{\n    self::gitea,\n};\n";
+        assert_eq!(crate_gitea_lines(grouped_self), vec![1]);
+        let split = "use crate::\n    gitea::GiteaClient;\n";
+        assert_eq!(crate_gitea_lines(split), vec![1]);
+        let clean = "use crate::{\n    branch_marker::validate_git_branch_name_for_clone,\n    maintainership::parse_maintainership,\n};\n";
+        assert!(crate_gitea_lines(clean).is_empty());
+        assert!(crate_gitea_lines("use crate::{foo::{gitea}};\n").is_empty());
+        assert!(crate_gitea_lines("let s = \"crate::gitea\";\n").is_empty());
+        assert!(crate_gitea_lines("// use crate::gitea::GiteaClient;\n").is_empty());
+        assert!(crate_gitea_lines("/* use crate::gitea::GiteaClient; */\n").is_empty());
+        assert!(crate_gitea_lines(
+            "/* use crate::gitea::GiteaClient;\n   still a comment */\nuse crate::foo::Bar;\n"
+        )
+        .is_empty());
+        assert_eq!(
+            crate_gitea_lines(
+                "/* use crate::gitea::GiteaClient; */\nuse crate::gitea::GiteaClient;\n"
+            ),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn block_comment_brace_does_not_extend_test_module_range() {
+        let text = "#[cfg(test)]\nmod probe_hide {\n    /* { */\n    fn probe_fn() {}\n}\nuse crate::gitea::GiteaClient;\n";
+        assert_eq!(test_module_ranges(text), vec![(1, 4)]);
+        assert_eq!(crate_gitea_lines(text), vec![5]);
+        let spanning = "#[cfg(test)]\nmod probe_hide {\n    /* {\n    still a comment */\n    fn probe_fn() {}\n}\nuse crate::gitea::GiteaClient;\n";
+        assert_eq!(test_module_ranges(spanning), vec![(1, 5)]);
+        assert_eq!(crate_gitea_lines(spanning), vec![6]);
+    }
+
+    #[test]
+    fn test_only_module_declaration_is_recognised() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("obs");
+        assert!(is_test_only_module(&root.join("test_support.rs")));
+        assert!(!is_test_only_module(&root.join("forward_check.rs")));
+        assert!(!is_test_only_module(&root.join("mod.rs")));
+        assert!(!is_test_only_module(&root.join("types.rs")));
+    }
+
+    #[test]
+    fn test_only_declaration_names_the_declared_module_only() {
+        let text = "#[cfg(test)]\npub(crate) mod test_support;\npub(crate) mod types;\n";
+        assert!(declares_test_only_module(text, "test_support"));
+        assert!(!declares_test_only_module(text, "types"));
+        assert!(declares_test_only_module(
+            "#[cfg(test)] mod test_support;\n",
+            "test_support"
+        ));
+        assert!(!declares_test_only_module(
+            "#[cfg(test)] mod test_support;\n",
+            "types"
+        ));
+        let commented = "/// Modules under #[cfg(test)] are test-only.\npub(crate) mod types;\n";
+        assert!(!declares_test_only_module(commented, "types"));
+        let commented_real = "/// Modules under #[cfg(test)] are test-only.\n#[cfg(test)]\npub(crate) mod test_support;\n";
+        assert!(declares_test_only_module(commented_real, "test_support"));
+        assert!(!declares_test_only_module(commented_real, "types"));
+        let doc_lines = "#[cfg(test)]\n/// First doc line.\n/// Second doc line.\npub(crate) mod planted_probe2;\n";
+        assert!(declares_test_only_module(doc_lines, "planted_probe2"));
+        assert!(!declares_test_only_module(doc_lines, "types"));
+        let attributed = "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod planted_probe2;\n";
+        assert!(declares_test_only_module(attributed, "planted_probe2"));
+        let use_between = "#[cfg(test)]\nuse crate::foo::Bar;\npub(crate) mod planted_probe2;\n";
+        assert!(!declares_test_only_module(use_between, "planted_probe2"));
+        let shared_line = "#[cfg(test)] use crate::foo::Bar;\npub(crate) mod planted_probe2;\n";
+        assert!(!declares_test_only_module(shared_line, "planted_probe2"));
     }
 }

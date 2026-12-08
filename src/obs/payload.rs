@@ -21,6 +21,7 @@ use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::Debug;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::maintainership::Maintainership;
 use crate::obs_name::{is_home_project, is_plausible_devel_target, valid_obs_name};
 use crate::spec::{parse_spec, SpecInfo};
 use crate::version::compare_versions;
@@ -2486,6 +2487,47 @@ pub trait ScmHead {
     /// The expected git head for `scmsync`: the commit the OBS
     /// side must carry for the source to be current.
     fn expected_head_for_scmsync(&self, scmsync: &str) -> Result<String, GeectlError>;
+}
+
+/// The failure of a maintainership read: the file could not
+/// be read, or the file read but did not parse as a
+/// maintainership document. The checker reports the two kinds
+/// with different messages, so the distinction travels with the
+/// error instead of living in the reader.
+#[derive(Debug)]
+pub enum MaintainershipReadError {
+    /// The `_maintainership.json` file could not be read.
+    Read(GeectlError),
+    /// The file read but did not parse as a maintainership document.
+    Parse(GeectlError),
+}
+
+/// The reads the forward check needs from the git side: the
+/// maintainership entry for a repo, and the workflow config
+/// beside it. The forward check reads them through this trait,
+/// never through a Gitea type, so `obs` does not depend on
+/// `gitea`; `GiteaClient` implements it in `gitea.rs`.
+pub trait MaintainershipReader {
+    /// The maintainership document for a repo at a ref: the
+    /// project maintainers and the per-package maintainers. A
+    /// repo without the file is `NotFound`, never an empty
+    /// maintainership — the caller asked for that repo's
+    /// maintainers.
+    fn maintainership(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Maintainership, MaintainershipReadError>;
+
+    /// The workflow config body for a repo at a ref: `Ok(None)`
+    /// when the repo carries no `workflow.config`.
+    fn workflow_config(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Option<String>, GeectlError>;
 }
 
 /// A lazy resolver for the expected head: resolving reads config,

@@ -27,6 +27,7 @@
 //! person's identity.
 
 use crate::auth::{alias_for_url, same_api_url, Credentials};
+use crate::branch_marker::validate_git_branch_name_for_clone;
 use crate::changelog::changes::{added_entry_spans, normalize_changes_content};
 use crate::changelog::validate::{
     entry_sequence_finding_refuses, validate, PackageSnapshot, Rule, ValidateOptions,
@@ -41,8 +42,8 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::classify_git_failure;
 use crate::git_runner::{git_command, git_error, run_git, run_git_inner, GIT_TIMEOUT};
 use crate::gitea::{
-    looks_like_commit_sha, looks_like_full_commit_sha, looks_like_full_sha1, percent_decode,
-    scmsync_tracking_branch, validate_git_branch_name_for_clone, validate_gitea_name, GiteaClient,
+    looks_like_commit_sha, looks_like_full_commit_sha, looks_like_full_sha1,
+    scmsync_tracking_branch, validate_gitea_name, GiteaClient,
 };
 use crate::local_build::LocalBuild;
 use crate::obs::common::parse_obsinfo_commit;
@@ -56,7 +57,7 @@ use crate::plan::truncate_plan_text;
 use crate::pull_request::{
     PullRequestClient, PullRequestRef, PullRequestStatus, SubmittedProvenance,
 };
-use crate::url::{build_url, normalize_repo_url};
+use crate::url::{build_url, normalize_repo_url, percent_decode};
 use crate::xml::XmlDoc;
 use fs2::FileExt;
 use sha2::{Digest, Sha256};

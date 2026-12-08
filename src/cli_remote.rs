@@ -84,16 +84,17 @@ use crate::auth::{
     Credentials, EnvGiteaAuth, EnvObsAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR,
     GITEA_TOKEN_VAR, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
 };
+use crate::branch_marker::validate_git_branch_name;
 use crate::cli_gitea;
 use crate::config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::{git_error, run_git};
 use crate::gitea::{
-    looks_like_full_commit_sha, parse_scmsync_url, scmsync_ref, validate_git_branch_name,
-    validate_gitea_name, validate_gitea_team_name, validate_scmsync_base, GiteaAccess,
-    GiteaAccessMode, GiteaClient, GiteaTeam, RepoCreateOptions, ScmsyncRef, ScmsyncUrl,
-    TeamCreateOptions, GITEA_TEAM_DESCRIPTION_MAX_LEN,
+    looks_like_full_commit_sha, parse_scmsync_url, scmsync_ref, validate_gitea_name,
+    validate_gitea_team_name, validate_scmsync_base, GiteaAccess, GiteaAccessMode, GiteaClient,
+    GiteaTeam, RepoCreateOptions, ScmsyncRef, ScmsyncUrl, TeamCreateOptions,
+    GITEA_TEAM_DESCRIPTION_MAX_LEN,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::{

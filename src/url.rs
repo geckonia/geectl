@@ -574,6 +574,29 @@ pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
     Ok(format!("{scheme}://{authority}/{path}"))
 }
 
+/// Decode `%XX` sequences in a branch value (the fragment or the
+/// `trackingbranch` value may carry an encoded branch name). A
+/// malformed sequence is left as-is rather than failing the whole
+/// parse — the branch is validated again by the server.
+pub(crate) fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(decoded) = u8::from_str_radix(hex, 16) {
+                out.push(decoded);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1019,21 @@ mod tests {
         assert!(!is_bare_authority("api.opensuse.org:80x"));
         assert!(!is_bare_authority("api.opensuse.org:99999"));
         assert!(!is_bare_authority("[::1]:abc"));
+    }
+
+    #[test]
+    fn percent_decode_decodes_leaves_malformed_and_replaces_invalid_utf8() {
+        assert_eq!(percent_decode("feature%2Fx"), "feature/x");
+        assert_eq!(percent_decode("%2f"), "/");
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("plain"), "plain");
+        // A malformed sequence stays as-is: a bare `%`, a
+        // truncated pair, and non-hex digits.
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("%ZZ"), "%ZZ");
+        // Decoded bytes that are not UTF-8 read lossy.
+        assert_eq!(percent_decode("%FF"), "\u{FFFD}");
+        assert_eq!(percent_decode("%C3%A9"), "é");
     }
 }

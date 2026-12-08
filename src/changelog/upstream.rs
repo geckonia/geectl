@@ -20,6 +20,7 @@
 use super::version::is_prerelease;
 use crate::error::ErrorKind;
 use crate::http::HttpClient;
+use crate::url::percent_decode;
 
 /// One upstream release: the version it publishes, the tag that
 /// carries it, when it was published (normalized to
@@ -333,29 +334,6 @@ fn tag_version<'a>(tag: &'a str, prefix: Option<&str>) -> &'a str {
         Some(prefix) => tag.strip_prefix(prefix).unwrap_or(tag),
         None => norm(tag),
     }
-}
-
-/// Percent-decode a URL segment (`%2F` -> `/`, `+` stays a plus).
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            let hi = (bytes[i + 1] as char).to_digit(16).unwrap_or(0);
-            let lo = (bytes[i + 2] as char).to_digit(16).unwrap_or(0);
-            out.push((hi * 16 + lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `(kind, host, name)` for a single URL, or `None`.

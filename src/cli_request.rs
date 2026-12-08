@@ -76,7 +76,7 @@ use crate::obs::request::{validate_request_id, validate_supersede_ids};
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
     DeletePayload, DeleteTarget, DryRun, FiledMaintenanceIncident, FiledRequest,
-    ForwardActionResult, ForwardCheckResult, ForwardResult, FreshnessOutcome,
+    ForwardActionResult, ForwardCheckResult, ForwardResult, FreshnessOutcome, MaintainershipReader,
     MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel, ObsClient,
     ReleasePayload, Request, RequestAction, RequestComment, RequestHistory, RequestReview,
     RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo,
@@ -863,8 +863,14 @@ pub fn run(
                 let gitea = forward_check_gitea(&gitea_http, debug, instance, client, &todo)?;
                 let mut results = Vec::new();
                 for (project, package) in &todo {
-                    let result = match client.forward_check(project, package, &user, gitea.as_ref())
-                    {
+                    let result = match client.forward_check(
+                        project,
+                        package,
+                        &user,
+                        gitea
+                            .as_ref()
+                            .map(|gitea| gitea as &dyn MaintainershipReader),
+                    ) {
                         Ok(result) => result,
                         Err(err)
                             if err.kind() == ErrorKind::InvalidInput
