@@ -5,8 +5,8 @@
 //! completions can never drift from the CLI.
 
 use crate::{
-    cli_branch, cli_build, cli_changelog, cli_check, cli_gitea, cli_local_build, cli_meta,
-    cli_person, cli_prjconf, cli_pull_request, cli_remote, cli_request, cli_service, maintenance,
+    cli_branch, cli_build, cli_changelog, cli_check, cli_gitea, cli_local_build, cli_maintenance,
+    cli_meta, cli_person, cli_prjconf, cli_pull_request, cli_remote, cli_request, cli_service,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -138,7 +138,7 @@ pub enum Command {
     /// or a Gitea pull request against a maintained branch).
     Maintenance {
         #[command(subcommand)]
-        command: maintenance::MaintenanceCommand,
+        command: cli_maintenance::MaintenanceCommand,
     },
     /// OBS only. Service reads and trigger: list a package's services, their
     /// run state, and trigger a server-side run.
