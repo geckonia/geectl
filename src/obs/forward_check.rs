@@ -2118,40 +2118,39 @@ mod tests {
         // is the newest word from the devel, after the latest
         // accept — the gate compares the decline time, not the
         // filing time.
-        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
-            .with_get(
-                &one_search_url(),
-                &collection(&[
-                    request_xml(
-                        120,
-                        USER,
-                        "accepted",
-                        "2026-11-25T10:00:00",
-                        "2026-11-24T10:00:00",
-                        USER,
-                        "",
-                        PROJECT,
-                        PACKAGE,
-                        None,
-                        PROJECT,
-                        PACKAGE,
-                    ),
-                    request_xml(
-                        124,
-                        USER,
-                        "declined",
-                        "2026-11-26T10:00:00",
-                        "2026-11-20T10:00:00",
-                        "bob",
-                        "needs a changelog entry",
-                        PROJECT,
-                        PACKAGE,
-                        None,
-                        PROJECT,
-                        PACKAGE,
-                    ),
-                ]),
-            );
+        let http = base_http().with_get(
+            &one_search_url(),
+            &collection(&[
+                request_xml(
+                    120,
+                    USER,
+                    "accepted",
+                    "2026-11-25T10:00:00",
+                    "2026-11-24T10:00:00",
+                    USER,
+                    "",
+                    PROJECT,
+                    PACKAGE,
+                    None,
+                    PROJECT,
+                    PACKAGE,
+                ),
+                request_xml(
+                    124,
+                    USER,
+                    "declined",
+                    "2026-11-26T10:00:00",
+                    "2026-11-20T10:00:00",
+                    "bob",
+                    "needs a changelog entry",
+                    PROJECT,
+                    PACKAGE,
+                    None,
+                    PROJECT,
+                    PACKAGE,
+                ),
+            ]),
+        );
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::DevelDeclined);
         assert_eq!(result.detail, "124 by bob: needs a changelog entry");
@@ -2163,39 +2162,38 @@ mod tests {
         // No `created` attribute at all: the decline still counts,
         // because the gate compares the decline time, which the
         // server always sends — never the filing time.
-        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
-            .with_get(
-                &one_search_url(),
-                &collection(&[
-                    request_xml(
-                        120,
-                        USER,
-                        "accepted",
-                        "2026-11-25T10:00:00",
-                        "2026-11-24T10:00:00",
-                        USER,
-                        "",
-                        PROJECT,
-                        PACKAGE,
-                        None,
-                        PROJECT,
-                        PACKAGE,
-                    ),
-                    request_xml_no_created(
-                        124,
-                        USER,
-                        "declined",
-                        "2026-11-26T10:00:00",
-                        "bob",
-                        "needs a changelog entry",
-                        PROJECT,
-                        PACKAGE,
-                        None,
-                        PROJECT,
-                        PACKAGE,
-                    ),
-                ]),
-            );
+        let http = base_http().with_get(
+            &one_search_url(),
+            &collection(&[
+                request_xml(
+                    120,
+                    USER,
+                    "accepted",
+                    "2026-11-25T10:00:00",
+                    "2026-11-24T10:00:00",
+                    USER,
+                    "",
+                    PROJECT,
+                    PACKAGE,
+                    None,
+                    PROJECT,
+                    PACKAGE,
+                ),
+                request_xml_no_created(
+                    124,
+                    USER,
+                    "declined",
+                    "2026-11-26T10:00:00",
+                    "bob",
+                    "needs a changelog entry",
+                    PROJECT,
+                    PACKAGE,
+                    None,
+                    PROJECT,
+                    PACKAGE,
+                ),
+            ]),
+        );
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::DevelDeclined);
         assert_eq!(result.detail, "124 by bob: needs a changelog entry");
@@ -2246,6 +2244,52 @@ mod tests {
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::Due);
         assert_eq!(result.detail, "");
+        assert_eq!(result.request_id, None);
+    }
+
+    #[test]
+    fn forward_check_same_second_decline_reads_as_superseded_after_accept() {
+        // v1 declined in the same second v2 was accepted. The
+        // decline reads as superseded, not as the newest word
+        // from the devel.
+        let http = no_accepted_forwards(factory_tree_present(factory_meta_absent(base_http())))
+            .with_get(
+                &one_search_url(),
+                &collection(&[
+                    request_xml(
+                        120,
+                        USER,
+                        "accepted",
+                        "2026-11-25T10:00:00",
+                        "2026-11-24T10:00:00",
+                        USER,
+                        "",
+                        PROJECT,
+                        PACKAGE,
+                        None,
+                        PROJECT,
+                        PACKAGE,
+                    ),
+                    request_xml(
+                        124,
+                        USER,
+                        "declined",
+                        "2026-11-25T10:00:00",
+                        "2026-11-20T10:00:00",
+                        "bob",
+                        "needs a changelog entry",
+                        PROJECT,
+                        PACKAGE,
+                        None,
+                        PROJECT,
+                        PACKAGE,
+                    ),
+                ]),
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Due);
+        assert_eq!(result.detail, "");
+        assert_eq!(result.request_id, None);
     }
 
     #[test]
