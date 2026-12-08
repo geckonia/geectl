@@ -3338,7 +3338,7 @@ mod tests {
     const PR_JSON: &str = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
 
     /// Two reviews, shaped like Gitea 1.24.7 answers.
-    const REVIEWS_JSON: &str = r#"[{"user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}, {"user": {"login": "mimi1vx"}, "state": "COMMENT", "body": "One nit.", "dismissed": false, "submitted_at": "2026-11-22T19:53:10Z"}]"#;
+    const REVIEWS_JSON: &str = r#"[{"id": 1, "user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}, {"id": 2, "user": {"login": "mimi1vx"}, "state": "COMMENT", "body": "One nit.", "dismissed": false, "submitted_at": "2026-11-22T19:53:10Z"}]"#;
 
     fn fixture_obs_pull_request() -> PullRequest {
         let request = parse_request(REQUEST_XML).expect("fixture request parses");
@@ -3350,6 +3350,14 @@ mod tests {
         let reviews: Vec<GiteaReview> =
             serde_json::from_str(REVIEWS_JSON).expect("fixture reviews parse");
         PullRequest::from_gitea("openSUSE", "geectl", &pr, &reviews).expect("fixture PR maps")
+    }
+
+    #[test]
+    fn gitea_fixture_reviews_carry_their_event_ids() {
+        let pr = fixture_gitea_pull_request();
+        assert_eq!(pr.reviews.len(), 2);
+        assert_eq!(pr.reviews[0].event_id, Some(1));
+        assert_eq!(pr.reviews[1].event_id, Some(2));
     }
 
     #[test]
@@ -3439,6 +3447,8 @@ mod tests {
         assert_eq!(payload["reviews"][0]["reviewer"], "plusky");
         assert_eq!(payload["reviews"][0]["state"], "approved");
         assert_eq!(payload["reviews"][0]["comment"], "Looks good.");
+        assert_eq!(payload["reviews"][0]["event_id"], 1);
+        assert_eq!(payload["reviews"][1]["event_id"], 2);
         assert_eq!(payload["labels"][0], "bug");
 
         // Every id, name and revision in the JSON appears in the text.
@@ -3774,6 +3784,7 @@ mod tests {
             reviewer: "plusky".to_string(),
             team_id: None,
             group: None,
+            event_id: None,
             state: crate::pull_request::OpinionState::Approved,
             comment: "Looks good.".to_string(),
             when: Some("2026-11-22T19:52:58Z".to_string()),

@@ -363,6 +363,11 @@ pub struct ReviewOpinion {
     /// on Gitea, which names teams by id, not groups.
     #[serde(default)]
     pub group: Option<String>,
+    /// The server-side review-event id, when the backend records
+    /// one: the Gitea review id. Always `None` on OBS, whose
+    /// `<review>` carries no id.
+    #[serde(default)]
+    pub event_id: Option<i64>,
     /// The review's state.
     pub state: OpinionState,
     /// The review's comment, when it carries one.
@@ -562,7 +567,8 @@ impl PullRequest {
     /// the first action's — a request with several actions reads
     /// its first, and `action_count` names how many actions it
     /// carries. A review reads its asked-of target as the
-    /// reviewer.
+    /// reviewer; OBS carries no review-event id, so a review's
+    /// `event_id` is always `None` on this arm.
     pub fn from_obs(request: &Request) -> Result<Self, GeectlError> {
         let (source, target) = request
             .actions
@@ -581,6 +587,7 @@ impl PullRequest {
                 reviewer: target.describe(),
                 team_id: None,
                 group: review.by_group.clone(),
+                event_id: None,
                 state: OpinionState::from(review.state),
                 comment: review.comment.clone(),
                 when: review.when.clone(),
@@ -3164,6 +3171,7 @@ impl<'a> PullRequestClient<'a> {
                     reviewer: target.describe(),
                     team_id: None,
                     group: target.by_group.clone(),
+                    event_id: None,
                     state: OpinionState::from(state),
                     comment: message.unwrap_or_default().to_string(),
                     when: None,
@@ -3632,6 +3640,7 @@ fn opinion_from_gitea_review(review: &GiteaReview) -> Result<ReviewOpinion, Geec
         reviewer,
         team_id: review.team.as_ref().map(|team| team.id),
         group: None,
+        event_id: review.id,
         state: OpinionState::from_gitea(&review.state, review.dismissed)?,
         // Terminal control characters are stripped from the
         // review comment: reviewer text, rendered to the terminal.
@@ -4800,12 +4809,22 @@ mod tests {
         let team = opinion_from_gitea_review(&reviews[1]).unwrap();
         assert_eq!(team.reviewer, "@probe-team");
         assert_eq!(team.team_id, Some(3));
+        assert_eq!(team.event_id, Some(2));
         assert_eq!(team.group, None);
         assert_eq!(team.state, OpinionState::Asked);
         let user = opinion_from_gitea_review(&reviews[0]).unwrap();
         assert_eq!(user.reviewer, "bob");
         assert_eq!(user.team_id, None);
+        assert_eq!(user.event_id, Some(1));
         assert_eq!(user.group, None);
+    }
+
+    #[test]
+    fn obs_reviews_carry_no_event_id() {
+        let request = crate::obs::parse_request(REQUEST_XML).expect("fixture request parses");
+        let pull_request = PullRequest::from_obs(&request).expect("fixture request maps");
+        assert_eq!(pull_request.reviews.len(), 1);
+        assert_eq!(pull_request.reviews[0].event_id, None);
     }
 
     #[test]
@@ -4842,6 +4861,7 @@ mod tests {
                 reviewer: "dimstar".to_string(),
                 team_id: None,
                 group: None,
+                event_id: None,
                 state: OpinionState::Approved,
                 comment: String::new(),
                 when: None,
@@ -4860,10 +4880,25 @@ mod tests {
         assert_eq!(json["reviews"][0]["state"], "approved");
         assert_eq!(json["reviews"][0]["team_id"], serde_json::Value::Null);
         assert_eq!(json["reviews"][0]["group"], serde_json::Value::Null);
+        assert_eq!(json["reviews"][0]["event_id"], serde_json::Value::Null);
         assert_eq!(json["action_count"], 1);
         assert_eq!(json["labels"], serde_json::json!([]));
         let round_tripped: PullRequest = serde_json::from_value(json).unwrap();
         assert_eq!(round_tripped, pull_request);
+    }
+
+    #[test]
+    fn review_opinion_json_without_event_id_reads_as_none() {
+        let json = serde_json::json!({
+            "reviewer": "dimstar",
+            "team_id": null,
+            "group": null,
+            "state": "approved",
+            "comment": "",
+            "when": null
+        });
+        let opinion: ReviewOpinion = serde_json::from_value(json).unwrap();
+        assert_eq!(opinion.event_id, None);
     }
 
     #[test]
@@ -4964,7 +4999,7 @@ mod tests {
     const PR_JSON: &str = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
 
     /// Two reviews, shaped like Gitea 1.24.7 answers.
-    const REVIEWS_JSON: &str = r#"[{"user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}, {"user": {"login": "mimi1vx"}, "state": "COMMENT", "body": "One nit.", "dismissed": false, "submitted_at": "2026-11-22T19:53:10Z"}]"#;
+    const REVIEWS_JSON: &str = r#"[{"id": 1, "user": {"login": "plusky"}, "state": "APPROVED", "body": "Looks good.", "dismissed": false, "submitted_at": "2026-11-22T19:52:58Z"}, {"id": 2, "user": {"login": "mimi1vx"}, "state": "COMMENT", "body": "One nit.", "dismissed": false, "submitted_at": "2026-11-22T19:53:10Z"}]"#;
 
     /// An issue-search item, shaped like Gitea 1.24.7 answers.
     fn issue_json(number: u64, state: &str, merged: bool, author: &str) -> String {
