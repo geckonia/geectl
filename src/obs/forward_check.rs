@@ -1062,8 +1062,19 @@ impl<'a> Checker<'a> {
             }
             Err(err) => return Err(err),
         };
-        let Some((devel_project, devel_package)) = meta.devel else {
-            return Ok(None);
+        let (devel_project, devel_package) = match meta.devel {
+            Some(pair) => pair,
+            None => {
+                // No devel in the meta: the git index answers for a
+                // Factory package — a git-backed devel package
+                // carries no `<devel>` in its meta, only a line in
+                // the file. No record in either index reads as no
+                // wrong devel, and the verdict is None as before.
+                match self.obs.devel_packages_lookup(self.package)? {
+                    Some(pair) => pair,
+                    None => return Ok(None),
+                }
+            }
         };
         if devel_project == self.project {
             return Ok(None);
@@ -2533,6 +2544,45 @@ mod tests {
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
         assert_eq!(result.detail, "openSUSE:Factory develops it in devel:other");
+    }
+
+    #[test]
+    fn forward_check_wrong_devel_when_the_git_index_develops_elsewhere() {
+        // The Factory meta records no devel, but the git index
+        // maps the package elsewhere: the verdict reads the file's
+        // record the same way it reads the meta's.
+        let http = FakeHttp::new()
+            .with_get(&one_search_url(), &collection(&[]))
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, PACKAGE),
+                &package_meta_xml(FACTORY_PROJECT, PACKAGE, None, &[], &[], None),
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                &format!("{PACKAGE} devel:other\n"),
+            )
+            .with_get_error(&directory_url("devel:other", PACKAGE), ErrorKind::NotFound);
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
+        assert_eq!(result.detail, "openSUSE:Factory develops it in devel:other");
+    }
+
+    #[test]
+    fn forward_check_git_index_failure_is_an_error_not_a_verdict() {
+        // A failed git index read must never read as "no devel
+        // mapping": the Factory meta records none and the file
+        // cannot be read, so the check errors instead of deciding.
+        let http = FakeHttp::new()
+            .with_get(&one_search_url(), &collection(&[]))
+            .with_get(
+                &package_meta_url(FACTORY_PROJECT, PACKAGE),
+                &package_meta_xml(FACTORY_PROJECT, PACKAGE, None, &[], &[], None),
+            );
+        let client = obs_client(&http);
+        let err = client
+            .forward_check(PROJECT, PACKAGE, USER, None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
 
     #[test]

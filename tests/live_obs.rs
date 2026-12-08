@@ -89,13 +89,13 @@ use geectl::http::{HttpClient, Timeout, UreqClient};
 use geectl::obs::{
     AddRolePayload, AggregateOptions, BranchOptions, BuildFlag, BuildLogQuery, ChangeDevelPayload,
     CopyOptions, CopyProjectOptions, CreatePackageOptions, DeletePackageOptions, DeletePayload,
-    DeleteProjectOptions, DeleteTarget, DevelGuardBypass, DownloadMaster, DryRun, FilePatchStatus,
-    HistoryEntry, LinkOptions, LinkRevision, MaintenanceBranchOptions, MaintenanceIncidentPayload,
-    MaintenanceReleasePayload, NamedRole, ObsClient, PackageDiffStatus, PrjconfFindingKind,
-    ReleaseOptions, ReleasePayload, ReleaseTarget, Repository, RepositoryDownload, Request,
-    RequestAction, RequestSearch, RequestState, ResultsQuery, ReviewState, ReviewTarget,
-    RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceUpdate, SrFiling, SrPayload,
-    StagingReadOptions,
+    DeleteProjectOptions, DeleteTarget, DevelGuardBypass, DevelRecord, DevelSource, DownloadMaster,
+    DryRun, FilePatchStatus, HistoryEntry, LinkOptions, LinkRevision, MaintenanceBranchOptions,
+    MaintenanceIncidentPayload, MaintenanceReleasePayload, NamedRole, ObsClient, PackageDiffStatus,
+    PrjconfFindingKind, ReleaseOptions, ReleasePayload, ReleaseTarget, Repository,
+    RepositoryDownload, Request, RequestAction, RequestSearch, RequestState, ResultsQuery,
+    ReviewState, ReviewTarget, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
+    SourceUpdate, SrFiling, SrPayload, StagingReadOptions,
 };
 use geectl::pull_request::{
     OpinionState, PullRequestClient, PullRequestRef, PullRequestStatus, SubmitTarget,
@@ -699,7 +699,11 @@ fn live_devel_project_returns_pair() {
         public
             .devel_project(&factory, &package)
             .expect("devel lookup on the live instance"),
-        Some((devel.clone(), package.clone()))
+        Some(DevelRecord {
+            project: devel.clone(),
+            package: package.clone(),
+            source: DevelSource::ObsMeta,
+        })
     );
     // A devel set without a package keeps this package's name: the
     // setter omits the package attribute, so the read-back pair must
@@ -718,7 +722,11 @@ fn live_devel_project_returns_pair() {
         public
             .devel_project(&factory, &package)
             .expect("devel lookup on the live instance"),
-        Some((devel.clone(), package.clone()))
+        Some(DevelRecord {
+            project: devel.clone(),
+            package: package.clone(),
+            source: DevelSource::ObsMeta,
+        })
     );
     // A cross-package mapping: this package's devel is another
     // package in the devel project, and the pair must carry it.
@@ -746,7 +754,11 @@ fn live_devel_project_returns_pair() {
         public
             .devel_project(&factory, &package)
             .expect("devel lookup on the live instance"),
-        Some((devel, devel_package))
+        Some(DevelRecord {
+            project: devel,
+            package: devel_package,
+            source: DevelSource::ObsMeta,
+        })
     );
 }
 

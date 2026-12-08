@@ -259,7 +259,7 @@ pub(crate) fn refuse_devel_project_target(
         return Ok(());
     }
     match client.devel_project(FACTORY_PROJECT, package)? {
-        Some((devel_project, _)) if devel_project.as_str() == project => {
+        Some(record) if record.project.as_str() == project => {
             // The bypass flag differs per operation:
             // delete-package, branch-package and link-package
             // split server force from the guard bypass, so their
@@ -2694,10 +2694,15 @@ mod tests {
         }
         // A package with no devel mapping in Factory (or not in
         // Factory at all) has nothing to protect.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
         let client = ObsClient::new(&http);
         assert!(refuse_devel_project_target(
             &client,

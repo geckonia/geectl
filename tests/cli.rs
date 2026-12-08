@@ -10413,6 +10413,16 @@ fn serve_obs_aliased_filing(
                 )
             } else if target.contains("/_scmsync.obsinfo") {
                 (200, obsinfo.clone())
+            } else if target.contains("/source/openSUSE:Factory/gsl/_meta") {
+                // The Factory record names the filing target as
+                // the devel: the submit check reads the record
+                // from the meta and never falls back to the
+                // devel-packages index.
+                (
+                    200,
+                    "<package name=\"gsl\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"gsl\"/></package>"
+                        .to_string(),
+                )
             } else if target.contains("/_meta") {
                 (200, source_meta.clone())
             } else if target.contains("search/request") {

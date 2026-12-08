@@ -34,6 +34,8 @@ use super::CreatedToken;
 use super::DeletePackageOptions;
 use super::DeleteProjectOptions;
 use super::DevelGuardBypass;
+use super::DevelRecord;
+use super::DevelSource;
 use super::DirectoryListing;
 use super::DownloadMaster;
 use super::DryRun;
@@ -2670,19 +2672,24 @@ enum ObsinfoRead {
 }
 
 impl<'a> ObsClient<'a> {
-    /// Return the devel (project, package) pair for `package` in
-    /// project `project`, or None when no devel mapping is
-    /// registered. `GET /public/source/<project>/<package>/_meta`; a
-    /// public read, no credentials. The pair comes from the package
-    /// meta (`<devel project package/>`): the package half can differ
-    /// from the queried package name, so only the pair carries it. A
-    /// 404 is None as well: the package is not there, so it has no
-    /// devel mapping. Any other failed lookup is an error, never None.
+    /// Return the recorded devel project and package for `package`
+    /// in project `project`, with the index that answered, or None
+    /// when no devel mapping is registered. `GET
+    /// /public/source/<project>/<package>/_meta`; a public read, no
+    /// credentials. The pair comes from the package meta (`<devel
+    /// project package/>`): the package half can differ from the
+    /// queried package name, so only the pair carries it. A 404 is
+    /// None as well: the package is not there, so it has no devel
+    /// mapping. Any other failed lookup is an error, never None.
+    /// For a Factory package whose meta records no devel, the
+    /// Factory devel-packages file answers instead: a git-backed
+    /// devel package carries no `<devel>` in its meta, only a line
+    /// in `pkgs/_meta/devel_packages`.
     pub fn devel_project(
         &self,
         project: &str,
         package: &str,
-    ) -> Result<Option<(String, String)>, GeectlError> {
+    ) -> Result<Option<DevelRecord>, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
             if !valid_obs_name(value) {
                 return Err(GeectlError::new(
@@ -2700,7 +2707,19 @@ impl<'a> ObsClient<'a> {
             Err(e) => return Err(e),
         };
         let Some((devel_project, devel_package)) = meta.devel else {
-            return Ok(None);
+            // No recorded devel in the meta: for a Factory package
+            // the git index answers instead. Any other project has
+            // no such index, so no record stays None.
+            if project != FACTORY_PROJECT {
+                return Ok(None);
+            }
+            return Ok(self
+                .devel_packages_lookup(package)?
+                .map(|(project, package)| DevelRecord {
+                    project,
+                    package,
+                    source: DevelSource::DevelPackages,
+                }));
         };
         // Both halves come from network XML, so they are validated at
         // the source like any other interpolated value: a devel name
@@ -2715,7 +2734,11 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        Ok(Some((devel_project, devel_package)))
+        Ok(Some(DevelRecord {
+            project: devel_project,
+            package: devel_package,
+            source: DevelSource::ObsMeta,
+        }))
     }
 
     /// The default submit target for a source package: the
@@ -2736,15 +2759,15 @@ impl<'a> ObsClient<'a> {
         factory_package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
         match self.devel_project(FACTORY_PROJECT, factory_package)? {
-            Some((devel_project, devel_package))
-                if devel_project == source_project && devel_package == source_package =>
+            Some(record)
+                if record.project == source_project && record.package == source_package =>
             {
                 Ok(Some((
                     FACTORY_PROJECT.to_string(),
                     factory_package.to_string(),
                 )))
             }
-            Some(pair) => Ok(Some(pair)),
+            Some(record) => Ok(Some((record.project, record.package))),
             None => Ok(None),
         }
     }
@@ -2760,10 +2783,11 @@ impl<'a> ObsClient<'a> {
     pub fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
         // `devel_project` validates both halves at the source, so
         // the names are safe to interpolate here.
-        let (project, devel_package) = match self.devel_project(FACTORY_PROJECT, package)? {
-            Some(pair) => pair,
+        let record = match self.devel_project(FACTORY_PROJECT, package)? {
+            Some(record) => record,
             None => return Ok(None),
         };
+        let (project, devel_package) = (record.project, record.package);
         let url = build_url(
             &self.base,
             &[
@@ -5158,12 +5182,14 @@ impl<'a> ObsClient<'a> {
     /// whose meta names `project` as its devel project. With `term`,
     /// the substring match of [`ObsClient::search_packages`] is combined
     /// with the devel predicate (XPath `and`); without one, every package the
-    /// devel project develops. Requires credentials; an unexpected
-    /// response is an error, never an empty list. The project is a
-    /// project name, validated as one; the term, when given, is
-    /// validated like a search term — both go into single-quoted
-    /// XPath string literals, where a quote would break out of the
-    /// literal (XPath has no string escape).
+    /// devel project develops. The Factory devel-packages file is
+    /// unioned in: a git-backed devel package carries no `<devel>`
+    /// in its meta, so the search alone never lists it. Requires
+    /// credentials; an unexpected response is an error, never an
+    /// empty list. The project is a project name, validated as one;
+    /// the term, when given, is validated like a search term — both
+    /// go into single-quoted XPath string literals, where a quote
+    /// would break out of the literal (XPath has no string escape).
     ///
     /// An agent searches by devel project to list what a devel
     /// project develops, for example when checking what lands in
@@ -5201,12 +5227,52 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_package_search(&body).ok_or_else(|| {
+        let mut matches = parse_package_search(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS package search response for devel project {project:?}"),
             )
-        })
+        })?;
+        // The git index maps Factory packages the OBS search cannot
+        // see: a git-backed devel package carries no `<devel>` in
+        // its meta, so the search never matches it. Union the index
+        // entries for this devel project, as Factory packages with
+        // no title or description — the file carries neither. A
+        // term filters by package name, the same substring the OBS
+        // match applies to the name; a file entry the search
+        // already returned is not listed twice. A file fetch
+        // failure is an error, never a silently partial list.
+        let union_start = matches.len();
+        for (name, devel) in self.devel_packages_index()?.iter() {
+            let Some(mapped) = devel else {
+                continue;
+            };
+            if mapped != project {
+                continue;
+            }
+            if let Some(term) = &term {
+                if !name.contains(*term) {
+                    continue;
+                }
+            }
+            if matches
+                .iter()
+                .any(|m| m.project == FACTORY_PROJECT && m.name == *name)
+            {
+                continue;
+            }
+            matches.push(PackageMatch {
+                name: name.clone(),
+                project: FACTORY_PROJECT.to_string(),
+                title: None,
+                description: None,
+            });
+        }
+        // The index is a map, so the unioned entries arrived in
+        // iteration order: sort the tail back into name order, so
+        // the listing reads the same every time.
+        matches[union_start..].sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(matches)
     }
 
     /// Search packages developed in package `package` of project
@@ -5225,7 +5291,10 @@ impl<'a> ObsClient<'a> {
     /// that is the devel package of another package: the
     /// devel-delete guard (#869) and the stricter delete guard,
     /// which refuses deleting a repo that is the scmsync source
-    /// for a Factory devel source.
+    /// for a Factory devel source. The git index is unioned in
+    /// like the devel-project search: a Factory package whose
+    /// devel lives only in the file is a dependent too, or the
+    /// guards would pass and a devel source could be deleted.
     pub fn search_packages_by_devel_package(
         &self,
         project: &str,
@@ -5252,14 +5321,48 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_package_search(&body).ok_or_else(|| {
+        let mut matches = parse_package_search(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
                     "unexpected OBS package search response for devel package {project}/{package}"
                 ),
             )
-        })
+        })?;
+        // The git index maps Factory packages the OBS search cannot
+        // see: a git-backed devel package carries no `<devel>` in
+        // its meta, so the search never matches it. Union the index
+        // entries for this devel package — the file keys the devel
+        // package by the Factory package's own name — as Factory
+        // packages with no title or description. A file entry the
+        // search already returned is not listed twice. A file fetch
+        // failure is an error, never a silently partial list.
+        let union_start = matches.len();
+        for (name, devel) in self.devel_packages_index()?.iter() {
+            let Some(mapped) = devel else {
+                continue;
+            };
+            if mapped != project || name != package {
+                continue;
+            }
+            if matches
+                .iter()
+                .any(|m| m.project == FACTORY_PROJECT && m.name == *name)
+            {
+                continue;
+            }
+            matches.push(PackageMatch {
+                name: name.clone(),
+                project: FACTORY_PROJECT.to_string(),
+                title: None,
+                description: None,
+            });
+        }
+        // The index is a map, so the unioned entries arrived in
+        // iteration order: sort the tail back into name order, so
+        // the listing reads the same every time.
+        matches[union_start..].sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(matches)
     }
 
     /// List the packages devel project `project` develops, as
@@ -7815,10 +7918,11 @@ mod tests {
         let client = ObsClient::new(&http);
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
-            Some((
-                "devel:languages:python".to_string(),
-                "python-foo".to_string()
-            ))
+            Some(DevelRecord {
+                project: "devel:languages:python".to_string(),
+                package: "python-foo".to_string(),
+                source: DevelSource::ObsMeta,
+            })
         );
         // The public read carries no credentials.
         assert_eq!(
@@ -7832,15 +7936,144 @@ mod tests {
 
     #[test]
     fn devel_project_missing_is_none() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
-        );
+        // No devel in the meta, and the git index carries no
+        // mapping for the package either: no record in either
+        // index is None.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
         let client = ObsClient::new(&http);
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             None
         );
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
+                    false
+                ),
+                (
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    false
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn devel_project_falls_back_to_the_git_index() {
+        // No devel in the meta, but the git index maps the
+        // package: the record answers, with the index named.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\nfoo devel:openSUSE:Factory\n",
+            );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client.devel_project("openSUSE:Factory", "foo").unwrap(),
+            Some(DevelRecord {
+                project: "devel:openSUSE:Factory".to_string(),
+                package: "foo".to_string(),
+                source: DevelSource::DevelPackages,
+            })
+        );
+    }
+
+    #[test]
+    fn devel_project_prefers_meta_over_the_git_index() {
+        // The meta records a devel and the file maps the package
+        // elsewhere: the meta answers, and the file is never
+        // fetched.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client.devel_project("openSUSE:Factory", "foo").unwrap(),
+            Some(DevelRecord {
+                project: "devel:languages:python".to_string(),
+                package: "python-foo".to_string(),
+                source: DevelSource::ObsMeta,
+            })
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn devel_project_skips_the_git_index_for_other_projects() {
+        // The git index maps Factory packages only: a package in
+        // another project with no recorded devel stays None
+        // without a file fetch.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/devel:languages:python/foo/_meta",
+            "<package name=\"foo\" project=\"devel:languages:python\"></package>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .devel_project("devel:languages:python", "foo")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/devel:languages:python/foo/_meta"
+                    .to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn devel_project_git_index_entry_without_a_devel_is_none() {
+        // A one-field line names a package with no devel project
+        // recorded in the file: no record in either index is None.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "foo\n");
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client.devel_project("openSUSE:Factory", "foo").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn devel_project_git_index_failure_is_error_not_none() {
+        // A failed fallback must never read as "no devel
+        // mapping": the meta records none and the file cannot be
+        // read, so the lookup errors instead of answering None.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+        );
+        let client = ObsClient::new(&http);
+        let err = client.devel_project("openSUSE:Factory", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
 
     #[test]
@@ -7869,7 +8102,11 @@ mod tests {
         let client = ObsClient::new(&http);
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
-            Some(("devel:languages:python".to_string(), "foo".to_string()))
+            Some(DevelRecord {
+                project: "devel:languages:python".to_string(),
+                package: "foo".to_string(),
+                source: DevelSource::ObsMeta,
+            })
         );
     }
 
@@ -7943,7 +8180,11 @@ mod tests {
         let client = ObsClient::new(&http);
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
-            Some(("devel:languages:python".to_string(), "foo".to_string()))
+            Some(DevelRecord {
+                project: "devel:languages:python".to_string(),
+                package: "foo".to_string(),
+                source: DevelSource::ObsMeta,
+            })
         );
     }
 
@@ -7986,12 +8227,18 @@ mod tests {
 
     #[test]
     fn default_submit_target_is_none_without_a_recorded_devel() {
-        // No devel recorded for the package: no default, the caller
-        // names the target explicitly.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
-        );
+        // No devel recorded for the package, in the meta or in
+        // the git index: no default, the caller names the target
+        // explicitly.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
         let client = ObsClient::new(&http);
         assert_eq!(
             client
@@ -8060,10 +8307,15 @@ mod tests {
 
     #[test]
     fn devel_version_none_when_no_devel_project() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "qux devel:tools\n",
+            );
         let client = ObsClient::new(&http);
         assert_eq!(client.devel_version("foo").unwrap(), None);
     }
@@ -13515,6 +13767,10 @@ mod tests {
             .package_requests_search_url("home:scarabeus_iv", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
             .with_delete(
@@ -13531,9 +13787,9 @@ mod tests {
                 DevelGuardBypass::Enforce
             )
             .is_ok());
-        // The pre-check search ran first, then the devel search,
-        // then the DELETE.
-        assert_eq!(http.get_calls().len(), 2);
+        // The pre-check search ran first, then the devel search
+        // and the index file it unions in, then the DELETE.
+        assert_eq!(http.get_calls().len(), 3);
         let deleted = http.delete_calls();
         assert_eq!(deleted.len(), 1);
         assert_eq!(
@@ -13820,6 +14076,10 @@ mod tests {
             .package_requests_search_url("devel:tools", "test-pkgA")
             .unwrap();
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(dependents_url, "<collection matches=\"0\"></collection>")
             .with_delete(
@@ -13837,11 +14097,19 @@ mod tests {
             )
             .is_ok());
         // The open-requests search and the dependents search are
-        // the only reads: the bypassed guard never looks the
+        // the only reads besides the index file the dependents
+        // search unions in: the bypassed guard never looks the
         // target up, and the DELETE carries no `force=1`.
         assert_eq!(
             http.get_calls(),
-            vec![(search_url, true), (dependents_url.to_string(), true),]
+            vec![
+                (search_url, true),
+                (dependents_url.to_string(), true),
+                (
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    false
+                ),
+            ]
         );
         assert_eq!(http.delete_calls().len(), 1);
         assert_eq!(
@@ -13872,6 +14140,10 @@ mod tests {
             .package_requests_search_url("devel:tools", "test-pkgA")
             .unwrap();
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(dependents_url, "<collection matches=\"0\"></collection>")
             .with_delete(
@@ -13889,11 +14161,19 @@ mod tests {
             )
             .is_ok());
         // The open-requests search and the dependents search are
-        // the only reads: the bypassed guard never looks the
+        // the only reads besides the index file the dependents
+        // search unions in: the bypassed guard never looks the
         // target up, and the DELETE carries no `force=1`.
         assert_eq!(
             http.get_calls(),
-            vec![(search_url, true), (dependents_url.to_string(), true),]
+            vec![
+                (search_url, true),
+                (dependents_url.to_string(), true),
+                (
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    false
+                ),
+            ]
         );
         assert_eq!(http.delete_calls().len(), 1);
         assert_eq!(
@@ -13923,6 +14203,7 @@ mod tests {
             .package_requests_search_url("home:scarabeus_iv", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "zzz-unrelated devel:zzz-unrelated\n")
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(DEVEL_SEARCH_URL, "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package></collection>")
             .with_delete(
@@ -13951,7 +14232,7 @@ mod tests {
         // Force skips the open-requests search (no canned GET for
         // it exists, so a search would fail) but not the devel
         // guard: the delete is still refused.
-        let http = FakeHttp::new().with_get(DEVEL_SEARCH_URL, "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package></collection>");
+        let http = FakeHttp::new().with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "zzz-unrelated devel:zzz-unrelated\n").with_get(DEVEL_SEARCH_URL, "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = obs
             .delete_package(
@@ -13972,11 +14253,49 @@ mod tests {
     }
 
     #[test]
+    fn delete_package_refuses_a_devel_package_listed_only_in_the_git_index() {
+        // The dependent lives only in the Factory git index: its
+        // meta carries no `<devel>`, so the OBS search finds
+        // nothing — but the delete is still refused, naming the
+        // Factory dependent, and no DELETE is made.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27%20and%20devel%2F%40package%3D%27hwdata%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "hwdata devel:openSUSE:Factory\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = obs
+            .delete_package(
+                "devel:openSUSE:Factory",
+                "hwdata",
+                &DeletePackageOptions {
+                    force: true,
+                    ..Default::default()
+                },
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("openSUSE:Factory/hwdata"));
+        assert!(err.context.contains("change_devel"));
+        assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
     fn delete_package_force_bypasses_precheck_and_forwards_force() {
         // Force skips the open-requests search entirely (no canned
         // GET for it exists, so a search would fail) but still runs
         // the devel search, and forwards force=1 to the API.
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
             .with_delete(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1",
@@ -13995,8 +14314,18 @@ mod tests {
                 DevelGuardBypass::Enforce
             )
             .is_ok());
-        // The only GET is the devel search.
-        assert_eq!(http.get_calls(), vec![(DEVEL_SEARCH_URL.to_string(), true)]);
+        // The GETs are the devel search and the index file it
+        // unions in.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (DEVEL_SEARCH_URL.to_string(), true),
+                (
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    false
+                ),
+            ]
+        );
         assert_eq!(http.delete_calls().len(), 1);
         assert_eq!(
             http.delete_calls()[0].0,
@@ -14010,6 +14339,10 @@ mod tests {
         // osc's `-m` — and it rides alongside force when both
         // are set.
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
             .with_delete(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1&comment=cleanup",
@@ -14041,6 +14374,7 @@ mod tests {
         // server as one `comment` value, not as extra query pairs:
         // the query encoder percent-encodes them all.
         let http = FakeHttp::new()
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "zzz-unrelated devel:zzz-unrelated\n")
             .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
             .with_delete(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo?force=1&comment=a%26b%3Dc%2Bd%20e",
@@ -14304,6 +14638,10 @@ mod tests {
             .package_requests_search_url("home:scarabeus_iv", "foo")
             .unwrap();
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(DEVEL_SEARCH_URL, "<collection matches=\"0\"></collection>")
             .with_delete(
@@ -17692,10 +18030,12 @@ mod tests {
 
     #[test]
     fn search_packages_by_devel_project_sends_the_devel_match_authed() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
-            PACKAGE_SEARCH_FIXTURE,
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "bar devel:tools\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let matches = client
             .search_packages_by_devel_project("devel:languages:python", None)
@@ -17704,26 +18044,126 @@ mod tests {
         assert_eq!(matches[0].name, "foo");
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27"
-                    .to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27"
+                        .to_string(),
+                    true
+                ),
+                (
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    false
+                ),
+            ]
         );
     }
 
     #[test]
     fn search_packages_by_devel_project_with_term_combines_the_substring_match() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/package?match=%28contains%28%40name%2C%27foo%27%29%20or%20contains%28title%2C%27foo%27%29%20or%20contains%28description%2C%27foo%27%29%29%20and%20devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
-            PACKAGE_SEARCH_FIXTURE,
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%28contains%28%40name%2C%27foo%27%29%20or%20contains%28title%2C%27foo%27%29%20or%20contains%28description%2C%27foo%27%29%29%20and%20devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "bar devel:tools\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let matches = client
             .search_packages_by_devel_project("devel:languages:python", Some("foo"))
             .unwrap();
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].name, "foo");
+    }
+
+    #[test]
+    fn search_packages_by_devel_project_unions_the_git_index() {
+        // The OBS search cannot see git-backed devel packages:
+        // they carry no `<devel>` in their meta. The git index
+        // entries for the devel project are unioned in as
+        // Factory packages with no title or description, after
+        // the OBS results.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "hwdata devel:openSUSE:Factory\ncppi devel:openSUSE:Factory\nbar devel:tools\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_devel_project("devel:openSUSE:Factory", None)
+            .unwrap();
+        assert_eq!(matches.len(), 4);
+        assert_eq!(matches[0].name, "foo");
+        assert_eq!(matches[1].name, "foobar");
+        // The unioned entries follow the OBS results in name
+        // order, not the file's order or the map's iteration
+        // order: the file lists hwdata first, the listing reads
+        // cppi first.
+        assert_eq!(matches[2].name, "cppi");
+        assert_eq!(matches[3].name, "hwdata");
+        for m in &matches[2..] {
+            assert_eq!(m.project, "openSUSE:Factory");
+            assert_eq!(m.title, None);
+            assert_eq!(m.description, None);
+        }
+    }
+
+    #[test]
+    fn search_packages_by_devel_project_git_index_entry_duplicates_are_not_listed_twice() {
+        // The search already returns the Factory package: the
+        // file entry for the same package is not listed twice.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:openSUSE:Factory\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_devel_project("devel:openSUSE:Factory", None)
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+    }
+
+    #[test]
+    fn search_packages_by_devel_project_git_index_term_filters_by_name() {
+        // A term filters the file entries by package name: the
+        // file carries no title or description to match on.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%28contains%28%40name%2C%27hw%27%29%20or%20contains%28title%2C%27hw%27%29%20or%20contains%28description%2C%27hw%27%29%29%20and%20devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "hwdata devel:openSUSE:Factory\ncppi devel:openSUSE:Factory\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_devel_project("devel:openSUSE:Factory", Some("hw"))
+            .unwrap();
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[2].name, "hwdata");
+    }
+
+    #[test]
+    fn search_packages_by_devel_project_git_index_failure_is_error() {
+        // A file fetch failure is an error, never a silently
+        // partial list: the search results alone do not answer.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27",
+            PACKAGE_SEARCH_FIXTURE,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_packages_by_devel_project("devel:openSUSE:Factory", None)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
 
     #[test]
@@ -17762,10 +18202,15 @@ mod tests {
 
     #[test]
     fn search_packages_by_devel_package_sends_the_devel_match_authed() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20devel%2F%40package%3D%27foo%27",
-            PACKAGE_SEARCH_FIXTURE,
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20devel%2F%40package%3D%27foo%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let matches = client
             .search_packages_by_devel_package("devel:languages:python", "foo")
@@ -17774,12 +18219,106 @@ mod tests {
         assert_eq!(matches[0].name, "foo");
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20devel%2F%40package%3D%27foo%27"
-                    .to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20devel%2F%40package%3D%27foo%27"
+                        .to_string(),
+                    true
+                ),
+                (
+                    crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
+                    false
+                ),
+            ]
         );
+    }
+
+    #[test]
+    fn search_packages_by_devel_package_unions_the_git_index() {
+        // The OBS search cannot see git-backed devel packages:
+        // they carry no `<devel>` in their meta. The git index
+        // entries for this devel package are unioned in as
+        // Factory packages with no title or description, after
+        // the OBS results. An entry for another package in the
+        // same devel project is not a dependent of this one,
+        // and neither is an entry for another project.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27%20and%20devel%2F%40package%3D%27hwdata%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "hwdata devel:openSUSE:Factory\ncppi devel:openSUSE:Factory\nbar devel:tools\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_devel_package("devel:openSUSE:Factory", "hwdata")
+            .unwrap();
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0].name, "foo");
+        assert_eq!(matches[1].name, "foobar");
+        assert_eq!(matches[2].name, "hwdata");
+        assert_eq!(matches[2].project, "openSUSE:Factory");
+        assert_eq!(matches[2].title, None);
+        assert_eq!(matches[2].description, None);
+    }
+
+    #[test]
+    fn search_packages_by_devel_package_git_index_entry_duplicates_are_not_listed_twice() {
+        // The search already returns the Factory package: the
+        // file entry for the same package is not listed twice.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27%20and%20devel%2F%40package%3D%27foo%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:openSUSE:Factory\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_devel_package("devel:openSUSE:Factory", "foo")
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+    }
+
+    #[test]
+    fn search_packages_by_devel_package_git_index_entry_for_another_package_is_not_a_dependent() {
+        // The file keys the devel package by the Factory
+        // package's own name: an entry for another package in
+        // the same devel project is not this package's
+        // dependent, so it is not unioned in.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27%20and%20devel%2F%40package%3D%27bar%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "hwdata devel:openSUSE:Factory\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let matches = client
+            .search_packages_by_devel_package("devel:openSUSE:Factory", "bar")
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+    }
+
+    #[test]
+    fn search_packages_by_devel_package_git_index_failure_is_error() {
+        // A file fetch failure is an error, never a silently
+        // partial list: the search results alone do not answer.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27%20and%20devel%2F%40package%3D%27hwdata%27",
+            PACKAGE_SEARCH_FIXTURE,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_packages_by_devel_package("devel:openSUSE:Factory", "hwdata")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
 
     #[test]
@@ -17805,10 +18344,15 @@ mod tests {
 
     #[test]
     fn devel_packages_keeps_only_the_factory_matches() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
-            PACKAGE_SEARCH_FIXTURE,
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
+                PACKAGE_SEARCH_FIXTURE,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_packages("devel:languages:python").unwrap(),
@@ -17818,18 +18362,44 @@ mod tests {
 
     #[test]
     fn devel_packages_sorts_and_dedups_names() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
-            "<collection matches=\"3\">\
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Alanguages%3Apython%27",
+                "<collection matches=\"3\">\
         <package name=\"zeta\" project=\"openSUSE:Factory\"/>\
         <package name=\"alpha\" project=\"openSUSE:Factory\"/>\
         <package name=\"alpha\" project=\"openSUSE:Factory\"/>\
         </collection>",
-        );
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_packages("devel:languages:python").unwrap(),
             vec!["alpha".to_string(), "zeta".to_string()]
+        );
+    }
+
+    #[test]
+    fn devel_packages_includes_git_index_entries() {
+        // The search alone lists nothing for devel:openSUSE:Factory,
+        // but the git index maps two packages there: both are
+        // listed, sorted with the search results.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3AopenSUSE%3AFactory%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "hwdata devel:openSUSE:Factory\ncppi devel:openSUSE:Factory\nbar devel:tools\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.devel_packages("devel:openSUSE:Factory").unwrap(),
+            vec!["cppi".to_string(), "hwdata".to_string()]
         );
     }
 

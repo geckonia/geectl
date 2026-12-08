@@ -5258,7 +5258,8 @@ mod tests {
 
     #[test]
     fn no_devel_remediation_line_uses_the_live_and_dry_run_leads() {
-        let data = NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo");
+        let data = NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo")
+            .with_source_git_backed(Some(false));
         assert_eq!(
             no_devel_remediation_line(&data, true),
             "remediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
@@ -5422,11 +5423,13 @@ mod tests {
         for (lead, data) in [
             (
                 "record the devel project first:",
-                NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo"),
+                NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo")
+                    .with_source_git_backed(Some(false)),
             ),
             (
                 "change the devel project:",
-                NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo"),
+                NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo")
+                    .with_source_git_backed(Some(false)),
             ),
             (
                 "record the devel project first:",
@@ -5435,7 +5438,8 @@ mod tests {
                     "foo",
                     "openSUSE:Factory",
                     "foo",
-                ),
+                )
+                .with_source_git_backed(Some(false)),
             ),
         ] {
             let remediation = change_devel_remediation(&data, lead);
@@ -5489,12 +5493,10 @@ mod tests {
             source: "devel:languages:python/foo".to_string(),
             reason: "openSUSE:Factory/foo records no devel for devel:languages:python/foo"
                 .to_string(),
-            no_recorded_devel: Some(NoRecordedDevel::new(
-                "devel:languages:python",
-                "foo",
-                "openSUSE:Factory",
-                "foo",
-            )),
+            no_recorded_devel: Some(
+                NoRecordedDevel::new("devel:languages:python", "foo", "openSUSE:Factory", "foo")
+                    .with_source_git_backed(Some(false)),
+            ),
         };
         let dry_run = DryRun::new(false);
         let value = forward_action_json(&action, &dry_run);
@@ -5661,10 +5663,15 @@ mod tests {
 
     #[test]
     fn resolve_file_target_refuses_without_a_recorded_devel() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "qux devel:tools\n",
+            );
         let client = ObsClient::new(&http);
         let file = file_args_for_target("home:alice:branches:foo", "foo");
         let err = resolve_file_target(&client, &file).unwrap_err();
@@ -5676,8 +5683,16 @@ mod tests {
             "context: {}",
             err.context
         );
+        // The git-backed status was never probed here, so the
+        // remediation names neither the change-devel command
+        // nor the git file.
         assert!(
-            err.remediation().contains("file-change-devel"),
+            err.remediation().contains("could not be determined"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(
+            !err.remediation().contains("file-change-devel"),
             "remediation: {}",
             err.remediation()
         );
@@ -5687,12 +5702,16 @@ mod tests {
     fn resolve_file_target_refusal_names_the_explicit_target_package() {
         // The refusal names the lookup key: the Factory package
         // actually looked up, not the source name — on a rename the
-        // two differ, and the change-devel command must target the
-        // Factory package.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
-        );
+        // two differ, and the context names the Factory package.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "qux devel:tools\n",
+            );
         let client = ObsClient::new(&http);
         let mut file =
             file_args_for_target("home:alice:branches:devel:languages:python", "python-foo");
@@ -5705,8 +5724,22 @@ mod tests {
             "context: {}",
             err.context
         );
+        // The git-backed status was never probed here, so the
+        // remediation names the checked source, not the target —
+        // and neither the change-devel command nor the git file.
         assert!(
-            err.remediation().contains("--target-package 'foo'"),
+            err.remediation().contains("could not be determined"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(
+            err.remediation()
+                .contains("home:alice:branches:devel:languages:python/python-foo"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(
+            !err.remediation().contains("file-change-devel"),
             "remediation: {}",
             err.remediation()
         );
@@ -5754,7 +5787,8 @@ mod tests {
         assert_eq!(value["without_cleanup"], false);
         // The Factory target recorded no devel project: the JSON
         // carries the remediation value in live mode.
-        let data = NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo");
+        let data = NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo")
+            .with_source_git_backed(Some(false));
         let value = no_devel_remediation_value(&data, true);
         let with_remediation = FiledRequest {
             id: "123".to_string(),

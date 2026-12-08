@@ -1,3 +1,7 @@
+use std::sync::Arc;
+use std::sync::OnceLock;
+
+use super::devel_packages::DevelPackagesIndex;
 use super::validate_base;
 use super::OBS_API_BASE;
 use crate::auth::Credentials;
@@ -22,6 +26,17 @@ pub struct ObsClient<'a> {
     pub(crate) base: String,
     pub(crate) credentials: Credentials,
     pub(crate) debug: Debug,
+    /// The parsed Factory devel-packages index, fetched once per
+    /// client and shared: the index is one file read by several
+    /// consultations in a single filing, so the first read
+    /// fetches it once and every consultation shares the same
+    /// parsed index. Only a successful parse is memoized; a
+    /// failed fetch memoizes nothing and the next consultation
+    /// fetches again. A `OnceLock` holds it, so there is no lock
+    /// to poison on the production path. The memo is scoped to
+    /// this client: a client for another instance never reads
+    /// it, and a foreign base never fetches at all.
+    pub(crate) devel_packages_memo: OnceLock<Arc<DevelPackagesIndex>>,
 }
 
 impl<'a> ObsClient<'a> {
@@ -33,6 +48,7 @@ impl<'a> ObsClient<'a> {
             base: OBS_API_BASE.to_string(),
             credentials: Credentials::None,
             debug: Debug::disabled(),
+            devel_packages_memo: OnceLock::new(),
         }
     }
 
@@ -46,6 +62,7 @@ impl<'a> ObsClient<'a> {
             base: base.trim_end_matches('/').to_string(),
             credentials: Credentials::None,
             debug: Debug::disabled(),
+            devel_packages_memo: OnceLock::new(),
         })
     }
 
@@ -65,6 +82,7 @@ impl<'a> ObsClient<'a> {
                     base: OBS_API_BASE.to_string(),
                     credentials,
                     debug: Debug::disabled(),
+                    devel_packages_memo: OnceLock::new(),
                 })
             }
             Credentials::SshKey { .. } => Err(GeectlError::new(
@@ -88,6 +106,7 @@ impl<'a> ObsClient<'a> {
                     base: base.trim_end_matches('/').to_string(),
                     credentials,
                     debug: Debug::disabled(),
+                    devel_packages_memo: OnceLock::new(),
                 })
             }
             Credentials::SshKey { .. } => Err(GeectlError::new(

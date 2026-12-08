@@ -110,12 +110,13 @@ use crate::obs::{
     validate_meta_devel_project, validate_meta_file_grantees, validate_meta_scmsync,
     validate_meta_url, validate_role, AddChannelsOptions, AddContainersOptions,
     AddRepositoryOutcome, AggregateOptions, BuildFlag, CreatePackageOptions, CreateTokenOptions,
-    CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass, DownloadMaster,
-    DryRun, ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole, ObsClient, Owner,
-    PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person, ProductVersion,
-    ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository, RepositoryDownload,
-    RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList, SourceFile,
-    StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation, FACTORY_PROJECT,
+    CreatedToken, DeletePackageOptions, DeleteProjectOptions, DevelGuardBypass, DevelRecord,
+    DownloadMaster, DryRun, ExpandedLink, FilePatch, FilePatchStatus, HistoryEntry, NamedRole,
+    ObsClient, Owner, PackageDiff, PackageDiffStatus, PackageMatch, PackageMeta, Person,
+    ProductVersion, ProjectMatch, ProjectMeta, ReleaseOptions, ReleaseTarget, Repository,
+    RepositoryDownload, RevisionPatch, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
+    SourceFile, StagedRequest, StagingProject, StagingReadOptions, TokenEntry, TokenOperation,
+    FACTORY_PROJECT,
 };
 use crate::obs_name::{valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
 use crate::plan::{
@@ -5792,17 +5793,23 @@ fn expand_link_result(
 fn devel_project_result(
     target: &str,
     package: &str,
-    devel: Option<(String, String)>,
+    devel: Option<DevelRecord>,
 ) -> (Value, String) {
     let payload = json!({
         "project": target,
         "package": package,
-        "devel_project": devel.as_ref().map(|(project, _)| project),
-        "devel_package": devel.as_ref().map(|(_, devel_package)| devel_package),
+        "devel_project": devel.as_ref().map(|record| record.project.as_str()),
+        "devel_package": devel.as_ref().map(|record| record.package.as_str()),
+        "source": devel.as_ref().map(|record| record.source.as_str()),
     });
     let text = match &devel {
-        Some((project, devel_package)) => {
-            format!("devel project: {project} package: {devel_package}")
+        Some(record) => {
+            format!(
+                "devel project: {} package: {} (source: {})",
+                record.project,
+                record.package,
+                record.source.as_str()
+            )
         }
         None => "no devel project".to_string(),
     };
@@ -8288,6 +8295,7 @@ mod tests {
         GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
     };
     use crate::obs::BuildFlag;
+    use crate::obs::DevelSource;
     use crate::obs::DirectoryListing;
     use clap::Parser;
 
@@ -15277,20 +15285,26 @@ mod tests {
         let (payload, text) = devel_project_result(
             "openSUSE:Factory",
             "vim",
-            Some(("editors".to_string(), "vim".to_string())),
+            Some(DevelRecord {
+                project: "editors".to_string(),
+                package: "vim".to_string(),
+                source: DevelSource::ObsMeta,
+            }),
         );
         assert_eq!(payload["project"], "openSUSE:Factory");
         assert_eq!(payload["package"], "vim");
         assert_eq!(payload["devel_project"], "editors");
         assert_eq!(payload["devel_package"], "vim");
+        assert_eq!(payload["source"], "obs-meta");
         assert_eq!(
             text,
-            "project: openSUSE:Factory package: vim\ndevel project: editors package: vim"
+            "project: openSUSE:Factory package: vim\ndevel project: editors package: vim (source: obs-meta)"
         );
         let (payload, text) = devel_project_result("openSUSE:Factory", "vim", None);
         assert_eq!(payload["project"], "openSUSE:Factory");
         assert_eq!(payload["devel_project"], Value::Null);
         assert_eq!(payload["devel_package"], Value::Null);
+        assert_eq!(payload["source"], Value::Null);
         assert_eq!(
             text,
             "project: openSUSE:Factory package: vim\nno devel project"
@@ -15298,14 +15312,19 @@ mod tests {
         // A non-Factory target is the query coordinate, not the
         // answer: the header carries it so two runs cannot be
         // confused in text mode.
-        let (_, text) = devel_project_result(
+        let (payload, text) = devel_project_result(
             "test:factory",
             "vim",
-            Some(("test:devel".to_string(), "vim".to_string())),
+            Some(DevelRecord {
+                project: "test:devel".to_string(),
+                package: "vim".to_string(),
+                source: DevelSource::DevelPackages,
+            }),
         );
+        assert_eq!(payload["source"], "devel-packages");
         assert_eq!(
             text,
-            "project: test:factory package: vim\ndevel project: test:devel package: vim"
+            "project: test:factory package: vim\ndevel project: test:devel package: vim (source: devel-packages)"
         );
     }
 
