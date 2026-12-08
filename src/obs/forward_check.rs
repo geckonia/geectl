@@ -72,7 +72,7 @@ use super::RevisionSpec;
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{parse_maintainership, percent_decode, validate_git_branch_name, GiteaClient};
-use crate::obs_name::{valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
+use crate::obs_name::{spelling_key, valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
 
 /// The Factory project: every forward targets it.
 const FACTORY_PROJECT: &str = "openSUSE:Factory";
@@ -442,54 +442,6 @@ pub(crate) fn clean_text(text: &str, width: Option<usize>) -> String {
     let mut out: String = collapsed.chars().take(width.saturating_sub(1)).collect();
     out.push('\u{2026}');
     out
-}
-
-/// The spelling key devel-of.sh compares package names by:
-/// lowercase, a `python3`/`python3XX` flavour prefix read as
-/// `python`, runs of `-`, `_` and `.` collapsed to one `-`.
-pub(crate) fn spelling_key(name: &str) -> String {
-    let lower = name.to_lowercase();
-    let stripped = strip_python3_prefix(&lower);
-    let mut out = String::with_capacity(stripped.len());
-    let mut last_sep = false;
-    for c in stripped.chars() {
-        if matches!(c, '-' | '_' | '.') {
-            if !last_sep {
-                out.push('-');
-            }
-            last_sep = true;
-        } else {
-            last_sep = false;
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// `^python3(?:\.?\d+)?(?=[-_.])` read as `python`: the prefix
-/// strips only when a separator follows the version digits, so
-/// `python3foo` keeps its name.
-fn strip_python3_prefix(lower: &str) -> String {
-    let Some(rest) = lower.strip_prefix("python3") else {
-        return lower.to_string();
-    };
-    let bytes = rest.as_bytes();
-    let mut idx = 0;
-    if bytes.first() == Some(&b'.') {
-        idx = 1;
-    }
-    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-        idx += 1;
-    }
-    match bytes.get(idx) {
-        Some(b'-') | Some(b'_') | Some(b'.') => format!("python{}", &rest[idx..]),
-        // No separator after the version digits, but the rest
-        // opens with '.': the shell regex backtracks so the '.'
-        // itself is the lookahead separator, and only `python3`
-        // is replaced — `python3.foo` reads as `python.foo`.
-        _ if rest.starts_with('.') => format!("python{rest}"),
-        _ => lower.to_string(),
-    }
 }
 
 // ---------- civil dates ----------
@@ -4374,20 +4326,6 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    #[test]
-    fn spelling_key_collapses_flavours_and_separators() {
-        assert_eq!(spelling_key("python-Authlib"), "python-authlib");
-        assert_eq!(spelling_key("python3-authlib"), "python-authlib");
-        assert_eq!(spelling_key("python310-foo"), "python-foo");
-        assert_eq!(spelling_key("python3.11-foo"), "python-foo");
-        assert_eq!(spelling_key("python3foo"), "python3foo");
-        assert_eq!(spelling_key("python3.foo"), "python-foo");
-        assert_eq!(spelling_key("python3.11foo"), "python-11foo");
-        assert_eq!(spelling_key("python311foo"), "python311foo");
-        assert_eq!(spelling_key("foo_bar.baz"), "foo-bar-baz");
-        assert_eq!(spelling_key("FOO--BAR"), "foo-bar");
     }
 
     #[test]

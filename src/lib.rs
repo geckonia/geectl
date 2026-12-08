@@ -98,7 +98,9 @@ pub mod periodic;
 pub mod person;
 pub mod pull_request;
 pub mod rpm;
+pub mod spec;
 pub mod url;
+pub mod version;
 pub mod working_copy;
 
 pub(crate) mod git_runner;

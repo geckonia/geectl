@@ -19,11 +19,11 @@
 pub mod changes;
 pub mod generate;
 pub mod news;
-pub mod spec;
+pub use crate::spec;
 pub mod target;
 pub mod upstream;
 pub mod validate;
-pub mod version;
+pub use crate::version;
 
 pub use upstream::{Release, UpstreamReleases, UpstreamSource};
 pub use validate::{Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationReport};
