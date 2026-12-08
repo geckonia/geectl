@@ -35,6 +35,9 @@
 //!   as the default for mutations.
 //! - [`pull_request`]: the uniform pull-request surface — one handle and
 //!   one read shape for an OBS submit request and a Gitea pull request.
+//! - [`pull_request_handle`]: the pull-request handle vocabulary — the
+//!   backend-neutral handle, the unified status, the endpoint shape, and
+//!   the filed-provenance record, plus the update-target read shape.
 //! - [`xml`]: the minimal XML document editor for the small documents
 //!   geectl rewrites in place (a package `_meta`, a `_link`) —
 //!   internal only, so XML never leaves the library.
@@ -98,6 +101,7 @@ pub mod path_encoding;
 pub mod periodic;
 pub mod person;
 pub mod pull_request;
+pub mod pull_request_handle;
 pub mod rpm;
 pub mod spec;
 pub mod url;

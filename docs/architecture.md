@@ -50,6 +50,7 @@ The library modules:
 | `periodic` | `periodic` — the daily periodic cache cleanup: the scheduler entries that run `local-build prune --apply` once a day. |
 | `person` | A person search across both backends: the OBS person-match and the Gitea user search. |
 | `pull_request` | Unified pull requests: one interface for an OBS submit request and a Gitea pull request. |
+| `pull_request_handle` | The pull-request handle vocabulary: the backend-neutral handle, the unified status, the endpoint shape, and the filed-provenance record, plus the update-target read shape. |
 | `rpm` | Reading built RPMs: the RPM header format, and the soname audit. |
 | `url` | The single URL builder (one encoder per context). |
 | `working_copy` | The git working copy: checkout, update, status, diff, add, rm, addremove, commit, pull, and resolve over one OBS package or one git-backed package. |

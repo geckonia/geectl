@@ -29,7 +29,7 @@ use crate::gitea::GiteaClient;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec, OBS_API_BASE};
 use crate::plan::mutation_result;
-use crate::pull_request::PullRequestRef;
+use crate::pull_request::{PullRequestClient, PullRequestRef, PullRequestTarget};
 use crate::working_copy::{
     self, Backend, Base, CheckoutProjectReport, CommitReport, MetaSync, PullReport, PushReport,
     StatusCode, UpdateReport, WorkingCopy,
@@ -818,6 +818,18 @@ fn checkout_pr_result(
     }
 }
 
+/// The error for an update on a checkout backed by a recorded pull
+/// request without Gitea credentials: the pull-request read needs a
+/// token.
+pub(crate) fn update_needs_gitea_credentials(reference: &PullRequestRef) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ConfigError,
+        format!(
+            "updating a checkout backed by {reference} needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
+        ),
+    )
+}
+
 /// Update the working copy in the current directory to the latest
 /// base (or to `--rev`); `--continue` finishes a stopped rebase,
 /// `--abort` abandons it.
@@ -847,7 +859,31 @@ pub fn update(
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
     let mut wc = open_working_copy(live, Some(&client))?;
-    let report = working_copy::update(&mut wc, &client, rev, auth.as_ref(), &dry_run)?;
+    // The pull-request target read for the update: built from the
+    // configured Gitea credentials, and read only when the checkout
+    // backs a recorded pull request — a checkout without one never
+    // constructs the client.
+    let pr_target = |reference: &PullRequestRef| -> Result<PullRequestTarget, GeectlError> {
+        let Some(auth) = auth.as_ref() else {
+            return Err(update_needs_gitea_credentials(reference));
+        };
+        let Some(token) = auth.token else {
+            return Err(update_needs_gitea_credentials(reference));
+        };
+        let gitea = GiteaClient::with_base(
+            client.http,
+            auth.url,
+            Credentials::Bearer {
+                token: token.to_string(),
+            },
+        )?;
+        let pr = PullRequestClient::new(None, Some(&gitea)).show(reference)?;
+        Ok(PullRequestTarget {
+            status: pr.status,
+            target: pr.target,
+        })
+    };
+    let report = working_copy::update(&mut wc, &client, rev, auth.as_ref(), &dry_run, &pr_target)?;
     Ok(update_result(
         &wc,
         report.as_ref(),
