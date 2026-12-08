@@ -2631,6 +2631,7 @@ mod tests {
     use crate::obs::maintenance::NO_MAINTAINED_INSTANCES_DIAGNOSIS;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::obs::DevelGuardBypass;
+    use crate::obs::{DevelRecord, DevelSource};
     use crate::url::build_url;
     use clap::Parser;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4585,7 +4586,11 @@ mod tests {
             live.obs
                 .devel_project(FACTORY_PROJECT, &devel_package)
                 .expect("read the devel link back"),
-            Some((project.clone(), package.clone())),
+            Some(DevelRecord {
+                project: project.clone(),
+                package: package.clone(),
+                source: DevelSource::ObsMeta,
+            }),
         );
         let err = refuse_delete_of_scmsync_source_repo(
             &live.obs,
@@ -4812,6 +4817,10 @@ mod tests {
                 &package_meta_url("devel:tools", "gitea"),
                 &scmsync_meta("devel:tools", "gitea", SCMSYNC_URL),
             )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
     }
 
     fn scmsync_guard(
@@ -4941,6 +4950,10 @@ mod tests {
         // a maintained product: one refusal names both, not just
         // the first check.
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(&scmsync_search_url(SCMSYNC_REPO_URL), &search_hits(&[]))
             .with_get(
                 &name_search_url("gitea"),
@@ -4984,6 +4997,10 @@ mod tests {
         // itself, and a devel source for Factory — one refusal
         // names both, not just the first.
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(
                 &scmsync_search_url(SCMSYNC_REPO_URL),
                 &search_hits(&[("devel:tools", "gitea")]),
@@ -5036,6 +5053,10 @@ mod tests {
         // is named once, on the first candidate carrying the name
         // — not once per candidate.
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(
                 &scmsync_search_url(SCMSYNC_REPO_URL),
                 &search_hits(&[("devel:tools", "gitea")]),
@@ -5162,6 +5183,10 @@ mod tests {
         // is dropped, not a devel source, unmaintained.
         let http = FakeHttp::new()
             .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
+            .with_get(
                 &scmsync_search_url(SCMSYNC_REPO_URL),
                 &search_hits(&[("devel:tools", "gitea"), ("devel:tools", "gitea2")]),
             )
@@ -5196,6 +5221,10 @@ mod tests {
         // carries no `<scmsync>`; the obsinfo fallback verifies
         // it, and the Factory check then refuses.
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(&scmsync_search_url(SCMSYNC_REPO_URL), &search_hits(&[]))
             .with_get(
                 &name_search_url("gitea"),
@@ -5267,6 +5296,10 @@ mod tests {
         // alongside it does not inherit its blocker.
         let pool_url = "https://src.opensuse.org/pool/systemd";
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(
                 &scmsync_search_url(pool_url),
                 &search_hits(&[("openSUSE:Leap:15.6:Update", "systemd")]),

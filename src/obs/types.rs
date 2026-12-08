@@ -798,6 +798,38 @@ pub struct PackageMatch {
     pub description: Option<String>,
 }
 
+/// A package's recorded devel project and package, with the index
+/// that answered: the OBS package meta, or the Factory
+/// devel-packages file when the meta records no devel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevelRecord {
+    /// The recorded devel project.
+    pub project: String,
+    /// The recorded devel package.
+    pub package: String,
+    /// Which index recorded it.
+    pub source: DevelSource,
+}
+
+/// Which index a devel record came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevelSource {
+    /// The OBS package meta (`<devel>`).
+    ObsMeta,
+    /// The Factory `pkgs/_meta/devel_packages` file.
+    DevelPackages,
+}
+
+impl DevelSource {
+    /// The source as the `devel-project` output reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DevelSource::ObsMeta => "obs-meta",
+            DevelSource::DevelPackages => "devel-packages",
+        }
+    }
+}
+
 /// A project match from a project search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectMatch {

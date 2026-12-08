@@ -2583,10 +2583,19 @@ pub struct NoRecordedDevel {
     pub target_project: String,
     /// The package the submit targets.
     pub target_package: String,
+    /// The source package is git-backed (scmsync): its devel
+    /// record lives in the Factory git file, so a change_devel
+    /// request cannot record it. None when the git-backed
+    /// status could not be determined: the remediation then
+    /// names neither the command nor the file.
+    pub source_git_backed: Option<bool>,
 }
 
 impl NoRecordedDevel {
-    /// The coordinates of a no-recorded-devel outcome.
+    /// The coordinates of a no-recorded-devel outcome. The
+    /// git-backed status starts unknown: a site that probes it
+    /// records the answer, and until it does the remediation
+    /// names neither the command nor the file.
     pub fn new(
         source_project: &str,
         source_package: &str,
@@ -2598,7 +2607,17 @@ impl NoRecordedDevel {
             source_package: source_package.to_string(),
             target_project: target_project.to_string(),
             target_package: target_package.to_string(),
+            source_git_backed: None,
         }
+    }
+
+    /// Record the source package's git-backed status: Some(true)
+    /// names the Factory git file instead of the change-devel
+    /// command, Some(false) names the command, None names
+    /// neither.
+    pub fn with_source_git_backed(mut self, git_backed: Option<bool>) -> Self {
+        self.source_git_backed = git_backed;
+        self
     }
 
     /// The devel project the change-devel command proposes: the
@@ -2717,11 +2736,40 @@ pub(crate) fn change_devel_command(data: &NoRecordedDevel) -> String {
 }
 
 /// The remediation line for a change-devel refusal: the exact
-/// command, with a lead-in naming the state it fixes. The returned
-/// text carries no `remediation:` prefix; the error renderer
-/// supplies it.
+/// command, with a lead-in naming the state it fixes. When the
+/// source package is git-backed the command cannot record it —
+/// the git file does — so the line names the file instead and
+/// the lead is dropped. The returned text carries no
+/// `remediation:` prefix; the error renderer supplies it.
 pub(crate) fn change_devel_remediation(data: &NoRecordedDevel, lead: &str) -> String {
-    format!("{lead} {}", change_devel_command(data))
+    match data.source_git_backed {
+        Some(true) => git_devel_remediation(data),
+        Some(false) => format!("{lead} {}", change_devel_command(data)),
+        None => unknown_git_backed_remediation(data),
+    }
+}
+
+/// The remediation when the source's git-backed status could
+/// not be determined: neither the change-devel command nor the
+/// git file is named — the command is declined for a git-backed
+/// source, and the file is wrong for one that is not.
+pub(crate) fn unknown_git_backed_remediation(data: &NoRecordedDevel) -> String {
+    format!(
+        "the git-backed status of {}/{} could not be determined; check whether the source is git-backed before recording its devel project",
+        data.source_project, data.source_package
+    )
+}
+
+/// The remediation when the devel record lives in the Factory git
+/// file: the record is maintained in `pkgs/_meta/devel_packages`,
+/// never by a change_devel request. The sentence names the
+/// Factory package whose devel the file records, and no
+/// registration procedure — none is known.
+pub(crate) fn git_devel_remediation(data: &NoRecordedDevel) -> String {
+    format!(
+        "the devel project of {}/{} is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request",
+        data.target_project, data.target_package
+    )
 }
 
 /// The outcome of the target devel-record check: the target
@@ -3642,26 +3690,53 @@ impl<'a> SrFiling<'a> {
         // devel; a non-Factory target with no Factory record
         // names the target — the command records the target as
         // the devel of the Factory package, the same coordinates
-        // the refusal names.
+        // the refusal names. When the proposed devel is
+        // git-backed the coordinates name the git file instead:
+        // a change_devel request cannot record it, and the
+        // check that reads the git state must not lose the
+        // coordinates when it fails — the flag only chooses the
+        // remediation wording, so a status that cannot be
+        // determined reads as unknown and names neither the
+        // command nor the file.
         let no_recorded_devel = if payload.target_project == FACTORY_PROJECT
             && matches!(target_check, TargetDevelCheck::NoRecordedDevel)
         {
-            Some(NoRecordedDevel::new(
-                &payload.source_project,
-                &payload.source_package,
-                &payload.target_project,
-                &payload.target_package,
-            ))
+            Some(
+                NoRecordedDevel::new(
+                    &payload.source_project,
+                    &payload.source_package,
+                    &payload.target_project,
+                    &payload.target_package,
+                )
+                .with_source_git_backed(
+                    self.obs
+                        .package_git_backed_or_unknown(
+                            &payload.source_project,
+                            &payload.source_package,
+                        )
+                        .unwrap_or(None),
+                ),
+            )
         } else if matches!(
             factory_record_check,
             Some(TargetDevelCheck::NoRecordedDevel)
         ) {
-            Some(NoRecordedDevel::new(
-                &payload.target_project,
-                &payload.target_package,
-                FACTORY_PROJECT,
-                &payload.target_package,
-            ))
+            Some(
+                NoRecordedDevel::new(
+                    &payload.target_project,
+                    &payload.target_package,
+                    FACTORY_PROJECT,
+                    &payload.target_package,
+                )
+                .with_source_git_backed(
+                    self.obs
+                        .package_git_backed_or_unknown(
+                            &payload.target_project,
+                            &payload.target_package,
+                        )
+                        .unwrap_or(None),
+                ),
+            )
         } else {
             None
         };
@@ -4109,9 +4184,12 @@ impl<'a> SrFiling<'a> {
     /// there is nothing to contradict the source, so the submit
     /// proceeds — a Factory target names the change-devel command
     /// that records the source as the devel, any other target
-    /// proceeds with nothing to record. A home/branch source
-    /// proposes no devel — the command names a placeholder and
-    /// leaves the choice to the submitter.
+    /// proceeds with nothing to record. For a Factory target the
+    /// git index answers when the meta records no devel: a
+    /// git-backed devel package carries no `<devel>` in its meta,
+    /// only a line in the file. A home/branch source proposes no
+    /// devel — the command names a placeholder and leaves the
+    /// choice to the submitter.
     ///
     /// The check is scoped: a Factory target is always verified,
     /// and so is any other target filed from a devel project — but
@@ -4139,6 +4217,17 @@ impl<'a> SrFiling<'a> {
                 || payload.source_project.starts_with("branches:"))
         {
             return Ok(TargetDevelCheck::SkippedNonDevelSource);
+        }
+        // A target that can never be a devel project — a
+        // staging, Leap, Backports, home, branch, or
+        // maintenance target — carries no record that can
+        // authorize or block the filing, so the check is
+        // skipped, like the Factory-record check skips it.
+        // Refusing on the record would name a change-devel
+        // command that records a non-devel project as the
+        // devel.
+        if !is_plausible_devel_target(&payload.target_project) {
+            return Ok(TargetDevelCheck::SkippedNonDevelTarget);
         }
         if !self.obs.has_auth() {
             // A Factory filing fails closed without credentials,
@@ -4198,7 +4287,42 @@ impl<'a> SrFiling<'a> {
                         payload.target_project
                     ),
                 )),
-                None => Ok(TargetDevelCheck::NoRecordedDevel),
+                None => {
+                    // No devel in the target meta: for a Factory
+                    // target the git index answers instead — a
+                    // git-backed devel package carries no `<devel>`
+                    // in its meta, only a line in the file. The
+                    // file is keyed by Factory package, so a
+                    // non-Factory target never consults it: a
+                    // same-named Factory package's record is not
+                    // this target's record.
+                    if !is_factory {
+                        return Ok(TargetDevelCheck::NoRecordedDevel);
+                    }
+                    match self.obs.devel_packages_lookup(&payload.target_package)? {
+                        Some((recorded_project, recorded_package))
+                            if recorded_project == payload.source_project
+                                && recorded_package == payload.source_package =>
+                        {
+                            Ok(TargetDevelCheck::RecordedDevelMatches)
+                        }
+                        Some((recorded_project, recorded_package)) => Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to submit {source} to {target}: {target} records devel {recorded_project}/{recorded_package} in pkgs/_meta/devel_packages, not {source}"
+                            ),
+                        )
+                        .with_remediation(git_devel_remediation(
+                            &NoRecordedDevel::new(
+                                &payload.source_project,
+                                &payload.source_package,
+                                &payload.target_project,
+                                &payload.target_package,
+                            ),
+                        ))),
+                        None => Ok(TargetDevelCheck::NoRecordedDevel),
+                    }
+                }
             },
         }
     }
@@ -4214,6 +4338,9 @@ impl<'a> SrFiling<'a> {
     /// No devel at all allows the filing instead: with nothing
     /// recorded there is nothing to contradict the target, and
     /// the change-devel coordinates are recorded for the caller.
+    /// The git index answers when the meta records no devel: a
+    /// git-backed devel package carries no `<devel>` in its meta,
+    /// only a line in the file.
     /// The check runs only for targets that could be a devel
     /// project: a home or branch project, a staging project, or
     /// a release or maintenance project can never be a devel, so
@@ -4272,7 +4399,36 @@ impl<'a> SrFiling<'a> {
                     ),
                     "change the devel project:",
                 ))),
-                None => Ok(TargetDevelCheck::NoRecordedDevel),
+                None => {
+                    // No devel in the Factory package's meta: the
+                    // git index answers instead — a git-backed
+                    // devel package carries no `<devel>` in its
+                    // meta, only a line in the file.
+                    match self.obs.devel_packages_lookup(&payload.target_package)? {
+                        Some((recorded_project, recorded_package))
+                            if recorded_project == payload.target_project
+                                && recorded_package == payload.target_package =>
+                        {
+                            Ok(TargetDevelCheck::RecordedDevelMatches)
+                        }
+                        Some((recorded_project, recorded_package)) => Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to submit {source} to {target}: openSUSE:Factory/{} records devel {recorded_project}/{recorded_package} in pkgs/_meta/devel_packages, not {target}",
+                                payload.target_package
+                            ),
+                        )
+                        .with_remediation(git_devel_remediation(
+                            &NoRecordedDevel::new(
+                                &payload.target_project,
+                                &payload.target_package,
+                                FACTORY_PROJECT,
+                                &payload.target_package,
+                            ),
+                        ))),
+                        None => Ok(TargetDevelCheck::NoRecordedDevel),
+                    }
+                }
             },
         }
     }
@@ -5612,13 +5768,59 @@ impl<'a> SrFiling<'a> {
     /// the source is not part of the identity. The server sets the
     /// devel project on accept; there is no branch cleanup to opt into.
     /// Any open change-devel request for the same target refuses
-    /// the filing; no post-create sweep runs.
+    /// the filing; no post-create sweep runs. A Factory target
+    /// with a git-backed source refuses outright: the maintainers
+    /// decline it, and the record lives in the Factory git file.
     pub fn file_change_devel(
         &self,
         payload: &ChangeDevelPayload,
     ) -> Result<Option<String>, GeectlError> {
         payload.validate_semantics()?;
         payload.validate_xml()?;
+        // A git-backed source cannot be recorded as a devel
+        // project by a change_devel request: the Factory
+        // maintainers decline it, and the authoritative record
+        // is the Factory git file. An input validation, so the
+        // refusal runs before the dry-run gate: a dry-run plan
+        // never prints "would file" for a filing the check
+        // refuses. Scoped to Factory targets: only there is the
+        // git file the record. Without credentials the
+        // git-backed status may be unknowable — a hidden source
+        // answers NotFound on the public read — and the dry-run
+        // then fails closed instead of planning a filing the
+        // live run would refuse.
+        if payload.target_project == FACTORY_PROJECT {
+            match self
+                .obs
+                .package_git_backed_or_unknown(&payload.source_project, &payload.source_package)?
+            {
+                Some(true) => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to file change devel for {}/{} to {}/{}: the source package is git-backed (scmsync), so its devel record is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request",
+                            payload.source_project,
+                            payload.source_package,
+                            payload.target_project,
+                            payload.target_package
+                        ),
+                    ));
+                }
+                None if self.dry_run.enabled() => {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to plan change devel for {}/{} to {}/{}: the git-backed status of the source package cannot be determined without credentials, so this dry-run cannot prove the live run would file it",
+                            payload.source_project,
+                            payload.source_package,
+                            payload.target_project,
+                            payload.target_package
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
         if !self.dry_run.allow(&format!(
             "file change devel request for {}/{} to {}/{} (unverified: dry-run does not check for an open change-devel request for the same target)",
             payload.source_project,
@@ -7896,7 +8098,8 @@ mod tests {
 
     #[test]
     fn change_devel_command_is_complete_and_shell_safe() {
-        let data = NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo");
+        let data = NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo")
+            .with_source_git_backed(Some(false));
         assert_eq!(
             change_devel_command(&data),
             "geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
@@ -7908,7 +8111,8 @@ mod tests {
             "foo",
             "openSUSE:Factory",
             "foo",
-        );
+        )
+        .with_source_git_backed(Some(false));
         assert_eq!(
             change_devel_command(&home),
             "geectl request file-change-devel --source-project '<devel-project>' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record the devel project of openSUSE:Factory/foo' --live"
@@ -7923,6 +8127,59 @@ mod tests {
         assert_eq!(
             change_devel_remediation(&data, "change the devel project:"),
             "change the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
+        );
+    }
+
+    #[test]
+    fn change_devel_remediation_names_the_git_file_for_a_git_backed_source() {
+        // A git-backed source cannot be recorded by a change_devel
+        // request: the remediation names the Factory git file
+        // instead, and never renders the command.
+        let data = NoRecordedDevel::new(
+            "devel:openSUSE:Factory",
+            "hwdata",
+            "openSUSE:Factory",
+            "hwdata",
+        )
+        .with_source_git_backed(Some(true));
+        assert_eq!(
+            change_devel_remediation(&data, "record the devel project first:"),
+            "the devel project of openSUSE:Factory/hwdata is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request"
+        );
+        assert_eq!(
+            git_devel_remediation(&data),
+            "the devel project of openSUSE:Factory/hwdata is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request"
+        );
+        // The flag is off: the command is the remediation.
+        let plain = NoRecordedDevel::new("devel:tools", "foo", "openSUSE:Factory", "foo")
+            .with_source_git_backed(Some(false));
+        assert!(
+            change_devel_remediation(&plain, "record the devel project first:")
+                .starts_with("record the devel project first: geectl request file-change-devel")
+        );
+    }
+
+    #[test]
+    fn change_devel_remediation_names_neither_command_nor_file_for_an_unknown_git_backed_source() {
+        // A status that could not be determined names neither the
+        // change-devel command — declined for a git-backed source —
+        // nor the git file — wrong for one that is not. Source and
+        // target differ, so the test pins which coordinates the
+        // message names: the source, whose git-backed status was
+        // checked, not the target.
+        let data = NoRecordedDevel::new("devel:tools", "bar", "openSUSE:Factory", "foo")
+            .with_source_git_backed(None);
+        let remediation = change_devel_remediation(&data, "record the devel project first:");
+        assert!(!remediation.contains("file-change-devel"), "{remediation}");
+        assert!(!remediation.contains("devel_packages"), "{remediation}");
+        assert!(
+            remediation.contains("could not be determined"),
+            "{remediation}"
+        );
+        assert!(remediation.contains("devel:tools/bar"), "{remediation}");
+        assert!(
+            !remediation.contains("openSUSE:Factory/foo"),
+            "{remediation}"
         );
     }
 
@@ -11057,6 +11314,65 @@ mod tests {
     }
 
     #[test]
+    fn file_live_factory_record_mismatch_remediation_names_neither_command_nor_file() {
+        // The target meta records the source, so the target
+        // check passes; the Factory record names another devel,
+        // so the Factory-record check refuses. The git-backed
+        // status was never probed at that site, so the
+        // remediation names neither the change-devel command
+        // nor the git file, and names the source package whose
+        // status was checked, not the target.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:other/foo/_meta",
+                "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:third\" package=\"foo\"/></package>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = SrPayload::new(
+            "devel:languages:python",
+            "foo",
+            "devel:other",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "openSUSE:Factory/foo records devel devel:third/foo, not devel:other/foo"
+            ),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.remediation().contains("could not be determined"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(
+            err.remediation().contains("devel:other/foo"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(
+            !err.remediation().contains("file-change-devel"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn file_live_factory_target_hidden_target_refuses() {
         // The target exists but is hidden from the public endpoint:
         // the public read 404s while the authenticated read answers
@@ -11097,6 +11413,147 @@ mod tests {
     }
 
     #[test]
+    fn file_live_factory_target_git_index_match_files() {
+        // The target meta records no devel, but the git index maps
+        // the package to the source: the submit files, and the
+        // filed request carries no change-devel coordinates.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            )
+            .with_get(
+                &factory_search_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&factory_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_factory_target_git_index_mismatch_refuses() {
+        // The target meta records no devel, but the git index maps
+        // the package to another devel: the filing refuses, and the
+        // refusal names the git file, never the change-devel
+        // command.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:other\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "refusing to submit devel:languages:python/foo to openSUSE:Factory/foo: openSUSE:Factory/foo records devel devel:other/foo in pkgs/_meta/devel_packages, not devel:languages:python/foo"
+            ),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.remediation.as_deref().unwrap_or("").contains(
+                "the devel project of openSUSE:Factory/foo is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request"
+            ),
+            "{}",
+            err.remediation.as_deref().unwrap_or("")
+        );
+        assert_eq!(http.get_calls().len(), 2);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_live_factory_target_without_recorded_devel_git_backed_source_names_the_git_file() {
+        // The target records no devel and the git index carries no
+        // mapping, but the source is git-backed: the submit files,
+        // and the coordinates name the git file instead of the
+        // change-devel command.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><scmsync>https://src.opensuse.org/openSUSE/foo#main</scmsync></package>",
+            )
+            .with_get(
+                &factory_search_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&factory_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: Some(
+                    NoRecordedDevel::new(
+                        "devel:languages:python",
+                        "foo",
+                        "openSUSE:Factory",
+                        "foo",
+                    )
+                    .with_source_git_backed(Some(true))
+                ),
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
     fn file_live_factory_target_rename_refuses() {
         // The recorded devel project matches but the package does
         // not: a rename case must fail the 100% match.
@@ -11124,7 +11581,9 @@ mod tests {
     fn file_live_factory_target_without_recorded_devel_files_with_coordinates() {
         // The target records no devel project at all: the submit is
         // allowed and the filed request carries the change-devel
-        // coordinates.
+        // coordinates. The git index carries no mapping for the
+        // package either, and the source is not git-backed, so the
+        // coordinates name the change-devel command.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "devel:languages:python",
@@ -11137,6 +11596,18 @@ mod tests {
         .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             .with_get(
                 &factory_search_url(),
@@ -11154,12 +11625,15 @@ mod tests {
             Some(FiledRequest {
                 id: "1400001".to_string(),
                 superseded: vec![],
-                no_recorded_devel: Some(NoRecordedDevel::new(
-                    "devel:languages:python",
-                    "foo",
-                    "openSUSE:Factory",
-                    "foo",
-                )),
+                no_recorded_devel: Some(
+                    NoRecordedDevel::new(
+                        "devel:languages:python",
+                        "foo",
+                        "openSUSE:Factory",
+                        "foo",
+                    )
+                    .with_source_git_backed(Some(false))
+                ),
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
@@ -11176,6 +11650,18 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             // The dry-run runs the new-dependency check before the
             // plan prints: both specs read (no Requires on either
@@ -11204,12 +11690,10 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             filing.no_recorded_devel(),
-            Some(NoRecordedDevel::new(
-                "devel:languages:python",
-                "foo",
-                "openSUSE:Factory",
-                "foo",
-            ))
+            Some(
+                NoRecordedDevel::new("devel:languages:python", "foo", "openSUSE:Factory", "foo",)
+                    .with_source_git_backed(Some(false))
+            )
         );
         assert_eq!(
             dry.plan(),
@@ -11294,6 +11778,18 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
             )
             .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"home:scarabeus_iv:branches:openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
                 &factory_search_url(),
                 "<collection matches=\"0\"></collection>",
             )
@@ -11310,12 +11806,15 @@ mod tests {
             Some(FiledRequest {
                 id: "1400001".to_string(),
                 superseded: vec![],
-                no_recorded_devel: Some(NoRecordedDevel::new(
-                    "home:scarabeus_iv:branches:openSUSE:Factory",
-                    "foo",
-                    "openSUSE:Factory",
-                    "foo",
-                )),
+                no_recorded_devel: Some(
+                    NoRecordedDevel::new(
+                        "home:scarabeus_iv:branches:openSUSE:Factory",
+                        "foo",
+                        "openSUSE:Factory",
+                        "foo",
+                    )
+                    .with_source_git_backed(Some(false))
+                ),
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
@@ -11338,6 +11837,18 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"home:scarabeus_iv:branches:openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             )
             // The dry-run runs the new-dependency check before the
             // plan prints: both specs read (no Requires on either
@@ -11371,12 +11882,15 @@ mod tests {
         );
         assert_eq!(
             filing.no_recorded_devel(),
-            Some(NoRecordedDevel::new(
-                "home:scarabeus_iv:branches:openSUSE:Factory",
-                "foo",
-                "openSUSE:Factory",
-                "foo",
-            ))
+            Some(
+                NoRecordedDevel::new(
+                    "home:scarabeus_iv:branches:openSUSE:Factory",
+                    "foo",
+                    "openSUSE:Factory",
+                    "foo",
+                )
+                .with_source_git_backed(Some(false))
+            )
         );
     }
 
@@ -12778,9 +13292,10 @@ mod tests {
     fn file_live_factory_record_from_other_project_refuses() {
         // The target records the source as its devel, but the
         // Factory record names another project: the Factory-record
-        // arm refuses before anything is filed, naming the rule
-        // and the change-devel command that records the target as
-        // the devel.
+        // arm refuses before anything is filed, naming the rule.
+        // The git-backed status was never probed at that site,
+        // so the remediation names neither the change-devel
+        // command nor the git file.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:other/foo/_meta",
@@ -12803,9 +13318,24 @@ mod tests {
             err.context
         );
         assert!(
-            err.remediation.as_deref().unwrap_or("").contains(
-                "geectl request file-change-devel --source-project 'devel:other' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo'"
-            ),
+            err.remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("could not be determined"),
+            "{err:?}"
+        );
+        assert!(
+            err.remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("devel:other/foo"),
+            "{err:?}"
+        );
+        assert!(
+            !err.remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("file-change-devel"),
             "{err:?}"
         );
         assert_eq!(http.get_calls().len(), 2);
@@ -12839,9 +13369,24 @@ mod tests {
             err.context
         );
         assert!(
-            err.remediation.as_deref().unwrap_or("").contains(
-                "geectl request file-change-devel --source-project 'devel:other' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo'"
-            ),
+            err.remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("could not be determined"),
+            "{err:?}"
+        );
+        assert!(
+            err.remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("devel:other/foo"),
+            "{err:?}"
+        );
+        assert!(
+            !err.remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("file-change-devel"),
             "{err:?}"
         );
         assert_eq!(http.get_calls().len(), 2);
@@ -12866,9 +13411,17 @@ mod tests {
             "https://api.opensuse.org/source/devel:other/foo/_meta",
             "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
         )
+        .with_get_error(
+            "https://api.opensuse.org/source/devel:other/foo/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+        )
         .with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo package</title></package>",
+        )
+        .with_get(
+            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+            "qux devel:tools\n",
         )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
@@ -12883,16 +13436,14 @@ mod tests {
             Some(FiledRequest {
                 id: "1400001".to_string(),
                 superseded: vec![],
-                no_recorded_devel: Some(NoRecordedDevel::new(
-                    "devel:other",
-                    "foo",
-                    "openSUSE:Factory",
-                    "foo",
-                )),
+                no_recorded_devel: Some(
+                    NoRecordedDevel::new("devel:other", "foo", "openSUSE:Factory", "foo",)
+                        .with_source_git_backed(Some(false))
+                ),
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13173,6 +13724,71 @@ mod tests {
                 .iter()
                 .any(|(url, _)| url == "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"),
             "the Factory record was read: {:?}",
+            http.get_calls()
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_staging_target_with_devel_source_skips_verification() {
+        // A staging project can never be a devel project, so
+        // the target check is skipped even for a devel source:
+        // the target meta is never read, and a record naming
+        // another devel cannot refuse the filing.
+        let probe = FakeHttp::new();
+        let probe_obs = ObsClient::with_credentials(&probe, basic_credentials()).unwrap();
+        let search_url = probe_obs
+            .search_url_for_target("devel:tools", "foo", "openSUSE:Factory:Staging:A", "foo")
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:tools",
+            "foo",
+            "2.0",
+            "openSUSE:Factory:Staging:A",
+            "foo",
+            "1.0",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory:Staging:A/_meta",
+            "<project name=\"openSUSE:Factory:Staging:A\"></project>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"foo\"/></package>",
+        )
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = SrPayload::new(
+            "devel:tools",
+            "foo",
+            "openSUSE:Factory:Staging:A",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap()
+        .without_cleanup();
+        assert_eq!(
+            filing.file(&payload).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert!(
+            !http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/openSUSE:Factory:Staging:A/foo/_meta"),
+            "the staging target meta was read: {:?}",
             http.get_calls()
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -17375,6 +17991,14 @@ mod tests {
             ],
         );
         let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create",
@@ -17387,8 +18011,79 @@ mod tests {
             filing.file_change_devel(&change_devel_payload()).unwrap(),
             Some("1400001".to_string())
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_change_devel_refuses_a_git_backed_source_to_factory() {
+        // A git-backed source cannot be recorded by a change_devel
+        // request: the Factory maintainers decline it, and the
+        // record lives in the git file. The refusal runs before
+        // the dry-run gate, so a dry-run plan never prints "would
+        // file" for it — and before the open-request search, so no
+        // search is issued.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
+            "<package name=\"hwdata\" project=\"devel:openSUSE:Factory\"><scmsync>https://src.opensuse.org/openSUSE/hwdata#main</scmsync></package>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = ChangeDevelPayload::new(
+            "devel:openSUSE:Factory",
+            "hwdata",
+            "openSUSE:Factory",
+            "hwdata",
+            "Record devel:openSUSE:Factory as the devel project of openSUSE:Factory/hwdata",
+        )
+        .expect("test change devel payload");
+        let err = filing.file_change_devel(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains(
+                "refusing to file change devel for devel:openSUSE:Factory/hwdata to openSUSE:Factory/hwdata: the source package is git-backed (scmsync), so its devel record is maintained in openSUSE:Factory pkgs/_meta/devel_packages, not by a change_devel request"
+            ),
+            "error: {err}"
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn file_change_devel_dry_run_refuses_when_git_backed_status_is_unknown() {
+        // Without credentials the meta read is public: a hidden
+        // git-backed source 404s, which proves nothing — the live
+        // run with credentials would refuse the filing. The
+        // dry-run fails closed instead of planning a filing the
+        // live run refuses: no plan, no search, no post.
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/devel:openSUSE:Factory/hwdata/_meta",
+            ErrorKind::NotFound,
+        );
+        let obs = ObsClient::new(&http);
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        let payload = ChangeDevelPayload::new(
+            "devel:openSUSE:Factory",
+            "hwdata",
+            "openSUSE:Factory",
+            "hwdata",
+            "Record devel:openSUSE:Factory as the devel project of openSUSE:Factory/hwdata",
+        )
+        .expect("test change devel payload");
+        let err = filing.file_change_devel(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains(
+                "refusing to plan change devel for devel:openSUSE:Factory/hwdata to openSUSE:Factory/hwdata: the git-backed status of the source package cannot be determined without credentials"
+            ),
+            "error: {err}"
+        );
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
     }
 
     #[test]
@@ -17400,7 +18095,16 @@ mod tests {
                 "target/@package='foo'",
             ],
         );
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
             &search_url,
             "<collection matches=\"1\"><request id=\"1399002\" creator=\"alice\"><action type=\"change_devel\"><source project=\"devel:languages:python\" package=\"foo\" /><target project=\"openSUSE:Factory\" package=\"foo\" /></action><state name=\"review\" /></request></collection>",
         );
@@ -17425,7 +18129,16 @@ mod tests {
                 "target/@package='foo'",
             ],
         );
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
             &search_url,
             "<collection matches=\"1\"><request id=\"1399002\" creator=\"alice\"><action type=\"change_devel\"><source project=\"devel:languages:go\" package=\"foo\" /><target project=\"openSUSE:Factory\" package=\"foo\" /></action><state name=\"review\" /></request></collection>",
         );
@@ -17586,6 +18299,10 @@ mod tests {
     fn file_delete_request_live_returns_id_for_package() {
         let search_url = action_match_url("delete", &["target/@project='openSUSE:Factory'"]);
         let http = FakeHttp::new()
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(
                 DELETE_DEVEL_SEARCH_URL,
@@ -17604,8 +18321,9 @@ mod tests {
                 .unwrap(),
             Some("1400001".to_string())
         );
-        // The dedup search ran first, then the devel search.
-        assert_eq!(http.get_calls().len(), 2);
+        // The dedup search ran first, then the devel search and
+        // the index file it unions in.
+        assert_eq!(http.get_calls().len(), 3);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -17634,6 +18352,7 @@ mod tests {
         // dependent's devel package.
         let search_url = action_match_url("delete", &["target/@project='openSUSE:Factory'"]);
         let http = FakeHttp::new()
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "zzz-unrelated devel:zzz-unrelated\n")
             .with_get(&search_url, "<collection matches=\"0\"></collection>")
             .with_get(DELETE_DEVEL_SEARCH_URL, "<collection matches=\"1\"><package name=\"foo\" project=\"openSUSE:Leap:15.6:Update\"><title>Foo package</title></package></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();

@@ -1726,11 +1726,12 @@ fn shell_split(command: &str) -> Vec<String> {
 }
 
 /// The exact change-devel argv the no-recorded-devel remediation
-/// renders executes as a dry-run `request file-change-devel`: the
-/// rendered string splits into words, the words minus `--live` run
-/// through the real dispatch, and the dry run plans the filing.
+/// renders: split into words, the words minus `--live` run through
+/// the real dispatch — and the dry run refuses fail-closed without
+/// credentials, because the source package's git-backed status cannot
+/// be determined from a public read that answers NotFound.
 #[test]
-fn rendered_change_devel_command_executes_as_a_dry_run() {
+fn rendered_change_devel_command_dry_run_refuses_without_credentials() {
     let command = "geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live";
     let argv = shell_split(command);
     assert_eq!(
@@ -1758,18 +1759,20 @@ fn rendered_change_devel_command_executes_as_a_dry_run() {
     let args: Vec<&str> = argv[1..argv.len() - 1].iter().map(String::as_str).collect();
     let out = geectl_isolated(&dir).args(&args).output().unwrap();
     assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        !out.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
     );
     let value: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
-    assert_eq!(value["id"], serde_json::Value::Null);
-    assert_eq!(value["dry_run"], true);
-    assert_plan_non_empty(&value);
-    assert_eq!(
-        value["description"],
-        "Record devel:tools as the devel project of openSUSE:Factory/foo"
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(
+        value["error"]["context"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot be determined without credentials"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -2500,6 +2503,8 @@ fn serve_accept_forward_refused() -> (
                 (200, meta_xml.to_string())
             } else if target.contains("search/project/id") || target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("_scmsync.obsinfo") {
+                (404, "<status code=\"not_found\" />".to_string())
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else if target.starts_with("/request/") {
@@ -2708,13 +2713,19 @@ fn request_accept_live_accepts_when_the_forward_is_refused() {
 /// read answers the post-accept state, like the live server would
 /// after the accept lands. The seen request targets are recorded so
 /// the test can prove the accept landed and nothing was declined
-/// or filed.
+/// or filed. The source package's meta carries no scmsync and its
+/// obsinfo is absent, so the source reads as not git-backed.
 fn serve_accept_forward_with_parent_meta(
     devel: Option<(&str, &str)>,
 ) -> (
     std::net::SocketAddr,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_thread = std::sync::Arc::clone(&seen);
     let request_xml = "<request id=\"42\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"accepted\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /><description>Update foo to 2.0</description></request>";
     let directory_xml =
         "<directory><linkinfo project=\"openSUSE:Factory\" package=\"foo\" /></directory>";
@@ -2724,27 +2735,63 @@ fn serve_accept_forward_with_parent_meta(
         ),
         None => "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
     };
+    let source_meta_xml = "<package name=\"foo\" project=\"devel:languages:python\"></package>";
     let empty_collection = "<collection matches=\"0\"></collection>";
     let ok = "<status code=\"ok\" />";
-    // Route order matters: the exact package-meta URL precedes the
-    // `/_meta` catch-all for project-meta URLs, which precedes the
-    // `/source/` directory read.
-    serve_routes(vec![
-        ("changestate".to_string(), ok.to_string()),
-        (
-            "cmd=create".to_string(),
-            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
-        ),
-        ("/source/openSUSE:Factory/foo/_meta".to_string(), meta_xml),
-        (
-            "search/project/id".to_string(),
-            empty_collection.to_string(),
-        ),
-        ("search/request".to_string(), empty_collection.to_string()),
-        ("/_meta".to_string(), PROJECT_META_XML.to_string()),
-        ("/source/".to_string(), directory_xml.to_string()),
-        ("/request/".to_string(), request_xml.to_string()),
-    ])
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            seen_in_thread
+                .lock()
+                .unwrap()
+                .push(text.lines().next().unwrap_or("").to_string());
+            let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            // Route order matters: the exact package-meta URLs
+            // precede the `/_meta` catch-all, and the absent
+            // obsinfo precedes the `/source/` directory read.
+            let (status, body) = if method == "POST" && target.contains("changestate") {
+                (200, ok.to_string())
+            } else if method == "POST" && target.contains("cmd=create") {
+                (
+                    200,
+                    "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
+                )
+            } else if is_project_meta_url(target) {
+                (200, PROJECT_META_XML.to_string())
+            } else if target.contains("/source/openSUSE:Factory/foo/_meta") {
+                (200, meta_xml.to_string())
+            } else if target.contains("/source/devel:languages:python/foo/_meta") {
+                (200, source_meta_xml.to_string())
+            } else if target.contains("/_meta") {
+                (200, PROJECT_META_XML.to_string())
+            } else if target.contains("_scmsync.obsinfo") {
+                (404, "<status code=\"not_found\" />".to_string())
+            } else if target.contains("search/project/id") || target.contains("search/request") {
+                (200, empty_collection.to_string())
+            } else if target.starts_with("/source/") {
+                (200, directory_xml.to_string())
+            } else if target.starts_with("/request/") {
+                (200, request_xml.to_string())
+            } else {
+                (404, "<status code=\"not_found\" />".to_string())
+            };
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    (addr, seen)
 }
 
 #[test]
@@ -3202,6 +3249,8 @@ fn serve_merge_no_link_parent() -> (
                 (200, meta_xml.to_string())
             } else if target.contains("search/project/id") || target.contains("search/request") {
                 (200, empty_collection.to_string())
+            } else if target.contains("_scmsync.obsinfo") {
+                (404, "<status code=\"not_found\" />".to_string())
             } else if target.starts_with("/source/") {
                 (200, directory_xml.to_string())
             } else if target.starts_with("/request/") {

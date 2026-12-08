@@ -20593,6 +20593,9 @@ mod tests {
             "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%3Abranches%3Agames%27%20and%20devel%2F%40package%3D%27descent3%27",
             "<collection matches=\"0\"></collection>",
         )
+        .with_get(
+            crate::obs::devel_packages::DEVEL_PACKAGES_URL, "zzz-unrelated devel:zzz-unrelated\n",
+        )
         .with_delete(
             "https://api.opensuse.org/source/home:scarabeus_iv:branches:games/descent3",
             "<status code=\"ok\" />",
@@ -20862,6 +20865,9 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Afbui%3Abranches%3Agames%27%20and%20devel%2F%40package%3D%27descent3%27",
                 "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL, "zzz-unrelated devel:zzz-unrelated\n",
             )
             .with_delete(
                 "https://api.opensuse.org/source/home:fbui:branches:games/descent3",

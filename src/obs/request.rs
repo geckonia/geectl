@@ -8,7 +8,7 @@ use super::parse_status_ok;
 use super::parse_submit_request_ids;
 use super::parse_submit_request_ids_for_forward_hop;
 use super::payload::{
-    change_devel_remediation, shell_quote, validate_description_lengths,
+    change_devel_remediation, git_devel_remediation, shell_quote, validate_description_lengths,
     validate_forwarded_description_lengths, ForwardLine, NoRecordedDevel,
 };
 use super::remote::is_md5;
@@ -18,6 +18,7 @@ use super::ActionTarget;
 use super::DeletePackageOptions;
 use super::DeleteProjectOptions;
 use super::DevelGuardBypass;
+use super::DevelSource;
 use super::DryRun;
 use super::MaintenanceIncidentPayload;
 use super::ObsClient;
@@ -4698,26 +4699,74 @@ impl<'a> ObsClient<'a> {
                             target_package,
                             &parent_project,
                             &parent_package,
+                        )
+                        .with_source_git_backed(
+                            self.package_git_backed_or_unknown(target_project, target_package).unwrap_or(None),
                         ),
                         "change the devel project:",
                     )));
                 }
                 None => {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "refusing to forward {target_project}/{target_package}: {parent_project}/{parent_package} records no devel project"
-                        ),
-                    )
-                    .with_remediation(change_devel_remediation(
-                        &NoRecordedDevel::new(
-                            target_project,
-                            target_package,
-                            &parent_project,
-                            &parent_package,
-                        ),
-                        "record the devel project first:",
-                    )));
+                    // No devel in the link parent's meta: for a
+                    // Factory parent the git index answers instead —
+                    // the meta is already known to record none, so
+                    // the file is read directly, not the whole
+                    // devel-project read. A record there that names
+                    // this source verifies the forward; a record
+                    // naming another package refuses like a
+                    // mismatched meta record, with the git file
+                    // named instead of the change-devel command.
+                    // No record at all refuses with the hint the
+                    // source's git state allows.
+                    let verified = if parent_project == FACTORY_PROJECT {
+                        match self.devel_packages_lookup(&parent_package)? {
+                            Some((recorded_project, recorded_package))
+                                if recorded_project == target_project
+                                    && recorded_package == target_package =>
+                            {
+                                true
+                            }
+                            Some((recorded_project, recorded_package)) => {
+                                return Err(GeectlError::new(
+                                    ErrorKind::InvalidInput,
+                                    format!(
+                                        "refusing to forward {target_project}/{target_package}: {parent_project}/{parent_package} records devel {recorded_project}/{recorded_package} in pkgs/_meta/devel_packages, not {target_project}/{target_package}"
+                                    ),
+                                )
+                                .with_remediation(git_devel_remediation(
+                                    &NoRecordedDevel::new(
+                                        target_project,
+                                        target_package,
+                                        &parent_project,
+                                        &parent_package,
+                                    ),
+                                )));
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !verified {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to forward {target_project}/{target_package}: {parent_project}/{parent_package} records no devel project"
+                            ),
+                        )
+                        .with_remediation(change_devel_remediation(
+                            &NoRecordedDevel::new(
+                                target_project,
+                                target_package,
+                                &parent_project,
+                                &parent_package,
+                            )
+                            .with_source_git_backed(
+                                self.package_git_backed_or_unknown(target_project, target_package).unwrap_or(None),
+                            ),
+                            "record the devel project first:",
+                        )));
+                    }
                 }
             },
         }
@@ -4752,8 +4801,8 @@ impl<'a> ObsClient<'a> {
     ) -> Result<ForwardHop, GeectlError> {
         let source = format!("{target_project}/{target_package}");
         match self.devel_project(FACTORY_PROJECT, target_package)? {
-            Some((recorded_project, recorded_package))
-                if recorded_project == target_project && recorded_package == target_package =>
+            Some(record)
+                if record.project == target_project && record.package == target_package =>
             {
                 // Factory is unmaintained: the maintenance decision
                 // reads None without the credential-requiring search.
@@ -4766,11 +4815,19 @@ impl<'a> ObsClient<'a> {
                     maintenance,
                 })
             }
-            Some((recorded_project, recorded_package)) => Ok(ForwardHop::Skipped {
+            Some(record) => Ok(ForwardHop::Skipped {
                 source,
-                reason: format!(
-                    "openSUSE:Factory/{target_package} records devel {recorded_project}/{recorded_package}, not {target_project}/{target_package}"
-                ),
+                reason: if record.source == DevelSource::DevelPackages {
+                    format!(
+                        "openSUSE:Factory/{target_package} records devel {}/{} in pkgs/_meta/devel_packages, not {target_project}/{target_package}",
+                        record.project, record.package
+                    )
+                } else {
+                    format!(
+                        "openSUSE:Factory/{target_package} records devel {}/{}, not {target_project}/{target_package}",
+                        record.project, record.package
+                    )
+                },
                 no_recorded_devel: None,
             }),
             None => Ok(ForwardHop::Skipped {
@@ -4778,12 +4835,17 @@ impl<'a> ObsClient<'a> {
                 reason: format!(
                     "openSUSE:Factory/{target_package} records no devel for {target_project}/{target_package}"
                 ),
-                no_recorded_devel: Some(NoRecordedDevel::new(
-                    target_project,
-                    target_package,
-                    FACTORY_PROJECT,
-                    target_package,
-                )),
+                no_recorded_devel: Some(
+                    NoRecordedDevel::new(
+                        target_project,
+                        target_package,
+                        FACTORY_PROJECT,
+                        target_package,
+                    )
+                    .with_source_git_backed(
+                        self.package_git_backed_or_unknown(target_project, target_package).unwrap_or(None),
+                    ),
+                ),
             }),
         }
     }
@@ -6340,6 +6402,18 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_PUBLIC_META_URL,
                 FORWARD_FACTORY_PUBLIC_META_NO_DEVEL,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -6352,12 +6426,15 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 reason: "openSUSE:Factory/foo records no devel for devel:languages:python/foo"
                     .to_string(),
-                no_recorded_devel: Some(NoRecordedDevel::new(
-                    "devel:languages:python",
-                    "foo",
-                    "openSUSE:Factory",
-                    "foo",
-                )),
+                no_recorded_devel: Some(
+                    NoRecordedDevel::new(
+                        "devel:languages:python",
+                        "foo",
+                        "openSUSE:Factory",
+                        "foo",
+                    )
+                    .with_source_git_backed(Some(false))
+                ),
             }]
         );
     }
@@ -6485,6 +6562,158 @@ mod tests {
     }
 
     #[test]
+    fn forward_request_dry_run_forwards_a_package_without_a_link_when_the_git_index_names_the_devel(
+    ) {
+        // No link, and the Factory meta records no devel — but the
+        // git index maps the package to the source: the forward
+        // proceeds, with the same dry-run plan as a meta-recorded
+        // devel.
+        let http = FakeHttp::new()
+            .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+            .with_get(
+                FORWARD_DIR_URL,
+                "<directory><entry name=\"foo.spec\" /></directory>",
+            )
+            .with_get(
+                FORWARD_FACTORY_PUBLIC_META_URL,
+                FORWARD_FACTORY_PUBLIC_META_NO_DEVEL,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            )
+            .with_get(
+                FORWARD_FACTORY_META_URL,
+                FORWARD_FACTORY_PUBLIC_META_NO_DEVEL,
+            )
+            // The dry-run runs the new-dependency check before the
+            // plan prints: both specs read (no Requires on either
+            // side, so nothing is new) and the check passes.
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(true);
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
+        assert_eq!(
+            result.actions,
+            vec![ForwardActionResult::Forwarded {
+                source: "devel:languages:python/foo".to_string(),
+                target: "openSUSE:Factory/foo".to_string(),
+                new_id: None,
+            }]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn forward_request_dry_run_forwards_a_link_parent_when_the_git_index_names_the_devel() {
+        // The link parent is Factory, and its meta records no
+        // devel — but the git index maps the package to the source:
+        // the forward proceeds.
+        let http = FakeHttp::new()
+            .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+            .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+            .with_get(
+                FORWARD_FACTORY_META_URL,
+                FORWARD_FACTORY_PUBLIC_META_NO_DEVEL,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:python\n",
+            )
+            .with_get(
+                FORWARD_FACTORY_SEARCH_URL,
+                "<collection matches=\"0\"></collection>",
+            )
+            // The dry-run runs the new-dependency check before the
+            // plan prints: both specs read (no Requires on either
+            // side, so nothing is new) and the check passes.
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(true);
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
+        assert_eq!(
+            result.actions,
+            vec![ForwardActionResult::Forwarded {
+                source: "devel:languages:python/foo".to_string(),
+                target: "openSUSE:Factory/foo".to_string(),
+                new_id: None,
+            }]
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn forward_request_skips_a_package_without_a_link_when_the_factory_devel_names_another_package_in_the_git_index(
+    ) {
+        // The public meta records no devel, but the git index
+        // records another devel for the Factory package: the
+        // hop is skipped, and the reason names the index that
+        // answered, not the meta.
+        let http = FakeHttp::new()
+            .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+            .with_get(
+                FORWARD_DIR_URL,
+                "<directory><entry name=\"foo.spec\" /></directory>",
+            )
+            .with_get(
+                FORWARD_FACTORY_PUBLIC_META_URL,
+                FORWARD_FACTORY_PUBLIC_META_NO_DEVEL,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "foo devel:languages:ruby\n",
+            );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(true);
+        let result = client
+            .forward_request("1398492", None, &[], &dry_run)
+            .unwrap();
+        assert_eq!(
+            result.actions,
+            vec![ForwardActionResult::Skipped {
+                source: "devel:languages:python/foo".to_string(),
+                reason: "openSUSE:Factory/foo records devel devel:languages:ruby/foo in pkgs/_meta/devel_packages, not devel:languages:python/foo"
+                    .to_string(),
+                no_recorded_devel: None,
+            }]
+        );
+    }
+
+    #[test]
     fn forward_request_skips_a_package_without_a_link_when_the_factory_devel_names_another_package()
     {
         let http = FakeHttp::new()
@@ -6522,7 +6751,15 @@ mod tests {
                 FORWARD_DIR_URL,
                 "<directory><entry name=\"foo.spec\" /></directory>",
             )
-            .with_get_error(FORWARD_FACTORY_PUBLIC_META_URL, ErrorKind::NotFound);
+            .with_get_error(FORWARD_FACTORY_PUBLIC_META_URL, ErrorKind::NotFound)
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -6534,12 +6771,15 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 reason: "openSUSE:Factory/foo records no devel for devel:languages:python/foo"
                     .to_string(),
-                no_recorded_devel: Some(NoRecordedDevel::new(
-                    "devel:languages:python",
-                    "foo",
-                    "openSUSE:Factory",
-                    "foo",
-                )),
+                no_recorded_devel: Some(
+                    NoRecordedDevel::new(
+                        "devel:languages:python",
+                        "foo",
+                        "openSUSE:Factory",
+                        "foo",
+                    )
+                    .with_source_git_backed(Some(false))
+                ),
             }]
         );
     }
@@ -6729,6 +6969,18 @@ mod tests {
             FORWARD_FACTORY_PUBLIC_META_BAR_URL,
             FORWARD_FACTORY_PUBLIC_META_BAR_NO_DEVEL,
         )
+        .with_get(
+            crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+            "bar2 devel:tools\n",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/bar/_meta",
+            "<package name=\"bar\" project=\"devel:languages:python\"><title>Bar package</title></package>",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/devel:languages:python/bar/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+        )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
         .with_get(&guard_url, "<collection matches=\"0\"></collection>")
         .with_post(
@@ -6752,12 +7004,15 @@ mod tests {
                     source: "devel:languages:python/bar".to_string(),
                     reason: "openSUSE:Factory/bar records no devel for devel:languages:python/bar"
                         .to_string(),
-                    no_recorded_devel: Some(NoRecordedDevel::new(
-                        "devel:languages:python",
-                        "bar",
-                        "openSUSE:Factory",
-                        "bar",
-                    )),
+                    no_recorded_devel: Some(
+                        NoRecordedDevel::new(
+                            "devel:languages:python",
+                            "bar",
+                            "openSUSE:Factory",
+                            "bar",
+                        )
+                        .with_source_git_backed(Some(false))
+                    ),
                 },
             ]
         );
@@ -6874,6 +7129,14 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_META_URL,
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:ruby\" package=\"foo\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
@@ -6918,6 +7181,14 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_META_URL,
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"bar\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
@@ -7081,6 +7352,18 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_PUBLIC_META_URL,
                 FORWARD_FACTORY_PUBLIC_META_NO_DEVEL,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "qux devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -7101,12 +7384,15 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 reason: "openSUSE:Factory/foo records no devel for devel:languages:python/foo"
                     .to_string(),
-                no_recorded_devel: Some(NoRecordedDevel::new(
-                    "devel:languages:python",
-                    "foo",
-                    "openSUSE:Factory",
-                    "foo",
-                )),
+                no_recorded_devel: Some(
+                    NoRecordedDevel::new(
+                        "devel:languages:python",
+                        "foo",
+                        "openSUSE:Factory",
+                        "foo",
+                    )
+                    .with_source_git_backed(Some(false))
+                ),
             }
         );
     }
@@ -7123,6 +7409,18 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_PUBLIC_META_URL,
                 FORWARD_FACTORY_PUBLIC_META_NO_DEVEL,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "qux devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice:branches:openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice:branches:openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice:branches:openSUSE:Factory/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -7148,7 +7446,7 @@ mod tests {
                     "foo",
                     "openSUSE:Factory",
                     "foo",
-                )),
+                ).with_source_git_backed(Some(false))),
             }
         );
     }
@@ -7552,6 +7850,14 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_META_URL,
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:ruby\" package=\"foo\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -7574,6 +7880,18 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_META_URL,
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                "<package name=\"foo\" project=\"devel:languages:python\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
@@ -7619,6 +7937,18 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_META_URL,
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "bar devel:tools\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice:branches:openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice:branches:openSUSE:Factory\"><title>Foo package</title></package>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice:branches:openSUSE:Factory/foo/_scmsync.obsinfo",
+                ErrorKind::NotFound,
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
@@ -7943,6 +8273,10 @@ mod tests {
             .with_get(
                 FORWARD_FACTORY_PUBLIC_META_BAZ_URL,
                 FORWARD_FACTORY_PUBLIC_META_BAZ_NO_DEVEL,
+            )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "qux devel:tools\n",
             );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
@@ -13053,6 +13387,10 @@ description</description>
                 CLEANUP_DEVEL_SEARCH_URL,
                 "<collection matches=\"0\"></collection>",
             )
+            .with_get(
+                crate::obs::devel_packages::DEVEL_PACKAGES_URL,
+                "zzz-unrelated devel:zzz-unrelated\n",
+            )
     }
 
     fn cleanup_description(marker: &str) -> String {
@@ -13224,6 +13562,7 @@ description</description>
         // failed and leaves the branch in place instead of breaking
         // the dependent's link.
         let http = FakeHttp::new()
+            .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "zzz-unrelated devel:zzz-unrelated\n")
             .with_get(
                 CLEANUP_SHOW_URL,
                 &cleanup_request_xml(CLEANUP_PROJECT, CLEANUP_PACKAGE, "accepted"),
