@@ -5418,7 +5418,8 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The shared `/search/owner` request behind `owners`,
-    /// `owners_for_binary`, and `owners_for_package`: build the URL
+    /// `project_owners`, `owners_for_binary`, and
+    /// `owners_for_package`: build the URL
     /// from `params`, GET it with credentials, and parse the
     /// `<collection>` of `<owner>` elements. An unexpected response
     /// (not a collection) is an error, never an empty list. The
@@ -5658,6 +5659,23 @@ impl<'a> ObsClient<'a> {
         )
     }
 
+    /// The owners of project `project` (`GET
+    /// /search/owner?project=...`): the project and its ancestor
+    /// projects, with no package named, so no package entry is in
+    /// the list. Requires credentials; an unexpected response or
+    /// an unknown project is an error, never an empty list.
+    /// Persons carry their email and realname, as in
+    /// [`ObsClient::owners`].
+    pub fn project_owners(&self, project: &str) -> Result<Vec<Owner>, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        self.owner_search(&[("project", project)], &format!("project {project:?}"))
+    }
+
     /// The owners of binary `binary` (`GET
     /// /search/owner?binary=...`). Requires credentials; an
     /// unexpected response is an error, never an empty list. Persons
@@ -5714,7 +5732,27 @@ impl<'a> ObsClient<'a> {
     /// pairs (persons and groups flattened); persons carry their
     /// email and realname, as in [`ObsClient::owners`].
     pub fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
-        let owners = self.owners(project, package)?;
+        Ok(Self::maintainers_from_owners(
+            self.owners(project, package)?,
+        ))
+    }
+
+    /// The maintainers of project `project`: the project owners
+    /// filtered to role `maintainer`, as `(name, role)` pairs
+    /// (persons and groups flattened); persons carry their email
+    /// and realname, as in [`ObsClient::owners`]. No package entry
+    /// is in the list, so a name here maintains the project or an
+    /// ancestor project; a name only in [`ObsClient::maintainers`]
+    /// maintains the package itself. One row per owner entry, so
+    /// a name maintaining both the project and an ancestor
+    /// project appears twice.
+    pub fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        Ok(Self::maintainers_from_owners(self.project_owners(project)?))
+    }
+
+    /// The owners filtered to role `maintainer`, as `(name, role)`
+    /// pairs (persons and groups flattened).
+    fn maintainers_from_owners(owners: Vec<Owner>) -> Vec<NamedRole> {
         let mut maintainers = Vec::new();
         for owner in owners {
             maintainers.extend(
@@ -5730,7 +5768,7 @@ impl<'a> ObsClient<'a> {
                     .filter(|group| group.role == "maintainer"),
             );
         }
-        Ok(maintainers)
+        maintainers
     }
 
     /// Read the person `login` (`GET /person/<login>`). Requires
@@ -18298,6 +18336,17 @@ mod tests {
         </owner>\
         </collection>";
 
+    const PROJECT_OWNER_SEARCH_FIXTURE: &str = "<collection matches=\"2\">\
+        <owner rootproject=\"\" project=\"openSUSE:Tools\">\
+        <person name=\"Admin\" role=\"maintainer\"/>\
+        <person name=\"scarabeus_iv\" role=\"bugowner\"/>\
+        <group name=\"factory-maintainers\" role=\"maintainer\"/>\
+        </owner>\
+        <owner rootproject=\"\" project=\"openSUSE\">\
+        <person name=\"Admin\" role=\"maintainer\"/>\
+        </owner>\
+        </collection>";
+
     const PERSON_FIXTURE: &str = "<person>\
         <login>Admin</login><email>admin@example.com</email>\
         <realname>Admin User</realname><state>confirmed</state>\
@@ -18781,6 +18830,59 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn project_maintainers_filters_to_the_maintainer_role() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/search/owner?project=openSUSE%3ATools",
+                PROJECT_OWNER_SEARCH_FIXTURE,
+            )
+            .with_get("https://api.opensuse.org/person/Admin", PERSON_FIXTURE)
+            .with_get(
+                "https://api.opensuse.org/person/scarabeus_iv",
+                PERSON_SCARABEUS_FIXTURE,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.project_maintainers("openSUSE:Tools").unwrap(),
+            vec![
+                NamedRole {
+                    name: "Admin".to_string(),
+                    role: "maintainer".to_string(),
+                    email: Some("admin@example.com".to_string()),
+                    realname: Some("Admin User".to_string()),
+                },
+                NamedRole {
+                    name: "factory-maintainers".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                },
+                NamedRole {
+                    name: "Admin".to_string(),
+                    role: "maintainer".to_string(),
+                    email: Some("admin@example.com".to_string()),
+                    realname: Some("Admin User".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn project_owners_unknown_project_is_not_found() {
+        // A 404 from the project-only search is a NotFound, not an
+        // empty list: the leaf never turns a transport failure into
+        // an empty answer. (Contrast `owners_for_package`, where a
+        // 400/404 means no owner root project holds the package.)
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/search/owner?project=does-not-exist",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.project_owners("does-not-exist").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]

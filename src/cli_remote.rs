@@ -620,6 +620,15 @@ pub enum RemoteCommand {
         /// The package to show the maintainers of.
         package: String,
     },
+    /// Show the maintainers of a project: the owner search for
+    /// the project alone, filtered to role `maintainer`. No package
+    /// is named, so no package entry is in the list: a name here
+    /// maintains the project or an ancestor project, and a name
+    /// only in `maintainers` maintains the package itself.
+    ProjectMaintainers {
+        /// The project to show the maintainers of.
+        project: String,
+    },
     /// Show the maintainers of a package from both indexes at
     /// once: the OBS owners filtered to role `maintainer`, and the
     /// git `_maintainership.json` entry for the package in the repo
@@ -1208,7 +1217,8 @@ fn remote_is_mutation(command: &RemoteCommand) -> bool {
 /// plain search and `--devel-project`, `SearchProjects`,
 /// `SearchProjectsByPerson`, `SearchPackagesByPerson`,
 /// `DevelPackages`), the owners reads (`Owners`,
-/// `OwnersForBinary`, `OwnersForPackage`, `Maintainers`),
+/// `OwnersForBinary`, `OwnersForPackage`, `Maintainers`,
+/// `ProjectMaintainers`),
 /// `Whois`, `GroupMembers`, the staging reads
 /// (`ListStagingProjects`, `StagingProject`) and the scmsync
 /// searches (`CountScmsyncProjects`, `ListScmsyncProjects`)
@@ -1272,6 +1282,7 @@ fn remote_requires_credentials(command: &RemoteCommand, live: bool) -> bool {
         | RemoteCommand::OwnersForBinary { .. }
         | RemoteCommand::OwnersForPackage { .. }
         | RemoteCommand::Maintainers { .. }
+        | RemoteCommand::ProjectMaintainers { .. }
         | RemoteCommand::Whois { .. }
         | RemoteCommand::GroupMembers { .. }
         | RemoteCommand::ListStagingProjects { .. }
@@ -2095,6 +2106,10 @@ pub fn run_remote(
         RemoteCommand::Maintainers { project, package } => {
             let maintainers = client.maintainers(&project, &package)?;
             Ok(maintainers_result(&project, &package, maintainers))
+        }
+        RemoteCommand::ProjectMaintainers { project } => {
+            let maintainers = client.project_maintainers(&project)?;
+            Ok(project_maintainers_result(&project, maintainers))
         }
         RemoteCommand::MaintainersUnion { project, package } => maintainers_union(
             &http, &client, debug, instance, &instances, &project, &package,
@@ -5466,6 +5481,20 @@ fn maintainers_result(
     )
 }
 
+fn project_maintainers_result(project: &str, maintainers: Vec<NamedRole>) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "maintainers": maintainers.iter().map(named_role_json).collect::<Vec<_>>(),
+    });
+    (
+        payload,
+        with_header(
+            &format!("project: {project}"),
+            render_maintainers(&maintainers),
+        ),
+    )
+}
+
 fn render_maintainers(maintainers: &[NamedRole]) -> String {
     if maintainers.is_empty() {
         return "no maintainers".to_string();
@@ -8621,6 +8650,10 @@ mod tests {
         assert!(matches!(
             parse(&["geectl", "remote", "maintainers", "P", "K"]),
             RemoteCommand::Maintainers { .. }
+        ));
+        assert!(matches!(
+            parse(&["geectl", "remote", "project-maintainers", "P"]),
+            RemoteCommand::ProjectMaintainers { .. }
         ));
         assert!(matches!(
             parse(&["geectl", "remote", "maintainers-union", "P", "K"]),
@@ -14889,6 +14922,31 @@ mod tests {
             text,
             "project: openSUSE:Factory package: vim\nno maintainers"
         );
+    }
+
+    #[test]
+    fn project_maintainers_result_renders_table_or_empty_line() {
+        let (payload, text) = project_maintainers_result(
+            "openSUSE:Tools",
+            vec![NamedRole {
+                name: "alice".to_string(),
+                role: "maintainer".to_string(),
+                email: Some("alice@example.com".to_string()),
+                realname: None,
+            }],
+        );
+        assert_eq!(payload["project"], "openSUSE:Tools");
+        assert_eq!(payload["maintainers"][0]["name"], "alice");
+        assert_eq!(payload["maintainers"][0]["role"], "maintainer");
+        assert_eq!(payload["maintainers"][0]["email"], "alice@example.com");
+        assert!(text.contains("NAME"));
+        assert!(text.contains("alice"));
+        assert!(text.contains("maintainer"));
+        assert!(text.contains("EMAIL"));
+        assert!(text.contains("alice@example.com"));
+        let (payload, text) = project_maintainers_result("openSUSE:Tools", vec![]);
+        assert_eq!(payload["maintainers"], json!([]));
+        assert_eq!(text, "project: openSUSE:Tools\nno maintainers");
     }
 
     #[test]

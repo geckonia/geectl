@@ -46,6 +46,7 @@
 //! `live_meta_reads_back`,
 //! `live_search_finds_package_and_project`,
 //! `live_owners_call_succeeds`, `live_owners_for_package_call_succeeds`,
+//! `live_project_owners_call_succeeds`,
 //! `live_whois_reads_admin`,
 //! `live_link_target_reads_linkinfo`, and
 //! `live_project_diff_classifies`,
@@ -2093,6 +2094,63 @@ fn live_owners_for_package_call_succeeds() {
     assert!(
         owners.is_empty(),
         "a package in no owner root project has no owners; got {owners:?}"
+    );
+}
+
+/// The project-only owner search runs against the real server:
+/// the project gets a maintainer first — a fresh project has no
+/// roles, so the search returns no entry for it at all (the
+/// server's `OwnerSearch::Container` skips a project with no
+/// persons or groups) — then the call returns the project's own
+/// entry with no package entry in the list: the project tier.
+#[test]
+fn live_project_owners_call_succeeds() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let authed = live_client_authed(&base);
+    let package = live_package();
+    let project = create_source_branch(&authed, &package);
+    let user = live_username();
+    let mut meta = authed
+        .project_meta(&project)
+        .expect("read the project meta on the live instance");
+    meta.persons.push(NamedRole {
+        name: user.clone(),
+        role: "maintainer".to_string(),
+        email: None,
+        realname: None,
+    });
+    authed
+        .set_project_meta(&project, &meta, &DryRun::new(false))
+        .expect("grant a maintainer on the live instance");
+    let owners = authed
+        .project_owners(&project)
+        .expect("project-only owner search on the live instance");
+    assert!(
+        owners.iter().all(|owner| owner.package.is_none()),
+        "no returned entry carries a package; got {owners:?}"
+    );
+    assert!(
+        owners.iter().any(|owner| owner.project == project),
+        "the project's own entry is present; got {owners:?}"
+    );
+    assert!(
+        owners.iter().any(|owner| owner.project == project
+            && owner
+                .persons
+                .iter()
+                .any(|person| person.name == user && person.role == "maintainer")),
+        "the project's own entry names the granted maintainer; got {owners:?}"
+    );
+    let maintainers = authed
+        .project_maintainers(&project)
+        .expect("project maintainers on the live instance");
+    assert!(
+        maintainers
+            .iter()
+            .any(|maintainer| maintainer.name == user && maintainer.role == "maintainer"),
+        "the granted maintainer is in the project maintainers; got {maintainers:?}"
     );
 }
 

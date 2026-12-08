@@ -386,8 +386,9 @@ resolves a repo with — and `package_scmsync` reads the package's
 scmsync URL from its meta, falling back to its `_scmsync.obsinfo`
 when the meta carries none (the public twin reads the public
 route).
-`owners`, `owners_for_binary`, and `owners_for_package` read the owner
-search, `maintainers` filters it to role `maintainer`, `whois`
+`owners`, `owners_for_binary`, `owners_for_package`, and the
+project-only `project_owners` read the owner search, `maintainers`
+and `project_maintainers` filter it to role `maintainer`, `whois`
 reads a person, and `group_members` reads a group's members.
 The credentialed reads require credentials, and an
 unexpected response is an error. A 400 or 404 on the package-only
