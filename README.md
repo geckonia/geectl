@@ -180,7 +180,7 @@ on server state — what geectl reads must reflect what the server
 actually holds — which is what catches drift as OBS changes underneath
 us.
 
-The job is independent and does not gate PRs. The provisioning lives in
+The job is a required status check: it gates PRs. The provisioning lives in
 `tests/live/` (see its README).
 
 ## Distribution
