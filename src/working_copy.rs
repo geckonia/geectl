@@ -2484,14 +2484,17 @@ fn checkout_file_plan(
         // not come from the target — the three-way merge drops it,
         // and the stacking below never would. A branch without a
         // baserev has no base to merge against, so its own files
-        // overlay the target's. The base read is one listing, not
-        // a recursive expansion: a file the base inherits from its
-        // own link is not in this set, and still comes from the
-        // target as before.
+        // overlay the target's. The base read is the expanded
+        // listing, so a file the base inherits from its own link
+        // is in this set too: the server expands the base at
+        // baserev, with the same merge the target levels come from.
         if link.branch {
             if let Some(baserev) = &link.baserev {
-                let (base_listing, _) =
-                    client.directory_listing_rev(&link.project, &link.package, Some(baserev))?;
+                let base_listing = client.directory_listing_expanded_rev(
+                    &link.project,
+                    &link.package,
+                    Some(baserev),
+                )?;
                 let own_names: std::collections::HashSet<&str> = levels
                     .last()
                     .unwrap()
@@ -12421,7 +12424,7 @@ mod tests {
         // branch's own listing — so the checkout must not download
         // it. The branch's own listing carries the files it kept:
         // `bar.spec` is listed there with the base's md5, so it
-        // stays and is read from the target; `extra.txt` is in
+        // stays, served at the branch level; `extra.txt` is in
         // the target but not the base, so it stays too. Only
         // base-but-not-own names drop.
         let foo_latest = format!(
@@ -12437,12 +12440,14 @@ mod tests {
             <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
             <entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1282047303\" name=\"removed.txt\" size=\"4\" />\
             <entry md5=\"7b48666b13c02ffd7122df4275adc002\" mtime=\"1282047303\" name=\"extra.txt\" size=\"6\" />\
+            <entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1282047303\" name=\"inherited.txt\" size=\"4\" />\
             </directory>"
         );
         let bar_base = format!(
             "<directory name=\"bar\" rev=\"7\" srcmd5=\"{TARGET_SRCMD5}\" vrev=\"7\">\
             <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
             <entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1282047303\" name=\"removed.txt\" size=\"4\" />\
+            <entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1282047303\" name=\"inherited.txt\" size=\"4\" />\
             </directory>"
         );
         let branch_link =
@@ -12477,7 +12482,7 @@ mod tests {
                 &bar_latest,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar?rev=7",
+                "https://api.opensuse.org/public/source/home:alice/bar?expand=1&rev=7",
                 &bar_base,
             )
             .with_get_to_file(
@@ -12519,6 +12524,26 @@ mod tests {
         assert!(
             !wc.root.join("removed.txt").exists(),
             "a file the branch removed must not be checked out"
+        );
+        assert!(
+            !wc.root.join("inherited.txt").exists(),
+            "a file the branch removed must not be checked out even when the base only inherits it through its own link"
+        );
+        // `bar.spec` is served at the branch level, not the target:
+        // the branch's own listing carries it, so the download comes
+        // from the branch, and the target's copy is never fetched.
+        let calls = http.get_to_file_calls();
+        let downloads: Vec<&str> = calls.iter().map(|(url, _)| url.as_str()).collect();
+        assert!(
+            downloads
+                .contains(&"https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=1"),
+            "bar.spec is served at the branch level: {downloads:?}"
+        );
+        assert!(
+            !downloads.contains(
+                &"https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc"
+            ),
+            "bar.spec must not come from the target: {downloads:?}"
         );
         let _ = dir;
     }
