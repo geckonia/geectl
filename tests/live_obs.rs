@@ -100,6 +100,7 @@ use geectl::obs::{
 use geectl::pull_request::{
     OpinionState, PullRequestClient, PullRequestRef, PullRequestStatus, SubmitTarget,
 };
+use geectl::pull_request_handle::PullRequestTarget;
 use geectl::url::sanitize_url_for_error;
 use geectl::working_copy;
 use geectl::working_copy::ServiceSkips;
@@ -9483,9 +9484,18 @@ fn live_working_copy_checkout_edit_commit_update() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload the v3 spec to the live instance");
-    let update = working_copy::update(&mut wc, &client, None, None, &DryRun::new(false))
-        .expect("update the working copy")
-        .expect("update is live, not a dry run");
+    let update = working_copy::update(
+        &mut wc,
+        &client,
+        None,
+        None,
+        &DryRun::new(false),
+        &|_: &PullRequestRef| -> Result<PullRequestTarget, GeectlError> {
+            unreachable!("this checkout backs no pull request")
+        },
+    )
+    .expect("update the working copy")
+    .expect("update is live, not a dry run");
     assert!(update.updated, "the base moved to revision 4");
     assert!(matches!(&update.new_base, working_copy::Base::Obs { rev, .. } if rev == "4"));
     assert_eq!(

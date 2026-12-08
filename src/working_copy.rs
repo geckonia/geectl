@@ -26,7 +26,7 @@
 //! repo-local identity `geectl` / `geectl@localhost`, never a real
 //! person's identity.
 
-use crate::auth::{alias_for_url, same_api_url, Credentials};
+use crate::auth::{alias_for_url, same_api_url};
 use crate::branch_marker::validate_git_branch_name_for_clone;
 use crate::changelog::changes::{added_entry_spans, normalize_changes_content};
 use crate::changelog::validate::{
@@ -54,8 +54,8 @@ use crate::obs::{
 };
 use crate::path_encoding::encode_path_segment;
 use crate::plan::truncate_plan_text;
-use crate::pull_request::{
-    PullRequestClient, PullRequestRef, PullRequestStatus, SubmittedProvenance,
+use crate::pull_request_handle::{
+    PullRequestRef, PullRequestStatus, PullRequestTarget, SubmittedProvenance,
 };
 use crate::url::{build_url, normalize_repo_url, percent_decode};
 use crate::xml::XmlDoc;
@@ -8602,13 +8602,16 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
 /// it. Conflicts stay in the tree: the report carries them, and the
 /// rebase stays in progress until `resolve` finishes it. A
 /// successful update updates this checkout's recorded base, on disk
-/// and in the struct. Returns `None` in dry-run.
+/// and in the struct. Returns `None` in dry-run. `pr_target`
+/// reads the target of a recorded pull request, when the checkout
+/// backs one.
 pub fn update(
     wc: &mut WorkingCopy,
     client: &ObsClient,
     rev: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
+    pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
 ) -> Result<Option<UpdateReport>, GeectlError> {
     // The client must be the checkout's own instance before the
     // plan reads the server or the update moves the base.
@@ -8622,7 +8625,7 @@ pub fn update(
     }
     match wc.backend {
         Backend::Obs => update_obs(wc, client, rev).map(Some),
-        Backend::Git => update_git(wc, client, rev, gitea_auth).map(Some),
+        Backend::Git => update_git(wc, client, rev, gitea_auth, pr_target).map(Some),
     }
 }
 
@@ -9463,7 +9466,7 @@ enum GitUpdateTarget {
 fn resolve_git_update_target(
     wc: &WorkingCopy,
     client: &ObsClient,
-    gitea_auth: Option<&GiteaAuth<'_>>,
+    pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
 ) -> Result<GitUpdateTarget, GeectlError> {
     if let Some(reference) = submitted_pull_request(&wc.root)? {
         let PullRequestRef::Gitea { .. } = reference else {
@@ -9474,26 +9477,8 @@ fn resolve_git_update_target(
                 format!("geectl.submitted-pr value {reference} is not a Gitea pull request"),
             ));
         };
-        let Some(auth) = gitea_auth else {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "updating a checkout backed by {reference} needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
-                ),
-            ));
-        };
-        let Some(token) = auth.token else {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "updating a checkout backed by {reference} needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
-                ),
-            ));
-        };
-        let token = token.to_string();
-        let gitea = GiteaClient::with_base(client.http, auth.url, Credentials::Bearer { token })?;
-        let pr = PullRequestClient::new(None, Some(&gitea)).show(&reference)?;
-        if pr.status == PullRequestStatus::Open {
+        let read = pr_target(&reference)?;
+        if read.status == PullRequestStatus::Open {
             // The base commit is a full SHA, never a ref and never
             // an abbreviation: a server answering with a branch
             // name would pass the presence check (`main^{commit}`
@@ -9501,7 +9486,7 @@ fn resolve_git_update_target(
             // base — pairing the git backend with a moving ref.
             // The 40/64-hex gate is the full-SHA gate the tree
             // read uses.
-            let sha = match pr.target.commit {
+            let sha = match read.target.commit {
                 Some(sha) if looks_like_full_commit_sha(&sha) => sha,
                 other => {
                     return Err(GeectlError::new(
@@ -9510,7 +9495,7 @@ fn resolve_git_update_target(
                     ));
                 }
             };
-            let branch = pr
+            let branch = read
                 .target
                 .branch
                 .filter(|branch| !branch.is_empty())
@@ -9522,7 +9507,7 @@ fn resolve_git_update_target(
                 })?;
             return Ok(GitUpdateTarget::PrBase {
                 sha,
-                repo: pr.target.repository,
+                repo: read.target.repository,
                 branch,
             });
         }
@@ -9558,6 +9543,7 @@ fn update_git(
     client: &ObsClient,
     rev: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
+    pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
 ) -> Result<UpdateReport, GeectlError> {
     let pin = match rev {
         Some(rev) => match RevisionSpec::parse(rev)? {
@@ -9624,7 +9610,7 @@ fn update_git(
             (sha.clone(), None)
         }
         None => {
-            let resolution = resolve_git_update_target(wc, client, gitea_auth)?;
+            let resolution = resolve_git_update_target(wc, client, pr_target)?;
             git_network(&wc.root, "fetch", &["origin"], &env, ssh_key)?;
             match resolution {
                 GitUpdateTarget::PrBase { sha, repo, branch } => {
@@ -10561,7 +10547,9 @@ mod tests {
     use super::*;
     use crate::auth::Credentials;
     use crate::changelog::validate::Finding;
+    use crate::http::HttpClient;
     use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, HOME_ENV_LOCK};
+    use crate::pull_request::PullRequestClient;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -15486,9 +15474,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local bar"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         assert_eq!(report.old_base.as_obs().map(|(rev, _)| rev), Some(REV1));
         assert_eq!(report.new_base.as_obs().map(|(rev, _)| rev), Some("2"));
@@ -15537,9 +15532,16 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
-        let report = update(&mut wc, &client, Some(SRCMD5_2), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some(SRCMD5_2),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         assert_eq!(report.old_base.as_obs().map(|(rev, _)| rev), Some(REV1));
         assert_eq!(report.new_base.as_obs().map(|(rev, _)| rev), Some("2"));
@@ -15552,9 +15554,16 @@ mod tests {
         assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("2"));
         assert_eq!(wc.base.as_obs().map(|(_, srcmd5)| srcmd5), Some(SRCMD5_2));
         // The same md5 again: the base already is that revision.
-        let again = update(&mut wc, &client, Some(SRCMD5_2), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let again = update(
+            &mut wc,
+            &client,
+            Some(SRCMD5_2),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!again.updated);
         assert_eq!(again.new_base.as_obs().map(|(rev, _)| rev), Some("2"));
         let _ = dir;
@@ -15711,7 +15720,14 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         let dry_run = DryRun::new(true);
-        let report = update(&mut wc, &client, Some(SRCMD5_2), None, &dry_run);
+        let report = update(
+            &mut wc,
+            &client,
+            Some(SRCMD5_2),
+            None,
+            &dry_run,
+            &no_pr_target,
+        );
         assert!(report.unwrap().is_none());
         assert!(
             dry_run.plan().iter().any(|line| line.contains(&format!(
@@ -15739,7 +15755,15 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
-        let err = update(&mut wc, &client, Some("2"), None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some(REV1));
         assert!(!dir.path.join("home%3Aalice").join("evil").exists());
@@ -15761,6 +15785,7 @@ mod tests {
             Some(&"a".repeat(40)),
             None,
             &DryRun::new(false),
+            &no_pr_target,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -15794,9 +15819,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         write_file(&wc.root, "foo.spec", "Name: resolved\n");
@@ -15842,9 +15874,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         write_file(&wc.root, "foo.spec", "Name: resolved\n");
@@ -15911,9 +15950,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         // The agent resolves and stages by hand, the natural git
@@ -15953,9 +15999,16 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "second line"]);
         // Revision 2 changes line 1 too: the rebase stops on the
         // first commit.
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["g.txt".to_string()]);
         // The resolution rewrites lines 1 and 2, is staged by
@@ -16024,9 +16077,16 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "fifth line"]);
         // Revision 2 changes line 1 too: the rebase stops on the
         // first commit.
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["g.txt".to_string()]);
         // The resolution rewrites line 1 only, is staged by hand,
@@ -16134,9 +16194,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         let found: Vec<(String, StatusCode)> = status(&wc)
@@ -16173,9 +16240,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         let err = commit(
             &mut wc,
             &client,
@@ -17299,6 +17373,351 @@ mod tests {
             url: "https://src.opensuse.org",
             ssh_key: None,
         }
+    }
+
+    /// A pull-request target reader that never reads: the update tests
+    /// that record no submitted pull request never invoke it.
+    fn no_pr_target(_: &PullRequestRef) -> Result<PullRequestTarget, GeectlError> {
+        unreachable!("no submitted pull request is recorded in this test")
+    }
+
+    /// A pull-request target reader over the test HTTP stub and auth,
+    /// mirroring the CLI wiring: the Gitea client is built from the
+    /// stub and the auth, and the read goes through the uniform
+    /// client. `None` auth reads as the credentials error the live
+    /// update reports for a recorded pull request without credentials.
+    fn test_pr_target<'a>(
+        http: &'a dyn HttpClient,
+        auth: Option<&'a GiteaAuth<'a>>,
+    ) -> impl Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError> + 'a {
+        move |reference| {
+            let Some(auth) = auth else {
+                return Err(crate::cli_working_copy::update_needs_gitea_credentials(
+                    reference,
+                ));
+            };
+            let Some(token) = auth.token else {
+                return Err(crate::cli_working_copy::update_needs_gitea_credentials(
+                    reference,
+                ));
+            };
+            let gitea = GiteaClient::with_base(
+                http,
+                auth.url,
+                Credentials::Bearer {
+                    token: token.to_string(),
+                },
+            )?;
+            let pr = PullRequestClient::new(None, Some(&gitea)).show(reference)?;
+            Ok(PullRequestTarget {
+                status: pr.status,
+                target: pr.target,
+            })
+        }
+    }
+
+    /// Blank the contents of comments and string and character
+    /// literals, keeping newlines and offsets: the pin test matches
+    /// code, not prose. A carriage return is a line-ending byte, not
+    /// code, so it is dropped: CRLF checkouts read the same as LF.
+    fn strip_non_code(text: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < chars.len() {
+            // Line comment.
+            if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+                while i < chars.len() && chars[i] != '\n' {
+                    out.push(' ');
+                    i += 1;
+                }
+                continue;
+            }
+            // Block comment, nested.
+            if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                let mut depth = 0;
+                while i < chars.len() {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        out.push(' ');
+                        out.push(' ');
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        out.push(' ');
+                        out.push(' ');
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        out.push(if chars[i] == '\n' { '\n' } else { ' ' });
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // Raw string: r"..." or r#"..."# (or br-prefixed).
+            if (chars[i] == 'r' || (chars[i] == 'b' && chars.get(i + 1) == Some(&'r'))) && {
+                let mut j = i + if chars[i] == 'b' { 2 } else { 1 };
+                while chars.get(j) == Some(&'#') {
+                    j += 1;
+                }
+                chars.get(j) == Some(&'"')
+            } {
+                let mut j = i + if chars[i] == 'b' { 2 } else { 1 };
+                let mut hashes = 0;
+                while chars.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                // Blank the opener.
+                while i <= j {
+                    out.push(' ');
+                    i += 1;
+                }
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        let mut k = i + 1;
+                        let mut seen = 0;
+                        while seen < hashes && chars.get(k) == Some(&'#') {
+                            seen += 1;
+                            k += 1;
+                        }
+                        if seen == hashes {
+                            while i < k {
+                                out.push(' ');
+                                i += 1;
+                            }
+                            break;
+                        }
+                    }
+                    out.push(if chars[i] == '\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+                continue;
+            }
+            // Plain string, escape-aware.
+            if chars[i] == '"' {
+                out.push(' ');
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        out.push(' ');
+                        i += 1;
+                        if i < chars.len() {
+                            out.push(if chars[i] == '\n' { '\n' } else { ' ' });
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    out.push(if chars[i] == '\n' { '\n' } else { ' ' });
+                    i += 1;
+                }
+                if i < chars.len() {
+                    out.push(' ');
+                    i += 1;
+                }
+                continue;
+            }
+            // Character literal: a closing quote within a few chars.
+            // A lifetime has none nearby, so it stays code.
+            if chars[i] == '\'' {
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'\\') {
+                    j += 2;
+                    while chars.get(j).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                        j += 1;
+                    }
+                    if chars.get(j) == Some(&'}') {
+                        j += 1;
+                    }
+                } else {
+                    j += 1;
+                }
+                if j < i + 12 && chars.get(j) == Some(&'\'') {
+                    while i <= j {
+                        out.push(' ');
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            if chars[i] != '\r' {
+                out.push(chars[i]);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// The byte offset of the `}` closing the brace opened at `open`.
+    fn match_brace(text: &str, open: usize) -> Option<usize> {
+        let mut depth = 0i32;
+        for (index, ch) in text.char_indices() {
+            if index < open {
+                continue;
+            }
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether `line` names `crate::pull_request` as a path: the
+    /// name followed by anything but an identifier character, so
+    /// `crate::pull_request_handle` does not count.
+    fn names_pull_request(line: &str) -> bool {
+        // A grouped import puts a brace between the crate root and
+        // the module: `crate::{pull_request::X}`. Strip the braces
+        // before matching so the grouped spelling reads as the plain
+        // path; the boundary check still rejects
+        // `crate::pull_request_handle`.
+        let unbraced: String = line.chars().filter(|c| *c != '{' && *c != '}').collect();
+        let mut rest = unbraced.as_str();
+        while let Some(at) = rest.find("crate::pull_request") {
+            let after = rest[at + "crate::pull_request".len()..].chars().next();
+            if !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return true;
+            }
+            rest = &rest[at + "crate::pull_request".len()..];
+        }
+        false
+    }
+
+    #[test]
+    fn names_pull_request_matches_the_grouped_import_spelling() {
+        assert!(names_pull_request(
+            "use crate::pull_request::PullRequestClient;"
+        ));
+        assert!(names_pull_request(
+            "use crate::{pull_request::PullRequestClient};"
+        ));
+        assert!(names_pull_request(
+            "use crate::{pull_request::PullRequestClient,};"
+        ));
+        assert!(!names_pull_request(
+            "use crate::pull_request_handle::PullRequestTarget;"
+        ));
+        assert!(!names_pull_request(
+            "use crate::{pull_request_handle::PullRequestTarget};"
+        ));
+    }
+
+    /// The non-test `use` statements naming `crate::pull_request`,
+    /// one entry per statement: the first line number and the
+    /// statement collapsed onto one line. A grouped import spans
+    /// several lines, so no single line names the module; the
+    /// statement entry still names where the import is.
+    fn offending_use_statements(
+        text: &str,
+        first_test_line: usize,
+        last_test_line: usize,
+    ) -> Vec<String> {
+        let mut statements = Vec::new();
+        let mut start = 0usize;
+        let mut joined = String::new();
+        for (index, line) in text.lines().enumerate() {
+            let line_no = index + 1;
+            if line_no >= first_test_line && line_no <= last_test_line {
+                continue;
+            }
+            if joined.is_empty() {
+                let trimmed = line.trim_start();
+                if !trimmed.starts_with("use ") && !trimmed.starts_with("pub use ") {
+                    continue;
+                }
+                start = line_no;
+            }
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(line.trim());
+            if line.contains(';') {
+                let collapsed: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
+                if names_pull_request(&collapsed) {
+                    statements.push(format!("{start}: {joined}"));
+                }
+                joined.clear();
+            }
+        }
+        statements
+    }
+
+    #[test]
+    fn strip_non_code_normalizes_crlf_line_endings() {
+        let stripped = strip_non_code("#[cfg(test)]\r\nmod tests {\r\n}\r\n");
+        assert!(!stripped.contains('\r'));
+        assert!(stripped.contains("#[cfg(test)]\nmod tests {"));
+    }
+
+    #[test]
+    fn offending_use_statements_names_a_multiline_grouped_import() {
+        let text = "use crate::{\n    pull_request::PullRequestClient,\n};\n\n#[cfg(test)]\nmod tests {\n}\n";
+        assert_eq!(
+            offending_use_statements(text, 5, 7),
+            vec!["1: use crate::{ pull_request::PullRequestClient, };"]
+        );
+        let handle =
+            "use crate::pull_request_handle::PullRequestTarget;\n\n#[cfg(test)]\nmod tests {\n}\n";
+        assert!(offending_use_statements(handle, 3, 5).is_empty());
+    }
+
+    /// `working_copy` does not depend on `pull_request`: no non-test
+    /// line names `crate::pull_request`, in any spelling — a plain
+    /// path, a grouped import, or a path with whitespace between its
+    /// parts. The handle and status types live in
+    /// `pull_request_handle`; the pull-request read arrives as a
+    /// closure from the caller. Test code may name `pull_request`.
+    #[test]
+    fn working_copy_has_no_pull_request_import_outside_tests() {
+        let text = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("working_copy.rs"),
+        )
+        .expect("working_copy source reads");
+        let stripped = strip_non_code(&text);
+        let test_open = stripped
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("test module opens");
+        let brace = test_open + "#[cfg(test)]\nmod tests ".len();
+        let test_close = match_brace(&stripped, brace).expect("test module closes");
+        let first_test_line = stripped[..test_open].lines().count() + 1;
+        let last_test_line = stripped[..=test_close].lines().count();
+        let non_test = format!(
+            "{}\n{}",
+            &stripped[..test_open],
+            &stripped[test_close + 1..]
+        );
+        let collapsed: String = non_test.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut offending: Vec<String> = text
+            .lines()
+            .enumerate()
+            .filter(|(index, line)| {
+                let line_no = index + 1;
+                (line_no < first_test_line || line_no > last_test_line) && names_pull_request(line)
+            })
+            .map(|(index, line)| format!("{}: {}", index + 1, line.trim()))
+            .collect();
+        for statement in offending_use_statements(&text, first_test_line, last_test_line) {
+            if !offending.contains(&statement) {
+                offending.push(statement);
+            }
+        }
+        assert!(
+            !names_pull_request(&collapsed),
+            "non-test lines name crate::pull_request:\n{}",
+            offending.join("\n"),
+        );
     }
 
     fn do_git_checkout(http: &FakeHttp, dir: &TempDirGuard) -> WorkingCopy {
@@ -19386,6 +19805,7 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
+        let reader = test_pr_target(&http, Some(&auth));
         let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
             .unwrap();
         // The head branch moves: a new commit lands on `feature`
@@ -19402,9 +19822,16 @@ mod tests {
         // The consumer reopens the checkout before updating, so
         // the update proves the base move for a reopened record.
         let mut wc = open(&wc.root).unwrap();
-        let report = update(&mut wc, &client, None, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &reader,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
         assert!(report.conflicts.is_empty());
@@ -19645,6 +20072,7 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
+        let reader = test_pr_target(&http, Some(&auth));
         let mut wc =
             checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
                 .unwrap();
@@ -19666,9 +20094,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
-        let report = update(&mut wc, &client, None, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &reader,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         write_file(&wc.root, "foo.spec", "Name: resolved\n");
         let resolved = resolve(&mut wc, &DryRun::new(false)).unwrap().unwrap();
@@ -20743,9 +21178,16 @@ mod tests {
             .trim()
             .to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
         assert!(report.conflicts.is_empty());
@@ -20813,9 +21255,16 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         assert_eq!(wc.scmsync_branch, None);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
         assert!(report.conflicts.is_empty());
@@ -20892,9 +21341,16 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
         assert!(report.conflicts.is_empty());
@@ -20943,7 +21399,15 @@ mod tests {
                 ErrorKind::NotFound,
             );
         let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string()
@@ -20984,7 +21448,15 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("no longer pins a commit"),
@@ -21021,7 +21493,15 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
             err.to_string()
@@ -21057,7 +21537,15 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("not the checkout's origin"),
@@ -21094,7 +21582,15 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("does not match its synced commit"),
@@ -21124,9 +21620,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(rebase_in_progress(&wc).unwrap());
@@ -21162,9 +21665,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         write_file(&wc.root, "foo.spec", "Name: resolved\n");
         let resolved = resolve(&mut wc, &DryRun::new(false)).unwrap().unwrap();
@@ -21249,9 +21759,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(rebase_in_progress(&wc).unwrap());
         write_file(&wc.root, "foo.spec", "Name: resolved\n");
@@ -21294,9 +21811,16 @@ mod tests {
             .trim()
             .to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         // The reused checkout's recorded base moved with the
         // update: status compares against the new base, so the
@@ -21329,7 +21853,15 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let srcmd5 = "e".repeat(32);
         for rev in ["2", srcmd5.as_str()] {
-            let err = update(&mut wc, &client, Some(rev), None, &DryRun::new(false)).unwrap_err();
+            let err = update(
+                &mut wc,
+                &client,
+                Some(rev),
+                None,
+                &DryRun::new(false),
+                &no_pr_target,
+            )
+            .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             let message = err.to_string();
             assert!(
@@ -21341,7 +21873,7 @@ mod tests {
         // The dry-run plan refuses the same way, before any plan
         // line beyond the action itself.
         let dry_run = DryRun::new(true);
-        let err = update(&mut wc, &client, Some("2"), None, &dry_run).unwrap_err();
+        let err = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let message = err.to_string();
         assert!(
@@ -21368,13 +21900,28 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(rebase_in_progress(&wc).unwrap());
-        let err = update(&mut wc, &client, Some("2"), None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let message = err.to_string();
         assert!(
@@ -21399,9 +21946,16 @@ mod tests {
         git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
         git_ok(&work, &["push", "--quiet", "origin", "main"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         // A local commit on a new file: the rebase onto the pin
         // carries it without touching the spec.
@@ -21416,6 +21970,7 @@ mod tests {
             Some(first.as_str()),
             None,
             &DryRun::new(false),
+            &no_pr_target,
         )
         .unwrap()
         .unwrap();
@@ -21453,6 +22008,7 @@ mod tests {
             Some(other.as_str()),
             None,
             &DryRun::new(false),
+            &no_pr_target,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -21474,6 +22030,7 @@ mod tests {
             Some(&"f".repeat(40)),
             None,
             &DryRun::new(false),
+            &no_pr_target,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -21494,7 +22051,15 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let report = update(&mut wc, &client, Some(first.as_str()), None, &dry_run).unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some(first.as_str()),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(report.is_none());
         assert!(
             dry_run
@@ -21528,7 +22093,15 @@ mod tests {
         let mut pin_wc = do_git_checkout(&pin_http, &pin_dir);
         let pin_client = ObsClient::with_credentials(&pin_http, basic_credentials()).unwrap();
         let pin_dry_run = DryRun::new(true);
-        let pin_report = update(&mut pin_wc, &pin_client, None, None, &pin_dry_run).unwrap();
+        let pin_report = update(
+            &mut pin_wc,
+            &pin_client,
+            None,
+            None,
+            &pin_dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(pin_report.is_none());
         assert!(
             pin_dry_run.plan().iter().any(|line| line.contains(&format!(
@@ -21550,7 +22123,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let report = update(&mut wc, &client, None, None, &dry_run).unwrap();
+        let report = update(&mut wc, &client, None, None, &dry_run, &no_pr_target).unwrap();
         assert!(report.is_none());
         assert!(
             dry_run
@@ -21585,11 +22158,26 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(rebase_in_progress(&wc).unwrap());
-        let err = update(&mut wc, &client, Some("2"), None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
         let _ = dir;
     }
@@ -21621,9 +22209,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         // An unrelated unstaged edit to a tracked file.
         write_file(&wc.root, "bar.txt", "local\nunrelated\n");
@@ -22144,9 +22739,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         let err = pull(&mut wc, &client, &DryRun::new(false)).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -22343,7 +22945,7 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, None, None, &dry_run).unwrap();
+        let out = update(&mut wc, &client, None, None, &dry_run, &no_pr_target).unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -22398,7 +23000,15 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let err = update(&mut wc, &client, Some(main_head.as_str()), None, &dry_run).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            Some(main_head.as_str()),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string()
@@ -22457,7 +23067,15 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let err = update(&mut wc, &client, Some(main_head.as_str()), None, &dry_run).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            Some(main_head.as_str()),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("does not match its synced commit"),
@@ -22508,7 +23126,15 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some(main_head.as_str()), None, &dry_run).unwrap();
+        let out = update(
+            &mut wc,
+            &client,
+            Some(main_head.as_str()),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -22537,7 +23163,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some("2"), None, &dry_run).unwrap();
+        let out = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -22575,7 +23201,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local file"]);
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some("2"), None, &dry_run).unwrap();
+        let out = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -22616,7 +23242,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local file"]);
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some("2"), None, &dry_run).unwrap();
+        let out = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -22661,7 +23287,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some("2"), None, &dry_run).unwrap();
+        let out = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -22759,9 +23385,16 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         write_file(&wc.root, "foo.spec", "Name: local\n");
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(report.stash_remaining);
@@ -22976,9 +23609,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(read_file(&wc.root, "foo.spec").contains("<<<<<<<"));
         let err = resolve(&mut wc, &DryRun::new(false)).unwrap_err();
@@ -23015,9 +23655,16 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(read_file(&wc.root, "foo.spec").contains("<<<<<<<"));
         // The resolution keeps a lone separator line: no angle
@@ -23091,9 +23738,16 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         let downloads = http.get_to_file_calls();
         assert!(
@@ -25254,9 +25908,16 @@ mod tests {
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("foo.spec"), "stale\n").unwrap();
         std::fs::write(git_dir.join("geectl-tmp-index"), "stale\n").unwrap();
-        let report = update(&mut wc, &client, Some("2"), None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         assert_eq!(read_file(&wc.root, "foo.spec"), "Name: server\n");
         let _ = dir;
@@ -25354,7 +26015,15 @@ mod tests {
         let (dir, mut wc) = do_checkout(&http);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         write_file(&wc.root, "new.txt", "mine\n");
-        let err = update(&mut wc, &client, Some("2"), None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
         let message = err.to_string();
         assert!(
@@ -27350,9 +28019,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(rebase_in_progress(&wc).unwrap());
         write_file(&wc.root, "foo.spec", "Name: resolved\n");
@@ -27471,9 +28147,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         // The conflict markers are still in the file: continuing
         // refuses instead of staging them.
@@ -27503,9 +28186,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         abort_rebase(&mut wc, &DryRun::new(false)).unwrap().unwrap();
         assert!(!rebase_in_progress(&wc).unwrap());
@@ -27547,9 +28237,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert_eq!(pending_scmsync_url(&wc.root).unwrap(), Some(expected_url));
         abort_rebase(&mut wc, &DryRun::new(false)).unwrap().unwrap();
@@ -27594,9 +28291,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         let dry_run = DryRun::new(true);
         let out = abort_rebase(&mut wc, &dry_run).unwrap();
@@ -27741,9 +28445,16 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(report.stash_remaining);
@@ -27810,9 +28521,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(rebase_in_progress(&wc).unwrap());
         assert_eq!(
@@ -27909,9 +28627,16 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(report.stash_remaining);
@@ -27922,7 +28647,15 @@ mod tests {
         // A second plain update must not clear the parked target
         // out from under the unresolved conflicts: it refuses
         // instead, and the parked target survives for `resolve`.
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
         assert!(err.to_string().contains("foo.spec"));
         assert_eq!(
@@ -27965,12 +28698,15 @@ mod tests {
                 "[]",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let reader = test_pr_target(&http, Some(&auth));
         let report = update(
             &mut wc,
             &client,
             None,
-            Some(&test_auth()),
+            Some(&auth),
             &DryRun::new(false),
+            &reader,
         )
         .unwrap()
         .unwrap();
@@ -28004,7 +28740,15 @@ mod tests {
         assert!(!unmerged_files(&wc).unwrap().is_empty());
         assert!(!rebase_in_progress(&wc).unwrap());
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(true)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(true),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
         assert!(
             err.to_string().contains("unresolved conflicts remain in"),
@@ -28025,7 +28769,15 @@ mod tests {
         // handle without reading the pull request.
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, None, Some(&test_auth()), &dry_run).unwrap();
+        let out = update(
+            &mut wc,
+            &client,
+            None,
+            Some(&test_auth()),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -28044,7 +28796,7 @@ mod tests {
         git_config_set(&wc.root, "submitted-pull-request", "obs:123").unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let err = update(&mut wc, &client, None, None, &dry_run).unwrap_err();
+        let err = update(&mut wc, &client, None, None, &dry_run, &no_pr_target).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
         let _ = origin;
     }
@@ -28067,12 +28819,15 @@ mod tests {
                 "[]",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let reader = test_pr_target(&http, Some(&auth));
         let report = update(
             &mut wc,
             &client,
             None,
-            Some(&test_auth()),
+            Some(&auth),
             &DryRun::new(false),
+            &reader,
         )
         .unwrap()
         .unwrap();
@@ -28101,12 +28856,15 @@ mod tests {
                 "[]",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let reader = test_pr_target(&http, Some(&auth));
         let err = update(
             &mut wc,
             &client,
             None,
-            Some(&test_auth()),
+            Some(&auth),
             &DryRun::new(false),
+            &reader,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -28131,12 +28889,15 @@ mod tests {
                 "[]",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let reader = test_pr_target(&http, Some(&auth));
         let err = update(
             &mut wc,
             &client,
             None,
-            Some(&test_auth()),
+            Some(&auth),
             &DryRun::new(false),
+            &reader,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -28164,12 +28925,15 @@ mod tests {
                 "[]",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let reader = test_pr_target(&http, Some(&auth));
         let err = update(
             &mut wc,
             &client,
             None,
-            Some(&test_auth()),
+            Some(&auth),
             &DryRun::new(false),
+            &reader,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -28186,7 +28950,15 @@ mod tests {
         record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
             .unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &test_pr_target(&http, None),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         let _ = origin;
     }
@@ -28209,7 +28981,15 @@ mod tests {
         );
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let _ = origin;
     }
@@ -28250,9 +29030,16 @@ mod tests {
             .to_string();
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(report.stash_remaining);
@@ -28332,9 +29119,16 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git().unwrap(), first_head);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.updated);
         assert_eq!(report.new_base.as_git().unwrap(), second_head);
         assert!(report.conflicts.is_empty());
@@ -28370,7 +29164,15 @@ mod tests {
         );
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(&mut wc, &client, None, None, &DryRun::new(false)).unwrap_err();
+        let err = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.context.contains(&format!(
@@ -28396,9 +29198,16 @@ mod tests {
         record_pending_scmsync_url(&wc.root, "https://src.opensuse.org/lua/lua54#abc").unwrap();
         record_pending_base_rev(&wc.root, "abc").unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(pending_scmsync_url(&wc.root).unwrap(), None);
         assert_eq!(pending_base_rev(&wc.root).unwrap(), None);
@@ -28440,9 +29249,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         // The pin move waits out the stopped rebase; the record
         // still names the old pin.
@@ -28495,9 +29311,16 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(&mut wc, &client, None, None, &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = update(
+            &mut wc,
+            &client,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(report.stash_remaining);
