@@ -3089,6 +3089,23 @@ fn render_pull_request_text(pr: &PullRequest) -> String {
     }
     if pr.action_count > 1 {
         lines.push(format!("actions: {}", pr.action_count));
+        for (index, action) in pr.actions.iter().enumerate() {
+            let source = endpoint_text(&action.source);
+            let target = endpoint_text(&action.target);
+            let line = match (source, target) {
+                (Some(source), Some(target)) => {
+                    format!("action {}: {} {source} -> {target}", index + 1, action.kind)
+                }
+                (Some(source), None) => {
+                    format!("action {}: {} {source}", index + 1, action.kind)
+                }
+                (None, Some(target)) => {
+                    format!("action {}: {} -> {target}", index + 1, action.kind)
+                }
+                (None, None) => format!("action {}: {}", index + 1, action.kind),
+            };
+            lines.push(line);
+        }
     }
     for (index, review) in pr.reviews.iter().enumerate() {
         lines.push(format!(
@@ -3307,8 +3324,8 @@ mod tests {
         PackageBuildStatus, SrPayload, VerdictOutcome,
     };
     use crate::pull_request::{
-        git_submit_parts, resolve_git_submit_target, ReviewRequestOutcome, StagingCoordinates,
-        SubmittedProvenance,
+        git_submit_parts, resolve_git_submit_target, PullRequestAction, ReviewRequestOutcome,
+        StagingCoordinates, SubmittedProvenance,
     };
 
     const REQUEST_XML: &str = r#"<request creator="creator" id="123">
@@ -3742,11 +3759,52 @@ mod tests {
             text.contains("actions: 2"),
             "the text must name the action count:\n{text}"
         );
+        assert!(
+            text.contains("action 1: submit xyz/abc"),
+            "the text must name the first action:\n{text}"
+        );
+        assert!(
+            text.contains("action 2: add_role -> home:foo"),
+            "the text must name the second action:\n{text}"
+        );
         let single = fixture_gitea_pull_request();
         assert_eq!(single.action_count, 1);
         assert!(
             !render_pull_request_text(&single).contains("actions:"),
             "a single-action PR names no count"
+        );
+        // The both-present and neither arms: a submit naming source
+        // and target, and a delete naming neither.
+        let mut both = fixture_obs_pull_request();
+        both.actions = vec![
+            PullRequestAction {
+                kind: "submit".to_string(),
+                source: PullRequestEndpoint {
+                    repository: "src/proj".to_string(),
+                    branch: None,
+                    commit: None,
+                },
+                target: PullRequestEndpoint {
+                    repository: "tgt/proj".to_string(),
+                    branch: None,
+                    commit: None,
+                },
+            },
+            PullRequestAction {
+                kind: "delete".to_string(),
+                source: PullRequestEndpoint::default(),
+                target: PullRequestEndpoint::default(),
+            },
+        ];
+        both.action_count = 2;
+        let text = render_pull_request_text(&both);
+        assert!(
+            text.contains("action 1: submit src/proj -> tgt/proj"),
+            "the text must name an action with both endpoints:\n{text}"
+        );
+        assert!(
+            text.contains("action 2: delete"),
+            "the text must name an action with neither endpoint:\n{text}"
         );
     }
 

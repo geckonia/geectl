@@ -509,6 +509,27 @@ fn parse_staging_badge_link(body: &str) -> Result<Option<StagingCoordinates>, Ge
     }))
 }
 
+/// One action of a pull request: what it does, and where its
+/// change comes from and goes to. `PullRequest.source`/`target`
+/// repeat the first entry's endpoints; `actions` names every
+/// action, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestAction {
+    /// The action kind, as the backend names it: the OBS
+    /// `<action type="…">` spelling (`submit`, `delete`, `add_role`,
+    /// `set_bugowner`, `change_devel`, `maintenance_incident`,
+    /// `maintenance_release`, `release`); `submit` on Gitea, which
+    /// carries one action.
+    #[serde(default)]
+    pub kind: String,
+    /// Where the change comes from; empty on a target-only action.
+    #[serde(default)]
+    pub source: PullRequestEndpoint,
+    /// Where the change goes to.
+    #[serde(default)]
+    pub target: PullRequestEndpoint,
+}
+
 /// One pull request, read the same way on both backends. Fields a
 /// backend does not have are defaulted (empty/false/`None`), so the
 /// JSON keys are the same on every read.
@@ -550,9 +571,15 @@ pub struct PullRequest {
     /// How many actions the request carries: 1 on Gitea, the OBS
     /// action count on OBS. `source`/`target` are the first
     /// action's endpoints — a count above 1 says the request
-    /// carries more than the endpoints shown.
+    /// carries more than the endpoints shown; `actions` names
+    /// every action, in order.
     #[serde(default)]
     pub action_count: usize,
+    /// One entry per action, in order: what each action does, and
+    /// where its change comes from and goes to. `source`/`target`
+    /// repeat the first entry's endpoints.
+    #[serde(default)]
+    pub actions: Vec<PullRequestAction>,
     /// One entry per review asked or given, in order.
     #[serde(default)]
     pub reviews: Vec<ReviewOpinion>,
@@ -566,14 +593,25 @@ impl PullRequest {
     /// is empty when the request carries none; the endpoints are
     /// the first action's — a request with several actions reads
     /// its first, and `action_count` names how many actions it
-    /// carries. A review reads its asked-of target as the
-    /// reviewer; OBS carries no review-event id, so a review's
+    /// carries; `actions` names every action, in order. A review
+    /// reads its asked-of target as the reviewer; OBS carries no review-event id, so a review's
     /// `event_id` is always `None` on this arm.
     pub fn from_obs(request: &Request) -> Result<Self, GeectlError> {
-        let (source, target) = request
+        let actions: Vec<PullRequestAction> = request
             .actions
+            .iter()
+            .map(|action| {
+                let (source, target) = endpoints_for_action(action);
+                PullRequestAction {
+                    kind: action.type_name().to_string(),
+                    source,
+                    target,
+                }
+            })
+            .collect();
+        let (source, target) = actions
             .first()
-            .map(endpoints_for_action)
+            .map(|action| (action.source.clone(), action.target.clone()))
             .unwrap_or_default();
         let mut reviews = Vec::new();
         for review in &request.reviews {
@@ -605,7 +643,8 @@ impl PullRequest {
             merge_base: None,
             source,
             target,
-            action_count: request.actions.len(),
+            action_count: actions.len(),
+            actions,
             reviews,
             labels: Vec::new(),
         })
@@ -625,6 +664,8 @@ impl PullRequest {
         for review in reviews {
             opinions.push(opinion_from_gitea_review(review)?);
         }
+        let source = gitea_endpoint(&pr.head);
+        let target = gitea_endpoint(&pr.base);
         Ok(PullRequest {
             reference: PullRequestRef::Gitea {
                 owner: owner.to_string(),
@@ -643,9 +684,14 @@ impl PullRequest {
             merged: pr.merged,
             mergeable: pr.mergeable,
             merge_base: pr.merge_base.clone().filter(|s| !s.is_empty()),
-            source: gitea_endpoint(&pr.head),
-            target: gitea_endpoint(&pr.base),
+            source: source.clone(),
+            target: target.clone(),
             action_count: 1,
+            actions: vec![PullRequestAction {
+                kind: "submit".to_string(),
+                source,
+                target,
+            }],
             reviews: opinions,
             labels: pr
                 .labels
@@ -4857,6 +4903,11 @@ mod tests {
             source: endpoint("home:scarabeus_iv:patterns/patterns-base"),
             target: endpoint("openSUSE:Factory/patterns-base"),
             action_count: 1,
+            actions: vec![PullRequestAction {
+                kind: "submit".to_string(),
+                source: endpoint("home:scarabeus_iv:patterns/patterns-base"),
+                target: endpoint("openSUSE:Factory/patterns-base"),
+            }],
             reviews: vec![ReviewOpinion {
                 reviewer: "dimstar".to_string(),
                 team_id: None,
@@ -4882,6 +4933,12 @@ mod tests {
         assert_eq!(json["reviews"][0]["group"], serde_json::Value::Null);
         assert_eq!(json["reviews"][0]["event_id"], serde_json::Value::Null);
         assert_eq!(json["action_count"], 1);
+        assert_eq!(json["actions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(json["actions"][0]["kind"], "submit");
+        assert_eq!(
+            json["actions"][0]["source"]["repository"],
+            "home:scarabeus_iv:patterns/patterns-base"
+        );
         assert_eq!(json["labels"], serde_json::json!([]));
         let round_tripped: PullRequest = serde_json::from_value(json).unwrap();
         assert_eq!(round_tripped, pull_request);
@@ -4995,6 +5052,22 @@ mod tests {
   <state name="superseded" when="2016-04-15T06:32:27" who="alice" />
 </request>"#;
 
+    const SET_BUGOWNER_REQUEST_XML: &str = r#"<request creator="creator" id="125">
+  <action type="set_bugowner">
+    <target project="foobar" />
+    <person name="buguser" />
+  </action>
+  <state name="new" when="2010-12-13T13:02:03" who="creator" />
+</request>"#;
+
+    const CHANGE_DEVEL_REQUEST_XML: &str = r#"<request creator="creator" id="126">
+  <action type="change_devel">
+    <source project="foo" package="bar" />
+    <target project="devprj" package="devpkg" />
+  </action>
+  <state name="new" when="2010-12-13T13:02:03" who="creator" />
+</request>"#;
+
     /// A pull-request JSON body, shaped like Gitea 1.24.7 answers.
     const PR_JSON: &str = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
 
@@ -5059,6 +5132,28 @@ mod tests {
     }
 
     #[test]
+    fn show_obs_multi_action_reads_every_action() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/123?withhistory=1",
+            REQUEST_XML,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(123)).unwrap();
+        assert_eq!(pr.action_count, 2);
+        assert_eq!(pr.actions.len(), 2);
+        assert_eq!(pr.actions[0].kind, "submit");
+        assert_eq!(pr.actions[0].source.repository, "xyz/abc");
+        assert_eq!(pr.actions[0].target.repository, "");
+        assert_eq!(pr.actions[1].kind, "add_role");
+        assert_eq!(pr.actions[1].source.repository, "");
+        assert_eq!(pr.actions[1].target.repository, "home:foo");
+        // The top-level endpoints still read the first action's.
+        assert_eq!(pr.source.repository, "xyz/abc");
+        assert_eq!(pr.target.repository, "");
+    }
+
+    #[test]
     fn show_obs_delete_reads_the_target() {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/request/124?withhistory=1",
@@ -5068,8 +5163,83 @@ mod tests {
         let client = PullRequestClient::new(Some(&obs), None);
         let pr = client.show(&PullRequestRef::Obs(124)).unwrap();
         assert_eq!(pr.status, PullRequestStatus::Declined);
+        assert_eq!(pr.action_count, 1);
+        assert_eq!(pr.actions.len(), 1);
+        assert_eq!(pr.actions[0].kind, "delete");
+        assert_eq!(pr.actions[0].source.repository, "");
+        assert_eq!(pr.actions[0].target.repository, "home:foo/bar");
         assert_eq!(pr.source.repository, "");
         assert_eq!(pr.target.repository, "home:foo/bar");
+    }
+
+    #[test]
+    fn show_obs_reads_each_remaining_single_action_kind() {
+        for (id, xml, kind, source, target) in [
+            (
+                107538,
+                INCIDENT_REQUEST_XML,
+                "maintenance_incident",
+                "home:adrianSuSE:branches:OBS_Maintained:build",
+                "openSUSE:Maintenance",
+            ),
+            (
+                107539,
+                RELEASE_REQUEST_XML,
+                "release",
+                "home:alice",
+                "openSUSE:Maintenance",
+            ),
+            (
+                107540,
+                MAINTENANCE_RELEASE_REQUEST_XML,
+                "maintenance_release",
+                "home:alice",
+                "openSUSE:Maintenance",
+            ),
+        ] {
+            let url = format!("https://api.opensuse.org/request/{id}?withhistory=1");
+            let http = FakeHttp::new().with_get(&url, xml);
+            let obs = obs_client(&http);
+            let client = PullRequestClient::new(Some(&obs), None);
+            let pr = client.show(&PullRequestRef::Obs(id)).unwrap();
+            assert_eq!(pr.action_count, 1, "request {id} carries one action");
+            assert_eq!(pr.actions.len(), 1);
+            assert_eq!(pr.actions[0].kind, kind, "request {id} names its kind");
+            assert_eq!(pr.actions[0].source.repository, source);
+            assert_eq!(pr.actions[0].target.repository, target);
+        }
+    }
+
+    #[test]
+    fn show_obs_set_bugowner_reads_the_target() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/125?withhistory=1",
+            SET_BUGOWNER_REQUEST_XML,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(125)).unwrap();
+        assert_eq!(pr.action_count, 1);
+        assert_eq!(pr.actions.len(), 1);
+        assert_eq!(pr.actions[0].kind, "set_bugowner");
+        assert_eq!(pr.actions[0].source.repository, "");
+        assert_eq!(pr.actions[0].target.repository, "foobar");
+    }
+
+    #[test]
+    fn show_obs_change_devel_reads_both_endpoints() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/126?withhistory=1",
+            CHANGE_DEVEL_REQUEST_XML,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(126)).unwrap();
+        assert_eq!(pr.action_count, 1);
+        assert_eq!(pr.actions.len(), 1);
+        assert_eq!(pr.actions[0].kind, "change_devel");
+        assert_eq!(pr.actions[0].source.repository, "foo/bar");
+        assert_eq!(pr.actions[0].target.repository, "devprj/devpkg");
     }
 
     #[test]
@@ -5108,6 +5278,11 @@ mod tests {
         assert_eq!(pr.reviews[0].state, OpinionState::Approved);
         assert_eq!(pr.reviews[0].comment, "Looks good.");
         assert_eq!(pr.reviews[1].state, OpinionState::Commented);
+        assert_eq!(pr.action_count, 1);
+        assert_eq!(pr.actions.len(), 1);
+        assert_eq!(pr.actions[0].kind, "submit");
+        assert_eq!(pr.actions[0].source.repository, "scarabeusiv/geectl");
+        assert_eq!(pr.actions[0].target.repository, "openSUSE/geectl");
     }
 
     #[test]
