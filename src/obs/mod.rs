@@ -576,8 +576,11 @@ mod tests {
     }
 
     /// True when a path runs on from `line` onto `next`: the line
-    /// ends mid-path (`crate::`) or the next line opens with the
-    /// `::` that continues it, so the two lines read as one.
+    /// ends mid-path (`crate::`) or ends with a path segment and
+    /// the next line opens with the `::` that continues it, so
+    /// the two lines read as one. A `::` at the start of the next
+    /// line on its own does not join: the previous line must end
+    /// with a segment the `::` can continue.
     fn path_split_across_lines(line: &str, next: &str) -> bool {
         let tokens = line_tokens(line);
         let ends_mid_path =
@@ -585,7 +588,13 @@ mod tests {
         let next_tokens = line_tokens(next);
         let next_opens_with_separator =
             next_tokens.len() >= 2 && next_tokens[0] == ":" && next_tokens[1] == ":";
-        ends_mid_path || next_opens_with_separator
+        let ends_with_segment = tokens.last().is_some_and(|token| {
+            token
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        });
+        ends_mid_path || (next_opens_with_separator && ends_with_segment)
     }
 
     /// True when a `use` in `text` opens a `{` group that has
@@ -1296,6 +1305,15 @@ mod tests {
         assert!(line_names_crate_changelog(&logical[0].1));
         let joined = "fn probe(_x: crate::changelog::ValidationReport) {}\n";
         assert_eq!(logical_lines(joined).len(), 1);
+    }
+
+    #[test]
+    fn logical_lines_do_not_join_a_leading_separator_after_a_closed_line() {
+        let text = "fn probe() {\n    let x = 1;\n    ::changelog::ValidationReport;\n}\n";
+        let logical = logical_lines(text);
+        assert_eq!(logical.len(), 4);
+        assert_eq!(logical[2].0, 2);
+        assert!(!line_names_crate_changelog(&logical[2].1));
     }
 
     #[test]
