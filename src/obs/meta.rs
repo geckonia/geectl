@@ -6252,6 +6252,41 @@ mod tests {
     }
 
     #[test]
+    fn role_remove_package_removes_a_server_held_role_outside_the_local_set() {
+        // Like the project path: the server may hold a role the
+        // local set never grants (an `admin` left by an older
+        // server, for example): the removal matches what the meta
+        // holds, it never writes a new role, so the up-front
+        // validation must not refuse it.
+        const WITH_ADMIN: &str = "<package name=\"foo\" project=\"home:scarabeus_iv\"><title>Old title</title><person userid=\"alice\" role=\"maintainer\"/><person userid=\"bob\" role=\"admin\"/><lock><enable/></lock></package>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                WITH_ADMIN,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = project_client(&http);
+        assert!(client
+            .role_remove_package(
+                "home:scarabeus_iv",
+                "foo",
+                &RoleGrant::person("bob", "admin"),
+                true,
+                &DryRun::new(false)
+            )
+            .is_ok());
+        let puts = http.put_calls();
+        assert_eq!(puts.len(), 1);
+        assert!(!puts[0].1.contains("bob"));
+        assert!(puts[0]
+            .1
+            .contains("<person userid=\"alice\" role=\"maintainer\"/>"));
+    }
+
+    #[test]
     fn role_remove_package_dry_run_records_the_removal_and_sends_nothing() {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
