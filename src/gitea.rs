@@ -39,6 +39,7 @@ use crate::auth::{
 };
 use crate::branch_marker::format_branch_marker;
 use crate::branch_marker::parse_branch_marker;
+use crate::branch_marker::validate_git_branch_name;
 use crate::branch_marker::BranchMarker;
 use crate::cli_remote::convert_scmsync_url;
 use crate::config::{self, DEFAULT_GITEA_URL};
@@ -47,6 +48,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
 use crate::http::HttpClient;
+use crate::maintainership::{parse_maintainership, Maintainership};
 use crate::obs::maintenance::{refuse_maintained_product_target, GuardRoute};
 use crate::obs::request::validate_comment_body;
 use crate::obs::BuildResults;
@@ -58,17 +60,18 @@ use crate::obs::ObsClient;
 use crate::obs::Repository;
 use crate::obs::ResultsQuery;
 use crate::obs::ScmHead;
+use crate::obs::{MaintainershipReadError, MaintainershipReader};
 use crate::obs_name::valid_obs_name;
 use crate::plan::{force_suffix, truncate_plan_text};
 use crate::url::build_url;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
 use crate::url::normalize_repo_url;
+use crate::url::percent_decode;
 use crate::url::validate_bare_base;
 use crate::url::UrlBuilder;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A Gitea user: the login, full name, and email. The user search
@@ -488,106 +491,6 @@ pub struct GiteaCommitStatus {
     /// When the status was last updated, when the server sent it.
     #[serde(default)]
     pub updated_at: String,
-}
-
-/// The maintainers of one scope in a git project's
-/// `_maintainership.json`: the users and groups recorded for the
-/// project itself or for one package. Groups are bare logins here —
-/// the `@` prefix of the file format is presentation, not data, so
-/// the accessors add it back.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MaintainerInfo {
-    /// The user logins maintaining this scope.
-    pub users: Vec<String>,
-    /// The group names maintaining this scope, without `@`.
-    pub groups: Vec<String>,
-}
-
-impl MaintainerInfo {
-    /// The maintainers of this scope: users first, then groups with
-    /// the `@` prefix the file format uses.
-    pub fn names(&self) -> Vec<String> {
-        let mut names = self.users.clone();
-        names.extend(self.groups.iter().map(|group| format!("@{group}")));
-        names
-    }
-}
-
-/// The maintainers recorded in a git project's
-/// `_maintainership.json` (the `obs-maintainers` document, version
-/// `1.0`): the project maintainers and the per-package maintainers.
-/// The legacy form — a flat map of package name to a list of logins
-/// (`@`-prefixed entries are groups, the `""` entry is the project)
-/// — parses to the same shape, so callers never see the two
-/// formats. Unknown fields are ignored, like the Gitea responses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Maintainership {
-    /// The document version; always `"1.0"` — the legacy form
-    /// normalizes to it.
-    pub version: String,
-    /// The project maintainers.
-    pub project: MaintainerInfo,
-    /// The per-package maintainers, by package name (sorted).
-    pub packages: BTreeMap<String, MaintainerInfo>,
-}
-
-impl Maintainership {
-    /// The project maintainers: users first, then `@`-prefixed
-    /// groups.
-    pub fn project_maintainers(&self) -> Vec<String> {
-        self.project.names()
-    }
-
-    /// The maintainers of one package: users first, then
-    /// `@`-prefixed groups. A package with no entry is `NotFound`,
-    /// never an empty list — the caller asked for that package.
-    pub fn package_maintainers(&self, package: &str) -> Result<Vec<String>, GeectlError> {
-        match self.packages.get(package) {
-            Some(info) => Ok(info.names()),
-            None => Err(GeectlError::new(
-                ErrorKind::NotFound,
-                format!("package {package:?} has no entry in _maintainership.json"),
-            )),
-        }
-    }
-
-    /// The packages a user maintains, sorted (the map is ordered).
-    /// A user maintaining nothing is `NotFound`, never an empty
-    /// list.
-    pub fn packages_for_user(&self, user: &str) -> Result<Vec<String>, GeectlError> {
-        let packages: Vec<String> = self
-            .packages
-            .iter()
-            .filter(|(_, info)| info.users.iter().any(|name| name == user))
-            .map(|(package, _)| package.clone())
-            .collect();
-        if packages.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::NotFound,
-                format!("user {user:?} maintains no package in _maintainership.json"),
-            ));
-        }
-        Ok(packages)
-    }
-
-    /// The packages a group maintains, sorted (the map is ordered).
-    /// A group maintaining nothing is `NotFound`, never an empty
-    /// list.
-    pub fn packages_for_group(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        let packages: Vec<String> = self
-            .packages
-            .iter()
-            .filter(|(_, info)| info.groups.iter().any(|name| name == group))
-            .map(|(package, _)| package.clone())
-            .collect();
-        if packages.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::NotFound,
-                format!("group {group:?} maintains no package in _maintainership.json"),
-            ));
-        }
-        Ok(packages)
-    }
 }
 
 /// A Gitea pull request: only the fields the read operations need
@@ -1585,6 +1488,39 @@ impl ScmHead for GiteaClient<'_> {
                 ));
                 self.branch_head(&parsed.owner, &parsed.repo, &default)
             }
+        }
+    }
+}
+
+impl MaintainershipReader for GiteaClient<'_> {
+    /// The maintainership document for a repo at a ref: the
+    /// `_maintainership.json` raw file, parsed. A repo without
+    /// the file is `NotFound`, never an empty maintainership —
+    /// the caller asked for that repo's maintainers.
+    fn maintainership(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Maintainership, MaintainershipReadError> {
+        let body = self
+            .raw_file(owner, repo, "_maintainership.json", git_ref)
+            .map_err(MaintainershipReadError::Read)?;
+        parse_maintainership(&body, owner, repo).map_err(MaintainershipReadError::Parse)
+    }
+
+    /// The `workflow.config` body for a repo at a ref: `Ok(None)`
+    /// when the repo carries no `workflow.config`.
+    fn workflow_config(
+        &self,
+        owner: &str,
+        repo: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Option<String>, GeectlError> {
+        match self.raw_file(owner, repo, "workflow.config", git_ref) {
+            Ok(body) => Ok(Some(body)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
         }
     }
 }
@@ -6782,82 +6718,6 @@ pub(crate) fn validate_gitea_team_name(name: &str) -> Result<(), GeectlError> {
     Ok(())
 }
 
-/// A git branch name for the explicit fork branch — and for the
-/// resolved branch before it is embedded in a fork's scmsync URL.
-/// The git-check-ref-format rules, for one-level names
-/// (`refs/heads/<name>`): no leading `-` or `=` — a branch
-/// starting with `-` parses as an option wherever it travels as
-/// a bare argument (notably `git push <remote> <branch>`), and
-/// a leading `=` is refused alongside it so no `--opt=<value>`
-/// construction can be confused. Otherwise no control
-/// characters, whitespace, `~`,
-/// `^`, `:`, `?`, `*`, `[`, or `\`; no `..`; no `@{`; no leading
-/// or trailing `/`, no `//`; no component starting with `.` or
-/// ending with `.lock`; not `@` alone; no trailing `.`. `#` is
-/// refused as well: it is legal in git, but the branch is embedded
-/// verbatim in a `#fragment`, so a `#` inside it would truncate
-/// the scmsync URL — the value is rejected, never percent-encoded,
-/// because the server stores the scmsync URL verbatim and clones
-/// exactly it. The server is the authority on the rest (slashes
-/// are legal in branch names, so they are allowed here, unlike in
-/// a repo name).
-pub(crate) fn validate_git_branch_name(branch: &str) -> Result<(), GeectlError> {
-    if !valid_git_branch_name(branch, false) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid git branch name: {branch:?}"),
-        ));
-    }
-    Ok(())
-}
-
-/// A git branch name for a branch that is checked out, never
-/// embedded in a scmsync URL fragment: the git-check-ref-format
-/// rules above, with `#` allowed — it is legal in git, and it
-/// travels as `--branch=<branch>`, never inside a `#fragment`,
-/// so it cannot truncate one. The other rules are shared with
-/// `validate_git_branch_name`.
-pub(crate) fn validate_git_branch_name_for_clone(branch: &str) -> Result<(), GeectlError> {
-    if !valid_git_branch_name(branch, true) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid git branch name: {branch:?}"),
-        ));
-    }
-    Ok(())
-}
-
-/// The git-check-ref-format rules for a branch name: no leading
-/// `-` or `=` (a leading `-` parses as an option wherever the
-/// branch travels as a bare argument); no control characters,
-/// whitespace, `~`, `^`, `:`, `?`, `*`, `[`, or
-/// `\\`; no `..`; no `@{`; no leading or trailing `/`, no `//`;
-/// no component starting with `.` or ending with `.lock`; not
-/// `@` alone; no trailing `.`. `#` is refused unless
-/// `allow_hash`: it is legal in git, but a branch embedded
-/// verbatim in a `#fragment` would truncate the scmsync URL.
-fn valid_git_branch_name(branch: &str, allow_hash: bool) -> bool {
-    !branch.is_empty()
-        && !branch.starts_with('-')
-        && !branch.starts_with('=')
-        && branch != "@"
-        && !branch.ends_with('.')
-        && !branch.contains("..")
-        && !branch.contains("@{")
-        && !branch.starts_with('/')
-        && !branch.ends_with('/')
-        && !branch.contains("//")
-        && branch.chars().all(|c| {
-            !c.is_control()
-                && !c.is_whitespace()
-                && !matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-                && (allow_hash || c != '#')
-        })
-        && branch
-            .split('/')
-            .all(|component| !component.starts_with('.') && !component.ends_with(".lock"))
-}
-
 /// A raw-file path: slash-separated parts, none empty, no `.`
 /// or `..` part, no leading or trailing slash. The path travels
 /// as segments, so a part that escapes the repo (`..`) or an
@@ -7089,218 +6949,6 @@ fn parse_tree(body: &str, owner: &str, repo: &str, sha: &str) -> Result<GiteaTre
         ));
     }
     Ok(parsed)
-}
-
-/// Parse a `_maintainership.json` document (the `obs-maintainers`
-/// format osc's `gitea_api/maintainership.py` reads) into its typed
-/// form. Two shapes parse to the same value:
-/// - v1.0: `{"header": {"document": "obs-maintainers", "version":
-///   "1.0"}, "project": {"users": [...], "groups": [...]},
-///   "packages": {"<package>": {"users": [...], "groups":
-///   [...]}}}`. `users`/`groups` are optional and nullable — a
-///   missing or `null` list reads as empty (osc's converter passes
-///   a `null` list through as absent).
-/// - legacy (no `header`): a flat map of package name to a list of
-///   logins; `@`-prefixed entries are groups, the `""` entry is the
-///   project. A missing `""` entry reads as no project maintainers.
-///
-/// Anything else is a server error naming the repo and the defect:
-/// malformed JSON, a non-object document, a header naming another
-/// document or an unknown version, a scope that is not an object,
-/// or a list that is not a list of strings. osc silently skips a
-/// legacy package entry that is not a list; geectl fails the parse
-/// instead — a body that is not a maintainership document is an
-/// error, never a silently partial read.
-pub(crate) fn parse_maintainership(
-    body: &str,
-    owner: &str,
-    repo: &str,
-) -> Result<Maintainership, GeectlError> {
-    let invalid = |detail: String| {
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!("unexpected _maintainership.json content for {owner}/{repo}: {detail}"),
-        )
-    };
-    let value: Value = serde_json::from_str(body).map_err(|err| invalid(err.to_string()))?;
-    let document = value
-        .as_object()
-        .ok_or_else(|| invalid("the document is not a JSON object".to_string()))?;
-    match document.get("header") {
-        // osc's header is Optional: an explicit null reads as
-        // absent, so the document parses as legacy.
-        None | Some(Value::Null) => parse_legacy_maintainership(document, &invalid),
-        Some(header) => parse_v1_maintainership(document, header, &invalid),
-    }
-}
-
-/// The v1.0 half of `parse_maintainership`: a `header` naming the
-/// `obs-maintainers` document at version `1.0`, a `project` scope,
-/// and a `packages` map. A missing `version` reads as `"1.0"`
-/// (the model's only version, not osc's read behaviour — osc reads
-/// the header version directly and fails if it is absent); a present
-/// one must be the string `"1.0"`.
-fn parse_v1_maintainership(
-    document: &serde_json::Map<String, Value>,
-    header: &Value,
-    invalid: &dyn Fn(String) -> GeectlError,
-) -> Result<Maintainership, GeectlError> {
-    let header = header
-        .as_object()
-        .ok_or_else(|| invalid("the header is not a JSON object".to_string()))?;
-    let document_name = header
-        .get("document")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("the header names no document".to_string()))?;
-    if document_name != "obs-maintainers" {
-        return Err(invalid(format!(
-            "unknown maintainership document: {document_name:?}"
-        )));
-    }
-    let version = match header.get("version") {
-        None => "1.0".to_string(),
-        Some(value) => match value.as_str() {
-            Some(version) => version.to_string(),
-            None => {
-                return Err(invalid("the header version is not a string".to_string()));
-            }
-        },
-    };
-    if version != "1.0" {
-        return Err(invalid(format!(
-            "unknown _maintainership.json version: {version}"
-        )));
-    }
-    let project = match document.get("project") {
-        None => MaintainerInfo::default(),
-        Some(value) => parse_maintainer_info(value, "project", invalid)?,
-    };
-    let mut packages = BTreeMap::new();
-    if let Some(packages_value) = document.get("packages") {
-        let packages_object = packages_value
-            .as_object()
-            .ok_or_else(|| invalid("packages is not a JSON object".to_string()))?;
-        for (package, value) in packages_object {
-            packages.insert(
-                package.clone(),
-                parse_maintainer_info(value, &format!("package {package:?}"), invalid)?,
-            );
-        }
-    }
-    Ok(Maintainership {
-        version,
-        project,
-        packages,
-    })
-}
-
-/// One `{"users": [...], "groups": [...]}` scope of a v1.0
-/// document. Both lists are optional and nullable; a list that is
-/// present must hold strings.
-fn parse_maintainer_info(
-    value: &Value,
-    scope: &str,
-    invalid: &dyn Fn(String) -> GeectlError,
-) -> Result<MaintainerInfo, GeectlError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| invalid(format!("{scope} is not a JSON object")))?;
-    Ok(MaintainerInfo {
-        users: string_list(object.get("users"), "users", scope, invalid)?,
-        groups: string_list(object.get("groups"), "groups", scope, invalid)?,
-    })
-}
-
-/// One optional, nullable list of strings in a v1.0 scope: missing
-/// or `null` reads as empty; a present list must hold strings.
-fn string_list(
-    value: Option<&Value>,
-    field: &str,
-    scope: &str,
-    invalid: &dyn Fn(String) -> GeectlError,
-) -> Result<Vec<String>, GeectlError> {
-    match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => {
-            let mut list = Vec::with_capacity(items.len());
-            for item in items {
-                match item.as_str() {
-                    Some(name) => list.push(name.to_string()),
-                    None => {
-                        return Err(invalid(format!("{scope} {field} holds a non-string entry")));
-                    }
-                }
-            }
-            Ok(list)
-        }
-        Some(_) => Err(invalid(format!("{scope} {field} is not a list"))),
-    }
-}
-
-/// The legacy half of `parse_maintainership`: a flat map of package
-/// name to a list of logins, with `@`-prefixed entries as groups and
-/// the `""` entry as the project. A missing `""` entry reads as no
-/// project maintainers. The legacy form normalizes to version
-/// `"1.0"`, like osc's conversion.
-fn parse_legacy_maintainership(
-    document: &serde_json::Map<String, Value>,
-    invalid: &dyn Fn(String) -> GeectlError,
-) -> Result<Maintainership, GeectlError> {
-    let mut project = MaintainerInfo::default();
-    let mut packages = BTreeMap::new();
-    for (name, value) in document {
-        // The `header` key is what selected this branch (absent or
-        // null); it is metadata, not a package entry.
-        if name == "header" {
-            continue;
-        }
-        let items = value
-            .as_array()
-            .ok_or_else(|| invalid(format!("legacy entry {name:?} is not a list")))?;
-        let mut info = MaintainerInfo::default();
-        for item in items {
-            let login = item.as_str().ok_or_else(|| {
-                invalid(format!("legacy entry {name:?} holds a non-string entry"))
-            })?;
-            match login.strip_prefix('@') {
-                Some(group) => info.groups.push(group.to_string()),
-                None => info.users.push(login.to_string()),
-            }
-        }
-        if name.is_empty() {
-            project = info;
-        } else {
-            packages.insert(name.clone(), info);
-        }
-    }
-    Ok(Maintainership {
-        version: "1.0".to_string(),
-        project,
-        packages,
-    })
-}
-
-/// Decode `%XX` sequences in a branch value (the fragment or the
-/// `trackingbranch` value may carry an encoded branch name). A
-/// malformed sequence is left as-is rather than failing the whole
-/// parse — the branch is validated again by the server.
-pub(crate) fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(decoded) = u8::from_str_radix(hex, 16) {
-                out.push(decoded);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The `trackingbranch` query value of a scmsync URL, if any
@@ -7798,54 +7446,6 @@ mod tests {
         assert!(validate_scmsync_base("http://geectl-gitea-live:3000#frag").is_err());
         assert!(validate_scmsync_base("geectl-gitea-live:3000").is_err());
         assert!(validate_scmsync_base("https://").is_err());
-    }
-
-    #[test]
-    fn git_branch_name_validation() {
-        // Real branch names from the fixtures: one-level names,
-        // slashed names, dotted releases, and a pinned commit SHA.
-        for valid in [
-            "factory",
-            "master",
-            "slfo-main",
-            "leap-16.0",
-            "feature/x",
-            "release-1.2.3",
-            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
-        ] {
-            assert!(
-                validate_git_branch_name(valid).is_ok(),
-                "{valid} should be valid"
-            );
-        }
-        // git-check-ref-format refusals, plus `#`: legal in git,
-        // but it would truncate the scmsync fragment the branch is
-        // embedded in.
-        for invalid in [
-            "", "@", "a..b", "a b", "a\tb", "a\x01b", "a#b", "a?b", "a*b", "a[b", "a~b", "a^b",
-            "a:b", "a\\b", "/a", "a/", "a//b", ".a", "a/.b", "a.lock", "a/b.lock", "a@{b", "a.",
-            "-foo", "=foo",
-        ] {
-            assert!(
-                validate_git_branch_name(invalid).is_err(),
-                "{invalid:?} should be invalid"
-            );
-        }
-    }
-
-    #[test]
-    fn git_branch_name_for_clone_allows_a_hash() {
-        // `#` is legal in git and travels as `--branch=<branch>`:
-        // only the scmsync-fragment form refuses it.
-        assert!(validate_git_branch_name_for_clone("fix#1").is_ok());
-        assert!(validate_git_branch_name("fix#1").is_err());
-        // The other rules are shared: `..` is refused by both.
-        assert!(validate_git_branch_name_for_clone("foo..bar").is_err());
-        assert!(validate_git_branch_name_for_clone("").is_err());
-        // A leading `-` or `=` is refused by both: it parses as
-        // an option wherever the branch travels bare.
-        assert!(validate_git_branch_name_for_clone("-foo").is_err());
-        assert!(validate_git_branch_name_for_clone("=foo").is_err());
     }
 
     #[test]
@@ -12818,188 +12418,6 @@ mod tests {
             "package2": {"users": ["charlie"], "groups": ["pkg2-maintainers"]}
         }
     }"#;
-
-    /// A legacy `_maintainership.json`, shaped like the file osc's
-    /// `test_maintainership.py::test_from_string_legacy` parses.
-    const MAINTAINERSHIP_LEGACY: &str = r#"{
-        "": ["project-maintainer"],
-        "package1": ["alice"],
-        "package2": ["bob", "@group"]
-    }"#;
-
-    #[test]
-    fn parse_maintainership_v1_reads_project_and_packages() {
-        // Borrowed from osc `test_maintainership.py::test_from_string_v1`.
-        let parsed = parse_maintainership(MAINTAINERSHIP_V1, "pool", "systemd").unwrap();
-        assert_eq!(parsed.version, "1.0");
-        assert_eq!(
-            parsed.project_maintainers(),
-            vec![
-                "project_owner1",
-                "project_owner2",
-                "@project-maintainer-group"
-            ]
-        );
-        assert_eq!(
-            parsed.package_maintainers("package1").unwrap(),
-            vec!["alice", "bob", "@pkg1-maintainers"]
-        );
-        assert_eq!(
-            parsed.package_maintainers("package2").unwrap(),
-            vec!["charlie", "@pkg2-maintainers"]
-        );
-        assert_eq!(parsed.packages_for_user("alice").unwrap(), vec!["package1"]);
-        assert_eq!(
-            parsed.packages_for_user("charlie").unwrap(),
-            vec!["package2"]
-        );
-        assert_eq!(
-            parsed.packages_for_group("pkg1-maintainers").unwrap(),
-            vec!["package1"]
-        );
-    }
-
-    #[test]
-    fn parse_maintainership_legacy_splits_at_prefixed_groups() {
-        // Borrowed from osc `test_maintainership.py::test_from_string_legacy`.
-        let parsed = parse_maintainership(MAINTAINERSHIP_LEGACY, "pool", "systemd").unwrap();
-        assert_eq!(parsed.version, "1.0");
-        assert_eq!(parsed.project_maintainers(), vec!["project-maintainer"]);
-        assert_eq!(
-            parsed.package_maintainers("package1").unwrap(),
-            vec!["alice"]
-        );
-        assert_eq!(
-            parsed.package_maintainers("package2").unwrap(),
-            vec!["bob", "@group"]
-        );
-        assert_eq!(parsed.packages_for_user("alice").unwrap(), vec!["package1"]);
-        assert_eq!(parsed.packages_for_user("bob").unwrap(), vec!["package2"]);
-        assert_eq!(
-            parsed.packages_for_group("group").unwrap(),
-            vec!["package2"]
-        );
-    }
-
-    #[test]
-    fn parse_maintainership_null_header_reads_as_legacy() {
-        // osc's header is Optional: an explicit null header reads
-        // as absent, so the document parses as the legacy form.
-        let parsed = parse_maintainership(
-            r#"{"header": null, "": ["project-maintainer"], "package1": ["alice"]}"#,
-            "pool",
-            "systemd",
-        )
-        .unwrap();
-        assert_eq!(parsed.version, "1.0");
-        assert_eq!(parsed.project_maintainers(), vec!["project-maintainer"]);
-        assert_eq!(
-            parsed.package_maintainers("package1").unwrap(),
-            vec!["alice"]
-        );
-    }
-
-    #[test]
-    fn parse_maintainership_empty_document_has_no_maintainers() {
-        // Borrowed from osc `test_maintainership.py::test_empty_and_missing`:
-        // an empty document parses; an unknown package and an unknown
-        // user are errors, never empty lists (osc raises ValueError;
-        // geectl maps it to NotFound).
-        let parsed = parse_maintainership("{}", "pool", "systemd").unwrap();
-        assert!(parsed.project_maintainers().is_empty());
-        assert!(parsed.packages.is_empty());
-        let err = parsed.package_maintainers("nonexistent").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NotFound);
-        let err = parsed.packages_for_user("nobody").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn parse_maintainership_null_lists_read_as_empty() {
-        // From osc `test_maintainership_converter.py::test_v1_format_passthrough`:
-        // a v1.0 document with explicit `null` lists parses, the nulls
-        // reading as absent.
-        let parsed = parse_maintainership(
-            r#"{"header": {"document": "obs-maintainers", "version": "1.0"},
-                "project": {"users": ["alice"], "groups": null},
-                "packages": {"pkg1": {"users": ["bob"], "groups": ["team"]},
-                             "pkg2": {"users": null, "groups": ["team"]}}}"#,
-            "pool",
-            "systemd",
-        )
-        .unwrap();
-        assert_eq!(parsed.project_maintainers(), vec!["alice"]);
-        assert_eq!(
-            parsed.package_maintainers("pkg1").unwrap(),
-            vec!["bob", "@team"]
-        );
-        assert_eq!(parsed.package_maintainers("pkg2").unwrap(), vec!["@team"]);
-    }
-
-    #[test]
-    fn parse_maintainership_unknown_version_is_a_server_error() {
-        let err = parse_maintainership(
-            r#"{"header": {"document": "obs-maintainers", "version": "2.0"},
-                "project": {}, "packages": {}}"#,
-            "pool",
-            "systemd",
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(err.to_string().contains("2.0"));
-        let err = parse_maintainership(
-            r#"{"header": {"document": "something-else", "version": "1.0"},
-                "project": {}, "packages": {}}"#,
-            "pool",
-            "systemd",
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-        let err = parse_maintainership("not json", "pool", "systemd").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-        let err = parse_maintainership(r#"["alice"]"#, "pool", "systemd").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-    }
-
-    #[test]
-    fn parse_maintainership_missing_version_defaults_to_1_0() {
-        // The default comes from the model, not osc's read path:
-        // osc reads the header version directly and fails if it is
-        // absent; geectl stays lenient and reads it as "1.0".
-        let parsed = parse_maintainership(
-            r#"{"header": {"document": "obs-maintainers"},
-                "project": {"users": ["alice"]}, "packages": {}}"#,
-            "pool",
-            "systemd",
-        )
-        .unwrap();
-        assert_eq!(parsed.version, "1.0");
-        assert_eq!(parsed.project_maintainers(), vec!["alice"]);
-    }
-
-    #[test]
-    fn parse_maintainership_null_project_or_packages_is_a_server_error() {
-        // The model fields are not Optional, like osc's: a null
-        // `project` or `packages` scope is an error, never empty.
-        // (Null *lists* inside a scope read as empty instead — see
-        // parse_maintainership_null_lists_read_as_empty.)
-        let err = parse_maintainership(
-            r#"{"header": {"document": "obs-maintainers", "version": "1.0"},
-                "project": null, "packages": {}}"#,
-            "pool",
-            "systemd",
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-        let err = parse_maintainership(
-            r#"{"header": {"document": "obs-maintainers", "version": "1.0"},
-                "project": {}, "packages": null}"#,
-            "pool",
-            "systemd",
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-    }
 
     #[test]
     fn maintainership_reads_the_raw_file() {

@@ -50,11 +50,11 @@ use crate::gitea::{
     parse_gitea_repo, parse_scmsync_url, require_credentials_for_url, validate_gitea_name,
     validate_scmsync_base, write_permission_denied, CleanupForkEntry, CleanupForkOutcome,
     CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner,
-    GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, MaintainerInfo,
-    Maintainership, PoolResolution, RepoCreateFromTemplateOptions, RepoCreateOptions,
-    ShippedHistoryGuardBypass, POOL_ORG,
+    GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, PoolResolution,
+    RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass, POOL_ORG,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::maintainership::{MaintainerInfo, Maintainership};
 use crate::obs::request::PROJECT_FORK_NO_HOME_PACKAGE_REASON;
 use crate::obs::DryRun;
 use crate::obs::{

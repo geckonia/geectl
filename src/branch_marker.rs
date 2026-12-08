@@ -1,3 +1,5 @@
+use crate::error::{ErrorKind, GeectlError};
+
 /// The marker line a git-backed branch writes into its test
 /// project's description: one line, carrying the fork
 /// (`owner/repo#branch`), the forked source (`project/package`),
@@ -141,6 +143,82 @@ fn parse_marker_coordinates(value: &str, key: &str) -> Result<(String, String), 
     Ok((project.to_string(), package.to_string()))
 }
 
+/// A git branch name for the explicit fork branch — and for the
+/// resolved branch before it is embedded in a fork's scmsync URL.
+/// The git-check-ref-format rules, for one-level names
+/// (`refs/heads/<name>`): no leading `-` or `=` — a branch
+/// starting with `-` parses as an option wherever it travels as
+/// a bare argument (notably `git push <remote> <branch>`), and
+/// a leading `=` is refused alongside it so no `--opt=<value>`
+/// construction can be confused. Otherwise no control
+/// characters, whitespace, `~`,
+/// `^`, `:`, `?`, `*`, `[`, or `\`; no `..`; no `@{`; no leading
+/// or trailing `/`, no `//`; no component starting with `.` or
+/// ending with `.lock`; not `@` alone; no trailing `.`. `#` is
+/// refused as well: it is legal in git, but the branch is embedded
+/// verbatim in a `#fragment`, so a `#` inside it would truncate
+/// the scmsync URL — the value is rejected, never percent-encoded,
+/// because the server stores the scmsync URL verbatim and clones
+/// exactly it. The server is the authority on the rest (slashes
+/// are legal in branch names, so they are allowed here, unlike in
+/// a repo name).
+pub(crate) fn validate_git_branch_name(branch: &str) -> Result<(), GeectlError> {
+    if !valid_git_branch_name(branch, false) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid git branch name: {branch:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// A git branch name for a branch that is checked out, never
+/// embedded in a scmsync URL fragment: the git-check-ref-format
+/// rules above, with `#` allowed — it is legal in git, and it
+/// travels as `--branch=<branch>`, never inside a `#fragment`,
+/// so it cannot truncate one. The other rules are shared with
+/// `validate_git_branch_name`.
+pub(crate) fn validate_git_branch_name_for_clone(branch: &str) -> Result<(), GeectlError> {
+    if !valid_git_branch_name(branch, true) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid git branch name: {branch:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// The git-check-ref-format rules for a branch name: no leading
+/// `-` or `=` (a leading `-` parses as an option wherever the
+/// branch travels as a bare argument); no control characters,
+/// whitespace, `~`, `^`, `:`, `?`, `*`, `[`, or
+/// `\\`; no `..`; no `@{`; no leading or trailing `/`, no `//`;
+/// no component starting with `.` or ending with `.lock`; not
+/// `@` alone; no trailing `.`. `#` is refused unless
+/// `allow_hash`: it is legal in git, but a branch embedded
+/// verbatim in a `#fragment` would truncate the scmsync URL.
+fn valid_git_branch_name(branch: &str, allow_hash: bool) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.starts_with('=')
+        && branch != "@"
+        && !branch.ends_with('.')
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.contains("//")
+        && branch.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+                && (allow_hash || c != '#')
+        })
+        && branch
+            .split('/')
+            .all(|component| !component.starts_with('.') && !component.ends_with(".lock"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +291,53 @@ mod tests {
         };
         let line = format_branch_marker(&marker);
         assert_eq!(parse_branch_marker(&line).unwrap(), Some(marker));
+    }
+
+    #[test]
+    fn git_branch_name_validation() {
+        // Real branch names from the fixtures: one-level names,
+        // slashed names, dotted releases, and a pinned commit SHA.
+        for valid in [
+            "factory",
+            "master",
+            "slfo-main",
+            "leap-16.0",
+            "feature/x",
+            "release-1.2.3",
+            "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
+        ] {
+            assert!(
+                validate_git_branch_name(valid).is_ok(),
+                "{valid} should be valid"
+            );
+        }
+        // git-check-ref-format refusals, plus `#`: legal in git,
+        // but it would truncate the scmsync fragment the branch is
+        // embedded in.
+        for invalid in [
+            "", "@", "a..b", "a b", "a\tb", "a\x01b", "a#b", "a?b", "a*b", "a[b", "a~b", "a^b",
+            "a:b", "a\\b", "/a", "a/", "a//b", ".a", "a/.b", "a.lock", "a/b.lock", "a@{b", "a.",
+            "-foo", "=foo",
+        ] {
+            assert!(
+                validate_git_branch_name(invalid).is_err(),
+                "{invalid:?} should be invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn git_branch_name_for_clone_allows_a_hash() {
+        // `#` is legal in git and travels as `--branch=<branch>`:
+        // only the scmsync-fragment form refuses it.
+        assert!(validate_git_branch_name_for_clone("fix#1").is_ok());
+        assert!(validate_git_branch_name("fix#1").is_err());
+        // The other rules are shared: `..` is refused by both.
+        assert!(validate_git_branch_name_for_clone("foo..bar").is_err());
+        assert!(validate_git_branch_name_for_clone("").is_err());
+        // A leading `-` or `=` is refused by both: it parses as
+        // an option wherever the branch travels bare.
+        assert!(validate_git_branch_name_for_clone("-foo").is_err());
+        assert!(validate_git_branch_name_for_clone("=foo").is_err());
     }
 }
