@@ -582,9 +582,11 @@ pub fn strip_strings_and_comments(line: &str) -> String {
     strip_text(line)
 }
 
-/// The tokens of a line: Rust identifiers and single punctuation
-/// characters, whitespace dropped, so a path reads the same
-/// however it is spaced.
+/// The tokens of a line: runs of XID_Continue characters form one
+/// token and any other non-whitespace character is a token on its
+/// own, whitespace dropped, so a path reads the same however it is
+/// spaced. A lone combining mark is a token on its own: it can
+/// continue an identifier but cannot start one.
 pub fn line_tokens(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -1296,6 +1298,16 @@ mod tests {
     #[test]
     fn line_tokens_groups_a_non_ascii_identifier() {
         assert_eq!(line_tokens("th\u{e9}2"), vec!["th\u{e9}2".to_string()]);
+    }
+
+    #[test]
+    fn line_tokens_combining_mark_groups_with_an_identifier_but_not_across_whitespace() {
+        assert_eq!(line_tokens("\u{345}"), vec!["\u{345}".to_string()]);
+        assert_eq!(line_tokens("a\u{345}"), vec!["a\u{345}".to_string()]);
+        assert_eq!(
+            line_tokens("foo \u{345} bar"),
+            vec!["foo".to_string(), "\u{345}".to_string(), "bar".to_string()]
+        );
     }
 
     #[test]
