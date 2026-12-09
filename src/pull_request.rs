@@ -7,7 +7,7 @@
 //! carries the handle, the shapes, and the status mappings.
 
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
-use crate::debug::{strip_terminal_controls, Debug};
+use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     parse_gitea_repo, parse_scmsync_url, scmsync_ref, validate_gitea_base, validate_scmsync_base,
@@ -716,6 +716,422 @@ impl PullRequestSummary {
     }
 }
 
+/// Whether an open submission was filed by the caller: the
+/// caller's own, someone else's, or unknown when the caller's
+/// identity could not be established (token credentials carry no
+/// username on OBS; a Gitea client without a token cannot ask who
+/// it is).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionOwnership {
+    /// Filed by the caller.
+    Mine,
+    /// Filed by someone else.
+    Theirs,
+    /// The caller's identity could not be established.
+    Unknown,
+}
+
+impl SubmissionOwnership {
+    /// The payload spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubmissionOwnership::Mine => "mine",
+            SubmissionOwnership::Theirs => "theirs",
+            SubmissionOwnership::Unknown => "unknown",
+        }
+    }
+}
+
+/// Which side of a package an open submission sits on: filed to
+/// the package, or filed from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenSubmissionDirection {
+    /// The submission targets the package.
+    ToPackage,
+    /// The submission comes from the package.
+    FromPackage,
+}
+
+impl OpenSubmissionDirection {
+    /// The payload spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpenSubmissionDirection::ToPackage => "to_package",
+            OpenSubmissionDirection::FromPackage => "from_package",
+        }
+    }
+}
+
+/// One open submission on a package: an OBS submit request or a
+/// Gitea pull request, with the handle, title, author, and
+/// whether the caller filed it. The payload shape for the
+/// open-submission warnings and the `request open-submissions`
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSubmission {
+    /// The handle: `obs:<id>` or `gitea:<owner>/<repo>#<number>`.
+    pub reference: PullRequestRef,
+    /// The title; empty when the submission carries none.
+    #[serde(default)]
+    pub title: String,
+    /// The creator (OBS) / author login (Gitea).
+    #[serde(default)]
+    pub author: String,
+    /// Whether the caller filed it.
+    pub ownership: SubmissionOwnership,
+    /// Which side of the package it sits on.
+    pub direction: OpenSubmissionDirection,
+    /// Where the change comes from.
+    #[serde(default)]
+    pub source: PullRequestEndpoint,
+    /// Where the change goes to.
+    #[serde(default)]
+    pub target: PullRequestEndpoint,
+}
+
+/// One line of free text for text and plan output: control
+/// characters stripped (marked) and newlines flattened, so a
+/// hostile title or login cannot split a line.
+fn one_line(value: &str) -> String {
+    strip_terminal_controls_marked(value).replace('\n', " ")
+}
+
+impl OpenSubmission {
+    /// Read a unified pull request as an open submission on the
+    /// package it targets.
+    fn from_pull_request(pull_request: PullRequest, ownership: SubmissionOwnership) -> Self {
+        OpenSubmission {
+            reference: pull_request.reference,
+            title: strip_terminal_controls(&pull_request.title),
+            author: pull_request.author,
+            ownership,
+            direction: OpenSubmissionDirection::ToPackage,
+            source: pull_request.source,
+            target: pull_request.target,
+        }
+    }
+
+    /// One line naming the submission for text and plan output:
+    /// the kind, the handle, the title, the author, and the
+    /// ownership — the text renderings carry no separate ownership
+    /// column.
+    pub fn describe(&self) -> String {
+        let kind = match &self.reference {
+            PullRequestRef::Obs(_) => "request",
+            PullRequestRef::Gitea { .. } => "pull request",
+        };
+        let author = one_line(&self.author);
+        let ownership = self.ownership.as_str();
+        if self.title.is_empty() {
+            format!("{kind} {} by {author} ({ownership})", self.reference)
+        } else {
+            format!(
+                "{kind} {} (\"{}\") by {author} ({ownership})",
+                self.reference,
+                one_line(&self.title)
+            )
+        }
+    }
+}
+
+/// What is open to and from one package: the OBS submit requests
+/// and the Gitea pull requests naming the package, split by
+/// direction.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenSubmissions {
+    /// Submissions targeting the package.
+    #[serde(default)]
+    pub to_package: Vec<OpenSubmission>,
+    /// Submissions coming from the package.
+    #[serde(default)]
+    pub from_package: Vec<OpenSubmission>,
+}
+
+impl OpenSubmissions {
+    /// The submissions as one flat list, targets first: the
+    /// filing warnings.
+    pub fn warnings(self) -> Vec<OpenSubmission> {
+        let mut warnings = self.to_package;
+        warnings.extend(self.from_package);
+        warnings
+    }
+}
+
+/// Whether an OBS request creator is the caller: OBS usernames
+/// are case-sensitive, so the comparison is exact.
+fn obs_ownership(mine: Option<&str>, creator: &str) -> SubmissionOwnership {
+    match mine {
+        Some(me) if me == creator => SubmissionOwnership::Mine,
+        Some(_) => SubmissionOwnership::Theirs,
+        None => SubmissionOwnership::Unknown,
+    }
+}
+
+/// Whether a Gitea pull-request author is the caller: Gitea
+/// folds login case, so the comparison folds it too.
+fn gitea_ownership(me: Option<&str>, login: &str) -> SubmissionOwnership {
+    match me {
+        Some(me) if me.eq_ignore_ascii_case(login) => SubmissionOwnership::Mine,
+        Some(_) => SubmissionOwnership::Theirs,
+        None => SubmissionOwnership::Unknown,
+    }
+}
+
+/// The open-submissions search for a package: submit actions in
+/// the open states naming the package (source or target) in the
+/// given project — the search the filing path runs and the tests
+/// can, never hardcoded.
+pub(crate) fn open_submissions_search(project: &str, package: &str) -> RequestSearch {
+    RequestSearch::new()
+        .projects(vec![project.to_string()])
+        .packages(vec![package.to_string()])
+        .types(vec!["submit".to_string()])
+        .states(vec![RequestState::New, RequestState::Review])
+}
+
+/// The open OBS submit requests naming the package as target or
+/// source, split by direction. Each request is classified by the
+/// action that names the package — a request targeting the package
+/// reads as to it even when another of its actions sources from
+/// it, and the endpoints read from that action. The excluded hop
+/// drops only the caller's own requests (the filing supersedes
+/// those); a foreign request on the hop is warned. Excluded ids
+/// never warn: a refile's supersede target. An unreadable search
+/// fails the answer, never reads as none.
+pub fn open_obs_submissions(
+    obs: &ObsClient,
+    project: &str,
+    package: &str,
+    exclude_hop: Option<(&str, &str, &str, &str)>,
+    exclude_ids: &[u64],
+) -> Result<OpenSubmissions, GeectlError> {
+    let search = open_submissions_search(project, package);
+    let mine = obs.credentials().username();
+    let mut answer = OpenSubmissions::default();
+    for request in obs.search_requests(&search)? {
+        if exclude_ids.contains(&request.id) {
+            continue;
+        }
+        if let Some((source_project, source_package, target_project, target_package)) = exclude_hop
+        {
+            let names_hop = request.actions.iter().any(|action| match action {
+                RequestAction::Submit {
+                    source_project: action_source_project,
+                    source_package: action_source_package,
+                    target_project: action_target_project,
+                    target_package: action_target_package,
+                    ..
+                } => {
+                    action_source_project == source_project
+                        && action_source_package == source_package
+                        && action_target_project.as_deref() == Some(target_project)
+                        && action_target_package.as_deref() == Some(target_package)
+                }
+                _ => false,
+            });
+            if names_hop && mine == Some(request.creator.as_str()) {
+                continue;
+            }
+        }
+        let mut direction = None;
+        let mut endpoints = None;
+        for action in &request.actions {
+            let RequestAction::Submit {
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+                ..
+            } = action
+            else {
+                continue;
+            };
+            if target_project.as_deref() == Some(project)
+                && target_package.as_deref() == Some(package)
+            {
+                direction = Some(OpenSubmissionDirection::ToPackage);
+                endpoints = Some(endpoints_for_action(action));
+                break;
+            }
+            if source_project == project && source_package == package {
+                direction = Some(OpenSubmissionDirection::FromPackage);
+                endpoints = Some(endpoints_for_action(action));
+            }
+        }
+        let Some(direction) = direction else {
+            continue;
+        };
+        let Some((source, target)) = endpoints else {
+            continue;
+        };
+        let submission = OpenSubmission {
+            reference: PullRequestRef::Obs(request.id),
+            title: strip_terminal_controls(request.title.as_deref().unwrap_or_default()),
+            author: request.creator.clone(),
+            ownership: obs_ownership(mine, &request.creator),
+            direction,
+            source,
+            target,
+        };
+        match direction {
+            OpenSubmissionDirection::ToPackage => answer.to_package.push(submission),
+            OpenSubmissionDirection::FromPackage => answer.from_package.push(submission),
+        }
+    }
+    Ok(answer)
+}
+
+/// The repo a package's scmsync names: the package meta's, else
+/// the project's; `None` when neither names one. The meta reads
+/// are the authenticated ones: the public endpoint answers 404
+/// for a hidden package, and trusting that 404 as "no scmsync"
+/// would skip the pull requests on its repo. Any other meta
+/// failure fails the answer.
+pub fn package_repo_scmsync(
+    obs: &ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<Option<ScmsyncUrl>, GeectlError> {
+    let package_scmsync = match obs.package_meta_authenticated(project, package) {
+        Ok(meta) => meta.scmsync,
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let scmsync = match package_scmsync {
+        Some(url) => Some(url),
+        None => match obs.project_meta_authenticated(project) {
+            Ok(meta) => meta.scmsync,
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        },
+    };
+    match scmsync.as_deref().map(str::trim) {
+        Some(url) if !url.is_empty() => Ok(Some(parse_scmsync_url(url)?)),
+        _ => Ok(None),
+    }
+}
+
+/// The authority (host, plus port when present) of a URL: the
+/// part after the scheme and any userinfo, up to the first path
+/// segment.
+fn url_authority(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or(rest);
+    host.rsplit('@').next().unwrap_or(host)
+}
+
+/// The open pull requests on the repo a scmsync names, as open
+/// submissions to the package. The scmsync host must be the
+/// Gitea client's host, port-insensitive (`:443` on either side
+/// matches): a repo on another host fails instead of reading as
+/// none. The caller is the token owner when the client can ask
+/// who it is; without a token the ownership reads unknown.
+pub fn open_gitea_submissions(
+    gitea: &GiteaClient,
+    scmsync: &ScmsyncUrl,
+) -> Result<Vec<OpenSubmission>, GeectlError> {
+    let scheme = if gitea.base_url().starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    if !scmsync
+        .authority
+        .eq_ignore_ascii_case(&crate::url::normalize_authority(
+            url_authority(gitea.base_url()),
+            scheme,
+        ))
+    {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot read the open pull requests on {}/{}: the repo lives on {}, not on the configured Gitea instance {}",
+                scmsync.owner,
+                scmsync.repo,
+                scmsync.authority,
+                url_authority(gitea.base_url())
+            ),
+        ));
+    }
+    let me = gitea.current_user_login().ok();
+    let mut submissions = Vec::new();
+    for pr in gitea.pr_list(&scmsync.owner, &scmsync.repo, GiteaPullRequestState::Open)? {
+        let pull_request = PullRequest::from_gitea(&scmsync.owner, &scmsync.repo, &pr, &[])?;
+        submissions.push(OpenSubmission::from_pull_request(
+            pull_request,
+            gitea_ownership(me.as_deref(), &pr.user.login),
+        ));
+    }
+    Ok(submissions)
+}
+/// What the OBS filing path needs from a Gitea client: the open
+/// pull requests on the repo a scmsync names, as open submissions.
+/// Implemented for `GiteaClient` here, so `obs` never names the
+/// Gitea client type (#618 pin) — the filing holds a trait object,
+/// like `SrFiling`'s `ScmHead`.
+pub trait OpenPrReader {
+    fn open_submissions_for_scmsync(
+        &self,
+        scmsync: &ScmsyncUrl,
+    ) -> Result<Vec<OpenSubmission>, GeectlError>;
+}
+
+impl OpenPrReader for GiteaClient<'_> {
+    fn open_submissions_for_scmsync(
+        &self,
+        scmsync: &ScmsyncUrl,
+    ) -> Result<Vec<OpenSubmission>, GeectlError> {
+        open_gitea_submissions(self, scmsync)
+    }
+}
+
+/// Read the open pull requests on the target repo for the base
+/// branch before creating one there. An open pull request by the
+/// caller for the same base refuses — update that one instead —
+/// unless `allow_parallel_open` names the second one explicitly.
+/// Any other open pull request for the base, and an overridden
+/// own one, is returned as a warning naming it. A whoami failure
+/// fails closed when a token is configured (a token whose owner
+/// cannot be read must not silently disable the refusal);
+/// without a token the ownership reads unknown and nothing
+/// refuses.
+pub fn check_open_pull_requests(
+    gitea: &GiteaClient,
+    owner: &str,
+    repo: &str,
+    base: &str,
+    allow_parallel_open: bool,
+) -> Result<Vec<OpenSubmission>, GeectlError> {
+    let me = match gitea.current_user_login() {
+        Ok(login) => Some(login),
+        Err(_) if gitea.bearer_token().is_none() => None,
+        Err(err) => return Err(err),
+    };
+    let mut warnings = Vec::new();
+    for pr in gitea.pr_list(owner, repo, GiteaPullRequestState::Open)? {
+        if pr.base.branch != base {
+            continue;
+        }
+        let pull_request = PullRequest::from_gitea(owner, repo, &pr, &[])?;
+        let ownership = gitea_ownership(me.as_deref(), &pr.user.login);
+        if ownership == SubmissionOwnership::Mine && !allow_parallel_open {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot open a pull request on {owner}/{repo} for {base}: open pull request {owner}/{repo}#{} (\"{}\") by {} already exists for the same base; update that pull request instead of opening a second one, or pass --allow-parallel-open to open one anyway",
+                    pr.number,
+                    one_line(&pr.title),
+                    one_line(&pr.user.login)
+                ),
+            ));
+        }
+        warnings.push(OpenSubmission::from_pull_request(pull_request, ownership));
+    }
+    Ok(warnings)
+}
+
 /// A pull-request search: the filters `pull-request search`
 /// carries. The backend scopes the search to one arm; with no
 /// backend both arms run, OBS first then Gitea. The states are
@@ -896,6 +1312,11 @@ pub struct Submitted {
     pub reference: PullRequestRef,
     /// The handles superseded with it, in supersede order.
     pub superseded: Vec<PullRequestRef>,
+    /// The other open submissions on the target package the
+    /// filing named as warnings. Empty on the Gitea arm, whose
+    /// warnings ride the outcome instead, and in dry-run, where
+    /// the warnings ride the plan.
+    pub warnings: Vec<OpenSubmission>,
     /// The submit-time provenance of a filed Gitea pull request:
     /// the source and base it was filed from, and the instance it
     /// was filed on. `None` on an OBS filing — the OBS cleanup
@@ -949,6 +1370,10 @@ pub struct SubmitFiling {
     pub body: Option<String>,
     /// Open the pull request as a draft. Gitea only.
     pub draft: bool,
+    /// Open a second pull request for a base branch that already
+    /// carries an open one by the caller: without it the Gitea
+    /// arm refuses, naming the open pull request. Gitea only.
+    pub allow_parallel_open: bool,
 }
 
 /// What `submit_from_checkout` filed — or would file in
@@ -961,6 +1386,14 @@ pub struct SubmitOutcome {
     pub submitted: Option<Submitted>,
     /// The target the checkout resolved to.
     pub target: SubmitTarget,
+    /// The other open submissions the filing named as warnings.
+    /// Empty in dry-run, where the warnings ride the plan.
+    pub warnings: Vec<OpenSubmission>,
+    /// Why the filing's open-submission warnings are partial: one
+    /// line per warnings read skipped or failed. Empty when the
+    /// read ran whole. The Gitea arm never skips: its check fails
+    /// closed instead.
+    pub warnings_skipped: Vec<String>,
 }
 
 /// The uniform pull-request client: one interface over the OBS and
@@ -972,6 +1405,15 @@ pub struct PullRequestClient<'a> {
     gitea: Option<&'a GiteaClient<'a>>,
     scm_head_resolver: Option<&'a ScmHeadResolver<'a>>,
     debug: Debug,
+    /// A warnings-only reader for the open pull requests on a
+    /// target package's repo. It never feeds the freshness check,
+    /// which reads through the gitea arm as `ScmHead`.
+    open_pr_reader: Option<&'a dyn OpenPrReader>,
+    /// The error from building the Gitea client, when the caller
+    /// tried and it failed: a read that needs the client fails
+    /// naming the build error instead of the generic missing-arm
+    /// error — the actionable cause, not a shrug.
+    gitea_client_error: Option<GeectlError>,
 }
 
 impl<'a> PullRequestClient<'a> {
@@ -985,6 +1427,8 @@ impl<'a> PullRequestClient<'a> {
             gitea,
             scm_head_resolver: None,
             debug: Debug::disabled(),
+            open_pr_reader: None,
+            gitea_client_error: None,
         }
     }
 
@@ -1004,6 +1448,24 @@ impl<'a> PullRequestClient<'a> {
     /// fallback). See [`SrFiling::with_scm_head_resolver`].
     pub fn with_scm_head_resolver(mut self, resolver: Option<&'a ScmHeadResolver<'a>>) -> Self {
         self.scm_head_resolver = resolver;
+        self
+    }
+
+    /// Wire the warnings-only reader for the OBS-arm filing path:
+    /// with one wired, the filing names the open pull requests on
+    /// the target package's repo without the reader doubling as
+    /// the freshness `ScmHead`; without one the gitea arm reads
+    /// them, as before.
+    pub fn with_open_pr_reader(mut self, reader: Option<&'a dyn OpenPrReader>) -> Self {
+        self.open_pr_reader = reader;
+        self
+    }
+
+    /// Wire the error from building the Gitea client: when the
+    /// client failed to build, a read that needs it fails naming
+    /// the build error instead of the generic missing-arm error.
+    pub fn with_gitea_client_error(mut self, err: Option<GeectlError>) -> Self {
+        self.gitea_client_error = err;
         self
     }
 
@@ -1129,6 +1591,50 @@ impl<'a> PullRequestClient<'a> {
     /// hits. The result names the arms searched and skipped, so
     /// a partial result is never silent about the arm it did
     /// not read.
+    /// Answer "what is open to and from this package": the open
+    /// OBS submit requests naming the package as target or source,
+    /// plus the open pull requests on the repo its scmsync names
+    /// (the package meta's, else the project's), each marked as
+    /// the caller's or someone else's. A backend that could not be
+    /// read fails the answer; it never reads as "none".
+    pub fn open_submissions(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<OpenSubmissions, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        if !valid_obs_name(package) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS package name: {package:?}"),
+            ));
+        }
+        let obs = self.obs.ok_or_else(missing_obs_arm)?;
+        let mut answer = open_obs_submissions(obs, project, package, None, &[])?;
+        if let Some(scmsync) = package_repo_scmsync(obs, project, package)? {
+            let gitea = match self.gitea {
+                Some(gitea) => gitea,
+                // The package names a repo, but the client failed
+                // to build: the read fails naming the build error,
+                // not the generic missing-arm error.
+                None => {
+                    return Err(match &self.gitea_client_error {
+                        Some(err) => err.clone(),
+                        None => missing_gitea_arm(),
+                    });
+                }
+            };
+            let mut prs = open_gitea_submissions(gitea, &scmsync)?;
+            answer.to_package.append(&mut prs);
+        }
+        Ok(answer)
+    }
+
     pub fn search(
         &self,
         query: &PullRequestSearch,
@@ -2602,14 +3108,20 @@ impl<'a> PullRequestClient<'a> {
     /// superseding the open submit requests for the payload's hop
     /// from the authenticated user — and the Gitea arm creates the
     /// pull request. `None` in dry-run: nothing was filed. The
-    /// caller builds the target from the checkout: the backend
-    /// kind recorded there decides the arm.
+    /// warnings ride the second element in either mode: live they
+    /// are also on the filed handle, dry-run only the tuple
+    /// carries them; the third element carries why the warnings
+    /// are partial, one line per warnings read skipped or failed
+    /// — empty when the read ran whole. The caller builds the
+    /// target from the checkout: the backend kind recorded there
+    /// decides the arm.
+    #[allow(clippy::type_complexity)]
     pub fn submit(
         &self,
         target: &SubmitTarget,
         allowed_missing_factory_deps: &[String],
         dry_run: &DryRun,
-    ) -> Result<Option<Submitted>, GeectlError> {
+    ) -> Result<(Option<Submitted>, Vec<OpenSubmission>, Vec<String>), GeectlError> {
         match target {
             SubmitTarget::Obs(payload) => {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
@@ -2617,22 +3129,37 @@ impl<'a> PullRequestClient<'a> {
                     .with_debug(self.debug.clone())
                     .with_scm_head(self.gitea.map(|gitea| gitea as &dyn ScmHead))
                     .with_scm_head_resolver(self.scm_head_resolver)
+                    .with_gitea_client(
+                        self.open_pr_reader
+                            .or_else(|| self.gitea.map(|gitea| gitea as &dyn OpenPrReader)),
+                    )
+                    .with_gitea_client_error(self.gitea_client_error.clone())
                     .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
                 let filed = filing.file(payload)?;
+                let warnings = filing.open_submission_warnings();
+                let warnings_skipped = filing.open_submission_warnings_skipped();
                 let Some(filed) = filed else {
-                    return Ok(None);
+                    return Ok((None, warnings, warnings_skipped));
                 };
                 let id = validate_request_id(&filed.id)?;
                 let mut superseded = Vec::new();
                 for id in &filed.superseded {
                     superseded.push(PullRequestRef::Obs(validate_request_id(id)?));
                 }
-                Ok(Some(Submitted {
-                    reference: PullRequestRef::Obs(id),
-                    superseded,
-                    provenance: None,
-                    freshness: Some(filed.freshness),
-                }))
+                // The warnings are needed twice: on the filed handle
+                // for live consumers, and in the outcome for the
+                // dry-run plan (where there is no handle).
+                Ok((
+                    Some(Submitted {
+                        reference: PullRequestRef::Obs(id),
+                        superseded,
+                        provenance: None,
+                        freshness: Some(filed.freshness),
+                        warnings: warnings.clone(),
+                    }),
+                    warnings,
+                    warnings_skipped,
+                ))
             }
             SubmitTarget::Gitea {
                 owner,
@@ -2642,7 +3169,7 @@ impl<'a> PullRequestClient<'a> {
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
                 let created = gitea.pr_create(owner, repo, options, dry_run)?;
                 let Some(created) = created else {
-                    return Ok(None);
+                    return Ok((None, Vec::new(), Vec::new()));
                 };
                 // The create answer pins the filing's provenance:
                 // the fork and branch the pull request came from,
@@ -2660,16 +3187,21 @@ impl<'a> PullRequestClient<'a> {
                     }),
                     _ => None,
                 };
-                Ok(Some(Submitted {
-                    reference: PullRequestRef::Gitea {
-                        owner: owner.clone(),
-                        repo: repo.clone(),
-                        number: created.number,
-                    },
-                    superseded: Vec::new(),
-                    provenance,
-                    freshness: None,
-                }))
+                Ok((
+                    Some(Submitted {
+                        reference: PullRequestRef::Gitea {
+                            owner: owner.clone(),
+                            repo: repo.clone(),
+                            number: created.number,
+                        },
+                        superseded: Vec::new(),
+                        provenance,
+                        freshness: None,
+                        warnings: Vec::new(),
+                    }),
+                    Vec::new(),
+                    Vec::new(),
+                ))
             }
         }
     }
@@ -2718,6 +3250,7 @@ impl<'a> PullRequestClient<'a> {
                     superseded,
                     provenance: None,
                     freshness: None,
+                    warnings: filing.open_submission_warnings(),
                 }))
             }
             MaintenanceTarget::Gitea {
@@ -2754,6 +3287,7 @@ impl<'a> PullRequestClient<'a> {
                     superseded: Vec::new(),
                     provenance,
                     freshness: None,
+                    warnings: Vec::new(),
                 }))
             }
         }
@@ -2781,12 +3315,23 @@ impl<'a> PullRequestClient<'a> {
     ) -> Result<SubmitOutcome, GeectlError> {
         match wc.backend {
             Backend::Obs => {
+                if filing.allow_parallel_open {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "--allow-parallel-open is Gitea-only: the OBS arm never refuses on parallel pull requests",
+                    ));
+                }
                 let target = obs_submit_target(wc, filing)?;
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 refuse_not_submittable_obs(wc, obs)?;
-                let submitted =
+                let (submitted, warnings, warnings_skipped) =
                     self.submit(&target, &filing.allow_missing_factory_deps, dry_run)?;
-                Ok(SubmitOutcome { submitted, target })
+                Ok(SubmitOutcome {
+                    submitted,
+                    target,
+                    warnings,
+                    warnings_skipped,
+                })
             }
             Backend::Git => {
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
@@ -2823,8 +3368,28 @@ impl<'a> PullRequestClient<'a> {
                     }),
                 };
                 refuse_not_submittable_git(wc, auth.as_ref(), Some(&verification), dry_run)?;
-                let submitted = self.submit(&target, &[], dry_run)?;
-                Ok(SubmitOutcome { submitted, target })
+                // The check runs before the create, in dry-run too:
+                // a plan never prints "would file" for a filing the
+                // live check refuses.
+                let open_warnings = check_open_pull_requests(
+                    gitea,
+                    owner,
+                    repo,
+                    &options.base,
+                    filing.allow_parallel_open,
+                )?;
+                if dry_run.enabled() {
+                    for warning in &open_warnings {
+                        dry_run.note(&format!("warning: {}", warning.describe()));
+                    }
+                }
+                let (submitted, _, _) = self.submit(&target, &[], dry_run)?;
+                Ok(SubmitOutcome {
+                    submitted,
+                    target,
+                    warnings: open_warnings,
+                    warnings_skipped: Vec::new(),
+                })
             }
         }
     }
@@ -2897,8 +3462,28 @@ impl<'a> PullRequestClient<'a> {
             ));
         };
         verify_flags_submit_target(gitea, owner, repo, &head_owner, &head_branch, &options.base)?;
-        let submitted = self.submit(&target, &[], dry_run)?;
-        Ok(SubmitOutcome { submitted, target })
+        // The check runs before the create, in dry-run too: a plan
+        // never prints "would file" for a filing the live check
+        // refuses.
+        let open_warnings = check_open_pull_requests(
+            gitea,
+            owner,
+            repo,
+            &options.base,
+            filing.allow_parallel_open,
+        )?;
+        if dry_run.enabled() {
+            for warning in &open_warnings {
+                dry_run.note(&format!("warning: {}", warning.describe()));
+            }
+        }
+        let (submitted, _, _) = self.submit(&target, &[], dry_run)?;
+        Ok(SubmitOutcome {
+            submitted,
+            target,
+            warnings: open_warnings,
+            warnings_skipped: Vec::new(),
+        })
     }
 
     /// The unified status after an act: the act answers only a
@@ -8851,24 +9436,112 @@ please fix this</comment></comments>"#,
         PrCreateOptions::new("feature", "main", "Add feature").unwrap()
     }
 
+    /// The open-submission warnings search URL for a package: the
+    /// same search the filing path runs, built from the search like
+    /// the payload filing tests build theirs — never hardcoded.
+    fn warnings_search_url(project: &str, package: &str) -> String {
+        let search = open_submissions_search(project, package);
+        crate::url::build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[(
+                "match",
+                &search
+                    .match_expr()
+                    .expect("the open-submissions search builds a match expression"),
+            )],
+        )
+    }
+
+    /// A package meta document without a scmsync: an OBS-native
+    /// package.
+    fn package_meta_xml(project: &str, package: &str) -> String {
+        format!("<package name=\"{package}\" project=\"{project}\"></package>")
+    }
+
+    /// A package meta document with a scmsync naming the repo.
+    fn scmsync_package_meta_xml(project: &str, package: &str, scmsync: &str) -> String {
+        format!(
+            "<package name=\"{package}\" project=\"{project}\"><scmsync>{scmsync}</scmsync></package>"
+        )
+    }
+
+    /// A project meta document with a scmsync naming the repo.
+    fn scmsync_project_meta_xml(project: &str, scmsync: &str) -> String {
+        format!("<project name=\"{project}\"><scmsync>{scmsync}</scmsync></project>")
+    }
+
+    /// The open pull-request list URL for a repo: the paged list
+    /// the pre-create check and the open-submissions read use.
+    fn open_prs_url(owner: &str, repo: &str) -> String {
+        format!(
+            "https://src.opensuse.org/api/v1/repos/{owner}/{repo}/pulls?state=open&page=1&limit=50"
+        )
+    }
+
+    /// The token-owner read: the login the check and the
+    /// open-submissions read judge ownership against.
+    fn whoami_json(login: &str) -> String {
+        format!("{{\"login\":\"{login}\"}}")
+    }
+
+    /// One open pull request on a repo, as the list answers it:
+    /// PR_JSON repointed at the repo, with the author and the base
+    /// branch named.
+    fn open_pr_json(owner: &str, repo: &str, number: u64, login: &str, base: &str) -> String {
+        PR_JSON
+            .replace("\"number\": 122", &format!("\"number\": {number}"))
+            .replace(
+                "\"login\": \"scarabeusiv\"",
+                &format!("\"login\": \"{login}\""),
+            )
+            .replace(
+                "\"full_name\": \"scarabeusiv/geectl\"",
+                &format!("\"full_name\": \"{owner}/{repo}\""),
+            )
+            .replace(
+                "\"full_name\": \"openSUSE/geectl\"",
+                &format!("\"full_name\": \"{owner}/{repo}\""),
+            )
+            .replace(
+                "\"label\": \"main\", \"ref\": \"main\"",
+                &format!("\"label\": \"{base}\", \"ref\": \"{base}\""),
+            )
+    }
+
     #[test]
     fn submit_obs_dry_run_files_nothing() {
-        let http = FakeHttp::new().with_get("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>");
+        let http = FakeHttp::new().with_get("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>")
+        .with_get(&warnings_search_url("devel:languages:python", "foo"), "<collection matches=\"1\"><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>");
         let obs = obs_client(&http);
-        let submitted = act_client(Some(&obs), None)
-            .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(true))
+        let dry_run = DryRun::new(true);
+        let (submitted, warnings, _) = act_client(Some(&obs), None)
+            .submit(&SubmitTarget::Obs(sr_payload()), &[], &dry_run)
             .unwrap();
         assert!(submitted.is_none());
-        // The devel-target check read the Factory meta; nothing was
-        // filed: no open-request search and no POST.
+        assert_eq!(warnings.len(), 1);
+        // The devel-target check read the Factory meta and the
+        // filing warnings search read the open requests; nothing
+        // was filed: no POST.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (warnings_search_url("devel:languages:python", "foo"), true),
+            ]
         );
         assert!(http.post_calls().is_empty());
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("warning: request obs:1398493")),
+            "{:?}",
+            dry_run.plan()
+        );
     }
 
     #[test]
@@ -8892,6 +9565,7 @@ please fix this</comment></comments>"#,
                 &search_url,
                 "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
             )
+        .with_get(&warnings_search_url("devel:languages:python", "foo"), "<collection matches=\"1\"><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>")
             .with_post(
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -8901,12 +9575,30 @@ please fix this</comment></comments>"#,
                 "<status code=\"ok\" />",
             );
         let obs = obs_client(&http);
-        let submitted = act_client(Some(&obs), None)
+        let (submitted, _, warnings_skipped) = act_client(Some(&obs), None)
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
-            .unwrap()
             .unwrap();
+        let submitted = submitted.unwrap();
         assert_eq!(submitted.reference, PullRequestRef::Obs(1400001));
         assert_eq!(submitted.superseded, vec![PullRequestRef::Obs(1398492)]);
+        assert_eq!(submitted.warnings.len(), 1);
+        assert_eq!(
+            submitted.warnings[0].reference,
+            PullRequestRef::Obs(1398493)
+        );
+        assert_eq!(submitted.warnings[0].author, "someone_else");
+        assert_eq!(submitted.warnings[0].ownership, SubmissionOwnership::Theirs);
+        assert_eq!(
+            submitted.warnings[0].direction,
+            OpenSubmissionDirection::ToPackage
+        );
+        // No Gitea client was wired in: the Gitea part of the
+        // warnings is unknown, and the outcome says so.
+        assert_eq!(warnings_skipped.len(), 1);
+        assert_eq!(
+            warnings_skipped[0],
+            "open-pull-request warnings unavailable: no Gitea client wired in"
+        );
     }
 
     #[test]
@@ -8916,7 +9608,7 @@ please fix this</comment></comments>"#,
             PR_JSON,
         );
         let gitea = gitea_client(&http);
-        let submitted = act_client(None, Some(&gitea))
+        let (submitted, _, _) = act_client(None, Some(&gitea))
             .submit(
                 &SubmitTarget::Gitea {
                     owner: "openSUSE".to_string(),
@@ -8926,8 +9618,8 @@ please fix this</comment></comments>"#,
                 &[],
                 &DryRun::new(false),
             )
-            .unwrap()
             .unwrap();
+        let submitted = submitted.unwrap();
         assert_eq!(
             submitted.reference,
             PullRequestRef::Gitea {
@@ -8950,7 +9642,7 @@ please fix this</comment></comments>"#,
             PR_JSON,
         );
         let gitea = gitea_client(&http);
-        let submitted = act_client(None, Some(&gitea))
+        let (submitted, warnings, _) = act_client(None, Some(&gitea))
             .submit(
                 &SubmitTarget::Gitea {
                     owner: "openSUSE".to_string(),
@@ -8962,7 +9654,692 @@ please fix this</comment></comments>"#,
             )
             .unwrap();
         assert!(submitted.is_none());
+        assert!(warnings.is_empty());
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn check_open_pull_requests_refuses_the_callers_own_open_pr_for_the_base() {
+        let http = FakeHttp::new()
+            .with_get(
+                &open_prs_url("openSUSE", "geectl"),
+                &format!(
+                    "[{}]",
+                    open_pr_json("openSUSE", "geectl", 45, "scarabeusiv", "main")
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
+        let gitea = gitea_client(&http);
+        let err = check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false)
+            .expect_err("an open pull request by the caller for the base must refuse");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("openSUSE/geectl#45"), "{err}");
+        assert!(err.to_string().contains("--allow-parallel-open"), "{err}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn check_open_pull_requests_names_another_authors_open_pr_as_a_warning() {
+        let http = FakeHttp::new()
+            .with_get(
+                &open_prs_url("openSUSE", "geectl"),
+                &format!(
+                    "[{}]",
+                    open_pr_json("openSUSE", "geectl", 46, "someone_else", "main")
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
+        let gitea = gitea_client(&http);
+        let warnings =
+            check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0].reference,
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "geectl".to_string(),
+                number: 46,
+            }
+        );
+        assert_eq!(warnings[0].author, "someone_else");
+        assert_eq!(warnings[0].ownership, SubmissionOwnership::Theirs);
+        assert_eq!(warnings[0].direction, OpenSubmissionDirection::ToPackage);
+    }
+
+    #[test]
+    fn check_open_pull_requests_ignores_a_pr_for_another_base() {
+        let http = FakeHttp::new()
+            .with_get(
+                &open_prs_url("openSUSE", "geectl"),
+                &format!(
+                    "[{}]",
+                    open_pr_json("openSUSE", "geectl", 45, "scarabeusiv", "other")
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
+        let gitea = gitea_client(&http);
+        let warnings =
+            check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false).unwrap();
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn check_open_pull_requests_override_names_the_callers_own_pr_as_a_warning() {
+        let http = FakeHttp::new()
+            .with_get(
+                &open_prs_url("openSUSE", "geectl"),
+                &format!(
+                    "[{}]",
+                    open_pr_json("openSUSE", "geectl", 45, "scarabeusiv", "main")
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
+        let gitea = gitea_client(&http);
+        let warnings =
+            check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", true).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].ownership, SubmissionOwnership::Mine);
+    }
+
+    #[test]
+    fn check_open_pull_requests_without_a_token_names_everything_unknown() {
+        // No token: the whoami read fails, so the caller's identity
+        // is unknown — an open pull request by anyone reads as a
+        // warning, never a refusal.
+        let http = FakeHttp::new().with_get(
+            &open_prs_url("openSUSE", "geectl"),
+            &format!(
+                "[{}]",
+                open_pr_json("openSUSE", "geectl", 45, "scarabeusiv", "main")
+            ),
+        );
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let warnings =
+            check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].ownership, SubmissionOwnership::Unknown);
+    }
+
+    #[test]
+    fn open_submissions_answers_to_and_from_with_ownership() {
+        let http = FakeHttp::new()
+            .with_get(
+                &warnings_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"2\"><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request><request id=\"1398494\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"devel:languages:python\" package=\"foo\" /><target project=\"openSUSE:Factory\" package=\"foo\" /></action><state name=\"review\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                &package_meta_xml("devel:languages:python", "foo"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/_meta",
+                "<project name=\"devel:languages:python\"><title>Devel</title></project>",
+            );
+        let obs = obs_client(&http);
+        let submissions = act_client(Some(&obs), None)
+            .open_submissions("devel:languages:python", "foo")
+            .unwrap();
+        assert_eq!(submissions.to_package.len(), 1);
+        assert_eq!(
+            submissions.to_package[0].reference,
+            PullRequestRef::Obs(1398493)
+        );
+        assert_eq!(
+            submissions.to_package[0].ownership,
+            SubmissionOwnership::Theirs
+        );
+        assert_eq!(submissions.from_package.len(), 1);
+        assert_eq!(
+            submissions.from_package[0].reference,
+            PullRequestRef::Obs(1398494)
+        );
+        assert_eq!(
+            submissions.from_package[0].ownership,
+            SubmissionOwnership::Mine
+        );
+        // No scmsync: no Gitea read ran.
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("src.opensuse.org")),
+            "{:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn open_submissions_fails_when_the_obs_search_fails() {
+        let http = FakeHttp::new().with_get_error(
+            &warnings_search_url("devel:languages:python", "foo"),
+            ErrorKind::ServerError,
+        );
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .open_submissions("devel:languages:python", "foo")
+            .expect_err("an unreadable OBS search must fail the answer");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn open_submissions_names_the_gitea_client_build_error() {
+        // The package names a repo, but the Gitea client failed
+        // to build: the read fails naming the build error, not
+        // the generic missing-arm error.
+        let http = FakeHttp::new()
+            .with_get(
+                &warnings_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                &scmsync_package_meta_xml(
+                    "devel:languages:python",
+                    "foo",
+                    "https://src.opensuse.org/adamm/squid#factory",
+                ),
+            );
+        let obs = obs_client(&http);
+        let build_error = GeectlError::new(
+            ErrorKind::ConfigError,
+            "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
+        );
+        let err = PullRequestClient::new(Some(&obs), None)
+            .with_gitea_client_error(Some(build_error))
+            .open_submissions("devel:languages:python", "foo")
+            .expect_err("a repo-naming package without a Gitea client must fail");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("no Gitea token configured"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn open_submissions_reads_the_repo_prs_from_the_package_scmsync() {
+        let scmsync = "https://src.opensuse.org/adamm/squid#factory";
+        let http = FakeHttp::new()
+            .with_get(
+                &warnings_search_url("server:proxy", "squid"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/server:proxy/squid/_meta",
+                &scmsync_package_meta_xml("server:proxy", "squid", scmsync),
+            )
+            .with_get(
+                &open_prs_url("adamm", "squid"),
+                &format!(
+                    "[{}]",
+                    open_pr_json("adamm", "squid", 4, "pluskalm", "factory")
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let submissions = act_client(Some(&obs), Some(&gitea))
+            .open_submissions("server:proxy", "squid")
+            .unwrap();
+        assert_eq!(submissions.to_package.len(), 1);
+        assert_eq!(
+            submissions.to_package[0].reference,
+            PullRequestRef::Gitea {
+                owner: "adamm".to_string(),
+                repo: "squid".to_string(),
+                number: 4,
+            }
+        );
+        assert_eq!(submissions.to_package[0].author, "pluskalm");
+        assert_eq!(
+            submissions.to_package[0].ownership,
+            SubmissionOwnership::Theirs
+        );
+        assert!(submissions.from_package.is_empty());
+    }
+
+    #[test]
+    fn open_submissions_falls_back_to_the_project_scmsync() {
+        let scmsync = "https://src.opensuse.org/adamm/squid#factory";
+        let http = FakeHttp::new()
+            .with_get(
+                &warnings_search_url("server:proxy", "squid"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/server:proxy/squid/_meta",
+                &package_meta_xml("server:proxy", "squid"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/server:proxy/_meta",
+                &scmsync_project_meta_xml("server:proxy", scmsync),
+            )
+            .with_get(
+                &open_prs_url("adamm", "squid"),
+                &format!(
+                    "[{}]",
+                    open_pr_json("adamm", "squid", 4, "pluskalm", "factory")
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let submissions = act_client(Some(&obs), Some(&gitea))
+            .open_submissions("server:proxy", "squid")
+            .unwrap();
+        assert_eq!(submissions.to_package.len(), 1);
+        assert_eq!(
+            submissions.to_package[0].reference,
+            PullRequestRef::Gitea {
+                owner: "adamm".to_string(),
+                repo: "squid".to_string(),
+                number: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn open_submissions_fails_when_the_gitea_read_fails() {
+        let scmsync = "https://src.opensuse.org/adamm/squid#factory";
+        let http = FakeHttp::new()
+            .with_get(
+                &warnings_search_url("server:proxy", "squid"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/server:proxy/squid/_meta",
+                &scmsync_package_meta_xml("server:proxy", "squid", scmsync),
+            )
+            .with_get_error(&open_prs_url("adamm", "squid"), ErrorKind::ServerError);
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let err = act_client(Some(&obs), Some(&gitea))
+            .open_submissions("server:proxy", "squid")
+            .expect_err("an unreadable Gitea repo must fail the answer");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn open_submissions_fails_when_the_repo_is_on_another_host() {
+        let scmsync = "https://codeberg.org/someone/else#main";
+        let http = FakeHttp::new()
+            .with_get(
+                &warnings_search_url("server:proxy", "squid"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/server:proxy/squid/_meta",
+                &scmsync_package_meta_xml("server:proxy", "squid", scmsync),
+            );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let err = act_client(Some(&obs), Some(&gitea))
+            .open_submissions("server:proxy", "squid")
+            .expect_err("a repo on another host must fail the answer");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("codeberg.org"), "{err}");
+    }
+
+    #[test]
+    fn open_obs_submissions_excludes_the_filing_hop() {
+        let http = FakeHttp::new().with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"2\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>",
+        );
+        let obs = obs_client(&http);
+        let submissions = open_obs_submissions(
+            &obs,
+            "devel:languages:python",
+            "foo",
+            Some(("home:scarabeus_iv", "foo", "devel:languages:python", "foo")),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(submissions.to_package.len(), 1);
+        assert_eq!(
+            submissions.to_package[0].reference,
+            PullRequestRef::Obs(1398493)
+        );
+        assert!(submissions.from_package.is_empty());
+    }
+
+    #[test]
+    fn open_obs_submissions_warns_about_a_foreign_request_on_the_filing_hop() {
+        // The hop exclusion drops only the caller's own requests:
+        // a foreign open request on the same hop is warned, not
+        // dropped and not superseded.
+        let http = FakeHttp::new().with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            r#"<collection matches="2"><request id="1398492" creator="scarabeus_iv"><action type="submit"><source project="home:scarabeus_iv" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="new" who="alice" when="2026-11-24T00:00:00Z" /></request><request id="1398495" creator="someone_else"><action type="submit"><source project="home:scarabeus_iv" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="new" who="alice" when="2026-11-24T00:00:00Z" /></request></collection>"#,
+        );
+        let obs = obs_client(&http);
+        let submissions = open_obs_submissions(
+            &obs,
+            "devel:languages:python",
+            "foo",
+            Some(("home:scarabeus_iv", "foo", "devel:languages:python", "foo")),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(submissions.to_package.len(), 1);
+        assert_eq!(
+            submissions.to_package[0].reference,
+            PullRequestRef::Obs(1398495)
+        );
+        assert_eq!(
+            submissions.to_package[0].ownership,
+            SubmissionOwnership::Theirs
+        );
+        assert!(submissions.from_package.is_empty());
+    }
+
+    #[test]
+    fn open_obs_submissions_excludes_the_given_ids() {
+        // A refile never warns about the request it supersedes,
+        // even when that request names a different source.
+        let http = FakeHttp::new().with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            r#"<collection matches="2"><request id="1398492" creator="scarabeus_iv"><action type="submit"><source project="home:other" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="new" who="alice" when="2026-11-24T00:00:00Z" /></request><request id="1398493" creator="someone_else"><action type="submit"><source project="home:other" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="new" who="alice" when="2026-11-24T00:00:00Z" /></request></collection>"#,
+        );
+        let obs = obs_client(&http);
+        let submissions =
+            open_obs_submissions(&obs, "devel:languages:python", "foo", None, &[1398492]).unwrap();
+        assert_eq!(submissions.to_package.len(), 1);
+        assert_eq!(
+            submissions.to_package[0].reference,
+            PullRequestRef::Obs(1398493)
+        );
+        assert!(submissions.from_package.is_empty());
+    }
+
+    #[test]
+    fn open_obs_submissions_ignores_a_same_named_package_in_another_project() {
+        // A request naming foo only in another project is not a
+        // submission on this package, even when the server returns
+        // it: the classification is per action, not per name.
+        let http = FakeHttp::new().with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            r#"<collection matches="2"><request id="1398492" creator="someone_else"><action type="submit"><source project="home:other" package="foo" /><target project="other:project" package="foo" /></action><state name="new" who="alice" when="2026-11-24T00:00:00Z" /></request><request id="1398493" creator="someone_else"><action type="submit"><source project="home:other" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="new" who="alice" when="2026-11-24T00:00:00Z" /></request></collection>"#,
+        );
+        let obs = obs_client(&http);
+        let submissions =
+            open_obs_submissions(&obs, "devel:languages:python", "foo", None, &[]).unwrap();
+        assert_eq!(submissions.to_package.len(), 1);
+        assert_eq!(
+            submissions.to_package[0].reference,
+            PullRequestRef::Obs(1398493)
+        );
+        assert!(submissions.from_package.is_empty());
+    }
+
+    #[test]
+    fn open_gitea_submissions_matches_a_client_with_a_default_port() {
+        // The scmsync host and the client host compare
+        // port-insensitively: a client on :443 reads a repo whose
+        // scmsync names the bare host.
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org:443/api/v1/repos/adamm/squid/pulls?state=open&page=1&limit=50",
+            &format!(
+                "[{}]",
+                open_pr_json("adamm", "squid", 4, "pluskalm", "factory")
+            ),
+        );
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org:443").unwrap();
+        let scmsync = parse_scmsync_url("https://src.opensuse.org/adamm/squid#factory").unwrap();
+        let submissions = open_gitea_submissions(&gitea, &scmsync).unwrap();
+        assert_eq!(submissions.len(), 1);
+        assert_eq!(submissions[0].ownership, SubmissionOwnership::Unknown);
+    }
+
+    #[test]
+    fn check_open_pull_requests_fails_closed_when_whoami_fails_with_a_token() {
+        // A token whose owner cannot be read must not silently
+        // disable the refusal: the check fails instead.
+        let http = FakeHttp::new().with_get_error(
+            "https://src.opensuse.org/api/v1/user",
+            ErrorKind::ServerError,
+        );
+        let gitea = gitea_client(&http);
+        let err = check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false)
+            .expect_err("a whoami failure with a token must fail closed");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn open_submission_describe_is_one_line() {
+        let submission = OpenSubmission {
+            reference: PullRequestRef::Obs(1398493),
+            title: "a\nb\u{1b}[31m".to_string(),
+            author: "x\ny".to_string(),
+            ownership: SubmissionOwnership::Theirs,
+            direction: OpenSubmissionDirection::ToPackage,
+            source: PullRequestEndpoint {
+                repository: "home:other/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+            target: PullRequestEndpoint {
+                repository: "devel:languages:python/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+        };
+        let line = submission.describe();
+        assert!(!line.contains('\n'), "{line:?}");
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(line.contains("a b"), "{line}");
+        assert!(line.contains("x y"), "{line}");
+        assert!(line.contains("(theirs)"), "{line}");
+    }
+
+    #[test]
+    fn check_open_pull_requests_flattens_a_hostile_title_in_the_refusal() {
+        let http = FakeHttp::new()
+            .with_get(
+                &open_prs_url("openSUSE", "geectl"),
+                &format!(
+                    "[{}]",
+                    open_pr_json("openSUSE", "geectl", 45, "scarabeusiv", "main")
+                        .replace("change_review_state", "a\\nb\\u001b[31m")
+                ),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
+        let gitea = gitea_client(&http);
+        let err = check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false)
+            .expect_err("an open pull request by the caller for the base must refuse");
+        let text = err.to_string();
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(text.contains("a b"), "{text}");
+        assert!(text.contains("openSUSE/geectl#45"), "{text}");
+    }
+
+    #[test]
+    fn submit_from_checkout_obs_refuses_allow_parallel_open() {
+        let (_dir, wc) = obs_submit_checkout();
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let mut filing = obs_submit_filing();
+        filing.allow_parallel_open = true;
+        let err = act_client(Some(&obs), None)
+            .submit_from_checkout(&wc, &filing, None, None, &DryRun::new(true))
+            .expect_err("--allow-parallel-open is Gitea-only");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--allow-parallel-open"), "{err}");
+    }
+
+    #[test]
+    fn submit_obs_dry_run_notes_unavailable_gitea_warnings() {
+        // The Gitea part of the warnings is best-effort: a pull
+        // request list the client cannot read leaves the warnings
+        // empty and the plan names the gap.
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>")
+            .with_get(&warnings_search_url("devel:languages:python", "foo"), "<collection matches=\"0\"></collection>")
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+                &scmsync_package_meta_xml(
+                    "devel:languages:python",
+                    "foo",
+                    "https://src.opensuse.org/adamm/squid#factory",
+                ),
+            )
+            .with_get_error(&open_prs_url("adamm", "squid"), ErrorKind::ServerError);
+        let obs = obs_client(&http);
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let dry_run = DryRun::new(true);
+        let (submitted, warnings, _) = act_client(Some(&obs), Some(&gitea))
+            .submit(&SubmitTarget::Obs(sr_payload()), &[], &dry_run)
+            .unwrap();
+        assert!(submitted.is_none());
+        assert!(warnings.is_empty());
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("open-pull-request warnings unavailable")),
+            "{:?}",
+            dry_run.plan()
+        );
+    }
+
+    #[test]
+    fn submit_obs_live_names_unavailable_gitea_warnings() {
+        // Live too: a pull-request list the client cannot read
+        // leaves the warnings empty, files the request, and the
+        // outcome names the gap — `warnings: []` must never read
+        // as "checked, none open".
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            &package_meta_xml("home:scarabeus_iv", "foo"),
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+            &scmsync_package_meta_xml(
+                "devel:languages:python",
+                "foo",
+                "https://src.opensuse.org/adamm/squid#factory",
+            ),
+        )
+        .with_get_error(&open_prs_url("adamm", "squid"), ErrorKind::ServerError)
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = obs_client(&http);
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let (submitted, warnings, warnings_skipped) = act_client(Some(&obs), Some(&gitea))
+            .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
+            .unwrap();
+        assert!(submitted.is_some());
+        assert!(warnings.is_empty());
+        assert_eq!(warnings_skipped.len(), 1);
+        assert!(
+            warnings_skipped[0].contains("open-pull-request warnings unavailable"),
+            "{warnings_skipped:?}"
+        );
+        assert!(
+            warnings_skipped[0].contains("the Gitea read failed"),
+            "{warnings_skipped:?}"
+        );
+    }
+
+    #[test]
+    fn submit_obs_live_names_an_unreadable_obs_warnings_search() {
+        // A warnings search the filing cannot read leaves the
+        // warnings empty, files the request, and the outcome names
+        // the gap.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+            &package_meta_xml("home:scarabeus_iv", "foo"),
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/_scmsync.obsinfo",
+            ErrorKind::NotFound,
+        )
+        .with_get_error(
+            &warnings_search_url("devel:languages:python", "foo"),
+            ErrorKind::ServerError,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+            &package_meta_xml("devel:languages:python", "foo"),
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel</title></project>",
+        )
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = obs_client(&http);
+        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let (submitted, warnings, warnings_skipped) = act_client(Some(&obs), Some(&gitea))
+            .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
+            .unwrap();
+        assert!(submitted.is_some());
+        assert!(warnings.is_empty());
+        assert_eq!(warnings_skipped.len(), 1);
+        assert!(
+            warnings_skipped[0]
+                .contains("open-submission warnings unavailable: the OBS search failed"),
+            "{warnings_skipped:?}"
+        );
     }
 
     #[test]
@@ -10546,10 +11923,15 @@ please fix this</comment></comments>"#,
     #[test]
     fn submit_from_checkout_obs_dry_run_plans_without_filing() {
         let (_dir, wc) = obs_submit_checkout();
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
-            OBS_LISTING_REV1,
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                OBS_LISTING_REV1,
+            )
+            .with_get(
+                &warnings_search_url("home:devel", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
             .submit_from_checkout(&wc, &obs_submit_filing(), None, None, &DryRun::new(true))
@@ -10563,11 +11945,10 @@ please fix this</comment></comments>"#,
         assert_eq!(payload.target_project(), "home:devel");
         assert_eq!(payload.target_package(), "foo");
         assert!(http.post_calls().is_empty());
-        // Only the checkout listing read ran: the Factory-record
-        // arm is skipped for a home target, which can never be a
-        // devel project — no Factory meta stub is registered, so
-        // a read would fail the test.
-        assert_eq!(http.get_calls().len(), 1);
+        // The checkout listing read ran, then the filing warnings
+        // search read the open requests; the Factory-record arm is
+        // skipped for a home target.
+        assert_eq!(http.get_calls().len(), 2);
     }
 
     #[test]
@@ -10600,6 +11981,10 @@ please fix this</comment></comments>"#,
             OBS_LISTING_REV1,
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(
+            &warnings_search_url("home:devel", "foo"),
+            "<collection matches=\"0\"></collection>",
+        )
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -10615,14 +12000,16 @@ please fix this</comment></comments>"#,
                 superseded: vec![],
                 provenance: None,
                 freshness: Some(FreshnessOutcome::SkippedNoClient),
+                warnings: vec![],
             })
         );
         let SubmitTarget::Obs(payload) = &outcome.target else {
             panic!("an OBS checkout must resolve an OBS target");
         };
         assert_eq!(payload.target_project(), "home:devel");
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
+        assert!(outcome.warnings.is_empty());
     }
 
     #[test]
@@ -10672,6 +12059,10 @@ please fix this</comment></comments>"#,
             OBS_LISTING_REV1,
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(
+            &warnings_search_url("home:devel", "foo"),
+            "<collection matches=\"0\"></collection>",
+        )
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
@@ -10689,6 +12080,7 @@ please fix this</comment></comments>"#,
                 superseded: vec![],
                 provenance: None,
                 freshness: Some(FreshnessOutcome::SkippedNoClient),
+                warnings: vec![],
             })
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -10708,6 +12100,11 @@ please fix this</comment></comments>"#,
                     "main",
                     "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
                 ),
+            )
+            .with_get(&open_prs_url("openSUSE", "geectl"), "[]")
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
             );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
@@ -10734,7 +12131,7 @@ please fix this</comment></comments>"#,
         assert_eq!(options.base, "main");
         assert_eq!(options.title, "Update foo");
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
     }
 
     #[test]
@@ -10824,6 +12221,11 @@ please fix this</comment></comments>"#,
             .with_post(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
                 &created,
+            )
+            .with_get(&open_prs_url("openSUSE", "geectl"), "[]")
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
             );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
@@ -10852,6 +12254,7 @@ please fix this</comment></comments>"#,
                     instance: "https://src.opensuse.org".to_string(),
                 }),
                 freshness: None,
+                warnings: vec![],
             })
         );
         let SubmitTarget::Gitea {
@@ -10867,7 +12270,8 @@ please fix this</comment></comments>"#,
         assert_eq!(options.head, "scarabeus_iv:main");
         assert_eq!(options.base, "main");
         assert_eq!(options.title, "Update foo");
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
+        assert!(outcome.warnings.is_empty());
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(
@@ -10942,7 +12346,12 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn submit_git_from_flags_dry_run_plans_without_filing() {
-        let http = flags_fork_gets(FakeHttp::new());
+        let http = flags_fork_gets(FakeHttp::new())
+            .with_get(&open_prs_url("openSUSE", "geectl"), "[]")
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))
@@ -10962,7 +12371,7 @@ please fix this</comment></comments>"#,
         assert_eq!(options.base, "main");
         assert_eq!(options.title, "Update foo");
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
     }
 
     #[test]
@@ -10978,10 +12387,16 @@ please fix this</comment></comments>"#,
                 "\"full_name\": \"scarabeusiv/geectl\"",
                 "\"full_name\": \"scarabeus_iv/geectl\"",
             );
-        let http = flags_fork_gets(FakeHttp::new()).with_post(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
-            &created,
-        );
+        let http = flags_fork_gets(FakeHttp::new())
+            .with_post(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
+                &created,
+            )
+            .with_get(&open_prs_url("openSUSE", "geectl"), "[]")
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
+            );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(false))
@@ -11003,6 +12418,7 @@ please fix this</comment></comments>"#,
                     instance: "https://src.opensuse.org".to_string(),
                 }),
                 freshness: None,
+                warnings: vec![],
             })
         );
         let SubmitTarget::Gitea {
@@ -11018,7 +12434,8 @@ please fix this</comment></comments>"#,
         assert_eq!(options.head, "scarabeus_iv:main");
         assert_eq!(options.base, "main");
         assert_eq!(options.title, "Update foo");
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 5);
+        assert!(outcome.warnings.is_empty());
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert_eq!(
@@ -11217,6 +12634,11 @@ please fix this</comment></comments>"#,
                     "main",
                     "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
                 ),
+            )
+            .with_get(&open_prs_url("openSUSE", "geectl"), "[]")
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
             );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
@@ -11236,7 +12658,7 @@ please fix this</comment></comments>"#,
         assert_eq!(options.head, "scarabeus_iv:main");
         assert_eq!(options.base, "main");
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 6);
     }
 
     #[test]
@@ -11266,6 +12688,11 @@ please fix this</comment></comments>"#,
                     "main",
                     "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa",
                 ),
+            )
+            .with_get(&open_prs_url("openSUSE", "geectl"), "[]")
+            .with_get(
+                "https://src.opensuse.org/api/v1/user",
+                &whoami_json("scarabeusiv"),
             );
         let gitea = gitea_client(&http);
         let outcome = act_client(None, Some(&gitea))
@@ -11285,7 +12712,7 @@ please fix this</comment></comments>"#,
         assert_eq!(options.head, "scarabeus_iv:main");
         assert_eq!(options.base, "main");
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 6);
     }
 
     #[test]

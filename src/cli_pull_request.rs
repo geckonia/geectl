@@ -58,8 +58,8 @@ use crate::obs::{
 };
 use crate::plan::add_plan;
 use crate::pull_request::{
-    ActOutcome, MergeCleanupOutcome, MergeForwardOutcome, MergeOptions, MergeOutcome,
-    PrBuildStatus, PrStaging, PullRequest, PullRequestBackend, PullRequestClient,
+    ActOutcome, MergeCleanupOutcome, MergeForwardOutcome, MergeOptions, MergeOutcome, OpenPrReader,
+    OpenSubmission, PrBuildStatus, PrStaging, PullRequest, PullRequestBackend, PullRequestClient,
     PullRequestEndpoint, PullRequestRef, PullRequestSearch, PullRequestStatus, PullRequestSummary,
     ReviewComment, ReviewOpinion, ReviewRequestOutcome, SkippedSearchItem, SubmitFiling,
     SubmitTarget, Submitted,
@@ -295,6 +295,11 @@ pub struct SubmitArgs {
     /// Open the pull request as a draft. Gitea only.
     #[arg(long)]
     draft: bool,
+    /// Open a second pull request for a base branch that already
+    /// carries an open one by the caller: without it the Gitea
+    /// arm refuses, naming the open pull request. Gitea only.
+    #[arg(long)]
+    allow_parallel_open: bool,
 }
 
 /// Arguments shared by `pull-request approve` and `pull-request
@@ -1180,15 +1185,45 @@ fn submit(
             // meta, so a dry-run plan needs credentials like a live
             // filing does: the credential-less plan exception no longer
             // applies to any filing.
+            // The OBS arm's warnings read the target package's pull
+            // requests too, so it runs with a Gitea client when one
+            // builds (token, else planning client). A client that
+            // does not build leaves the Gitea part off rather than
+            // failing an OBS-native filing — the build error rides
+            // the client, so the skipped part names the cause in
+            // the JSON and the text, and in dry-run on the plan.
+            let (gitea, gitea_error) =
+                match crate::cli_gitea::gitea_client(&gitea_http, debug, instance, false) {
+                    Ok(client) => (Some(client), None),
+                    Err(err) => {
+                        debug.emit(&format!(
+                            "decision: no Gitea client for the open-submission warnings: {err}"
+                        ));
+                        (None, Some(err))
+                    }
+                };
             with_obs(debug, false, instance, |obs| {
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
+                    .with_open_pr_reader(gitea.as_ref().map(|g| g as &dyn OpenPrReader))
+                    .with_gitea_client_error(gitea_error)
                     .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
                 let outcome = client.submit_from_checkout(&wc, &filing, None, None, &dry_run)?;
                 record_submitted_request(&wc.root, &outcome.submitted);
                 Ok((
-                    submit_payload(&outcome.submitted, &dry_run)?,
-                    submit_text(&outcome.target, &outcome.submitted, &dry_run),
+                    submit_payload(
+                        &outcome.submitted,
+                        &outcome.warnings,
+                        &outcome.warnings_skipped,
+                        &dry_run,
+                    )?,
+                    submit_text(
+                        &outcome.target,
+                        &outcome.submitted,
+                        &outcome.warnings,
+                        &outcome.warnings_skipped,
+                        &dry_run,
+                    ),
                 ))
             })
         }
@@ -1247,8 +1282,19 @@ fn submit(
             )?;
             record_submitted_pull_request(&wc.root, &outcome.submitted);
             Ok((
-                submit_payload(&outcome.submitted, &dry_run)?,
-                submit_text(&outcome.target, &outcome.submitted, &dry_run),
+                submit_payload(
+                    &outcome.submitted,
+                    &outcome.warnings,
+                    &outcome.warnings_skipped,
+                    &dry_run,
+                )?,
+                submit_text(
+                    &outcome.target,
+                    &outcome.submitted,
+                    &outcome.warnings,
+                    &outcome.warnings_skipped,
+                    &dry_run,
+                ),
             ))
         }
     }
@@ -1310,8 +1356,19 @@ fn submit_git_from_flags(
     let client = PullRequestClient::new(None, Some(&gitea)).with_debug(debug.clone());
     let outcome = client.submit_git_from_flags(filing, dry_run)?;
     Ok((
-        submit_payload(&outcome.submitted, dry_run)?,
-        submit_text(&outcome.target, &outcome.submitted, dry_run),
+        submit_payload(
+            &outcome.submitted,
+            &outcome.warnings,
+            &outcome.warnings_skipped,
+            dry_run,
+        )?,
+        submit_text(
+            &outcome.target,
+            &outcome.submitted,
+            &outcome.warnings,
+            &outcome.warnings_skipped,
+            dry_run,
+        ),
     ))
 }
 
@@ -1333,6 +1390,7 @@ fn submit_filing(args: &SubmitArgs) -> SubmitFiling {
         title: args.title.clone(),
         body: args.body.clone(),
         draft: args.draft,
+        allow_parallel_open: args.allow_parallel_open,
     }
 }
 
@@ -2607,9 +2665,20 @@ fn metrics_text(outcome: &CleanupRootOutcome) -> String {
 }
 
 /// The payload for a submit: the filed handle (`null` in
-/// dry-run), the superseded handles (`null` in dry-run), and
-/// `dry_run`, plus the plan in dry-run.
-fn submit_payload(submitted: &Option<Submitted>, dry_run: &DryRun) -> Result<Value, GeectlError> {
+/// dry-run), the superseded handles (`null` in dry-run), the
+/// open-submission warnings in either mode, why the warnings are
+/// partial when a read was skipped or failed, and `dry_run`, plus
+/// the plan in dry-run.
+fn submit_payload(
+    submitted: &Option<Submitted>,
+    warnings: &[OpenSubmission],
+    warnings_skipped: &[String],
+    dry_run: &DryRun,
+) -> Result<Value, GeectlError> {
+    let mut warning_items = Vec::new();
+    for warning in warnings {
+        warning_items.push(payload_json(warning)?);
+    }
     let mut payload = json!({
         "reference": match submitted {
             Some(submitted) => payload_json(&submitted.reference)?,
@@ -2625,6 +2694,8 @@ fn submit_payload(submitted: &Option<Submitted>, dry_run: &DryRun) -> Result<Val
             }
             None => Value::Null,
         },
+        "warnings": Value::Array(warning_items),
+        "warnings_skipped": warnings_skipped,
         "dry_run": dry_run.enabled(),
         "freshness": match submitted {
             Some(submitted) => match submitted.freshness {
@@ -2641,7 +2712,13 @@ fn submit_payload(submitted: &Option<Submitted>, dry_run: &DryRun) -> Result<Val
 /// The text for a submit: in dry-run, what would be filed and
 /// where — the checkout against its target; live, the filed
 /// handle and what it superseded.
-fn submit_text(target: &SubmitTarget, submitted: &Option<Submitted>, dry_run: &DryRun) -> String {
+fn submit_text(
+    target: &SubmitTarget,
+    submitted: &Option<Submitted>,
+    warnings: &[OpenSubmission],
+    warnings_skipped: &[String],
+    dry_run: &DryRun,
+) -> String {
     if dry_run.enabled() {
         match target {
             SubmitTarget::Obs(payload) => format!(
@@ -2679,6 +2756,12 @@ fn submit_text(target: &SubmitTarget, submitted: &Option<Submitted>, dry_run: &D
                         text.push_str(" (freshness check skipped: no Gitea client configured)")
                     }
                     _ => {}
+                }
+                for warning in warnings {
+                    text.push_str(&format!("\nwarning: {}", warning.describe()));
+                }
+                for skipped in warnings_skipped {
+                    text.push_str(&format!("\nwarning: {skipped}"));
                 }
                 text
             }
@@ -4342,6 +4425,7 @@ mod tests {
             superseded: vec![PullRequestRef::Obs(122)],
             provenance: None,
             freshness: Some(FreshnessOutcome::Checked),
+            warnings: vec![],
         }
     }
 
@@ -4361,6 +4445,7 @@ mod tests {
                 instance: "https://src.opensuse.org".to_string(),
             }),
             freshness: None,
+            warnings: vec![],
         }
     }
 
@@ -4369,18 +4454,18 @@ mod tests {
         let target = obs_submit_target_fixture();
         let submitted = Some(obs_submitted_fixture());
         let dry_run = DryRun::new(false);
-        let payload = submit_payload(&submitted, &dry_run).unwrap();
+        let payload = submit_payload(&submitted, &[], &[], &dry_run).unwrap();
         assert_eq!(payload["reference"], "obs:123");
         assert_eq!(payload["superseded"][0], "obs:122");
         assert_eq!(payload["dry_run"], false);
         assert_eq!(payload["freshness"], "checked");
         assert!(payload.get("plan").is_none());
-        let text = submit_text(&target, &submitted, &dry_run);
+        let text = submit_text(&target, &submitted, &[], &[], &dry_run);
         assert_eq!(text, "filed obs:123 (supersedes obs:122)");
 
         let dry_run = DryRun::new(true);
         dry_run.allow("file a submit request for home:alice/foo to home:devel");
-        let payload = submit_payload(&None, &dry_run).unwrap();
+        let payload = submit_payload(&None, &[], &[], &dry_run).unwrap();
         assert_eq!(payload["reference"], serde_json::Value::Null);
         assert_eq!(payload["superseded"], serde_json::Value::Null);
         assert_eq!(payload["dry_run"], true);
@@ -4388,11 +4473,74 @@ mod tests {
             payload["plan"][0],
             "[dry-run] would: file a submit request for home:alice/foo to home:devel"
         );
-        let text = submit_text(&target, &None, &dry_run);
+        let text = submit_text(&target, &None, &[], &[], &dry_run);
         assert_eq!(
             text,
             "dry-run: would file a submit request for home:alice/foo to home:devel"
         );
+    }
+
+    fn open_submission_warning_fixture() -> OpenSubmission {
+        OpenSubmission {
+            reference: PullRequestRef::Obs(1398493),
+            title: "Update foo".to_string(),
+            author: "someone_else".to_string(),
+            ownership: crate::pull_request::SubmissionOwnership::Theirs,
+            direction: crate::pull_request::OpenSubmissionDirection::ToPackage,
+            source: PullRequestEndpoint {
+                repository: "home:other/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+            target: PullRequestEndpoint {
+                repository: "devel:languages:python/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+        }
+    }
+
+    #[test]
+    fn submit_payload_and_text_carry_open_submission_warnings() {
+        let target = obs_submit_target_fixture();
+        let submitted = Some(obs_submitted_fixture());
+        let warnings = vec![open_submission_warning_fixture()];
+        let dry_run = DryRun::new(false);
+        let payload = submit_payload(&submitted, &warnings, &[], &dry_run).unwrap();
+        assert_eq!(payload["warnings"][0]["reference"], "obs:1398493");
+        assert_eq!(payload["warnings"][0]["title"], "Update foo");
+        assert_eq!(payload["warnings"][0]["author"], "someone_else");
+        assert_eq!(payload["warnings"][0]["ownership"], "theirs");
+        assert_eq!(payload["warnings"][0]["direction"], "to_package");
+        assert_eq!(
+            payload["warnings"][0]["source"]["repository"],
+            "home:other/foo"
+        );
+        let text = submit_text(&target, &submitted, &warnings, &[], &dry_run);
+        assert_eq!(
+            text,
+            "filed obs:123 (supersedes obs:122)\nwarning: request obs:1398493 (\"Update foo\") by someone_else (theirs)"
+        );
+        // A warnings read the filing could not complete is named
+        // too, in the payload and the text — never silent.
+        let skipped = vec![
+            "open-pull-request warnings unavailable: the Gitea read failed: server error"
+                .to_string(),
+        ];
+        let payload = submit_payload(&submitted, &warnings, &skipped, &dry_run).unwrap();
+        assert_eq!(payload["warnings_skipped"][0], skipped[0]);
+        assert_eq!(payload["warnings"][0]["reference"], "obs:1398493");
+        let text = submit_text(&target, &submitted, &warnings, &skipped, &dry_run);
+        assert_eq!(
+            text,
+            "filed obs:123 (supersedes obs:122)\nwarning: request obs:1398493 (\"Update foo\") by someone_else (theirs)\nwarning: open-pull-request warnings unavailable: the Gitea read failed: server error"
+        );
+        // Dry-run: the warnings ride the payload too — the plan
+        // carries them as well.
+        let dry_run = DryRun::new(true);
+        let payload = submit_payload(&None, &warnings, &[], &dry_run).unwrap();
+        assert_eq!(payload["warnings"][0]["reference"], "obs:1398493");
+        assert_eq!(payload["warnings"][0]["ownership"], "theirs");
     }
 
     #[test]
@@ -4406,11 +4554,12 @@ mod tests {
             superseded: vec![PullRequestRef::Obs(122)],
             provenance: None,
             freshness: Some(FreshnessOutcome::SkippedNoToken),
+            warnings: vec![],
         });
         let dry_run = DryRun::new(false);
-        let payload = submit_payload(&submitted, &dry_run).unwrap();
+        let payload = submit_payload(&submitted, &[], &[], &dry_run).unwrap();
         assert_eq!(payload["freshness"], "skipped_no_token");
-        let text = submit_text(&target, &submitted, &dry_run);
+        let text = submit_text(&target, &submitted, &[], &[], &dry_run);
         assert_eq!(
             text,
             "filed obs:123 (supersedes obs:122) (freshness check skipped: no Gitea token configured)"
@@ -5266,16 +5415,16 @@ mod tests {
         let target = gitea_submit_target_fixture();
         let submitted = Some(gitea_submitted_fixture());
         let dry_run = DryRun::new(false);
-        let payload = submit_payload(&submitted, &dry_run).unwrap();
+        let payload = submit_payload(&submitted, &[], &[], &dry_run).unwrap();
         assert_eq!(payload["reference"], "gitea:owner/repo#7");
         assert_eq!(payload["superseded"], serde_json::json!([]));
         assert_eq!(payload["dry_run"], false);
         assert_eq!(payload["freshness"], serde_json::Value::Null);
-        let text = submit_text(&target, &submitted, &dry_run);
+        let text = submit_text(&target, &submitted, &[], &[], &dry_run);
         assert_eq!(text, "filed gitea:owner/repo#7");
 
         let dry_run = DryRun::new(true);
-        let text = submit_text(&target, &None, &dry_run);
+        let text = submit_text(&target, &None, &[], &[], &dry_run);
         assert_eq!(
             text,
             "dry-run: would open a pull request for owner/repo from feature to main"
@@ -5298,6 +5447,7 @@ mod tests {
             title: Some("Update foo".to_string()),
             body: None,
             draft: false,
+            allow_parallel_open: false,
             allow_missing_factory_dep: Vec::new(),
         }
     }

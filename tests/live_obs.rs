@@ -5073,10 +5073,20 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            if let Ok(mut stream) = listener.accept().map(|(s, _)| s) {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
                 let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let body = "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>";
+                let Ok(_) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&buf);
+                let body = if text.contains("/search/request") {
+                    "<collection matches=\"0\"></collection>"
+                } else {
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>"
+                };
                 let _ = stream.write_all(
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/xml\r\n\r\n{}",
@@ -9655,10 +9665,10 @@ fn live_working_copy_submit_files_a_request() {
         "2.0",
     ));
     let pr_client = PullRequestClient::new(Some(&client), None);
-    let submitted = pr_client
+    let (submitted, _, _) = pr_client
         .submit(&target, &[], &DryRun::new(false))
-        .expect("submit from the working copy")
-        .expect("live submit returns a handle");
+        .expect("submit from the working copy");
+    let submitted = submitted.expect("live submit returns a handle");
     let PullRequestRef::Obs(id) = submitted.reference else {
         panic!(
             "an OBS submit must return an obs: handle, got {}",

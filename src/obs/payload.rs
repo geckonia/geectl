@@ -18,11 +18,14 @@ use super::RequestSearch;
 use super::RequestState;
 use super::FACTORY_PROJECT;
 use crate::auth::OBS_CREDENTIALS_HINT;
-use crate::debug::Debug;
+use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::maintainership::Maintainership;
 use crate::obs_name::{is_home_project, is_plausible_devel_target, valid_obs_name};
+use crate::pull_request::{
+    open_obs_submissions, package_repo_scmsync, OpenPrReader, OpenSubmission,
+};
 use crate::spec::{parse_spec, SpecInfo};
 use crate::version::compare_versions;
 use crate::xml::xml_escape;
@@ -2554,6 +2557,12 @@ pub struct SrFiling<'a> {
     obs: &'a ObsClient<'a>,
     scm_head: Option<&'a dyn ScmHead>,
     scm_head_resolver: Option<&'a ScmHeadResolver<'a>>,
+    gitea: Option<&'a dyn OpenPrReader>,
+    /// The error from building the Gitea client, when the caller
+    /// tried and it failed: the skipped Gitea part of the warnings
+    /// names the build error instead of the generic missing-client
+    /// skip — see [`SrFiling::with_gitea_client_error`].
+    gitea_client_error: Option<GeectlError>,
     dry_run: &'a DryRun,
     debug: Debug,
     /// The no-recorded-devel outcome of the last filing on this
@@ -2561,6 +2570,18 @@ pub struct SrFiling<'a> {
     /// the dry-run path returns no `FiledRequest`, so the CLI
     /// reads the outcome here to render the remedy.
     no_recorded_devel: RefCell<Option<NoRecordedDevel>>,
+    /// The other open submissions on the target package of the
+    /// last filing on this object: the dry-run path returns no
+    /// `FiledRequest`, so the CLI reads the outcome here to render
+    /// the warnings.
+    open_submission_warnings: RefCell<Vec<OpenSubmission>>,
+    /// Why the last filing's open-submission warnings are partial:
+    /// one line per warnings read skipped or failed — the OBS
+    /// search, the scmsync read, the Gitea read, or the missing
+    /// client — so a live filing that renders `warnings: []` says
+    /// the read was unavailable instead of reading as "checked,
+    /// none open".
+    open_submission_warnings_skipped: RefCell<Vec<String>>,
     /// Dep names the filer explicitly allows to be missing from
     /// Factory (`--allow-missing-factory-dep`): the new-dep check
     /// refuses any other missing dep, so a virtual provide or a
@@ -3198,9 +3219,13 @@ impl<'a> SrFiling<'a> {
             obs,
             scm_head: None,
             scm_head_resolver: None,
+            gitea: None,
+            gitea_client_error: None,
             dry_run,
             debug: Debug::disabled(),
             no_recorded_devel: RefCell::new(None),
+            open_submission_warnings: RefCell::new(Vec::new()),
+            open_submission_warnings_skipped: RefCell::new(Vec::new()),
             allowed_missing_factory_deps: Vec::new(),
         }
     }
@@ -3250,6 +3275,184 @@ impl<'a> SrFiling<'a> {
     /// object, if the Factory target recorded no devel project.
     pub fn no_recorded_devel(&self) -> Option<NoRecordedDevel> {
         self.no_recorded_devel.borrow().clone()
+    }
+
+    /// Wire the Gitea client the open-submission warnings read
+    /// the target package's pull requests through. `None` (the
+    /// default) leaves the Gitea part of the warnings off: a
+    /// filing without a client proceeds exactly as before, and
+    /// the skip is recorded on the filing — see
+    /// [`SrFiling::open_submission_warnings_for`].
+    pub fn with_gitea_client(mut self, gitea: Option<&'a dyn OpenPrReader>) -> Self {
+        self.gitea = gitea;
+        self
+    }
+
+    /// Wire the error from building the Gitea client the warnings
+    /// read would have used: when the client failed to build, the
+    /// skipped Gitea part names the build error instead of the
+    /// generic missing-client skip — the actionable cause (a
+    /// missing token, a malformed instance) instead of a shrug.
+    pub fn with_gitea_client_error(mut self, err: Option<GeectlError>) -> Self {
+        self.gitea_client_error = err;
+        self
+    }
+
+    /// The other open submissions on the target package of the
+    /// last filing on this object, in either mode: live the
+    /// filing result carries them too, dry-run only this record
+    /// has them.
+    pub fn open_submission_warnings(&self) -> Vec<OpenSubmission> {
+        self.open_submission_warnings.borrow().clone()
+    }
+
+    /// Why the last filing's open-submission warnings are partial:
+    /// one line per warnings read skipped or failed. Empty when the
+    /// read ran whole — every part read, or no part established
+    /// to read. With no Gitea client wired in the Gitea part is
+    /// recorded as skipped without establishing whether the package
+    /// names a repo — the filing reads no target meta for a part
+    /// it has no client to read — so the warnings may be
+    /// incomplete; with a client the filing establishes repo-ness
+    /// and stays silent when there is none.
+    pub fn open_submission_warnings_skipped(&self) -> Vec<String> {
+        self.open_submission_warnings_skipped.borrow().clone()
+    }
+
+    /// The other open submissions on the target package, as
+    /// warnings for the filing: the open submit requests naming
+    /// the package as target or source — other than the payload's
+    /// own hop, whose open requests the filing supersedes — and
+    /// the open pull requests on the repo the target package's
+    /// scmsync names. Advisory throughout: an unreadable OBS
+    /// search, scmsync read, or Gitea read leaves the warnings
+    /// empty and the filing proceeds — the skip is recorded on
+    /// the filing, so the JSON and the text name it instead of
+    /// reading as "checked, none open", and on the debug channel,
+    /// and in dry-run on the plan. With no Gitea client wired in
+    /// the Gitea part is skipped without establishing whether the
+    /// package names a repo — the filing reads no target meta
+    /// for a part it has no client to read — and without OBS
+    /// credentials there is no search to run.
+    /// Record why a warnings read was skipped or failed, one
+    /// line: terminal controls stripped and newlines flattened,
+    /// so the reason renders whole in the JSON and the text alike.
+    fn record_warnings_skipped(&self, reason: &str) {
+        let reason = strip_terminal_controls(reason).replace('\n', " ");
+        self.open_submission_warnings_skipped
+            .borrow_mut()
+            .push(reason);
+    }
+
+    fn open_submission_warnings_for(
+        &self,
+        payload: &SrPayload,
+        exclude_ids: &[u64],
+    ) -> Result<Vec<OpenSubmission>, GeectlError> {
+        self.open_submission_warnings_skipped.borrow_mut().clear();
+        if !self.obs.has_auth() {
+            self.record_warnings_skipped(
+                "open-submission warnings unavailable: no OBS credentials",
+            );
+            if self.dry_run.enabled() {
+                self.dry_run.note(
+                    "open-submission warnings skipped: no OBS credentials in dry-run; the live filing names them",
+                );
+            }
+            return Ok(Vec::new());
+        }
+        let mut warnings = match open_obs_submissions(
+            self.obs,
+            &payload.target_project,
+            &payload.target_package,
+            Some((
+                &payload.source_project,
+                &payload.source_package,
+                &payload.target_project,
+                &payload.target_package,
+            )),
+            exclude_ids,
+        ) {
+            Ok(answer) => answer.warnings(),
+            Err(err) => {
+                let reason =
+                    format!("open-submission warnings unavailable: the OBS search failed: {err}");
+                self.record_warnings_skipped(&reason);
+                self.debug.emit(&format!(
+                    "decision: skipping the open-submission warnings for {}/{}: the OBS search failed: {err}",
+                    payload.target_project, payload.target_package
+                ));
+                if self.dry_run.enabled() {
+                    self.dry_run.note(&reason);
+                }
+                Vec::new()
+            }
+        };
+        if let Some(gitea) = self.gitea {
+            match package_repo_scmsync(self.obs, &payload.target_project, &payload.target_package) {
+                Ok(Some(scmsync)) => match gitea.open_submissions_for_scmsync(&scmsync) {
+                    Ok(mut prs) => warnings.append(&mut prs),
+                    Err(err) => {
+                        let reason = format!(
+                            "open-pull-request warnings unavailable: the Gitea read failed: {err}"
+                        );
+                        self.record_warnings_skipped(&reason);
+                        self.debug.emit(&format!(
+                            "decision: skipping the open-pull-request warnings for {}/{}: the Gitea read failed: {err}",
+                            payload.target_project, payload.target_package
+                        ));
+                        if self.dry_run.enabled() {
+                            self.dry_run.note(&reason);
+                        }
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    let reason = format!(
+                        "open-pull-request warnings unavailable: the scmsync read failed: {err}"
+                    );
+                    self.record_warnings_skipped(&reason);
+                    self.debug.emit(&format!(
+                        "decision: skipping the open-pull-request warnings for {}/{}: the scmsync read failed: {err}",
+                        payload.target_project, payload.target_package
+                    ));
+                    if self.dry_run.enabled() {
+                        self.dry_run.note(&reason);
+                    }
+                }
+            }
+        } else {
+            // Without a client the Gitea part is skipped without
+            // establishing whether the package names a repo: the
+            // filing reads no target meta for a part it has no
+            // client to read, so the warnings may be incomplete —
+            // the skip is recorded, and the JSON and the text name
+            // it. With a client the filing establishes repo-ness
+            // and stays silent when there is no repo. The same
+            // stance as the freshness check, which records
+            // SkippedNoClient before any read.
+            self.debug.emit(&format!(
+                "decision: skipping the open-pull-request warnings for {}/{}: no Gitea client wired in",
+                payload.target_project, payload.target_package
+            ));
+            // The skip names the build error when the caller tried
+            // to build a client and it failed: the actionable cause
+            // (a missing token, a malformed instance) instead of the
+            // generic missing-client skip.
+            let reason = match &self.gitea_client_error {
+                Some(err) => {
+                    format!("open-pull-request warnings unavailable: no Gitea client: {err}")
+                }
+                None => {
+                    "open-pull-request warnings unavailable: no Gitea client wired in".to_string()
+                }
+            };
+            self.record_warnings_skipped(&reason);
+            if self.dry_run.enabled() {
+                self.dry_run.note(&reason);
+            }
+        }
+        Ok(warnings)
     }
 
     /// File `payload`. Returns the filed request in live mode, or
@@ -3757,6 +3960,16 @@ impl<'a> SrFiling<'a> {
         if self.dry_run.enabled() {
             self.check_new_factory_dependencies(payload)?;
         }
+        // Computed after the checks, before the dry-run branch: a
+        // dry-run plan shows the warnings and a refused filing
+        // never warns. The excluded ids are the supersede targets:
+        // a refile never warns about the request it supersedes.
+        let exclude_ids: Vec<u64> = extra
+            .iter()
+            .map(|id| validate_request_id(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let warnings = self.open_submission_warnings_for(payload, &exclude_ids)?;
+        *self.open_submission_warnings.borrow_mut() = warnings;
         if !self.dry_run.allow(&format!(
             "file submit request for {} to {} (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)",
             payload.target_package, payload.target_project
@@ -3858,6 +4071,10 @@ impl<'a> SrFiling<'a> {
             }
             for note in dry_run_supersede {
                 self.dry_run.note(note);
+            }
+            for warning in self.open_submission_warnings.borrow().iter() {
+                self.dry_run
+                    .note(&format!("warning: {}", warning.describe()));
             }
             return Ok(None);
         }
@@ -6184,8 +6401,8 @@ mod tests {
     use crate::debug::Debug;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
-        basic_credentials, payload, with_factory_meta_recording_target, with_filing_spec_versions,
-        FakeHttp,
+        basic_credentials, payload, warnings_search_url, with_factory_meta_recording_target,
+        with_filing_spec_versions, FakeHttp,
     };
     use crate::url::build_url;
     use std::cell::Cell;
@@ -6385,6 +6602,10 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/_meta",
             "<project name=\"openSUSE:Backports:SLE-16.0\"><title>Community packages for SLE-16.0</title><scmsync>https://src.opensuse.org/products/PackageHub#leap-16.0</scmsync></project>",
         );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -6428,6 +6649,10 @@ mod tests {
         )
         .unwrap();
         let http = FakeHttp::new();
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -6439,7 +6664,13 @@ mod tests {
             "plan records the would-file: {:?}",
             dry.plan()
         );
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
+                true
+            )]
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -6479,6 +6710,10 @@ mod tests {
                 "<project name=\"openSUSE:Backports:SLE-16.0\"><title>Community packages for SLE-16.0</title><scmsync>https://src.opensuse.org/products/PackageHub#leap-16.0</scmsync></project>",
             )
             .with_get(&guard_search, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -6559,7 +6794,7 @@ mod tests {
         // guard read the target project meta, then the
         // version-guard spec reads, then the open-request search,
         // then the filing POST.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -8408,10 +8643,13 @@ mod tests {
         // No search, no POST.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (warnings_search_url("devel:languages:python", "foo"), true)
+            ]
         );
         assert!(http.post_calls().is_empty());
         // The would-do line plus the full would-be request, recorded
@@ -8419,6 +8657,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
                     .to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
@@ -8437,6 +8676,32 @@ mod tests {
     }
 
     #[test]
+    fn file_dry_run_with_failing_warnings_search_plans_the_unavailability() {
+        // The warnings search is advisory: a search the filing
+        // cannot read leaves the warnings empty and the filing
+        // proceeds — the plan names the gap.
+        let http =
+            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
+                .with_get_error(
+                    &warnings_search_url("devel:languages:python", "foo"),
+                    ErrorKind::ServerError,
+                );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert!(filing.open_submission_warnings().is_empty());
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("open-submission warnings unavailable")),
+            "{:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn file_and_refile_dry_run_accept_a_home_cleanup_payload() {
         // Both filing methods carry the home case end to end: the
         // guard refuses a non-home cleanup at filing, so a home
@@ -8450,7 +8715,7 @@ mod tests {
         assert_eq!(filing.refile(&payload(), "42").unwrap(), None);
         // One Factory record read per filing: file and refile
         // each verify the target against the Factory record.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
@@ -8494,7 +8759,55 @@ mod tests {
         // The guard read the target project meta first, then the
         // version guard read both specs, then the open-request
         // search ran, then the filing POST.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_with_failing_warnings_search_files() {
+        // The warnings search is advisory in live mode too: a
+        // search the filing cannot read files the request with no
+        // warnings, instead of refusing a legitimate filing.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        )
+        .with_get_error(
+            &warnings_search_url("devel:languages:python", "foo"),
+            ErrorKind::ServerError,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing.file(&payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        assert!(filing.open_submission_warnings().is_empty());
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8560,7 +8873,7 @@ mod tests {
         );
         // Only the target-meta read and the two spec reads ran:
         // no search, no filing POST.
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -8666,7 +8979,7 @@ mod tests {
         // The guard read the target project meta first, then the
         // version-guard spec reads ran, then the open-request
         // search ran, then the filing POST.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8700,7 +9013,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
@@ -8735,7 +9048,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
@@ -8772,7 +9085,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -8806,7 +9119,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
@@ -8949,7 +9262,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8971,7 +9284,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9030,7 +9343,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -9094,7 +9407,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -9132,7 +9445,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9153,7 +9466,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9191,7 +9504,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9270,7 +9583,7 @@ mod tests {
         assert_eq!(filing.file(&payload()).unwrap(), None);
         // The Factory record read ran: the dry-run verifies
         // the target against the Factory record.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line
@@ -9294,7 +9607,7 @@ mod tests {
         assert_eq!(filing.refile(&payload(), "1397357").unwrap(), None);
         // The Factory record read ran: the dry-run verifies
         // the target against the Factory record.
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line
@@ -9307,15 +9620,22 @@ mod tests {
     #[test]
     fn file_forward_dry_run_still_prints_would_file_for_a_downgrade() {
         // The version guard runs live-only, on the forward path
-        // too: a dry-run plan reads nothing, so it still prints
+        // too: a dry-run plan reads only the open requests, so it still prints
         // "would file" for a filing the live path would refuse as
         // a downgrade.
         let http = FakeHttp::new();
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.file_forward(&payload()).unwrap(), None);
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![(warnings_search_url("devel:languages:python", "foo"), true)]
+        );
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line
@@ -9391,7 +9711,7 @@ mod tests {
         // guard read both specs, then the open-request search
         // ran, then the new-dependency check read both specs and
         // listed both packages again, then the filing POST.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -9456,6 +9776,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -9525,6 +9849,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -9543,7 +9871,7 @@ mod tests {
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep ran.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
     }
 
     #[test]
@@ -9591,6 +9919,10 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -9624,7 +9956,7 @@ mod tests {
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
         // the two Factory meta reads ran.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
     }
 
     #[test]
@@ -9680,6 +10012,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -9698,7 +10034,7 @@ mod tests {
         // specs, the open-request search ran, and the
         // new-dependency check read both specs and listed both
         // packages — and no Factory meta read for `foo*` ran.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
     }
 
     #[test]
@@ -9746,6 +10082,10 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -9758,7 +10098,7 @@ mod tests {
             err.context
         );
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
     }
 
     #[test]
@@ -9818,6 +10158,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -9831,7 +10175,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         // The doc dep costs no Factory read: it is provided by
         // the submission itself, so no meta read for it runs.
         assert!(
@@ -10007,6 +10351,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing =
@@ -10021,7 +10369,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The allowed dep costs no Factory read: it is filtered
         // before probing, so no meta read for it ever runs.
         assert!(
@@ -10077,6 +10425,10 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10091,7 +10443,7 @@ mod tests {
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep on the line ran —
         // `bar` is already in the target, so it is never read.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert!(
             !http
                 .get_calls()
@@ -10152,6 +10504,10 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10164,7 +10520,7 @@ mod tests {
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep ran.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
     }
 
     #[test]
@@ -10219,6 +10575,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10232,7 +10592,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert!(
             !http
                 .get_calls()
@@ -10283,6 +10643,10 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10356,6 +10720,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10369,7 +10737,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for a dep.
@@ -10437,6 +10805,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10450,7 +10822,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for the own subpackage.
@@ -10516,6 +10888,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10529,7 +10905,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for a dep.
@@ -10588,6 +10964,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10607,7 +10987,7 @@ mod tests {
         // search ran, then the new-dependency check read the missing
         // source spec and the source listing: the skip returns
         // before the target spec is read.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
     }
 
     #[test]
@@ -10657,6 +11037,10 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10673,7 +11057,7 @@ mod tests {
         // the open-request search ran, the new-dependency check read
         // the source spec and its listing, the missing target spec
         // and listing, then the two Factory meta reads ran.
-        assert_eq!(http.get_calls().len(), 13);
+        assert_eq!(http.get_calls().len(), 14);
     }
 
     #[test]
@@ -10723,7 +11107,7 @@ mod tests {
         // version guard read both specs, then the open-request
         // search ran: the new-dependency check itself reads
         // nothing.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
     }
 
     #[test]
@@ -10785,6 +11169,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing =
@@ -10849,6 +11237,10 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10910,6 +11302,10 @@ mod tests {
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -10981,6 +11377,10 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -11028,6 +11428,10 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -11682,6 +12086,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -11698,6 +12106,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
@@ -11869,6 +12278,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -11924,6 +12337,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -11955,12 +12372,14 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
+                (warnings_search_url("openSUSE:Factory", "foo"), true)
             ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
@@ -12088,6 +12507,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 "<package name=\"baz\" project=\"openSUSE:Factory\"><title>Baz package</title></package>",
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -12096,6 +12519,11 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan()[0],
+            "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in"
+                .to_string()
+        );
+        assert_eq!(
+            dry.plan()[1],
             "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string()
         );
     }
@@ -12181,6 +12609,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing =
@@ -12190,6 +12622,11 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan()[0],
+            "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in"
+                .to_string()
+        );
+        assert_eq!(
+            dry.plan()[1],
             "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string()
         );
     }
@@ -12219,6 +12656,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\nRequires: bar\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -12227,6 +12668,11 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan()[0],
+            "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in"
+                .to_string()
+        );
+        assert_eq!(
+            dry.plan()[1],
             "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string()
         );
     }
@@ -12298,6 +12744,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 ErrorKind::NotFound,
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -12331,12 +12781,14 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
+                (warnings_search_url("openSUSE:Factory", "foo"), true)
             ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
@@ -12525,6 +12977,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Factory", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -12554,12 +13010,14 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
+                (warnings_search_url("openSUSE:Factory", "foo"), true)
             ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to openSUSE:Factory (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
@@ -12674,6 +13132,7 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:other", "foo"), true),
                 (
                     "https://api.opensuse.org/source/devel:other/_meta".to_string(),
                     true
@@ -12691,8 +13150,7 @@ mod tests {
                 (
                     "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27%20and%20action%5Bsource%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20source%2F%40package%3D%27foo%27%20and%20target%2F%40project%3D%27devel%3Aother%27%20and%20target%2F%40package%3D%27foo%27%5D".to_string(),
                     true
-                ),
-            ]
+                )]
         );
         assert_eq!(http.post_calls().len(), 1);
     }
@@ -12784,7 +13242,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -12864,6 +13322,7 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:other", "foo"), true),
                 (
                     "https://api.opensuse.org/source/devel:other/_meta".to_string(),
                     true
@@ -12882,7 +13341,7 @@ mod tests {
                     true
                 ),
                 (devel_search_url(), true),
-                (sweep_url, true),
+                (sweep_url, true)
             ]
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -12950,12 +13409,14 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:other", "foo"), true)
             ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
@@ -13038,12 +13499,14 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:other", "foo"), true)
             ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
@@ -13107,6 +13570,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-submission warnings skipped: no OBS credentials in dry-run; the live filing names them".to_string(),
                 "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: devel:languages:python/foo".to_string(),
@@ -13216,6 +13680,7 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:other", "foo"), true),
                 (
                     "https://api.opensuse.org/source/devel:other/_meta".to_string(),
                     true
@@ -13233,8 +13698,7 @@ mod tests {
                 (
                     "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27%20and%20action%5Bsource%2F%40project%3D%27home%3Ascarabeus_iv%3Abranches%3Adevel%3Aother%27%20and%20source%2F%40package%3D%27foo%27%20and%20target%2F%40project%3D%27devel%3Aother%27%20and%20target%2F%40package%3D%27foo%27%5D".to_string(),
                     true
-                ),
-            ]
+                )]
         );
         assert_eq!(http.post_calls().len(), 1);
     }
@@ -13264,15 +13728,19 @@ mod tests {
         // refused — it never ran.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (warnings_search_url("devel:other", "foo"), true)
+            ]
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)".to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
                 "[dry-run] source: home:scarabeus_iv:branches:devel:other/foo".to_string(),
@@ -13443,7 +13911,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13486,7 +13954,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13525,7 +13993,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13584,7 +14052,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(
             !http
                 .get_calls()
@@ -13650,7 +14118,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(
             !http
                 .get_calls()
@@ -13717,7 +14185,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(
             !http
                 .get_calls()
@@ -13834,6 +14302,7 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-submission warnings skipped: no OBS credentials in dry-run; the live filing names them".to_string(),
                 "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
                     .to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
@@ -13900,7 +14369,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert!(
             !http
                 .get_calls()
@@ -14033,6 +14502,7 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:languages:python", "gsl"), true),
                 (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
@@ -14044,7 +14514,7 @@ mod tests {
                 (
                     "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo".to_string(),
                     true
-                ),
+                )
             ]
         );
         assert!(http.post_calls().is_empty());
@@ -14096,7 +14566,7 @@ mod tests {
                 freshness: FreshnessOutcome::Checked,
             })
         );
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14161,6 +14631,7 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:languages:python", "gsl"), true),
                 (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
@@ -14186,8 +14657,7 @@ mod tests {
                 (
                     "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27%20and%20action%5Bsource%2F%40project%3D%27science%27%20and%20source%2F%40package%3D%27gsl%27%20and%20target%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20target%2F%40package%3D%27gsl%27%5D".to_string(),
                     true
-                ),
-            ]
+                )]
         );
         assert_eq!(http.post_calls().len(), 1);
     }
@@ -14243,7 +14713,7 @@ mod tests {
                 freshness: FreshnessOutcome::NotGitBacked,
             })
         );
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14293,7 +14763,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14352,7 +14822,7 @@ mod tests {
             })
         );
         assert!(!resolved.get());
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14443,7 +14913,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoToken,
             })
         );
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14496,6 +14966,7 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:languages:python", "gsl"), true),
                 (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
@@ -14503,7 +14974,7 @@ mod tests {
                 (
                     "https://api.opensuse.org/source/science/gsl/_meta".to_string(),
                     true
-                ),
+                )
             ]
         );
         assert!(http.post_calls().is_empty());
@@ -14664,7 +15135,7 @@ mod tests {
         // Target package meta, target project meta, source meta,
         // obsinfo, version-guard spec reads, open-request search —
         // no branch read: the pin is the expected head.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14723,12 +15194,12 @@ mod tests {
         // POST — file before supersede, so superseded_by always
         // names a request that exists. The search ran against the
         // hop-scoped URL.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
         );
-        assert_eq!(http.get_calls()[4].0, search_url);
+        assert_eq!(http.get_calls()[5].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -14797,12 +15268,12 @@ mod tests {
         // version guard read both specs, then the search ran
         // against the hop-scoped URL, then the filing POST, then
         // the one supersede POST.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
         );
-        assert_eq!(http.get_calls()[4].0, search_url);
+        assert_eq!(http.get_calls()[5].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -14868,17 +15339,18 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The guard search ran first, then the target-meta read,
+        // The guard search ran first, then the open-submission
+        // warnings search, then the target-meta read,
         // then the version guard read both specs, then the
         // supersede search against the hop-scoped URL, then the
         // filing POST, then the one supersede POST.
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.get_calls()[0].0, forward_guard_search_url());
         assert_eq!(
-            http.get_calls()[1].0,
+            http.get_calls()[2].0,
             "https://api.opensuse.org/source/devel:languages:python/_meta"
         );
-        assert_eq!(http.get_calls()[4].0, search_url);
+        assert_eq!(http.get_calls()[5].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -14894,11 +15366,18 @@ mod tests {
     #[test]
     fn file_forward_dry_run_scopes_the_supersede_note() {
         let http = FakeHttp::new();
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.file_forward(&payload()).unwrap(), None);
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![(warnings_search_url("devel:languages:python", "foo"), true)]
+        );
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line.contains(
@@ -15072,6 +15551,7 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+                (warnings_search_url("devel:languages:python", "foo"), true),
                 (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
                     true
@@ -15084,7 +15564,7 @@ mod tests {
                     "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
                         .to_string(),
                     true
-                ),
+                )
             ]
         );
         assert!(http.post_calls().is_empty());
@@ -15170,17 +15650,17 @@ mod tests {
         // search, then the filing POST,
         // then the supersede POST — file before supersede, so
         // superseded_by always names a request that exists.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
         );
         assert_eq!(
-            http.get_calls()[1].0,
+            http.get_calls()[2].0,
             "https://api.opensuse.org/source/devel:languages:python/_meta"
         );
         assert_eq!(
-            http.get_calls()[2].0,
+            http.get_calls()[3].0,
             "https://api.opensuse.org/request/1397357?withhistory=1"
         );
         let posted = http.post_calls();
@@ -15418,7 +15898,7 @@ mod tests {
             "error names the old request's hop: {}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 4);
         assert!(http.post_calls().is_empty());
     }
 
@@ -15563,11 +16043,12 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry);
         let payload = payload();
         assert_eq!(filing.refile(&payload, "1397357").unwrap(), None);
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
             vec![
+                "[dry-run] open-pull-request warnings unavailable: no Gitea client wired in".to_string(),
                 "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
                     .to_string(),
                 "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
@@ -15898,8 +16379,8 @@ mod tests {
         // pre-create search, the filing POST, the sweep search, then
         // the supersede POST — file before supersede, so
         // superseded_by always names a request that exists.
-        assert_eq!(http.get_calls().len(), 6);
-        assert_eq!(http.get_calls()[5].0, sweep_url);
+        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls()[6].0, sweep_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -18521,6 +19002,7 @@ mod tests {
         assert_eq!(
             got,
             [
+                "decision: skipping the open-pull-request warnings for devel:languages:python/foo: no Gitea client wired in".to_string(),
                 "decision: proceeding without the scmsync guard for devel:languages:python: the target meta read failed: network_error: a network error occurred (no canned GET response for https://api.opensuse.org/source/devel:languages:python/_meta)"
                     .to_string(),
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
@@ -18579,6 +19061,7 @@ mod tests {
         assert_eq!(
             got,
             [
+                "decision: skipping the open-pull-request warnings for devel:languages:python/foo: no Gitea client wired in".to_string(),
                 "decision: proceeding without the scmsync guard for devel:languages:python: the target meta read failed: network_error: a network error occurred (no canned GET response for https://api.opensuse.org/source/devel:languages:python/_meta)"
                     .to_string(),
                 "decision: no SCM head reader wired into the filing path; skipping the freshness check for home:scarabeus_iv/foo"
@@ -18776,11 +19259,18 @@ mod tests {
         // The guard runs live-only: a dry-run plan still prints
         // "would file" for a filing the live guard would refuse.
         let http = FakeHttp::new();
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.file_forward(&payload()).unwrap(), None);
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![(warnings_search_url("devel:languages:python", "foo"), true)]
+        );
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line.contains(

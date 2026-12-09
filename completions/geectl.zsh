@@ -1403,6 +1403,19 @@ _arguments "${_arguments_options[@]}" : \
 '*::packages -- The devel project and package\: `<project> <package>` or `project/package` words. Exactly one pair, or `--batch`, or `--mine`:_default' \
 && ret=0
 ;;
+(open-submissions)
+_arguments "${_arguments_options[@]}" : \
+'--project=[The project the package lives in]:PROJECT:_default' \
+'--package=[The package]:PACKAGE:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (diff)
 _arguments "${_arguments_options[@]}" : \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
@@ -1750,6 +1763,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (forward-check)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(open-submissions)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -3960,6 +3977,7 @@ _arguments "${_arguments_options[@]}" : \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--without-cleanup[Keep the source branch on accept instead of deleting it. Cleanup is the default for a home source; a non-home source is refused without this flag. OBS only]' \
 '--draft[Open the pull request as a draft. Gitea only]' \
+'--allow-parallel-open[Open a second pull request for a base branch that already carries an open one by the caller\: without it the Gitea arm refuses, naming the open pull request. Gitea only]' \
 '--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
 '--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
 '--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
@@ -4925,6 +4943,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (forward-check)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(open-submissions)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -7827,6 +7849,7 @@ _geectl__subcmd__help__subcmd__request_commands() {
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
+'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
 'list-comments:List the comments on a submit request, in id order' \
 'accept:Accept a submit request, with a comment as the message left with the accept. An accepted request is forwarded to its link parent unless \`--no-forward\` is given; a refused forward is reported and the accepted request stands, with the work staying queued in the devel project. The forwarded request'\''s \`.changes\` entry is the original description, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -7939,6 +7962,11 @@ _geectl__subcmd__help__subcmd__request__subcmd__list-comments_commands() {
 _geectl__subcmd__help__subcmd__request__subcmd__log_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help request log commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__open-submissions_commands] )) ||
+_geectl__subcmd__help__subcmd__request__subcmd__open-submissions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help request open-submissions commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__request__subcmd__refile_commands] )) ||
 _geectl__subcmd__help__subcmd__request__subcmd__refile_commands() {
@@ -9388,6 +9416,7 @@ _geectl__subcmd__request_commands() {
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
+'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
 'list-comments:List the comments on a submit request, in id order' \
 'accept:Accept a submit request, with a comment as the message left with the accept. An accepted request is forwarded to its link parent unless \`--no-forward\` is given; a refused forward is reported and the accepted request stands, with the work staying queued in the devel project. The forwarded request'\''s \`.changes\` entry is the original description, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -9495,6 +9524,7 @@ _geectl__subcmd__request__subcmd__help_commands() {
 'search:List the submit requests matching the filters\: a typed search' \
 'list:Deprecated\: use \`request search\`. List submit requests\: the same search, with the states still awaiting action (new, review) as the default — \`search\` defaults to new/review/declined. A thin wrapper over the search operation\: the flags select the same server-side search' \
 'forward-check:Check whether a devel package'\''s current sources are already on their way to openSUSE\:Factory, and who may forward them\: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE-DECLINED once the decline is fixed' \
+'open-submissions:Answer what is open to and from this package\: the open OBS submit requests naming the package as target or source, plus the open pull requests on the repo its scmsync names (the package meta'\''s, else the project'\''s), each marked as the caller'\''s or someone else'\''s. A backend that could not be read fails the answer; it never reads as "none"' \
 'diff:Show the diff of a submit request\: the unified diff, or the request XML with the diff injected with \`--xml\` — the OBS-only escape hatch' \
 'list-comments:List the comments on a submit request, in id order' \
 'accept:Accept a submit request, with a comment as the message left with the accept. An accepted request is forwarded to its link parent unless \`--no-forward\` is given; a refused forward is reported and the accepted request stands, with the work staying queued in the devel project. The forwarded request'\''s \`.changes\` entry is the original description, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -9614,6 +9644,11 @@ _geectl__subcmd__request__subcmd__help__subcmd__log_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request help log commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__open-submissions_commands] )) ||
+_geectl__subcmd__request__subcmd__help__subcmd__open-submissions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request help open-submissions commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__request__subcmd__help__subcmd__refile_commands] )) ||
 _geectl__subcmd__request__subcmd__help__subcmd__refile_commands() {
     local commands; commands=()
@@ -9663,6 +9698,11 @@ _geectl__subcmd__request__subcmd__list-comments_commands() {
 _geectl__subcmd__request__subcmd__log_commands() {
     local commands; commands=()
     _describe -t commands 'geectl request log commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__request__subcmd__open-submissions_commands] )) ||
+_geectl__subcmd__request__subcmd__open-submissions_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl request open-submissions commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__request__subcmd__refile_commands] )) ||
 _geectl__subcmd__request__subcmd__refile_commands() {

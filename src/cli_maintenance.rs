@@ -1896,6 +1896,7 @@ mod tests {
             superseded: vec![PullRequestRef::Obs(1402880)],
             provenance: None,
             freshness: None,
+            warnings: vec![],
         };
         let live = submit_payload(&Some(submitted), &dry_run_for(true, &Debug::disabled()))
             .expect("a filed payload must render");
