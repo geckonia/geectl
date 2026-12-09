@@ -8,6 +8,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
 use crate::url::is_bare_authority;
+use crate::url::normalize_authority;
 use crate::url::UrlBuilder;
 use crate::xml::find_tag_end;
 use crate::xml::xml_attr_blank;
@@ -302,6 +303,38 @@ pub(crate) fn validate_base(base: &str) -> Result<(), GeectlError> {
             "OBS base URL must be https:// (or http:// loopback for a test instance)",
         ))
     }
+}
+
+/// Whether `base` names the production OBS API (`OBS_API_BASE`):
+/// the scheme and host compare case-insensitively and the
+/// scheme's default port is ignored, so a non-canonical but
+/// equivalent spelling (`https://API.OPENSUSE.ORG`,
+/// `https://api.opensuse.org:443`) is the production instance,
+/// not a foreign one — the exact-string guard read those
+/// spellings as foreign and answered an empty index for the
+/// real Factory. Any other host, a non-default port, or a
+/// non-https scheme never matches. The authority is normalized
+/// the same way the scmsync host check does (see
+/// [`normalize_authority`]).
+pub(crate) fn is_production_obs_base(base: &str) -> bool {
+    let base = base.trim_end_matches('/');
+    let Some((scheme, authority)) = base.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    // A base is a host, not a path: anything after the first `/`
+    // is not part of the authority.
+    let authority = match authority.split_once('/') {
+        Some((host, _)) => host,
+        None => authority,
+    };
+    let default_authority = OBS_API_BASE
+        .strip_prefix("https://")
+        .unwrap_or(OBS_API_BASE);
+    normalize_authority(authority, "https")
+        .eq_ignore_ascii_case(&normalize_authority(default_authority, "https"))
 }
 
 /// Extract the `matches` count from an OBS search response
@@ -2555,5 +2588,28 @@ mod tests {
         assert!(err.to_string().contains(
             "a git SHA is not an OBS revision: a history range names revision numbers or md5s"
         ));
+    }
+
+    #[test]
+    fn production_obs_base_matches_the_canonical_url() {
+        assert!(is_production_obs_base("https://api.opensuse.org"));
+    }
+
+    #[test]
+    fn production_obs_base_matches_case_and_default_port_variants() {
+        assert!(is_production_obs_base("https://API.OPENSUSE.ORG"));
+        assert!(is_production_obs_base("HTTPS://api.opensuse.org"));
+        assert!(is_production_obs_base("https://api.opensuse.org:443"));
+        assert!(is_production_obs_base("https://api.opensuse.org/"));
+    }
+
+    #[test]
+    fn production_obs_base_rejects_other_hosts_ports_and_schemes() {
+        assert!(!is_production_obs_base("https://api.opensuse.org:8443"));
+        assert!(!is_production_obs_base("https://api.opensuse.org:80"));
+        assert!(!is_production_obs_base("http://api.opensuse.org"));
+        assert!(!is_production_obs_base("https://api.example.com"));
+        assert!(!is_production_obs_base("https://api.example.com:443"));
+        assert!(!is_production_obs_base("api.opensuse.org"));
     }
 }

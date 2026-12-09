@@ -178,6 +178,7 @@ pub(crate) use self::common::element_text;
 pub(crate) use self::common::elements;
 pub(crate) use self::common::filter_history;
 pub(crate) use self::common::find_element_tag;
+pub(crate) use self::common::is_production_obs_base;
 pub(crate) use self::common::meta_envelope;
 pub(crate) use self::common::meta_roles;
 pub(crate) use self::common::parse_created_request;
