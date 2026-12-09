@@ -147,35 +147,14 @@ impl<'a> ObsClient<'a> {
             .map(|project| (project.clone(), package.to_string())))
     }
 
-    /// Whether `project`/`package` is git-backed (scmsync): the
-    /// meta's `<scmsync>` when present, else the `_scmsync.obsinfo`
-    /// URL — the same read `package_scmsync` performs. The meta
-    /// read takes the route the credentials allow: the
-    /// authenticated read when credentials are held, the public
-    /// read otherwise. A package the caller cannot see answers
-    /// NotFound, which reads as not git-backed: the check only
-    /// ever suppresses a hint or refuses a filing for a package
-    /// the caller can read, and an absent package fails elsewhere
-    /// on its own terms. That reading is only sound when the
-    /// status is knowable — without credentials a NotFound proves
-    /// nothing, so callers that must not plan on an unknown
-    /// answer use [`ObsClient::package_git_backed_or_unknown`]
-    /// and fail closed on None.
-    pub fn package_git_backed(&self, project: &str, package: &str) -> Result<bool, GeectlError> {
-        Ok(self
-            .package_git_backed_or_unknown(project, package)?
-            .unwrap_or(false))
-    }
-
     /// Whether `project`/`package` is git-backed, or None when
     /// the status cannot be determined: without credentials the
     /// meta read is public, and a package the caller cannot see
     /// answers NotFound — which proves nothing, since the package
     /// may be git-backed behind the hidden meta. With credentials
     /// the authenticated read answers for this caller, so a
-    /// NotFound there reads as not git-backed, like
-    /// [`ObsClient::package_git_backed`]. Any other failed read
-    /// is an error, never None. Callers that refuse on
+    /// NotFound there reads as not git-backed. Any other failed
+    /// read is an error, never None. Callers that refuse on
     /// git-backed must treat None as unknown and fail closed.
     pub fn package_git_backed_or_unknown(
         &self,
@@ -307,16 +286,19 @@ mod tests {
     }
 
     #[test]
-    fn package_git_backed_true_from_meta_scmsync() {
+    fn package_git_backed_or_unknown_true_from_meta_scmsync() {
         // The meta carries the scmsync URL: no obsinfo read.
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
             "<package name=\"hwdata\" project=\"devel:openSUSE:Factory\"><scmsync>https://src.opensuse.org/openSUSE/hwdata#main</scmsync></package>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert!(client
-            .package_git_backed("devel:openSUSE:Factory", "hwdata")
-            .unwrap());
+        assert_eq!(
+            client
+                .package_git_backed_or_unknown("devel:openSUSE:Factory", "hwdata")
+                .unwrap(),
+            Some(true)
+        );
         assert_eq!(
             http.get_calls(),
             vec![(
@@ -327,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn package_git_backed_true_from_obsinfo() {
+    fn package_git_backed_or_unknown_true_from_obsinfo() {
         // No scmsync in the meta, but the obsinfo file carries a
         // usable url and revision.
         let http = FakeHttp::new()
@@ -340,13 +322,16 @@ mod tests {
                 "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/openSUSE/hwdata\nrevision: main\n",
             );
         let client = ObsClient::new(&http);
-        assert!(client
-            .package_git_backed("devel:openSUSE:Factory", "hwdata")
-            .unwrap());
+        assert_eq!(
+            client
+                .package_git_backed_or_unknown("devel:openSUSE:Factory", "hwdata")
+                .unwrap(),
+            Some(true)
+        );
     }
 
     #[test]
-    fn package_git_backed_false_without_scmsync() {
+    fn package_git_backed_or_unknown_false_without_scmsync() {
         // No scmsync in the meta and no obsinfo file: not
         // git-backed.
         let http = FakeHttp::new()
@@ -359,25 +344,12 @@ mod tests {
                 ErrorKind::NotFound,
             );
         let client = ObsClient::new(&http);
-        assert!(!client
-            .package_git_backed("devel:openSUSE:Factory", "hwdata")
-            .unwrap());
-    }
-
-    #[test]
-    fn package_git_backed_missing_package_is_false() {
-        // A package the caller cannot see answers NotFound, which
-        // reads as not git-backed: the check only ever suppresses
-        // a hint or refuses a filing for a package the caller can
-        // read.
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/devel:openSUSE:Factory/hwdata/_meta",
-            ErrorKind::NotFound,
+        assert_eq!(
+            client
+                .package_git_backed_or_unknown("devel:openSUSE:Factory", "hwdata")
+                .unwrap(),
+            Some(false)
         );
-        let client = ObsClient::new(&http);
-        assert!(!client
-            .package_git_backed("devel:openSUSE:Factory", "hwdata")
-            .unwrap());
     }
 
     #[test]
@@ -402,8 +374,7 @@ mod tests {
     #[test]
     fn package_git_backed_or_unknown_is_false_with_credentials_on_not_found() {
         // With credentials the authenticated read answers for
-        // this caller: a NotFound there reads as not git-backed,
-        // like package_git_backed.
+        // this caller: a NotFound there reads as not git-backed.
         let http = FakeHttp::new().with_get_error(
             "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
             ErrorKind::NotFound,
@@ -418,11 +389,11 @@ mod tests {
     }
 
     #[test]
-    fn package_git_backed_rejects_an_invalid_name_without_http() {
+    fn package_git_backed_or_unknown_rejects_an_invalid_name_without_http() {
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
         let err = client
-            .package_git_backed("devel:openSUSE:Factory", "foo/bar")
+            .package_git_backed_or_unknown("devel:openSUSE:Factory", "foo/bar")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
