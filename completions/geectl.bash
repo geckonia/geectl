@@ -1177,6 +1177,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__request,log)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__log"
                 ;;
+            geectl__subcmd__help__subcmd__request,open-submissions)
+                cmd="geectl__subcmd__help__subcmd__request__subcmd__open__subcmd__submissions"
+                ;;
             geectl__subcmd__help__subcmd__request,refile)
                 cmd="geectl__subcmd__help__subcmd__request__subcmd__refile"
                 ;;
@@ -1915,6 +1918,9 @@ _geectl() {
             geectl__subcmd__request,log)
                 cmd="geectl__subcmd__request__subcmd__log"
                 ;;
+            geectl__subcmd__request,open-submissions)
+                cmd="geectl__subcmd__request__subcmd__open__subcmd__submissions"
+                ;;
             geectl__subcmd__request,refile)
                 cmd="geectl__subcmd__request__subcmd__refile"
                 ;;
@@ -1992,6 +1998,9 @@ _geectl() {
                 ;;
             geectl__subcmd__request__subcmd__help,log)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__log"
+                ;;
+            geectl__subcmd__request__subcmd__help,open-submissions)
+                cmd="geectl__subcmd__request__subcmd__help__subcmd__open__subcmd__submissions"
                 ;;
             geectl__subcmd__request__subcmd__help,refile)
                 cmd="geectl__subcmd__request__subcmd__help__subcmd__refile"
@@ -8013,7 +8022,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__request)
-            opts="show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release"
+            opts="show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8265,6 +8274,20 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__request__subcmd__log)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__request__subcmd__open__subcmd__submissions)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -10669,7 +10692,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__pull__subcmd__request__subcmd__submit)
-            opts="-h --target-project --target-package --description --changes-entry --cve --without-cleanup --allow-missing-factory-dep --repo --head --base --title --body --draft --format --debug --debug-body --live --instance --help"
+            opts="-h --target-project --target-package --description --changes-entry --cve --without-cleanup --allow-missing-factory-dep --repo --head --base --title --body --draft --allow-parallel-open --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13261,7 +13284,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request)
-            opts="-h --format --debug --debug-body --live --instance --help show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release help"
+            opts="-h --format --debug --debug-body --live --instance --help show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13849,7 +13872,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__help)
-            opts="show log search list forward-check diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release help"
+            opts="show log search list forward-check open-submissions diff list-comments accept decline revoke change-state try-change-state add-review change-review-state add-comment file refile supersede file-add-role file-change-devel file-delete file-maintenance-incident refile-maintenance-incident file-maintenance-release file-release help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -14128,6 +14151,20 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        geectl__subcmd__request__subcmd__help__subcmd__open__subcmd__submissions)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         geectl__subcmd__request__subcmd__help__subcmd__refile)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -14297,6 +14334,36 @@ _geectl() {
                 return 0
             fi
             case "${prev}" in
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__request__subcmd__open__subcmd__submissions)
+            opts="-h --project --package --format --debug --debug-body --live --instance --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --format)
                     COMPREPLY=($(compgen -W "json text" -- "${cur}"))
                     return 0

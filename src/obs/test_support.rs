@@ -1457,6 +1457,22 @@ pub(crate) fn payload() -> SrPayload {
         .unwrap()
 }
 
+/// The open-submission warnings search URL for a package: the
+/// same search the filing path runs — never hardcoded.
+pub(crate) fn warnings_search_url(project: &str, package: &str) -> String {
+    let search = crate::pull_request::open_submissions_search(project, package);
+    build_url(
+        "https://api.opensuse.org",
+        &["search", "request"],
+        &[(
+            "match",
+            &search
+                .match_expr()
+                .expect("the open-submissions search builds a match expression"),
+        )],
+    )
+}
+
 pub(crate) fn search_without_states() -> RequestSearch {
     RequestSearch::new().states(Vec::new())
 }
@@ -1470,14 +1486,19 @@ pub(crate) fn with_factory_meta_recording_target(
     target_project: &str,
     target_package: &str,
 ) -> FakeHttp {
-    http.with_get(
-        &format!(
-            "https://api.opensuse.org/source/openSUSE:Factory/{target_package}/_meta"
-        ),
-        &format!(
-            "<package name=\"{target_package}\" project=\"openSUSE:Factory\"><devel project=\"{target_project}\" package=\"{target_package}\"/></package>"
-        ),
-    )
+    // The open-submission warnings search runs on every filing,
+    // so the canned filing answers it with an empty collection
+    // too — see `with_filing_spec_versions`.
+    let warnings_url = warnings_search_url(target_project, target_package);
+    http.with_get(&warnings_url, "<collection matches=\"0\"></collection>")
+        .with_get(
+            &format!(
+                "https://api.opensuse.org/source/openSUSE:Factory/{target_package}/_meta"
+            ),
+            &format!(
+                "<package name=\"{target_package}\" project=\"openSUSE:Factory\"><devel project=\"{target_project}\" package=\"{target_package}\"/></package>"
+            ),
+        )
 }
 
 /// Register the spec reads a live filing's version guard sends:
@@ -1515,8 +1536,14 @@ pub(crate) fn with_filing_spec_versions(
         &["search", "request"],
         &[("match", &sweep_match)],
     );
+    // The open-submission warnings search runs on every filing,
+    // so the canned filing answers it with an empty collection
+    // too: a test that files with open submissions on the target
+    // overrides this URL with its own canned response.
+    let warnings_url = warnings_search_url(target_project, target_package);
     with_factory_meta_recording_target(http, target_project, target_package)
         .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
+        .with_get(&warnings_url, "<collection matches=\"0\"></collection>")
         .with_get(
         &format!(
             "https://api.opensuse.org/source/{source_project}/{source_package}/{source_package}.spec"

@@ -83,6 +83,9 @@ use crate::obs::{
     ReviewState, ReviewTarget, SrFiling, SrPayload, FACTORY_PROJECT,
 };
 use crate::plan::{add_plan, add_plan_lines};
+use crate::pull_request::{
+    OpenPrReader, OpenSubmission, OpenSubmissions, PullRequestClient, PullRequestEndpoint,
+};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -212,6 +215,21 @@ pub enum RequestCommand {
         /// to the authenticated username.
         #[arg(long)]
         user: Option<String>,
+    },
+    /// Answer what is open to and from this package: the open
+    /// OBS submit requests naming the package as target or
+    /// source, plus the open pull requests on the repo its
+    /// scmsync names (the package meta's, else the project's),
+    /// each marked as the caller's or someone else's. A backend
+    /// that could not be read fails the answer; it never reads
+    /// as "none".
+    OpenSubmissions {
+        /// The project the package lives in.
+        #[arg(long)]
+        project: String,
+        /// The package.
+        #[arg(long)]
+        package: String,
     },
     /// Show the diff of a submit request: the unified diff, or the
     /// request XML with the diff injected with `--xml` — the
@@ -893,6 +911,34 @@ pub fn run(
                 Ok((payload, render_forward_check_text(&results)))
             })
         }
+        RequestCommand::OpenSubmissions { project, package } => {
+            let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+            // The Gitea client serves the pull-request part of the
+            // answer only (token, else planning client). A client
+            // that does not build leaves the read without one —
+            // the answer then fails naming the build error when the
+            // package names a repo, and answers from OBS alone
+            // when it names none.
+            let (gitea, gitea_error) = match gitea_client(&gitea_http, debug, instance, false) {
+                Ok(client) => (Some(client), None),
+                Err(err) => {
+                    debug.emit(&format!(
+                        "decision: no Gitea client for the open-submissions read: {err}"
+                    ));
+                    (None, Some(err))
+                }
+            };
+            with_client(debug, false, instance, |obs| {
+                let client = PullRequestClient::new(Some(obs), gitea.as_ref())
+                    .with_debug(debug.clone())
+                    .with_gitea_client_error(gitea_error);
+                let submissions = client.open_submissions(&project, &package)?;
+                Ok((
+                    open_submissions_payload(&project, &package, &submissions),
+                    open_submissions_text(&project, &package, &submissions),
+                ))
+            })
+        }
         RequestCommand::Diff { id, xml } => with_client(debug, false, instance, |client| {
             let diff = client.request_diff(&id, xml)?;
             // A content command: the payload is the diff, and the
@@ -1532,6 +1578,22 @@ fn file_request(
     // malformed `gitea_url` / instance config never fails an
     // OBS-native filing that never reaches Gitea.
     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    // The filing's warnings read the target package's pull
+    // requests too, so it runs with a Gitea client when one builds
+    // (token, else planning client). A client that does not build
+    // leaves the Gitea part off rather than failing an OBS-native
+    // filing — the build error rides the filing, so the skipped
+    // part names the cause in the JSON and the text, and in
+    // dry-run on the plan.
+    let (gitea, gitea_error) = match gitea_client(&gitea_http, debug, instance, false) {
+        Ok(client) => (Some(client), None),
+        Err(err) => {
+            debug.emit(&format!(
+                "decision: no Gitea client for the open-submission warnings: {err}"
+            ));
+            (None, Some(err))
+        }
+    };
     let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
     with_client(
         debug,
@@ -1572,6 +1634,8 @@ fn file_request(
             let filing = SrFiling::new(client, &dry_run)
                 .with_debug(debug.clone())
                 .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
+                .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
+                .with_gitea_client_error(gitea_error)
                 .with_allowed_missing_factory_deps(&file.allow_missing_factory_dep);
             let filed_request = match supersede {
                 Some(old_id) => filing.refile(&payload, old_id)?,
@@ -1583,6 +1647,14 @@ fn file_request(
             // other requests says so, instead of reporting only the new
             // id.
             let id = filed_request.as_ref().map(|filed| filed.id.clone());
+            // The warnings, from the filing in either mode: live
+            // the filing result carries them too, dry-run only
+            // this record has them.
+            let warnings = filing.open_submission_warnings();
+            // Why the warnings are partial, one line per warnings
+            // read skipped or failed: live the JSON and the text
+            // name it, dry-run the plan already does.
+            let warnings_skipped = filing.open_submission_warnings_skipped();
             // The no-recorded-devel outcome, from the filing in either
             // mode: live it rides `FiledRequest`, dry-run the filing
             // object records it, since the dry-run path returns none.
@@ -1606,6 +1678,8 @@ fn file_request(
                     file,
                     &cves,
                     json_remediation.as_deref(),
+                    &warnings,
+                    &warnings_skipped,
                 )
             });
             let text = append_no_devel_remediation(
@@ -1618,6 +1692,8 @@ fn file_request(
                     file,
                     &cves,
                     filed_request.as_ref().map(|filed| filed.freshness),
+                    &warnings,
+                    &warnings_skipped,
                 ),
                 remediation.as_deref(),
             );
@@ -1712,6 +1788,8 @@ fn file_request_json(
     file: &FileArgs,
     cves: &[CveId],
     remediation: Option<&str>,
+    warnings: &[OpenSubmission],
+    warnings_skipped: &[String],
 ) -> Value {
     let cve_strings: Vec<&str> = cves.iter().map(CveId::as_str).collect();
     let superseded = filed.map_or(Value::Null, |filed| {
@@ -1738,7 +1816,80 @@ fn file_request_json(
         "cve": cve_strings,
         "without_cleanup": file.without_cleanup,
         "no_recorded_devel_remediation": remediation,
+        "warnings": Value::Array(
+            warnings
+                .iter()
+                .map(open_submission_json)
+                .collect(),
+        ),
+        "warnings_skipped": warnings_skipped,
     })
+}
+
+/// The JSON for one open submission: the handle, title, author,
+/// ownership, direction, and endpoints.
+fn open_submission_json(submission: &OpenSubmission) -> Value {
+    json!({
+        "reference": submission.reference.to_string(),
+        "title": submission.title,
+        "author": submission.author,
+        "ownership": submission.ownership.as_str(),
+        "direction": submission.direction.as_str(),
+        "source": endpoint_json(&submission.source),
+        "target": endpoint_json(&submission.target),
+    })
+}
+
+/// The JSON for one pull-request endpoint: the repository, the
+/// branch when the backend names one, and the commit when it
+/// names one.
+fn endpoint_json(endpoint: &PullRequestEndpoint) -> Value {
+    json!({
+        "repository": endpoint.repository,
+        "branch": endpoint.branch,
+        "commit": endpoint.commit,
+    })
+}
+
+/// The payload for `request open-submissions`: the package, the
+/// submissions to it and from it, and the count.
+fn open_submissions_payload(project: &str, package: &str, submissions: &OpenSubmissions) -> Value {
+    json!({
+        "project": project,
+        "package": package,
+        "to_package": submissions
+            .to_package
+            .iter()
+            .map(open_submission_json)
+            .collect::<Vec<_>>(),
+        "from_package": submissions
+            .from_package
+            .iter()
+            .map(open_submission_json)
+            .collect::<Vec<_>>(),
+        "count": submissions.to_package.len() + submissions.from_package.len(),
+    })
+}
+
+/// The text for `request open-submissions`: one line per open
+/// submission, naming its direction, kind, handle, title, author,
+/// and ownership — or `none` when nothing is open.
+fn open_submissions_text(project: &str, package: &str, submissions: &OpenSubmissions) -> String {
+    let mut lines = vec![format!("open submissions for {project}/{package}")];
+    if submissions.to_package.is_empty() && submissions.from_package.is_empty() {
+        lines.push("none".to_string());
+    } else {
+        for submission in &submissions.to_package {
+            lines.push(format!("to {project}/{package}: {}", submission.describe()));
+        }
+        for submission in &submissions.from_package {
+            lines.push(format!(
+                "from {project}/{package}: {}",
+                submission.describe()
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 /// The remediation value for a no-recorded-devel outcome: the
@@ -1780,6 +1931,7 @@ fn append_no_devel_remediation(text: String, remediation: Option<&str>) -> Strin
 /// identifiers (design rule 1), so they ride the text; the
 /// description and the `.changes` entry are long free text and stay
 /// JSON-only.
+#[allow(clippy::too_many_arguments)]
 fn file_request_text(
     id: Option<&str>,
     supersede: Option<&str>,
@@ -1787,6 +1939,8 @@ fn file_request_text(
     file: &FileArgs,
     cves: &[CveId],
     freshness: Option<FreshnessOutcome>,
+    warnings: &[OpenSubmission],
+    warnings_skipped: &[String],
 ) -> String {
     let cves = if cves.is_empty() {
         String::new()
@@ -1828,7 +1982,7 @@ fn file_request_text(
         }
         _ => "",
     };
-    match (id, supersede) {
+    let mut text = match (id, supersede) {
         (Some(id), Some(_old_id)) => {
             format!("filed request {id} for {coords}{cves}{superseded}{freshness}")
         }
@@ -1839,7 +1993,18 @@ fn file_request_text(
             format!("dry-run: would file request for {coords}{cves} and supersede {old_id}")
         }
         (None, None) => format!("dry-run: would file request for {coords}{cves}"),
+    };
+    // Live only: in dry-run the warnings ride the plan, on stderr
+    // and in the payload, so the text stays the would-file line.
+    if id.is_some() {
+        for warning in warnings {
+            text.push_str(&format!("\nwarning: {}", warning.describe()));
+        }
+        for skipped in warnings_skipped {
+            text.push_str(&format!("\nwarning: {skipped}"));
+        }
     }
+    text
 }
 
 /// File a maintenance incident request, or refile one when
@@ -5118,7 +5283,7 @@ mod tests {
         let file = sample_file_args();
         let cves = parse_cves(&file);
         assert_eq!(
-            file_request_text(Some("123"), None, None, &file, &cves, None),
+            file_request_text(Some("123"), None, None, &file, &cves, None, &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         assert_eq!(
@@ -5129,7 +5294,7 @@ mod tests {
                 &file,
                 &cves,
                 None
-            ),
+            , &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122"
         );
         // A filing that supersedes several requests names them all,
@@ -5143,15 +5308,15 @@ mod tests {
                 &file,
                 &cves,
                 None
-            ),
+            , &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122, 121"
         );
         assert_eq!(
-            file_request_text(None, None, None, &file, &cves, None),
+            file_request_text(None, None, None, &file, &cves, None, &[], &[]),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         assert_eq!(
-            file_request_text(None, Some("122"), None, &file, &cves, None),
+            file_request_text(None, Some("122"), None, &file, &cves, None, &[], &[]),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) and supersede 122"
         );
         // The CVE ids belong to the new request: the parenthetical
@@ -5164,6 +5329,8 @@ mod tests {
             &file,
             &cves,
             None,
+            &[],
+            &[],
         );
         assert!(
             refiled.find("(CVE-2026-1234)").expect("CVE suffix present")
@@ -5180,7 +5347,7 @@ mod tests {
         };
         let lower_cves = parse_cves(&lower);
         assert!(
-            file_request_text(Some("123"), None, None, &lower, &lower_cves, None)
+            file_request_text(Some("123"), None, None, &lower, &lower_cves, None, &[], &[])
                 .contains("(CVE-2026-1234)"),
             "lowercase CVE must render normalized"
         );
@@ -5191,7 +5358,7 @@ mod tests {
             ..sample_file_args()
         };
         assert_eq!(
-            file_request_text(Some("123"), None, None, &plain, &[], None),
+            file_request_text(Some("123"), None, None, &plain, &[], None, &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo"
         );
         let two = FileArgs {
@@ -5200,10 +5367,10 @@ mod tests {
         };
         let two_cves = parse_cves(&two);
         assert!(
-            file_request_text(Some("123"), None, None, &two, &two_cves, None)
+            file_request_text(Some("123"), None, None, &two, &two_cves, None, &[], &[])
                 .ends_with("(CVE-2026-1234, CVE-2026-5678)"),
             "{}",
-            file_request_text(Some("123"), None, None, &two, &two_cves, None)
+            file_request_text(Some("123"), None, None, &two, &two_cves, None, &[], &[])
         );
     }
 
@@ -5223,7 +5390,7 @@ mod tests {
                 &file,
                 &cves,
                 Some(FreshnessOutcome::SkippedNoToken)
-            ),
+            , &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) (freshness check skipped: no Gitea token configured)"
         );
         assert_eq!(
@@ -5234,11 +5401,11 @@ mod tests {
                 &file,
                 &cves,
                 Some(FreshnessOutcome::SkippedNoClient)
-            ),
+            , &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) (freshness check skipped: no Gitea client configured)"
         );
         assert_eq!(
-            file_request_text(Some("123"), None, None, &file, &cves, None),
+            file_request_text(Some("123"), None, None, &file, &cves, None, &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
     }
@@ -5755,7 +5922,7 @@ mod tests {
             no_recorded_devel: None,
             freshness: FreshnessOutcome::SkippedNoClient,
         };
-        let value = file_request_json(Some("123"), Some(&filed), &file, &cves, None);
+        let value = file_request_json(Some("123"), Some(&filed), &file, &cves, None, &[], &[]);
         assert_eq!(value["id"], json!(123));
         assert_eq!(value["superseded"], json!([122]));
         assert_eq!(value["freshness"], "skipped_no_client");
@@ -5768,17 +5935,18 @@ mod tests {
             freshness: FreshnessOutcome::SkippedNoClient,
         };
         assert_eq!(
-            file_request_json(Some("123"), Some(&empty), &file, &cves, None)["superseded"],
+            file_request_json(Some("123"), Some(&empty), &file, &cves, None, &[], &[])
+                ["superseded"],
             json!([])
         );
         assert_eq!(
-            file_request_json(Some("123"), Some(&empty), &file, &cves, None)["freshness"],
+            file_request_json(Some("123"), Some(&empty), &file, &cves, None, &[], &[])["freshness"],
             "skipped_no_client"
         );
         // A dry-run id of None reads as null, and so do the
         // superseded ids — the open requests are unknown there.
         assert_eq!(
-            file_request_json(None, None, &file, &cves, None)["superseded"],
+            file_request_json(None, None, &file, &cves, None, &[], &[])["superseded"],
             serde_json::Value::Null
         );
         assert_eq!(value["source_project"], "home:alice:branches:test");
@@ -5803,11 +5971,11 @@ mod tests {
                 &file,
                 &cves,
                 Some(&value)
-            )["no_recorded_devel_remediation"],
+            , &[], &[])["no_recorded_devel_remediation"],
             "record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
         );
         assert_eq!(
-            file_request_json(Some("123"), Some(&filed), &file, &cves, None)
+            file_request_json(Some("123"), Some(&filed), &file, &cves, None, &[], &[])
                 ["no_recorded_devel_remediation"],
             serde_json::Value::Null
         );
@@ -5819,7 +5987,15 @@ mod tests {
         };
         let lower_cves = parse_cves(&lower);
         assert_eq!(
-            file_request_json(Some("123"), Some(&filed), &lower, &lower_cves, None)["cve"],
+            file_request_json(
+                Some("123"),
+                Some(&filed),
+                &lower,
+                &lower_cves,
+                None,
+                &[],
+                &[]
+            )["cve"],
             json!(["CVE-2026-1234"])
         );
         // No CVE claimed: an empty list.
@@ -5828,12 +6004,12 @@ mod tests {
             ..sample_file_args()
         };
         assert_eq!(
-            file_request_json(Some("123"), Some(&filed), &plain, &[], None)["cve"],
+            file_request_json(Some("123"), Some(&filed), &plain, &[], None, &[], &[])["cve"],
             json!([])
         );
         // A dry-run id of None reads as null.
         assert_eq!(
-            file_request_json(None, None, &file, &cves, None)["id"],
+            file_request_json(None, None, &file, &cves, None, &[], &[])["id"],
             serde_json::Value::Null
         );
     }
@@ -5843,6 +6019,113 @@ mod tests {
             .iter()
             .map(|cve| CveId::parse(cve).expect("sample CVE parses"))
             .collect()
+    }
+
+    fn open_submission_warning_fixture() -> OpenSubmission {
+        OpenSubmission {
+            reference: crate::pull_request::PullRequestRef::Obs(1398493),
+            title: "Update foo".to_string(),
+            author: "someone_else".to_string(),
+            ownership: crate::pull_request::SubmissionOwnership::Theirs,
+            direction: crate::pull_request::OpenSubmissionDirection::ToPackage,
+            source: PullRequestEndpoint {
+                repository: "home:other/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+            target: PullRequestEndpoint {
+                repository: "devel:languages:python/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+        }
+    }
+
+    #[test]
+    fn file_request_json_and_text_carry_open_submission_warnings() {
+        let file = sample_file_args();
+        let cves = parse_cves(&file);
+        let filed = FiledRequest {
+            id: "123".to_string(),
+            superseded: vec!["122".to_string()],
+            no_recorded_devel: None,
+            freshness: FreshnessOutcome::SkippedNoClient,
+        };
+        let warnings = vec![open_submission_warning_fixture()];
+        let value = file_request_json(
+            Some("123"),
+            Some(&filed),
+            &file,
+            &cves,
+            None,
+            &warnings,
+            &[],
+        );
+        assert_eq!(value["warnings"][0]["reference"], "obs:1398493");
+        assert_eq!(value["warnings"][0]["ownership"], "theirs");
+        assert_eq!(value["warnings"][0]["direction"], "to_package");
+        // Dry-run: the warnings ride the payload too.
+        assert_eq!(
+            file_request_json(None, None, &file, &cves, None, &warnings, &[])["warnings"][0]
+                ["reference"],
+            "obs:1398493"
+        );
+        let text = file_request_text(
+            Some("123"),
+            None,
+            Some(&["122".to_string()]),
+            &file,
+            &cves,
+            None,
+            &warnings,
+            &[],
+        );
+        assert_eq!(
+            text,
+            "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122\nwarning: request obs:1398493 (\"Update foo\") by someone_else (theirs)"
+        );
+        // Dry-run text stays the would-file line.
+        assert_eq!(
+            file_request_text(None, None, None, &file, &cves, None, &warnings, &[]),
+            "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
+        );
+        // A warnings read the filing could not complete is named
+        // too, in the payload and the live text — never silent.
+        let skipped = vec![
+            "open-pull-request warnings unavailable: the Gitea read failed: server error"
+                .to_string(),
+        ];
+        let value = file_request_json(
+            Some("123"),
+            Some(&filed),
+            &file,
+            &cves,
+            None,
+            &warnings,
+            &skipped,
+        );
+        assert_eq!(value["warnings_skipped"][0], skipped[0]);
+        assert_eq!(value["warnings"][0]["reference"], "obs:1398493");
+        let text = file_request_text(
+            Some("123"),
+            None,
+            Some(&["122".to_string()]),
+            &file,
+            &cves,
+            None,
+            &warnings,
+            &skipped,
+        );
+        assert_eq!(
+            text,
+            "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122\nwarning: request obs:1398493 (\"Update foo\") by someone_else (theirs)\nwarning: open-pull-request warnings unavailable: the Gitea read failed: server error"
+        );
+        // Dry-run text stays the would-file line even with a
+        // skipped read: the skip rides the plan, not the text.
+        assert_eq!(
+            file_request_text(None, None, None, &file, &cves, None, &warnings, &skipped),
+            "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
+        );
     }
 
     #[test]

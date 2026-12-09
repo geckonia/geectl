@@ -2658,7 +2658,7 @@ fn e2e_flow_gitea_pr_targets_devel_branch_and_merges() {
     );
     let pr_client = PullRequestClient::new(None, Some(&client));
     let dry = DryRun::new(false);
-    let submitted = pr_client
+    let (submitted, _, _) = pr_client
         .submit(
             &SubmitTarget::Gitea {
                 owner: owner.clone(),
@@ -2673,8 +2673,8 @@ fn e2e_flow_gitea_pr_targets_devel_branch_and_merges() {
             &[],
             &dry,
         )
-        .expect("open the pull request on the Gitea instance")
-        .expect("live submit returns a handle");
+        .expect("open the pull request on the Gitea instance");
+    let submitted = submitted.expect("live submit returns a handle");
     let PullRequestRef::Gitea { number, .. } = submitted.reference else {
         panic!("a Gitea submit must return a gitea: handle");
     };
@@ -3244,7 +3244,7 @@ fn e2e_flow_gitea_pr_merge_syncs_to_obs() {
     );
     let pr_client = PullRequestClient::new(None, Some(&client));
     let dry = DryRun::new(false);
-    let submitted = pr_client
+    let (submitted, _, _) = pr_client
         .submit(
             &SubmitTarget::Gitea {
                 owner: owner.clone(),
@@ -3259,8 +3259,8 @@ fn e2e_flow_gitea_pr_merge_syncs_to_obs() {
             &[],
             &dry,
         )
-        .expect("open the pull request on the Gitea instance")
-        .expect("live submit returns a handle");
+        .expect("open the pull request on the Gitea instance");
+    let submitted = submitted.expect("live submit returns a handle");
     let PullRequestRef::Gitea { number, .. } = submitted.reference else {
         panic!("a Gitea submit must return a gitea: handle");
     };

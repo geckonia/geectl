@@ -744,7 +744,12 @@ fn request_file_dry_run_returns_a_null_id() {
         "/source/openSUSE:Factory/foo/_meta".to_string(),
         "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>"
             .to_string(),
-    )]);
+    ),
+    (
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    ),
+    ]);
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -803,10 +808,16 @@ fn request_file_dry_run_returns_a_null_id() {
 /// devel of the Factory package.
 #[test]
 fn request_file_dry_run_devel_target_without_recorded_devel_names_the_command_in_the_plan() {
-    let (obs_addr, _seen) = serve_routes(vec![(
-        "/source/openSUSE:Factory/foo/_meta".to_string(),
-        "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
-    )]);
+    let (obs_addr, _seen) = serve_routes(vec![
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+    ]);
     let dir = TempDir::new();
     let file_args = [
         "request",
@@ -3500,10 +3511,16 @@ fn request_file_live_factory_target_without_recorded_devel_from_home_names_a_quo
 /// the remedy rides the plan, in both the JSON payload and the text.
 #[test]
 fn request_file_dry_run_factory_target_without_recorded_devel_names_the_command_in_the_plan() {
-    let (obs_addr, _) = serve_routes(vec![(
-        "/source/openSUSE:Factory/foo/_meta".to_string(),
-        "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
-    )]);
+    let (obs_addr, _) = serve_routes(vec![
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+    ]);
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "file"])
@@ -3557,10 +3574,16 @@ fn request_file_dry_run_factory_target_without_recorded_devel_names_the_command_
 /// devel project carries the same null-field / plan remedy contract.
 #[test]
 fn request_refile_dry_run_factory_target_without_recorded_devel_names_the_command_in_the_plan() {
-    let (obs_addr, _) = serve_routes(vec![(
-        "/source/openSUSE:Factory/foo/_meta".to_string(),
-        "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
-    )]);
+    let (obs_addr, _) = serve_routes(vec![
+        (
+            "/source/openSUSE:Factory/foo/_meta".to_string(),
+            "<package name=\"foo\" project=\"openSUSE:Factory\"></package>".to_string(),
+        ),
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+    ]);
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "refile", "--supersede", "42"])

@@ -1941,6 +1941,12 @@ fn serve_gitea_submit(repos: &[(&str, &str)], branches: &[&str]) -> std::net::So
                 .to_string();
             let (status, body) = match repos.iter().find(|(path, _)| path == &target) {
                 Some((_, body)) => ("200 OK".to_string(), body.clone()),
+                None if target == "/api/v1/user" => {
+                    ("200 OK".to_string(), r#"{"login": "owner"}"#.to_string())
+                }
+                None if target.contains("/pulls?state=open") => {
+                    ("200 OK".to_string(), "[]".to_string())
+                }
                 None => match target.split_once("/branches/") {
                     Some((_, name)) if branches.iter().any(|branch| branch == name) => (
                         "200 OK".to_string(),
@@ -10487,6 +10493,8 @@ fn serve_gitea_branch() -> (
             let (status, body) =
                 if method == "GET" && target.contains("/api/v1/repos/adamm/gsl/branches/factory") {
                     (200, branch.clone())
+                } else if method == "GET" && target.contains("/pulls?state=open") {
+                    (200, "[]".to_string())
                 } else {
                     (404, "{\"message\":\"not found\"}".to_string())
                 };
@@ -10742,7 +10750,10 @@ fn pull_request_submit_obs_live_aliased_filing_uses_the_flagged_token_on_the_eff
 fn pull_request_submit_obs_live_aliased_filing_without_the_alias_token_skips_freshness() {
     // --instance with no alias token skips the freshness check
     // instead of failing on the missing token: the filing lands
-    // with freshness skipped_no_token, and no Gitea read happens.
+    // with freshness skipped_no_token. The only Gitea reads are
+    // the open-submissions ones for the warnings — the caller
+    // identity read and the pulls list (empty here); no branch
+    // read happens, because the freshness check is off.
     let (gitea_addr, gitea_seen) = serve_gitea_branch();
     let (obs_addr, obs_seen) = serve_obs_aliased_submit(gitea_addr);
     let dir = TempDir::new();
@@ -10783,7 +10794,21 @@ fn pull_request_submit_obs_live_aliased_filing_without_the_alias_token_skips_fre
     assert_eq!(value["reference"], "obs:1400001");
     assert_eq!(value["freshness"], "skipped_no_token");
     let gitea_seen = gitea_seen.lock().unwrap();
-    assert!(gitea_seen.is_empty(), "gitea requests: {gitea_seen:?}");
+    assert_eq!(gitea_seen.len(), 2, "gitea requests: {gitea_seen:?}");
+    assert!(
+        gitea_seen.iter().any(|r| r.contains("/api/v1/user")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        gitea_seen
+            .iter()
+            .any(|r| r.contains("/api/v1/repos/adamm/gsl/pulls?state=open")),
+        "gitea requests: {gitea_seen:?}"
+    );
+    assert!(
+        !gitea_seen.iter().any(|r| r.contains("/branches/")),
+        "gitea requests: {gitea_seen:?}"
+    );
     let obs_seen = obs_seen.lock().unwrap();
     assert!(
         obs_seen.iter().any(|r| r.contains("cmd=create")),
@@ -11870,6 +11895,10 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
             "/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"home:devel\" package=\"foo\"/></package>",
         ),
+        (
+            "/search/request",
+            "<collection matches=\"0\"></collection>",
+        ),
     ]);
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
@@ -11890,8 +11919,9 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
         .output()
         .unwrap();
     // A dry-run submit on OBS prints the plan with credentials
-    // configured: the plan names no acting user, and the only
-    // network read is the base revision for the freshness check.
+    // configured: the plan names no acting user, and the network
+    // reads are the base revision for the freshness check and the
+    // open-submissions search (empty here, so no warning lines).
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -11934,7 +11964,9 @@ fn pull_request_submit_obs_dry_run_without_credentials_plans() {
         .unwrap();
     // A dry-run submit on OBS prints the plan without credentials:
     // the plan names no acting user, and the only network read is
-    // the public base revision.
+    // the public base revision. The plan's first line is the
+    // open-submission note: with no credentials the live filing
+    // names the warnings instead.
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -11947,6 +11979,10 @@ fn pull_request_submit_obs_dry_run_without_credentials_plans() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
+        "[dry-run] open-submission warnings skipped: no OBS credentials in dry-run; the live filing names them"
+    );
+    assert_eq!(
+        value["plan"][1],
         "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
     );
 }
@@ -12018,6 +12054,10 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
             "/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"home:devel\" package=\"foo\"/></package>",
         ),
+        (
+            "/search/request",
+            "<collection matches=\"0\"></collection>",
+        ),
     ]);
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));
     let out = geectl_isolated(&dir)
@@ -12073,6 +12113,10 @@ fn pull_request_submit_obs_text_dry_run_prints_plan() {
         (
             "/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"home:devel\" package=\"foo\"/></package>",
+        ),
+        (
+            "/search/request",
+            "<collection matches=\"0\"></collection>",
         ),
     ]);
     let checkout = obs_submit_checkout(&dir, &format!("http://{addr}"));

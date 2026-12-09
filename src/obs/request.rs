@@ -5847,7 +5847,8 @@ mod tests {
     use crate::debug::Debug;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
-        basic_credentials, payload, search_without_states, with_filing_spec_versions, FakeHttp,
+        basic_credentials, payload, search_without_states, warnings_search_url,
+        with_filing_spec_versions, FakeHttp,
     };
 
     #[test]
@@ -6200,6 +6201,10 @@ mod tests {
                 FORWARD_CREATE_URL,
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
@@ -6257,6 +6262,10 @@ mod tests {
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
             )
             .with_get(&sweep_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
@@ -6313,6 +6322,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -6370,6 +6383,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         client
@@ -6531,6 +6548,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -6605,6 +6626,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -6660,6 +6685,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -7075,6 +7104,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
@@ -7307,6 +7340,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let action = client
