@@ -368,14 +368,14 @@ fn path_split_across_lines(line: &str, next: &str) -> bool {
         token
             .chars()
             .next()
-            .is_some_and(|first| first.is_alphabetic() || first == '_')
+            .is_some_and(|first| unicode_ident::is_xid_start(first) || first == '_')
     });
     let ends_with_single_colon = tokens.len() >= 2
         && tokens[tokens.len() - 1] == ":"
         && tokens[tokens.len() - 2]
             .chars()
             .next()
-            .is_some_and(|first| first.is_alphabetic() || first == '_');
+            .is_some_and(|first| unicode_ident::is_xid_start(first) || first == '_');
     let next_opens_with_colon = next_tokens.first().is_some_and(|token| token == ":");
     ends_mid_path
         || (next_opens_with_separator && ends_with_segment)
@@ -582,14 +582,14 @@ pub fn strip_strings_and_comments(line: &str) -> String {
     strip_text(line)
 }
 
-/// The tokens of a line: identifiers and single punctuation
+/// The tokens of a line: Rust identifiers and single punctuation
 /// characters, whitespace dropped, so a path reads the same
 /// however it is spaced.
 pub fn line_tokens(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     for ch in line.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
+        if unicode_ident::is_xid_continue(ch) {
             current.push(ch);
         } else {
             if !current.is_empty() {
@@ -1283,6 +1283,26 @@ mod tests {
         let logical = logical_lines(text);
         assert_eq!(logical.len(), 1);
         assert_eq!(logical[0].0, 0);
+    }
+
+    #[test]
+    fn logical_lines_joins_a_path_split_across_lines_after_a_non_ascii_segment_with_a_digit() {
+        let text = "fn probe(_x: th\u{e9}2\n    ::changelog::ValidationReport) {}\n";
+        let logical = logical_lines(text);
+        assert_eq!(logical.len(), 1);
+        assert_eq!(logical[0].0, 0);
+    }
+
+    #[test]
+    fn line_tokens_groups_a_non_ascii_identifier() {
+        assert_eq!(line_tokens("th\u{e9}2"), vec!["th\u{e9}2".to_string()]);
+    }
+
+    #[test]
+    fn logical_lines_do_not_join_after_a_lone_non_identifier_start() {
+        let text = "fn probe(_x: foo \u{345}\n    ::changelog::ValidationReport) {}\n";
+        let logical = logical_lines(text);
+        assert_eq!(logical.len(), 2);
     }
 
     #[test]
