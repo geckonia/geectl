@@ -449,6 +449,7 @@ dependencies = [
  "tempfile",
  "time",
  "toml",
+ "unicode-ident",
  "unicode-segmentation",
  "ureq",
 ]
