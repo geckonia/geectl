@@ -36,7 +36,7 @@ pub(crate) type DevelPackagesIndex = HashMap<String, Option<String>>;
 /// A blank line, a line with more than two fields, a duplicate
 /// package, or a name that is not a valid OBS name is unexpected
 /// server data, never a skipped line.
-pub fn parse_devel_packages(body: &str) -> Result<DevelPackagesIndex, GeectlError> {
+pub(crate) fn parse_devel_packages(body: &str) -> Result<DevelPackagesIndex, GeectlError> {
     if body.trim().is_empty() {
         return Err(GeectlError::new(
             ErrorKind::ServerError,
@@ -111,7 +111,7 @@ impl<'a> ObsClient<'a> {
     /// The memo is a `OnceLock`, which has no lock to poison;
     /// the fetch runs outside it and the first stored parse
     /// wins, so a racing consultation may fetch twice.
-    pub fn devel_packages_index(&self) -> Result<Arc<DevelPackagesIndex>, GeectlError> {
+    pub(crate) fn devel_packages_index(&self) -> Result<Arc<DevelPackagesIndex>, GeectlError> {
         if !is_production_obs_base(&self.base) {
             return Ok(Arc::new(HashMap::new()));
         }
