@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-pull-request-request-review 1  "geectl-pull-request-request-review 0.3.5" 
+.TH geectl-pull-request-request-review 1  "geectl-pull-request-request-review 0.3.6" 
 .SH NAME
 geectl\-pull\-request\-request\-review \- Ask reviewers to review a pull request. Dry\-run by default; mutates only with `\-\-live`. On OBS the review is asked of each reviewer by user, with `\-\-comment` as the required reason; a missing or empty reason is refused before any mutation. A repeated name is asked once, and a reviewer who already has a pending review is skipped — named in the text and in the payload\*(Aqs `skipped` list (`null` in dry\-run, which performs no read); when every named reviewer already has a pending review the ask is refused. A re\-ask after an accepted or declined review is a fresh ask. On Gitea the ask is the `requested_reviewers` POST, which carries no comment
 .SH SYNOPSIS
@@ -21,4 +21,4 @@ Print help
 <\fIREFERENCE\fR>
 The pull\-request handle: `obs:<id>` or `gitea:<owner>/<repo>#<number>`
 .SH VERSION
-v0.3.5
+v0.3.6
