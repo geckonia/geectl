@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::is_production_obs_base;
 use super::ObsClient;
-use super::OBS_API_BASE;
 use crate::auth::Credentials;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -98,7 +98,12 @@ impl<'a> ObsClient<'a> {
     /// it unauthenticated. The index exists only for the real
     /// Factory: a client for another OBS instance reads an empty
     /// index without fetching — the file names the real Factory's
-    /// mappings, never a foreign instance's. The first successful
+    /// mappings, never a foreign instance's. The production base
+    /// is recognized by scheme and host, case-insensitively and
+    /// ignoring the default https port, so
+    /// `https://api.opensuse.org:443` and
+    /// `https://API.OPENSUSE.ORG` are the production instance,
+    /// not a foreign one. The first successful
     /// read is fetched once and shared: every consultation in one
     /// filing reads the same parsed index, so a lookup never
     /// clones the whole file. A failed fetch is an error and
@@ -107,7 +112,7 @@ impl<'a> ObsClient<'a> {
     /// the fetch runs outside it and the first stored parse
     /// wins, so a racing consultation may fetch twice.
     pub fn devel_packages_index(&self) -> Result<Arc<DevelPackagesIndex>, GeectlError> {
-        if self.base != OBS_API_BASE {
+        if !is_production_obs_base(&self.base) {
             return Ok(Arc::new(HashMap::new()));
         }
         if let Some(index) = self.devel_packages_memo.get() {
@@ -449,6 +454,38 @@ mod tests {
             Some(&Some("devel:openSUSE:Factory".to_string()))
         );
         assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn devel_packages_index_fetches_for_the_real_base_with_an_explicit_port() {
+        // The default https port does not change which instance the
+        // base names, so the real base still reads the index.
+        let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
+        let client = ObsClient::with_base(&http, "https://api.opensuse.org:443").unwrap();
+        let index = client.devel_packages_index().unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn devel_packages_index_fetches_for_the_real_base_spelled_uppercase() {
+        // Host case does not change which instance the base names,
+        // so the real base still reads the index.
+        let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
+        let client = ObsClient::with_base(&http, "https://API.OPENSUSE.ORG").unwrap();
+        let index = client.devel_packages_index().unwrap();
+        assert_eq!(index.len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn devel_packages_index_stays_empty_for_a_foreign_base_with_a_port() {
+        // A foreign host stays foreign with the default port on it:
+        // the port strip must not promote another instance.
+        let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
+        let client = ObsClient::with_base(&http, "https://api.example.com:443").unwrap();
+        assert!(client.devel_packages_index().unwrap().is_empty());
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
