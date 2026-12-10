@@ -944,6 +944,7 @@ pub fn run(
                     },
                 )?;
                 let complete = run.cut_off.is_none();
+                let text = render_forward_check_text(&run);
                 let payload = json!({
                     "results": run.results.iter().map(forward_check_json).collect::<Vec<_>>(),
                     "count": run.results.len(),
@@ -951,10 +952,7 @@ pub fn run(
                     "not_looked_up": run.not_looked_up,
                 });
                 exit_code = forward_check_exit_code(&run.results, complete);
-                Ok((
-                    payload,
-                    render_forward_check_text(&run.results, run.cut_off),
-                ))
+                Ok((payload, text))
             })
         }
         RequestCommand::OpenSubmissions { project, package } => {
@@ -3849,8 +3847,10 @@ fn arm_forward_check_interrupt(debug: &Debug) {
     }
 }
 
-/// How a forward-check run was cut off before every package was
-/// looked up: the deadline passed, or SIGTERM arrived.
+/// How a forward-check run was cut off: the deadline passed, or
+/// SIGTERM arrived. A cut-off run can still have looked up every
+/// package — a signal during the last lookup cuts it off after
+/// the last result, with nothing left unlooked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForwardCheckCutOff {
     /// The deadline passed before the package was looked up.
@@ -4047,12 +4047,12 @@ fn forward_check_json(result: &ForwardCheckResult) -> Value {
 /// the `# N package(s): ...` count — the script's lines, so a run
 /// cut off before the count never reads as "nothing due". A
 /// cut-off run adds an `# INCOMPLETE: ...` line naming why it
-/// stopped, so the text cannot be mistaken for a complete run
-/// either.
-fn render_forward_check_text(
-    results: &[ForwardCheckResult],
-    cut_off: Option<ForwardCheckCutOff>,
-) -> String {
+/// stopped and what it skipped — the packages never reached, or
+/// that the signal arrived after the last lookup or during setup
+/// when every package was looked up — so the text cannot be
+/// mistaken for a complete run either.
+fn render_forward_check_text(run: &ForwardCheckRun) -> String {
+    let results = &run.results;
     let mut lines: Vec<String> = results
         .iter()
         .map(|result| {
@@ -4078,11 +4078,25 @@ fn render_forward_check_text(
             .join(", ")
     };
     lines.push(format!("# {} package(s): {summary}", results.len()));
-    if let Some(cut_off) = cut_off {
-        lines.push(format!(
-            "# INCOMPLETE: stopped ({}) before every package was looked up",
-            cut_off.marker()
-        ));
+    if let Some(cut_off) = run.cut_off {
+        // The line names what the cut-off skipped: the packages
+        // never reached, or — when every package was looked up —
+        // that the signal arrived after the last lookup, or
+        // during setup when there was nothing to look up.
+        let line = if !run.not_looked_up.is_empty() {
+            format!(
+                "# INCOMPLETE: stopped ({}) before every package was looked up",
+                cut_off.marker()
+            )
+        } else if !results.is_empty() {
+            format!(
+                "# INCOMPLETE: stopped ({}) after the last package was looked up",
+                cut_off.marker()
+            )
+        } else {
+            format!("# INCOMPLETE: stopped ({}) during setup", cut_off.marker())
+        };
+        lines.push(line);
     }
     lines.join("\n")
 }
@@ -7034,6 +7048,42 @@ mod tests {
     }
 
     #[test]
+    fn forward_check_lookups_sigterm_during_the_last_lookup_leaves_nothing_unlooked() {
+        // A signal during the last lookup still marks the run cut
+        // off, but every package was looked up: nothing is left
+        // in not_looked_up, so the INCOMPLETE line must not claim
+        // packages went unlooked.
+        let todo = vec![
+            ("home:foo".to_string(), "bar".to_string()),
+            ("home:foo".to_string(), "baz".to_string()),
+        ];
+        let interrupted = AtomicBool::new(false);
+        let calls = std::cell::Cell::new(0);
+        let run = forward_check_lookups(&todo, None, Instant::now(), &interrupted, |_, _| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                interrupted.store(true, Ordering::Relaxed);
+            }
+            Ok(forward_check_result(ForwardCheckVerdict::InFactory))
+        })
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 2);
+        assert!(run
+            .results
+            .iter()
+            .all(|result| result.verdict == ForwardCheckVerdict::InFactory));
+        assert!(run.not_looked_up.is_empty());
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Signalled));
+        let text = render_forward_check_text(&run);
+        assert!(
+            text.contains(
+                "# INCOMPLETE: stopped (interrupted (SIGTERM)) after the last package was looked up"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn forward_check_lookups_propagates_a_caller_fault() {
         let todo = vec![("home:foo".to_string(), "bar".to_string())];
         let interrupted = AtomicBool::new(false);
@@ -7064,10 +7114,44 @@ mod tests {
 
     #[test]
     fn render_forward_check_text_marks_an_incomplete_run() {
-        let results = vec![forward_check_result(ForwardCheckVerdict::Unknown)];
-        let text = render_forward_check_text(&results, Some(ForwardCheckCutOff::Deadline));
-        assert!(text.contains("# INCOMPLETE: stopped (deadline)"), "{text}");
-        let text = render_forward_check_text(&results, None);
+        let run = ForwardCheckRun {
+            results: vec![forward_check_result(ForwardCheckVerdict::Unknown)],
+            not_looked_up: vec!["home:foo/bar".to_string()],
+            cut_off: Some(ForwardCheckCutOff::Deadline),
+        };
+        let text = render_forward_check_text(&run);
+        assert!(
+            text.contains("# INCOMPLETE: stopped (deadline) before every package was looked up"),
+            "{text}"
+        );
+        let run = ForwardCheckRun {
+            results: vec![forward_check_result(ForwardCheckVerdict::InFactory)],
+            not_looked_up: Vec::new(),
+            cut_off: Some(ForwardCheckCutOff::Signalled),
+        };
+        let text = render_forward_check_text(&run);
+        assert!(
+            text.contains(
+                "# INCOMPLETE: stopped (interrupted (SIGTERM)) after the last package was looked up"
+            ),
+            "{text}"
+        );
+        let run = ForwardCheckRun {
+            results: Vec::new(),
+            not_looked_up: Vec::new(),
+            cut_off: Some(ForwardCheckCutOff::Signalled),
+        };
+        let text = render_forward_check_text(&run);
+        assert!(
+            text.contains("# INCOMPLETE: stopped (interrupted (SIGTERM)) during setup"),
+            "{text}"
+        );
+        let run = ForwardCheckRun {
+            results: vec![forward_check_result(ForwardCheckVerdict::InFactory)],
+            not_looked_up: Vec::new(),
+            cut_off: None,
+        };
+        let text = render_forward_check_text(&run);
         assert!(!text.contains("INCOMPLETE"), "{text}");
     }
 }
