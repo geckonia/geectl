@@ -3523,10 +3523,12 @@ impl<'a> ObsClient<'a> {
         };
         let who = read.sources.who(&who);
         // Job currency for the cells that need it: a `failed` cell
-        // with no recorded job is red at once (or pre-existing); an
-        // `ok` cell with no recorded job is undecidable, so it
-        // waits — "no status yet" is one answer for an absent
-        // package and for a succeeded cell with no recorded job.
+        // with no recorded job is red at once, unless the origin
+        // has the same `failed` — then it waits like an `ok` cell
+        // with no job, its sources unknown (#1064). An `ok` cell
+        // with no recorded job is undecidable, so it waits — "no
+        // status yet" is one answer for an absent package and for
+        // a succeeded cell with no recorded job.
         let mut failed = Vec::new();
         for cell in classification.failed {
             let currency = self.cell_currency(project, package, &cell, &read.sources)?;
@@ -6185,18 +6187,38 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
                 arch: cell.arch,
                 flavor: cell.flavor,
             }),
-            // Current sources, or no recorded job: red at once, or
-            // pre-existing when the origin has the same `failed`
-            // code, or never built this cell at all. A key the
-            // origin lacks is judged as this change's red: "no
-            // cell in the origin" is not "the origin never built
-            // it" (#1063).
+            // Current sources: red at once, or pre-existing when
+            // the origin has the same `failed` code, or never
+            // built this cell at all. No recorded job, origin has
+            // the same `failed`: the cell waits — its sources are
+            // unknown (#1064). A key the origin lacks is judged as
+            // this change's red: "no cell in the origin" is not
+            // "the origin never built it" (#1063).
             _ => {
                 let key = (
                     cell.repository.clone(),
                     cell.arch.clone(),
                     cell.flavor.clone(),
                 );
+                // No recorded job, origin has the same `failed`:
+                // the sources it built are unknown, so the cell
+                // waits like an `ok` cell with no job — it is not
+                // a settled pre-existing entry (#1064).
+                if currency.is_none() {
+                    if let Some(origin_cell) = input.origin_codes.get(&key) {
+                        if origin_cell.code == "failed" {
+                            pending.push(VerdictPending {
+                                state: "no build job recorded".to_string(),
+                                label: cell.label(),
+                                detail: "its sources are unknown".to_string(),
+                                repository: cell.repository,
+                                arch: cell.arch,
+                                flavor: cell.flavor,
+                            });
+                            continue;
+                        }
+                    }
+                }
                 // The judged detail, like the origin's: the
                 // pre-existing and red entries carry it, so a
                 // consumer can restore the comparison exactly.
@@ -9134,7 +9156,11 @@ mod tests {
     }
 
     #[test]
-    fn finish_verdict_failed_without_a_job_is_pre_existing_when_origin_has_it() {
+    fn finish_verdict_failed_without_a_job_is_pending_when_origin_has_it() {
+        // A `failed` cell with no recorded job, matched by the
+        // origin, is PENDING like an `ok` cell with no job: its
+        // sources are unknown, so it is not a settled
+        // pre-existing entry (#1064).
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
             "x86_64",
@@ -9162,15 +9188,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.pre_existing.is_empty());
+        assert!(outcome.red.is_empty());
         assert_eq!(
-            outcome.pre_existing,
-            vec![PreExistingCell {
-                code: "failed".to_string(),
-                label: "openSUSE_Factory/x86_64".to_string(),
-                detail: String::new(),
-                origin_code: Some("failed".to_string()),
-                origin_detail: Some(String::new()),
-            }]
+            outcome.pending,
+            vec![(
+                "no build job recorded".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                "its sources are unknown".to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_failed_without_a_job_matched_is_pending_beside_green() {
+        // The no-job wait does not block GREEN: a green cell from
+        // the current sources still returns GREEN, with the
+        // undecidable `failed` cell listed under pending (#1064).
+        let results = verdict_matrix(&[
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+            (
+                "openSUSE_Factory",
+                "aarch64",
+                "testpkg",
+                "failed",
+                false,
+                None,
+            ),
+        ]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, None))
+            .collect();
+        let ok = classification
+            .ok
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, currency(true)))
+            .collect();
+        let origin = origin_cell("openSUSE_Factory", "aarch64", "", "failed", None);
+        let outcome = finish_with_origin(
+            classification,
+            failed,
+            ok,
+            origin,
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert_eq!(outcome.green, vec!["openSUSE_Factory/x86_64".to_string()]);
+        assert!(outcome.pre_existing.is_empty());
+        assert!(outcome.red.is_empty());
+        assert_eq!(
+            outcome.pending,
+            vec![(
+                "no build job recorded".to_string(),
+                "openSUSE_Factory/aarch64".to_string(),
+                "its sources are unknown".to_string(),
+            )]
         );
     }
 
