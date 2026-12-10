@@ -32,7 +32,7 @@ use crate::xml::xml_unescape;
 use crate::xml::XmlDoc;
 use regex::Regex;
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// The build-results matrix for a project: one entry per
@@ -3602,6 +3602,68 @@ impl<'a> ObsClient<'a> {
                 last_job_ends.insert((repository, arch), jobs.first().and_then(|job| job.endtime));
             }
         }
+        // The never-built check (#1063): for a red or `failed`
+        // cell the origin has the cell for but with a different
+        // code, the origin's job history decides whether the cell
+        // ever built there. A key the origin lacks needs no read:
+        // it is judged on its own currency, never pre-existing.
+        // Stale cells wait on their own currency, so they need no
+        // read either; a `failed` cell with no recorded job needs
+        // none — the never-built rule applies only to a failure
+        // known to be from the current sources.
+        let mut origin_never_built: HashSet<(String, String, String)> = HashSet::new();
+        if let Some((origin_project, origin_package)) = &origin {
+            let mut seen: Vec<(String, String, String)> = Vec::new();
+            let mut check = |cell: &VerdictCell,
+                             currency: &Option<JobCurrency>,
+                             is_failed: bool|
+             -> Result<(), GeectlError> {
+                if matches!(currency, Some(currency) if !currency.current) {
+                    return Ok(());
+                }
+                if is_failed && currency.is_none() {
+                    return Ok(());
+                }
+                let key = (
+                    cell.repository.clone(),
+                    cell.arch.clone(),
+                    cell.flavor.clone(),
+                );
+                if seen.contains(&key) {
+                    return Ok(());
+                }
+                seen.push(key.clone());
+                let Some(origin_cell) = origin_codes.get(&key) else {
+                    return Ok(());
+                };
+                let same_code = if is_failed {
+                    origin_cell.code == "failed"
+                } else {
+                    is_pre_existing_against(cell, origin_cell)
+                };
+                if same_code {
+                    return Ok(());
+                }
+                let jobs = self.job_history(
+                    origin_project,
+                    &cell.repository,
+                    &cell.arch,
+                    Some(&format!("{origin_package}{}", cell.flavor)),
+                    Some(1),
+                    Some("succeeded"),
+                )?;
+                if jobs.is_empty() {
+                    origin_never_built.insert(key);
+                }
+                Ok(())
+            };
+            for (cell, currency) in &failed {
+                check(cell, currency, true)?;
+            }
+            for (cell, currency) in &red_cells {
+                check(cell, currency, false)?;
+            }
+        }
         finish_verdict(VerdictFinish {
             red: classification.red,
             failed,
@@ -3611,6 +3673,7 @@ impl<'a> ObsClient<'a> {
             pre_existing: classification.pre_existing,
             not_judged: classification.not_judged,
             origin_codes,
+            origin_never_built,
             origin: origin.map(|(project, _)| project),
             who,
             last_commit: read.last_commit,
@@ -5184,13 +5247,17 @@ pub struct PreExistingCell {
     pub label: String,
     /// The judged cell's detail, controls stripped and whitespace collapsed but not truncated — the same normalization as `origin_detail`, so the comparison restores exactly from the payload.
     pub detail: String,
-    /// The origin cell's code at the same key; None when the
-    /// origin never built this key.
+    /// The origin cell's code at the same key. None when
+    /// there is no origin cell to compare against: a red is
+    /// pre-existing only against an origin cell the verdict
+    /// compared it with, never against a key the origin lacks
+    /// (#1063).
     pub origin_code: Option<String>,
     /// The origin cell's detail, controls stripped and
     /// whitespace collapsed but not truncated, so the comparison
-    /// restores exactly from the payload; None when the origin
-    /// never built this key, empty when it had no detail.
+    /// restores exactly from the payload; None when there is no
+    /// origin cell to compare against, empty when it had no
+    /// detail.
     pub origin_detail: Option<String>,
 }
 
@@ -5896,22 +5963,18 @@ fn classify_verdict_cells(
                         origin_detail: Some(clean_detail(origin_cell.details.as_deref())),
                     });
                 }
-                // A red on a key the origin never built has no
-                // baseline: pre-existing too, but with no origin
-                // cell to compare against.
-                None if origin.is_some() => {
-                    classification.pre_existing.push(PreExistingCell {
-                        code: cell.code,
-                        label,
-                        detail,
-                        origin_code: None,
-                        origin_detail: None,
-                    });
-                }
                 _ => {
                     // Not pre-existing: the red awaits its job
                     // currency, like `failed` — a stale red waits
-                    // instead of failing the verdict at once.
+                    // instead of failing the verdict at once. A
+                    // red on a key the origin never built has no
+                    // baseline either: "no cell in the origin" is
+                    // not "the origin never built it" (#1063), so
+                    // it is judged on its own currency, never
+                    // pre-existing here. The never-built check —
+                    // the origin has the cell but no successful
+                    // build — runs in `check_verdict`, which can
+                    // read the origin's job history.
                     classification.red_cells.push(cell);
                 }
             }
@@ -6087,6 +6150,12 @@ struct VerdictFinish {
     pre_existing: Vec<PreExistingCell>,
     not_judged: Vec<(String, String)>,
     origin_codes: HashMap<(String, String, String), OriginCell>,
+    /// The keys whose origin cell exists but whose origin job
+    /// history shows no successful build: a red there is
+    /// never-built pre-existing, not this change's failure
+    /// (#1063). Computed in `check_verdict`, which reads the
+    /// origin's job history.
+    origin_never_built: HashSet<(String, String, String)>,
     origin: Option<String>,
     who: String,
     last_commit: Option<u64>,
@@ -6118,7 +6187,10 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
             }),
             // Current sources, or no recorded job: red at once, or
             // pre-existing when the origin has the same `failed`
-            // code — or never built this key at all.
+            // code, or never built this cell at all. A key the
+            // origin lacks is judged as this change's red: "no
+            // cell in the origin" is not "the origin never built
+            // it" (#1063).
             _ => {
                 let key = (
                     cell.repository.clone(),
@@ -6139,13 +6211,15 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
                             origin_detail: Some(clean_detail(origin_cell.details.as_deref())),
                         });
                     }
-                    None if input.origin.is_some() => {
+                    Some(origin_cell)
+                        if currency.is_some() && input.origin_never_built.contains(&key) =>
+                    {
                         pre_existing.push(PreExistingCell {
                             code: "failed".to_string(),
                             label: cell.label(),
                             detail,
-                            origin_code: None,
-                            origin_detail: None,
+                            origin_code: Some(origin_cell.code.clone()),
+                            origin_detail: Some(clean_detail(origin_cell.details.as_deref())),
                         });
                     }
                     _ => {
@@ -6157,8 +6231,10 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
     }
     // Red-code cells through the same currency check as `failed`:
     // a stale red waits, a current red — or one with no recorded
-    // job — is this change's failure. Pre-existing was already
-    // decided in classification, so a red here is red at once.
+    // job — is this change's failure, unless the origin never
+    // built this cell: then it is never-built pre-existing
+    // (#1063). Pre-existing was already decided in classification
+    // for the same code, so any other red here is red at once.
     for (cell, currency) in input.red_cells {
         match currency {
             Some(currency) if !currency.current => pending.push(VerdictPending {
@@ -6172,6 +6248,23 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
             _ => {
                 let detail = clean_detail(cell.details.as_deref());
                 let label = cell.label();
+                let key = (
+                    cell.repository.clone(),
+                    cell.arch.clone(),
+                    cell.flavor.clone(),
+                );
+                if let Some(origin_cell) = input.origin_codes.get(&key) {
+                    if input.origin_never_built.contains(&key) {
+                        pre_existing.push(PreExistingCell {
+                            code: cell.code.clone(),
+                            label,
+                            detail,
+                            origin_code: Some(origin_cell.code.clone()),
+                            origin_detail: Some(clean_detail(origin_cell.details.as_deref())),
+                        });
+                        continue;
+                    }
+                }
                 red.push((cell.code, label, detail));
             }
         }
@@ -7664,6 +7757,24 @@ mod tests {
         origin_codes: HashMap<(String, String, String), OriginCell>,
         origin: Option<String>,
     ) -> Result<VerdictOutcome, GeectlError> {
+        finish_with_never_built(
+            classification,
+            failed,
+            ok,
+            origin_codes,
+            origin,
+            HashSet::new(),
+        )
+    }
+
+    fn finish_with_never_built(
+        classification: VerdictClassification,
+        failed: Vec<(VerdictCell, Option<JobCurrency>)>,
+        ok: Vec<(VerdictCell, JobCurrency)>,
+        origin_codes: HashMap<(String, String, String), OriginCell>,
+        origin: Option<String>,
+        origin_never_built: HashSet<(String, String, String)>,
+    ) -> Result<VerdictOutcome, GeectlError> {
         finish_verdict(VerdictFinish {
             red: classification.red,
             red_cells: classification
@@ -7677,6 +7788,7 @@ mod tests {
             pre_existing: classification.pre_existing,
             not_judged: classification.not_judged,
             origin_codes,
+            origin_never_built,
             origin,
             who: "testproject/testpkg sources 0123456789ab".to_string(),
             last_commit: Some(1_700_000_000),
@@ -7698,6 +7810,7 @@ mod tests {
             pre_existing: classification.pre_existing,
             not_judged: classification.not_judged,
             origin_codes: HashMap::new(),
+            origin_never_built: HashSet::new(),
             origin: None,
             who: "testproject/testpkg sources 0123456789ab".to_string(),
             last_commit: Some(1_700_000_000),
@@ -7727,6 +7840,7 @@ mod tests {
             pre_existing: classification.pre_existing,
             not_judged: classification.not_judged,
             origin_codes: HashMap::new(),
+            origin_never_built: HashSet::new(),
             origin: None,
             who: "testproject/testpkg sources 0123456789ab".to_string(),
             last_commit,
@@ -8304,10 +8418,12 @@ mod tests {
     }
 
     #[test]
-    fn classify_verdict_never_built_origin_is_pre_existing() {
-        // A red on a key the origin never built has no baseline:
-        // pre-existing, with no origin cell — but only when there
-        // is an origin at all. With no origin, the red stays red.
+    fn classify_verdict_missing_origin_key_is_red() {
+        // A red on a key the origin never built has no baseline,
+        // and "no cell in the origin" is not "the origin never
+        // built it" (#1063): the red awaits its job currency
+        // instead of reading as pre-existing — whether or not
+        // there is an origin at all.
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
             "x86_64",
@@ -8320,18 +8436,16 @@ mod tests {
             verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
         let classification =
             classify_verdict_cells(cells, not_judged, &HashMap::new(), Some("openSUSE:Factory"));
-        assert!(classification.red.is_empty());
+        assert!(classification.pre_existing.is_empty());
+        assert_eq!(classification.red_cells.len(), 1);
+        assert_eq!(classification.red_cells[0].code, "broken");
         assert_eq!(
-            classification.pre_existing,
-            vec![PreExistingCell {
-                code: "broken".to_string(),
-                label: "openSUSE_Factory/x86_64".to_string(),
-                detail: String::new(),
-                origin_code: None,
-                origin_detail: None,
-            }]
+            classification.red_cells[0].label(),
+            "openSUSE_Factory/x86_64"
         );
-        // No origin at all: the same cell is this change's failure.
+        assert_eq!(classification.red_cells[0].details, None);
+        // No origin at all: the same cell is this change's failure
+        // too.
         let (cells, not_judged, _) =
             verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
         let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
@@ -8797,8 +8911,101 @@ mod tests {
 
     #[test]
     fn finish_verdict_failed_never_built_origin_is_pre_existing() {
-        // A judged `failed` on a key the origin never built is
-        // pre-existing, with no origin cell.
+        // A judged `failed` the origin never built — the origin
+        // has the cell but no successful build in its job history
+        // — is pre-existing, even though the codes differ (#1063).
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, Some(currency(true))))
+            .collect();
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "unresolvable", None);
+        let never_built = HashSet::from([(
+            "openSUSE_Factory".to_string(),
+            "x86_64".to_string(),
+            String::new(),
+        )]);
+        let outcome = finish_with_never_built(
+            classification,
+            failed,
+            vec![],
+            origin,
+            Some("openSUSE:Factory".to_string()),
+            never_built,
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(
+            outcome.pre_existing,
+            vec![PreExistingCell {
+                code: "failed".to_string(),
+                label: "openSUSE_Factory/x86_64".to_string(),
+                detail: String::new(),
+                origin_code: Some("unresolvable".to_string()),
+                origin_detail: Some(String::new()),
+            }]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_failed_missing_origin_key_is_red() {
+        // A judged `failed` from the current sources on a key the
+        // origin lacks — a flavour or repo the change introduces —
+        // is this change's red, never pre-existing (#1063).
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, Some(currency(true))))
+            .collect();
+        let outcome = finish_with_origin(
+            classification,
+            failed,
+            vec![],
+            HashMap::new(),
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert!(outcome.pre_existing.is_empty());
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "failed".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_failed_without_a_job_missing_origin_key_is_red() {
+        // The same key with no recorded job: still this change's
+        // red — the no-job wait of #1064 applies only when the
+        // origin has the same `failed` to match against.
         let results = verdict_matrix(&[(
             "openSUSE_Factory",
             "x86_64",
@@ -8824,15 +9031,104 @@ mod tests {
             Some("openSUSE:Factory".to_string()),
         )
         .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert!(outcome.pre_existing.is_empty());
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "failed".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_failed_cross_code_origin_built_before_is_red() {
+        // The origin has the cell with a different code and has
+        // built it successfully before: the judged `failed` is
+        // this change's red, not never-built pre-existing (#1063).
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, Some(currency(true))))
+            .collect();
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "unresolvable", None);
+        let outcome = finish_with_never_built(
+            classification,
+            failed,
+            vec![],
+            origin,
+            Some("openSUSE:Factory".to_string()),
+            HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert!(outcome.pre_existing.is_empty());
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "failed".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_red_never_built_origin_is_pre_existing() {
+        // A red-code cell the origin never built — the origin has
+        // the cell with a different code but no successful build —
+        // is pre-existing, like a `failed` cell (#1063).
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "broken",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "failed", None);
+        let classification =
+            classify_verdict_cells(cells, not_judged, &origin, Some("openSUSE:Factory"));
+        assert_eq!(classification.red_cells.len(), 1);
+        let never_built = HashSet::from([(
+            "openSUSE_Factory".to_string(),
+            "x86_64".to_string(),
+            String::new(),
+        )]);
+        let outcome = finish_with_never_built(
+            classification,
+            vec![],
+            vec![],
+            origin,
+            Some("openSUSE:Factory".to_string()),
+            never_built,
+        )
+        .unwrap();
         assert_eq!(outcome.verdict, BuildVerdict::Pending);
         assert_eq!(
             outcome.pre_existing,
             vec![PreExistingCell {
-                code: "failed".to_string(),
+                code: "broken".to_string(),
                 label: "openSUSE_Factory/x86_64".to_string(),
                 detail: String::new(),
-                origin_code: None,
-                origin_detail: None,
+                origin_code: Some("failed".to_string()),
+                origin_detail: Some(String::new()),
             }]
         );
     }
@@ -9814,6 +10110,68 @@ mod tests {
         assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert!(outcome.line.contains("sources (linked)"));
         assert_eq!(http.get_calls().len(), 7);
+    }
+
+    #[test]
+    fn build_verdict_failed_never_built_origin_is_pre_existing() {
+        // A linked `failed` from the current sources is
+        // pre-existing when the origin has the cell with a
+        // different code but no successful build in its job
+        // history: the cell never built in the origin, so the
+        // failure is not this change's (#1063). The never-built
+        // read is one job-history call against the origin.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"failed\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"openSUSE:Factory\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"failed\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" starttime=\"1700000001\"/></jobhistlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1&code=succeeded",
+                "<jobhistlist/>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.red.is_empty());
+        assert_eq!(
+            outcome.pre_existing,
+            vec![PreExistingCell {
+                code: "failed".to_string(),
+                label: "openSUSE_Factory/x86_64".to_string(),
+                detail: String::new(),
+                origin_code: Some("unresolvable".to_string()),
+                origin_detail: Some(String::new()),
+            }]
+        );
+        // Results, directory, origin results, history, link,
+        // origin history, judged job history, origin job history.
+        assert_eq!(http.get_calls().len(), 8);
     }
 
     #[test]
