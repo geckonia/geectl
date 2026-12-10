@@ -1,8 +1,10 @@
 //! `request` command group: read and act on OBS submit requests, and
 //! file new ones. Thin over the library (`ObsClient` request
 //! operations, `SrFiling`); every leaf returns the (payload, text)
-//! pair, so JSON and `--format text` agree on every id, name and
-//! state. No XML in any user-facing surface — typed values only.
+//! pair plus the exit code the outcome asks for
+//! (`CommandOutput`), so JSON and `--format text` agree on every
+//! id, name and state. No XML in any user-facing surface — typed
+//! values only.
 //!
 //! The command surface covers the full request inventory, but not
 //! its inconsistencies: every request operation lives under the
@@ -65,6 +67,7 @@
 //! to echo the full payload.
 
 use crate::auth::{obs_alias_vars, snapshot_env, OBS_USERNAME_VAR};
+use crate::cli::CommandOutput;
 use crate::cli_gitea::gitea_client;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
@@ -76,11 +79,11 @@ use crate::obs::request::{validate_request_id, validate_supersede_ids};
 use crate::obs::{
     AcceptCleanup, AcceptInfo, AddRolePayload, ChangeDevelPayload, CleanupStep, CveId,
     DeletePayload, DeleteTarget, DryRun, FiledMaintenanceIncident, FiledRequest,
-    ForwardActionResult, ForwardCheckResult, ForwardResult, FreshnessOutcome, MaintainershipReader,
-    MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel, ObsClient,
-    ReleasePayload, Request, RequestAction, RequestComment, RequestHistory, RequestReview,
-    RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState, RequestStateInfo,
-    ReviewState, ReviewTarget, SrFiling, SrPayload, FACTORY_PROJECT,
+    ForwardActionResult, ForwardCheckResult, ForwardCheckVerdict, ForwardResult, FreshnessOutcome,
+    MaintainershipReader, MaintenanceIncidentPayload, MaintenanceReleasePayload, NoRecordedDevel,
+    ObsClient, ReleasePayload, Request, RequestAction, RequestComment, RequestHistory,
+    RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState,
+    RequestStateInfo, ReviewState, ReviewTarget, SrFiling, SrPayload, FACTORY_PROJECT,
 };
 use crate::plan::{add_plan, add_plan_lines};
 use crate::pull_request::{
@@ -88,6 +91,11 @@ use crate::pull_request::{
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
+use std::time::{Duration, Instant};
 
 /// The `request` subcommands: one leaf per library operation, named
 /// after the operation in kebab-case.
@@ -193,6 +201,15 @@ pub enum RequestCommand {
     /// one verdict per package, from the open forwards, the Factory
     /// copy and the maintainer roles. A forward is filed only on
     /// DUE, or on MINE-DECLINED once the decline is fixed.
+    ///
+    /// With `--deadline-secs N` the run stops starting new lookups
+    /// after N seconds; the packages not looked up report UNKNOWN
+    /// and the payload carries `complete: false` with their names
+    /// in `not_looked_up`. A SIGTERM cuts the run off the same
+    /// way. The exit code is 0 when every package was looked up
+    /// and nothing needs action, 48 when any result is UNKNOWN or
+    /// the run was cut off, else 49 when something needs action
+    /// (DUE, MINE-DECLINED, a stale forward).
     ForwardCheck {
         /// The devel project and package: `<project> <package>` or
         /// `project/package` words. Exactly one pair, or `--batch`,
@@ -215,6 +232,11 @@ pub enum RequestCommand {
         /// to the authenticated username.
         #[arg(long)]
         user: Option<String>,
+        /// Deadline in seconds: start no new lookups after it, and
+        /// report the packages not looked up as UNKNOWN. Without
+        /// it the run has no time limit.
+        #[arg(long)]
+        deadline_secs: Option<u64>,
     },
     /// Answer what is open to and from this package: the open
     /// OBS submit requests naming the package as target or
@@ -659,15 +681,21 @@ pub struct ReleaseArgs {
     description: String,
 }
 
-/// Run one `request` subcommand, returning the (payload, text) pair:
-/// the JSON payload and a human rendering of the same data.
+/// Run one `request` subcommand, returning the command output:
+/// the JSON payload, a human rendering of the same data, and the
+/// exit code the outcome asks for (0 except `forward-check`,
+/// whose outcome codes are `forward_check_exit_code`).
 pub fn run(
     command: RequestCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
-    match command {
+) -> Result<CommandOutput, GeectlError> {
+    // The exit code is the forward-check outcome's; every other
+    // leaf exits 0. The forward-check arm assigns it from inside
+    // its client closure (see `forward_check_exit_code`).
+    let mut exit_code = 0u8;
+    let (payload, text) = match command {
         RequestCommand::Show { id } => with_client(debug, false, instance, |client| {
             let request = client.show_request(&id)?;
             let staleness = client.request_staleness(&request);
@@ -827,6 +855,7 @@ pub fn run(
             batch,
             since,
             user,
+            deadline_secs,
         } => {
             // Exactly one of --mine, packages, --batch.
             if [mine, !packages.is_empty(), batch.is_some()]
@@ -863,6 +892,14 @@ pub fn run(
                 None if !packages.is_empty() => parse_forward_check_pairs(&packages, "arguments")?,
                 None => Vec::new(),
             };
+            // The deadline and the SIGTERM flag share one cut-off:
+            // the clock starts here, before any lookup, and the
+            // flag is cleared and armed here, so a run cut off
+            // either way reports the packages it never reached
+            // as UNKNOWN instead of printing nothing.
+            let started = Instant::now();
+            let deadline = deadline_secs.map(Duration::from_secs);
+            arm_forward_check_interrupt(debug);
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
             with_client(debug, false, instance, |client| {
                 let user = resolve_forward_check_user(user.as_deref(), instance, client)?;
@@ -879,36 +916,38 @@ pub fn run(
                 // in git, and never otherwise, so a run over
                 // OBS-kept projects needs no token.
                 let gitea = forward_check_gitea(&gitea_http, debug, instance, client, &todo)?;
-                let mut results = Vec::new();
-                for (project, package) in &todo {
-                    let result = match client.forward_check(
-                        project,
-                        package,
-                        &user,
-                        gitea
-                            .as_ref()
-                            .map(|gitea| gitea as &dyn MaintainershipReader),
-                    ) {
-                        Ok(result) => result,
-                        Err(err)
-                            if err.kind() == ErrorKind::InvalidInput
-                                || err.kind() == ErrorKind::ConfigError =>
-                        {
-                            return Err(err);
-                        }
-                        Err(err) => ForwardCheckResult::unknown(
+                let run = forward_check_lookups(
+                    &todo,
+                    deadline,
+                    started,
+                    forward_check_interrupted_flag(),
+                    |project, package| {
+                        forward_check_lookup_result(
+                            client.forward_check(
+                                project,
+                                package,
+                                &user,
+                                gitea
+                                    .as_ref()
+                                    .map(|gitea| gitea as &dyn MaintainershipReader),
+                            ),
                             project,
                             package,
-                            &forward_check_unknown_detail(&err),
-                        ),
-                    };
-                    results.push(result);
-                }
+                        )
+                    },
+                )?;
+                let complete = run.cut_off.is_none();
                 let payload = json!({
-                    "results": results.iter().map(forward_check_json).collect::<Vec<_>>(),
-                    "count": results.len(),
+                    "results": run.results.iter().map(forward_check_json).collect::<Vec<_>>(),
+                    "count": run.results.len(),
+                    "complete": complete,
+                    "not_looked_up": run.not_looked_up,
                 });
-                Ok((payload, render_forward_check_text(&results)))
+                exit_code = forward_check_exit_code(&run.results, complete);
+                Ok((
+                    payload,
+                    render_forward_check_text(&run.results, run.cut_off),
+                ))
             })
         }
         RequestCommand::OpenSubmissions { project, package } => {
@@ -1378,7 +1417,12 @@ pub fn run(
                 Ok((filed, text))
             })
         }
-    }
+    }?;
+    Ok(CommandOutput {
+        payload,
+        text,
+        exit_code,
+    })
 }
 
 /// The filing text for `file-change-devel`: the filed (or
@@ -3763,6 +3807,180 @@ fn render_request_list(header: &str, requests: &[Request]) -> String {
     )
 }
 
+/// The SIGTERM cut-off flag for a forward-check run, shared with
+/// the signal handler: `signal-hook` owns an `Arc` of it, so it
+/// lives behind a `OnceLock` rather than as a plain `static`.
+/// The handler sets it, the lookup loop reads it before every
+/// new lookup. A run that never arms it never reads it.
+static FORWARD_CHECK_INTERRUPTED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+/// The SIGTERM cut-off flag, created on first use.
+fn forward_check_interrupted_flag() -> &'static Arc<AtomicBool> {
+    FORWARD_CHECK_INTERRUPTED.get_or_init(|| Arc::new(AtomicBool::new(false)))
+}
+
+/// Clear and arm the SIGTERM cut-off for a forward-check run: a
+/// SIGTERM during the run stops new lookups, and the run reports
+/// the unreached packages as UNKNOWN with the partial payload.
+/// Registration failure degrades to the deadline only: the run
+/// still cuts off on time, just not on the signal.
+fn arm_forward_check_interrupt(debug: &Debug) {
+    forward_check_interrupted_flag().store(false, Ordering::Relaxed);
+    if let Err(err) = signal_hook::flag::register(
+        signal_hook::consts::SIGTERM,
+        Arc::clone(forward_check_interrupted_flag()),
+    ) {
+        debug.emit(&format!("forward-check: SIGTERM handler not armed: {err}"));
+    }
+}
+
+/// How a forward-check run was cut off before every package was
+/// looked up: the deadline passed, or SIGTERM arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardCheckCutOff {
+    /// The deadline passed before the package was looked up.
+    Deadline,
+    /// SIGTERM arrived before the package was looked up.
+    Signalled,
+}
+
+impl ForwardCheckCutOff {
+    /// The UNKNOWN detail for a package this cut-off never reached.
+    fn not_looked_up_reason(self) -> &'static str {
+        match self {
+            ForwardCheckCutOff::Deadline => "not looked up (deadline)",
+            ForwardCheckCutOff::Signalled => "not looked up (interrupted)",
+        }
+    }
+
+    /// The text marker for the cut-off: the reason the run stopped.
+    fn marker(self) -> &'static str {
+        match self {
+            ForwardCheckCutOff::Deadline => "deadline",
+            ForwardCheckCutOff::Signalled => "interrupted (SIGTERM)",
+        }
+    }
+}
+
+/// Run the forward-check lookups over `todo` in order, stopping
+/// before any new lookup once the deadline has passed or SIGTERM
+/// was received: the packages never reached report UNKNOWN, and
+/// their `project/package` names come back in `not_looked_up`, so
+/// the caller can tell a cut-off run from a complete one. A
+/// lookup error that is the caller's fault (InvalidInput,
+/// ConfigError) aborts the run, like the single-package path;
+/// any other lookup failure is that package's UNKNOWN row. The
+/// deadline is checked before every lookup, so a slow lookup
+/// cannot start past it — but one already running finishes first.
+/// The outcome of a forward-check lookup run: one result per
+/// package, the packages never looked up, and how the run was
+/// cut off, if it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ForwardCheckRun {
+    /// One result per package, in `todo` order.
+    results: Vec<ForwardCheckResult>,
+    /// The `project/package` names never looked up.
+    not_looked_up: Vec<String>,
+    /// How the run was cut off, if it was.
+    cut_off: Option<ForwardCheckCutOff>,
+}
+
+fn forward_check_lookups(
+    todo: &[(String, String)],
+    deadline: Option<Duration>,
+    started: Instant,
+    interrupted: &AtomicBool,
+    mut lookup: impl FnMut(&str, &str) -> Result<ForwardCheckResult, GeectlError>,
+) -> Result<ForwardCheckRun, GeectlError> {
+    let mut results = Vec::new();
+    let mut not_looked_up = Vec::new();
+    let mut cut_off = None;
+    for (project, package) in todo {
+        if cut_off.is_none() {
+            if let Some(deadline) = deadline {
+                if started.elapsed() >= deadline {
+                    cut_off = Some(ForwardCheckCutOff::Deadline);
+                }
+            }
+            if cut_off.is_none() && interrupted.load(Ordering::Relaxed) {
+                cut_off = Some(ForwardCheckCutOff::Signalled);
+            }
+        }
+        if let Some(reason) = cut_off {
+            results.push(ForwardCheckResult::unknown(
+                project,
+                package,
+                reason.not_looked_up_reason(),
+            ));
+            not_looked_up.push(format!("{project}/{package}"));
+            continue;
+        }
+        results.push(lookup(project, package)?);
+    }
+    Ok(ForwardCheckRun {
+        results,
+        not_looked_up,
+        cut_off,
+    })
+}
+
+/// Map one forward-check lookup outcome: a caller fault
+/// (InvalidInput, ConfigError) aborts the run, like the
+/// single-package path; any other lookup failure is that
+/// package's UNKNOWN row, so one unreadable package never
+/// fails the batch.
+fn forward_check_lookup_result(
+    outcome: Result<ForwardCheckResult, GeectlError>,
+    project: &str,
+    package: &str,
+) -> Result<ForwardCheckResult, GeectlError> {
+    match outcome {
+        Ok(result) => Ok(result),
+        Err(err)
+            if err.kind() == ErrorKind::InvalidInput || err.kind() == ErrorKind::ConfigError =>
+        {
+            Err(err)
+        }
+        Err(err) => Ok(ForwardCheckResult::unknown(
+            project,
+            package,
+            &forward_check_unknown_detail(&err),
+        )),
+    }
+}
+
+/// The process exit code for a forward-check run: 48 when any
+/// result is UNKNOWN or the run was cut off, 49 when the run is
+/// complete but something needs action, 0 otherwise. The codes
+/// sit above the error store's (1–47): they are outcome codes,
+/// not error codes — an UNKNOWN verdict is a result, not a
+/// failure. UNKNOWN wins over action-needed: a cut-off run must
+/// not read as a complete action list.
+fn forward_check_exit_code(results: &[ForwardCheckResult], complete: bool) -> u8 {
+    if !complete
+        || results
+            .iter()
+            .any(|result| result.verdict == ForwardCheckVerdict::Unknown)
+    {
+        return 48;
+    }
+    if results.iter().any(forward_check_needs_action) {
+        return 49;
+    }
+    0
+}
+
+/// Whether one result needs action from the caller: a forward to
+/// file (DUE), a declined forward of theirs to fix (MINE-DECLINED),
+/// or a forward that no longer carries the current sources (a
+/// stale forward, `current: false`).
+fn forward_check_needs_action(result: &ForwardCheckResult) -> bool {
+    matches!(
+        result.verdict,
+        ForwardCheckVerdict::Due | ForwardCheckVerdict::MineDeclined
+    ) || result.current == Some(false)
+}
+
 /// The detail of an UNKNOWN row: the error's context when it
 /// carries one — the actionable part — else the whole error.
 /// The kind prefix and generic message would eat the 160-char
@@ -3794,8 +4012,14 @@ fn forward_check_json(result: &ForwardCheckResult) -> Value {
 
 /// One `{prj}/{pkg}  {VERDICT} {detail}` line per package, then
 /// the `# N package(s): ...` count — the script's lines, so a run
-/// cut off before the count never reads as "nothing due".
-fn render_forward_check_text(results: &[ForwardCheckResult]) -> String {
+/// cut off before the count never reads as "nothing due". A
+/// cut-off run adds an `# INCOMPLETE: ...` line naming why it
+/// stopped, so the text cannot be mistaken for a complete run
+/// either.
+fn render_forward_check_text(
+    results: &[ForwardCheckResult],
+    cut_off: Option<ForwardCheckCutOff>,
+) -> String {
     let mut lines: Vec<String> = results
         .iter()
         .map(|result| {
@@ -3821,6 +4045,12 @@ fn render_forward_check_text(results: &[ForwardCheckResult]) -> String {
             .join(", ")
     };
     lines.push(format!("# {} package(s): {summary}", results.len()));
+    if let Some(cut_off) = cut_off {
+        lines.push(format!(
+            "# INCOMPLETE: stopped ({}) before every package was looked up",
+            cut_off.marker()
+        ));
+    }
     lines.join("\n")
 }
 
@@ -6579,5 +6809,190 @@ mod tests {
         let client = bearer_client(&http);
         let err = resolve_forward_check_user(None, None, &client).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    fn forward_check_result(verdict: ForwardCheckVerdict) -> ForwardCheckResult {
+        ForwardCheckResult {
+            project: "home:foo".to_string(),
+            package: "bar".to_string(),
+            verdict,
+            detail: String::new(),
+            request_id: None,
+            request_creator: None,
+            request_state: None,
+            current: None,
+        }
+    }
+
+    #[test]
+    fn clap_forward_check_deadline_secs_parses() {
+        let cli =
+            TestCli::try_parse_from(["geectl", "forward-check", "--mine", "--deadline-secs", "30"])
+                .expect("forward-check parses");
+        match cli.command {
+            RequestCommand::ForwardCheck {
+                deadline_secs,
+                mine,
+                ..
+            } => {
+                assert!(mine);
+                assert_eq!(deadline_secs, Some(30));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = TestCli::try_parse_from(["geectl", "forward-check", "--mine"])
+            .expect("forward-check parses");
+        assert!(matches!(
+            cli.command,
+            RequestCommand::ForwardCheck {
+                deadline_secs: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn forward_check_exit_code_is_zero_when_clean() {
+        let results = vec![forward_check_result(ForwardCheckVerdict::InFactory)];
+        assert_eq!(forward_check_exit_code(&results, true), 0);
+    }
+
+    #[test]
+    fn forward_check_exit_code_is_48_on_unknown_or_cut_off() {
+        let unknown = vec![forward_check_result(ForwardCheckVerdict::Unknown)];
+        assert_eq!(forward_check_exit_code(&unknown, true), 48);
+        let clean = vec![forward_check_result(ForwardCheckVerdict::InFactory)];
+        assert_eq!(forward_check_exit_code(&clean, false), 48);
+        let mixed = vec![
+            forward_check_result(ForwardCheckVerdict::Due),
+            forward_check_result(ForwardCheckVerdict::Unknown),
+        ];
+        assert_eq!(forward_check_exit_code(&mixed, true), 48);
+    }
+
+    #[test]
+    fn forward_check_exit_code_is_49_when_action_is_needed() {
+        for verdict in [ForwardCheckVerdict::Due, ForwardCheckVerdict::MineDeclined] {
+            let results = vec![forward_check_result(verdict)];
+            assert_eq!(forward_check_exit_code(&results, true), 49);
+        }
+        let mut stale = forward_check_result(ForwardCheckVerdict::Forwarded);
+        stale.current = Some(false);
+        assert_eq!(forward_check_exit_code(&[stale], true), 49);
+        let mut current = forward_check_result(ForwardCheckVerdict::Forwarded);
+        current.current = Some(true);
+        assert_eq!(forward_check_exit_code(&[current], true), 0);
+    }
+
+    #[test]
+    fn forward_check_lookups_without_deadline_looks_up_everything() {
+        let todo = vec![
+            ("home:foo".to_string(), "bar".to_string()),
+            ("home:foo".to_string(), "baz".to_string()),
+        ];
+        let interrupted = AtomicBool::new(false);
+        let run = forward_check_lookups(
+            &todo,
+            None,
+            Instant::now(),
+            &interrupted,
+            |project, package| {
+                Ok(ForwardCheckResult::unknown(
+                    project,
+                    package,
+                    "lookup failed",
+                ))
+            },
+        )
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 2);
+        assert!(run.not_looked_up.is_empty());
+        assert_eq!(run.cut_off, None);
+    }
+
+    #[test]
+    fn forward_check_lookups_deadline_cuts_off_before_new_lookups() {
+        let todo = vec![
+            ("home:foo".to_string(), "bar".to_string()),
+            ("home:foo".to_string(), "baz".to_string()),
+        ];
+        let interrupted = AtomicBool::new(false);
+        let calls = std::cell::Cell::new(0);
+        let run = forward_check_lookups(
+            &todo,
+            Some(Duration::ZERO),
+            Instant::now(),
+            &interrupted,
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Ok(forward_check_result(ForwardCheckVerdict::InFactory))
+            },
+        )
+        .expect("lookups run");
+        assert_eq!(calls.get(), 0, "no lookup starts past the deadline");
+        assert_eq!(run.results.len(), 2);
+        assert!(run
+            .results
+            .iter()
+            .all(|result| result.verdict == ForwardCheckVerdict::Unknown));
+        assert!(run
+            .results
+            .iter()
+            .all(|result| result.detail == "not looked up (deadline)"));
+        assert_eq!(run.not_looked_up, vec!["home:foo/bar", "home:foo/baz"]);
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Deadline));
+    }
+
+    #[test]
+    fn forward_check_lookups_sigterm_cuts_off() {
+        let todo = vec![("home:foo".to_string(), "bar".to_string())];
+        let interrupted = AtomicBool::new(true);
+        let run = forward_check_lookups(&todo, None, Instant::now(), &interrupted, |_, _| {
+            Ok(forward_check_result(ForwardCheckVerdict::InFactory))
+        })
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 1);
+        assert_eq!(run.results[0].verdict, ForwardCheckVerdict::Unknown);
+        assert_eq!(run.results[0].detail, "not looked up (interrupted)");
+        assert_eq!(run.not_looked_up, vec!["home:foo/bar"]);
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Signalled));
+    }
+
+    #[test]
+    fn forward_check_lookups_propagates_a_caller_fault() {
+        let todo = vec![("home:foo".to_string(), "bar".to_string())];
+        let interrupted = AtomicBool::new(false);
+        let err = forward_check_lookups(&todo, None, Instant::now(), &interrupted, |_, _| {
+            Err(GeectlError::new(ErrorKind::InvalidInput, "bad"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn forward_check_lookup_result_maps_a_failed_lookup_to_unknown() {
+        let result = forward_check_lookup_result(
+            Err(GeectlError::new(ErrorKind::ServerError, "boom")),
+            "home:foo",
+            "bar",
+        )
+        .expect("a failed lookup is a row, not an error");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        let err = forward_check_lookup_result(
+            Err(GeectlError::new(ErrorKind::InvalidInput, "bad")),
+            "home:foo",
+            "bar",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn render_forward_check_text_marks_an_incomplete_run() {
+        let results = vec![forward_check_result(ForwardCheckVerdict::Unknown)];
+        let text = render_forward_check_text(&results, Some(ForwardCheckCutOff::Deadline));
+        assert!(text.contains("# INCOMPLETE: stopped (deadline)"), "{text}");
+        let text = render_forward_check_text(&results, None);
+        assert!(!text.contains("INCOMPLETE"), "{text}");
     }
 }

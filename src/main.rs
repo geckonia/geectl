@@ -4,14 +4,15 @@
 //! Missing required input fails fast with a structured error naming the
 //! missing flag. Stdout carries only the result payload (JSON by default);
 //! every diagnostic, warning, and error goes to stderr. There is exactly
-//! one exit path: the error kind's exit code.
+//! one exit path: the error kind's exit code, or the outcome
+//! code a command returns with its payload.
 
 use clap::Parser;
 use geectl::auth::{
     load_dotenv, obs_alias_vars, same_api_url, AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth,
     GiteaSshKey,
 };
-use geectl::cli::{Cli, Command, ConfigCommand, Format};
+use geectl::cli::{Cli, Command, CommandOutput, ConfigCommand, Format};
 use geectl::config;
 use geectl::debug::Debug;
 use geectl::error::{ErrorKind, GeectlError};
@@ -28,40 +29,43 @@ fn run(
     debug: &Debug,
     format: Format,
     format_source: &'static str,
-) -> Result<String, GeectlError> {
+) -> Result<(String, u8), GeectlError> {
     let instance = cli.instance.as_deref();
-    let (payload, text) = match cli.command {
+    let output = match cli.command {
         Some(Command::Version) | None => {
             let payload = json!({
                 "name": "geectl",
                 "version": env!("CARGO_PKG_VERSION"),
             });
             let text = format!("geectl {}", env!("CARGO_PKG_VERSION"));
-            (payload, text)
+            CommandOutput::from((payload, text))
         }
         Some(Command::Request { command }) => {
             geectl::cli_request::run(*command, debug, cli.live, instance)?
         }
         Some(Command::Build { command }) => {
-            geectl::cli_build::run_build(debug, command, cli.live, instance)?
+            geectl::cli_build::run_build(debug, command, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Check { command }) => {
-            geectl::cli_check::run_check(debug, command, cli.live, instance)?
+            geectl::cli_check::run_check(debug, command, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::LocalBuild { command }) => {
-            geectl::cli_local_build::run_local_build(debug, command, cli.live, instance)?
+            geectl::cli_local_build::run_local_build(debug, command, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Config { command }) => match command {
             ConfigCommand::Show { resolve_identity } => {
                 let payload =
                     config_show_payload(format, format_source, instance, debug, resolve_identity)?;
                 let text = render_config_show_text(&payload);
-                (payload, text)
+                CommandOutput::from((payload, text))
             }
             ConfigCommand::Init => {
                 let payload = config_init_payload()?;
                 let text = render_config_init_text(&payload);
-                (payload, text)
+                CommandOutput::from((payload, text))
             }
             ConfigCommand::ImportOscrc {
                 oscrc,
@@ -77,36 +81,44 @@ fn run(
                     cli.live,
                 )?;
                 let text = render_config_import_oscrc_text(&payload);
-                (payload, text)
+                CommandOutput::from((payload, text))
             }
         },
         Some(Command::Remote { command }) => {
-            geectl::cli_remote::run_remote(command, debug, cli.live, instance)?
+            geectl::cli_remote::run_remote(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Branch { command }) => {
-            geectl::cli_branch::run_branch(*command, debug, cli.live, instance)?
+            geectl::cli_branch::run_branch(*command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Maintenance { command }) => {
-            let (payload, text) = geectl::cli_maintenance::run(command, debug, cli.live, instance)?;
-            (payload, text)
+            geectl::cli_maintenance::run(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Service { command }) => {
-            geectl::cli_service::run_service(command, debug, cli.live, instance)?
+            geectl::cli_service::run_service(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Gitea { command }) => {
-            geectl::cli_gitea::run_gitea(command, debug, cli.live, instance)?
+            geectl::cli_gitea::run_gitea(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::PullRequest { command }) => {
-            geectl::cli_pull_request::run_pull_request(command, debug, cli.live, instance)?
+            geectl::cli_pull_request::run_pull_request(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Person { command }) => {
-            geectl::cli_person::run_person(command, debug, cli.live, instance)?
+            geectl::cli_person::run_person(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Meta { command }) => {
-            geectl::cli_meta::run_meta(command, debug, cli.live, instance)?
+            geectl::cli_meta::run_meta(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Changelog { command }) => {
-            geectl::cli_changelog::run_changelog(command, debug, cli.live, instance)?
+            geectl::cli_changelog::run_changelog(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Checkout {
             project,
@@ -119,12 +131,15 @@ fn run(
             debug,
             cli.live,
             instance,
-        )?,
+        )
+        .map(CommandOutput::from)?,
         Some(Command::CheckoutPr { reference }) => {
-            geectl::cli_working_copy::checkout_pr(&reference, debug, cli.live, instance)?
+            geectl::cli_working_copy::checkout_pr(&reference, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Adopt { dir, recursive }) => {
-            geectl::cli_working_copy::adopt(dir.as_deref(), recursive, debug, cli.live, instance)?
+            geectl::cli_working_copy::adopt(dir.as_deref(), recursive, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
         Some(Command::Update {
             rev,
@@ -137,13 +152,26 @@ fn run(
             debug,
             cli.live,
             instance,
-        )?,
-        Some(Command::Push) => geectl::cli_working_copy::push(debug, cli.live, instance)?,
-        Some(Command::Status) => geectl::cli_working_copy::status(debug)?,
-        Some(Command::Diff) => geectl::cli_working_copy::diff(debug, instance)?,
-        Some(Command::Add { files }) => geectl::cli_working_copy::add(&files, debug, cli.live)?,
-        Some(Command::Rm { files }) => geectl::cli_working_copy::rm(&files, debug, cli.live)?,
-        Some(Command::Addremove) => geectl::cli_working_copy::addremove(debug, cli.live)?,
+        )
+        .map(CommandOutput::from)?,
+        Some(Command::Push) => {
+            geectl::cli_working_copy::push(debug, cli.live, instance).map(CommandOutput::from)?
+        }
+        Some(Command::Status) => {
+            geectl::cli_working_copy::status(debug).map(CommandOutput::from)?
+        }
+        Some(Command::Diff) => {
+            geectl::cli_working_copy::diff(debug, instance).map(CommandOutput::from)?
+        }
+        Some(Command::Add { files }) => {
+            geectl::cli_working_copy::add(&files, debug, cli.live).map(CommandOutput::from)?
+        }
+        Some(Command::Rm { files }) => {
+            geectl::cli_working_copy::rm(&files, debug, cli.live).map(CommandOutput::from)?
+        }
+        Some(Command::Addremove) => {
+            geectl::cli_working_copy::addremove(debug, cli.live).map(CommandOutput::from)?
+        }
         Some(Command::Commit {
             message,
             noservice,
@@ -161,17 +189,26 @@ fn run(
             cli.live,
             instance,
             geectl::obs::DevelGuardBypass::from_flag(force),
-        )?,
-        Some(Command::Pull) => geectl::cli_working_copy::pull(debug, cli.live, instance)?,
-        Some(Command::Resolve) => geectl::cli_working_copy::resolve(debug, cli.live)?,
+        )
+        .map(CommandOutput::from)?,
+        Some(Command::Pull) => {
+            geectl::cli_working_copy::pull(debug, cli.live, instance).map(CommandOutput::from)?
+        }
+        Some(Command::Resolve) => {
+            geectl::cli_working_copy::resolve(debug, cli.live).map(CommandOutput::from)?
+        }
         Some(Command::Prjconf { command }) => {
-            geectl::cli_prjconf::run_prjconf(command, debug, cli.live, instance)?
+            geectl::cli_prjconf::run_prjconf(command, debug, cli.live, instance)
+                .map(CommandOutput::from)?
         }
     };
-    Ok(match format {
-        Format::Json => payload.to_string(),
-        Format::Text => text,
-    })
+    Ok((
+        match format {
+            Format::Json => output.payload.to_string(),
+            Format::Text => output.text,
+        },
+        output.exit_code,
+    ))
 }
 
 /// Resolve the output format: the `--format` flag wins, then the
@@ -1131,8 +1168,8 @@ fn real_main() -> ExitCode {
         }
     };
     let code = match run(cli, &debug, format, format_source) {
-        Ok(payload) => match write_payload(&payload) {
-            Ok(()) => ExitCode::from(0),
+        Ok((payload, exit_code)) => match write_payload(&payload) {
+            Ok(()) => ExitCode::from(exit_code),
             Err(err) => {
                 write_error(&err, format);
                 ExitCode::from(err.exit_code() as u8)
@@ -1333,8 +1370,8 @@ fn run_osc_step(debug: &Debug, argv: &[OsString]) -> ExitCode {
         Err(code) => return code,
     };
     match run(cli, debug, Format::Text, "osc-shim") {
-        Ok(payload) => match write_payload(&payload) {
-            Ok(()) => ExitCode::from(0),
+        Ok((payload, exit_code)) => match write_payload(&payload) {
+            Ok(()) => ExitCode::from(exit_code),
             Err(err) => {
                 write_error(&err, Format::Text);
                 ExitCode::from(err.exit_code() as u8)
@@ -1362,7 +1399,7 @@ fn run_branch_checkout(
         Err(code) => return code,
     };
     let text = match run(cli, debug, Format::Text, "osc-shim") {
-        Ok(text) => text,
+        Ok((text, _)) => text,
         Err(err) => {
             write_error(&err, Format::Text);
             return ExitCode::from(err.exit_code() as u8);
@@ -1434,7 +1471,7 @@ mod tests {
     #[test]
     fn version_payload_is_json_with_name_and_version() {
         let cli = Cli::parse_from(["geectl", "version"]);
-        let payload = run(cli, &Debug::disabled(), Format::Json, "default").unwrap();
+        let (payload, _) = run(cli, &Debug::disabled(), Format::Json, "default").unwrap();
         let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(value["name"], "geectl");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));

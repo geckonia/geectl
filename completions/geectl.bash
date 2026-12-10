@@ -13838,7 +13838,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__request__subcmd__forward__subcmd__check)
-            opts="-h --mine --batch --since --user --format --debug --debug-body --live --instance --help"
+            opts="-h --mine --batch --since --user --deadline-secs --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -13853,6 +13853,10 @@ _geectl() {
                     return 0
                     ;;
                 --user)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --deadline-secs)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

@@ -9,6 +9,7 @@ use crate::{
     cli_meta, cli_person, cli_prjconf, cli_pull_request, cli_remote, cli_request, cli_service,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use serde_json::Value;
 use std::path::PathBuf;
 
 /// The output format. JSON is the default; it is the only format an agent
@@ -26,6 +27,38 @@ impl Format {
         match self {
             Format::Json => "json",
             Format::Text => "text",
+        }
+    }
+}
+
+/// A leaf command's output: the JSON payload, the text rendering of
+/// the same data, and the process exit code the outcome asks for.
+///
+/// Every leaf command returns the (payload, text) pair; the pair
+/// converts here with exit code 0. A command whose outcome is not
+/// clean — `request forward-check` with an UNKNOWN verdict, a cut-off
+/// run, or something needing action — sets a non-zero code instead.
+/// Error exits still come only from the error store (`error.rs`);
+/// the binary stays the single place that turns a code into a
+/// process exit, so the one-exit-path rule holds: this carries an
+/// outcome code, never an error identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// The JSON payload.
+    pub payload: Value,
+    /// The text rendering of the same data.
+    pub text: String,
+    /// The process exit code for this outcome: 0 when the run is
+    /// clean, a non-zero outcome code otherwise.
+    pub exit_code: u8,
+}
+
+impl From<(Value, String)> for CommandOutput {
+    fn from((payload, text): (Value, String)) -> Self {
+        CommandOutput {
+            payload,
+            text,
+            exit_code: 0,
         }
     }
 }
