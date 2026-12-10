@@ -391,6 +391,23 @@ fn request_forward_check_with_invalid_since_with_mine_fails() {
 }
 
 #[test]
+fn request_forward_check_with_invalid_deadline_secs_fails() {
+    let dir = TempDir::new();
+    let out = geectl_isolated(&dir)
+        .args([
+            "request",
+            "forward-check",
+            "--mine",
+            "--deadline-secs",
+            "abc",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "invalid_input");
+}
+
+#[test]
 fn request_forward_check_with_missing_batch_fails() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)

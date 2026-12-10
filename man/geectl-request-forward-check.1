@@ -4,9 +4,11 @@
 .SH NAME
 geectl\-request\-forward\-check \- Check whether a devel package\*(Aqs current sources are already on their way to openSUSE:Factory, and who may forward them: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE\-DECLINED once the decline is fixed
 .SH SYNOPSIS
-\fBgeectl request forward\-check\fR [\fB\-\-mine\fR] [\fB\-\-batch\fR] [\fB\-\-since\fR] [\fB\-\-user\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIPACKAGES\fR] 
+\fBgeectl request forward\-check\fR [\fB\-\-mine\fR] [\fB\-\-batch\fR] [\fB\-\-since\fR] [\fB\-\-user\fR] [\fB\-\-deadline\-secs\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIPACKAGES\fR] 
 .SH DESCRIPTION
-Check whether a devel package\*(Aqs current sources are already on their way to openSUSE:Factory, and who may forward them: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE\-DECLINED once the decline is fixed
+Check whether a devel package\*(Aqs current sources are already on their way to openSUSE:Factory, and who may forward them: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE\-DECLINED once the decline is fixed.
+.PP
+With `\-\-deadline\-secs N` the run stops starting new lookups after N seconds; the packages not looked up report UNKNOWN and the payload carries `complete: false` with their names in `not_looked_up`. A SIGTERM cuts the run off the same way. The exit code is 0 when every package was looked up and nothing needs action, 48 when any result is UNKNOWN or the run was cut off, else 49 when something needs action (DUE, MINE\-DECLINED, a stale forward).
 .SH OPTIONS
 .TP
 \fB\-\-mine\fR
@@ -21,8 +23,11 @@ Only with `\-\-mine`: the cut\-off date, `YYYY\-MM\-DD`
 \fB\-\-user\fR \fI<USER>\fR
 The OBS account the verdicts are judged for. Defaults to the authenticated username
 .TP
+\fB\-\-deadline\-secs\fR \fI<DEADLINE_SECS>\fR
+Deadline in seconds: start no new lookups after it, and report the packages not looked up as UNKNOWN. Without it the run has no time limit
+.TP
 \fB\-h\fR, \fB\-\-help\fR
-Print help
+Print help (see a summary with \*(Aq\-h\*(Aq)
 .TP
 [\fIPACKAGES\fR]
 The devel project and package: `<project> <package>` or `project/package` words. Exactly one pair, or `\-\-batch`, or `\-\-mine`
