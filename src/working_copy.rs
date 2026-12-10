@@ -5983,12 +5983,9 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
                 return true;
             }
             // An EntrySequence finding refuses only inside an added entry's
-            // span. No scope computed for the file keeps the
-            // finding: the gate fails closed, never open.
-            match added_spans.get(finding.file.as_str()) {
-                None => true,
-                Some(spans) => entry_sequence_finding_refuses(finding, spans),
-            }
+            // span. Every staged file has a scope computed above, so the
+            // lookup always hits.
+            entry_sequence_finding_refuses(finding, &added_spans[finding.file.as_str()])
         })
         .collect();
     let lines: Vec<String> = findings
