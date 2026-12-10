@@ -3880,24 +3880,13 @@ impl ForwardCheckCutOff {
     }
 }
 
-/// Run the forward-check lookups over `todo` in order, stopping
-/// before any new lookup once the deadline has passed or SIGTERM
-/// was received: the packages never reached report UNKNOWN, and
-/// their `project/package` names come back in `not_looked_up`
-/// (empty when the cut-off hit during setup with an empty todo
-/// or during the last lookup); the `cut_off` field marks the run
-/// cut off either way. A
-/// lookup error that is the caller's fault (InvalidInput,
-/// ConfigError) aborts the run, like the single-package path;
-/// any other lookup failure is that package's UNKNOWN row. The
-/// deadline is checked before every lookup, so a slow lookup
-/// cannot start past it — but one already running finishes first.
-/// The flag is checked once more after the loop, so a signal
-/// during setup still cuts off an empty todo instead of reading
-/// complete.
 /// The outcome of a forward-check lookup run: one result per
 /// package, the packages never looked up, and how the run was
-/// cut off, if it was.
+/// cut off, if it was. The `cut_off` field marks the run cut off
+/// either way: the packages never reached report UNKNOWN, and
+/// their `project/package` names come back in `not_looked_up`
+/// (empty when the cut-off hit during setup with an empty todo
+/// or during the last lookup).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ForwardCheckRun {
     /// One result per package, in `todo` order.
@@ -3908,6 +3897,16 @@ struct ForwardCheckRun {
     cut_off: Option<ForwardCheckCutOff>,
 }
 
+/// Run the forward-check lookups over `todo` in order, stopping
+/// before any new lookup once the deadline has passed or SIGTERM
+/// was received. A lookup error that is the caller's fault
+/// (InvalidInput, ConfigError) aborts the run, like the
+/// single-package path; any other lookup failure is that
+/// package's UNKNOWN row. The deadline is checked before every
+/// lookup, so a slow lookup cannot start past it — but one
+/// already running finishes first. The flag is checked once more
+/// after the loop, so a signal during setup still cuts off an
+/// empty todo instead of reading complete.
 fn forward_check_lookups(
     todo: &[(String, String)],
     deadline: Option<Duration>,
