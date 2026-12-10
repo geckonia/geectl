@@ -3337,11 +3337,14 @@ impl<'a> SrFiling<'a> {
     /// Record why a warnings read was skipped or failed, one
     /// line: terminal controls stripped and newlines flattened,
     /// so the reason renders whole in the JSON and the text alike.
-    fn record_warnings_skipped(&self, reason: &str) {
+    /// Returns the recorded line, so the dry-run note carries the
+    /// same flattened text.
+    fn record_warnings_skipped(&self, reason: &str) -> String {
         let reason = strip_terminal_controls(reason).replace('\n', " ");
         self.open_submission_warnings_skipped
             .borrow_mut()
-            .push(reason);
+            .push(reason.clone());
+        reason
     }
 
     fn open_submission_warnings_for(
@@ -3377,7 +3380,7 @@ impl<'a> SrFiling<'a> {
             Err(err) => {
                 let reason =
                     format!("open-submission warnings unavailable: the OBS search failed: {err}");
-                self.record_warnings_skipped(&reason);
+                let reason = self.record_warnings_skipped(&reason);
                 self.debug.emit(&format!(
                     "decision: skipping the open-submission warnings for {}/{}: the OBS search failed: {err}",
                     payload.target_project, payload.target_package
@@ -3396,7 +3399,7 @@ impl<'a> SrFiling<'a> {
                         let reason = format!(
                             "open-pull-request warnings unavailable: the Gitea read failed: {err}"
                         );
-                        self.record_warnings_skipped(&reason);
+                        let reason = self.record_warnings_skipped(&reason);
                         self.debug.emit(&format!(
                             "decision: skipping the open-pull-request warnings for {}/{}: the Gitea read failed: {err}",
                             payload.target_project, payload.target_package
@@ -3411,7 +3414,7 @@ impl<'a> SrFiling<'a> {
                     let reason = format!(
                         "open-pull-request warnings unavailable: the scmsync read failed: {err}"
                     );
-                    self.record_warnings_skipped(&reason);
+                    let reason = self.record_warnings_skipped(&reason);
                     self.debug.emit(&format!(
                         "decision: skipping the open-pull-request warnings for {}/{}: the scmsync read failed: {err}",
                         payload.target_project, payload.target_package
@@ -3447,7 +3450,7 @@ impl<'a> SrFiling<'a> {
                     "open-pull-request warnings unavailable: no Gitea client wired in".to_string()
                 }
             };
-            self.record_warnings_skipped(&reason);
+            let reason = self.record_warnings_skipped(&reason);
             if self.dry_run.enabled() {
                 self.dry_run.note(&reason);
             }
@@ -13520,6 +13523,36 @@ mod tests {
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn file_dry_run_gitea_client_error_note_matches_flattened_skip() {
+        // A multi-line Gitea client error: the skipped reason is
+        // flattened for the JSON and the text, and the dry-run
+        // note carries the same flattened line — not the raw
+        // reason with its newline.
+        let http = with_factory_meta_recording_target(FakeHttp::new(), "devel:other", "foo")
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:other/foo/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:other/_meta",
+                "<project name=\"devel:other\"><title>Other</title></project>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry).with_gitea_client_error(Some(GeectlError::new(
+            ErrorKind::AuthFailed,
+            "bad token\nsecond line",
+        )));
+        let payload = devel_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        let skipped = filing.open_submission_warnings_skipped();
+        assert_eq!(skipped.len(), 1);
+        assert!(!skipped[0].contains('\n'), "{skipped:?}");
+        assert!(skipped[0].contains("bad token second line"), "{skipped:?}");
+        assert_eq!(dry.plan()[0], format!("[dry-run] {}", skipped[0]));
     }
 
     #[test]
