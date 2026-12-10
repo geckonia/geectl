@@ -16641,7 +16641,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_obs_refuses_a_meego_style_old_header() {
+    fn commit_obs_refuses_meego_style_entry_in_new_changes_file() {
         // A new `.changes` file whose second entry is Meego-style:
         // the base carries no `.changes` file, so the whole file is
         // the submission and the unparsable header refuses. A
