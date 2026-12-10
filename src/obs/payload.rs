@@ -3348,7 +3348,7 @@ impl<'a> SrFiling<'a> {
         &self,
         payload: &SrPayload,
         exclude_ids: &[u64],
-    ) -> Result<Vec<OpenSubmission>, GeectlError> {
+    ) -> Vec<OpenSubmission> {
         self.open_submission_warnings_skipped.borrow_mut().clear();
         if !self.obs.has_auth() {
             self.record_warnings_skipped(
@@ -3359,7 +3359,7 @@ impl<'a> SrFiling<'a> {
                     "open-submission warnings skipped: no OBS credentials in dry-run; the live filing names them",
                 );
             }
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let mut warnings = match open_obs_submissions(
             self.obs,
@@ -3452,7 +3452,7 @@ impl<'a> SrFiling<'a> {
                 self.dry_run.note(&reason);
             }
         }
-        Ok(warnings)
+        warnings
     }
 
     /// File `payload`. Returns the filed request in live mode, or
@@ -3968,7 +3968,7 @@ impl<'a> SrFiling<'a> {
             .iter()
             .map(|id| validate_request_id(id))
             .collect::<Result<Vec<_>, _>>()?;
-        let warnings = self.open_submission_warnings_for(payload, &exclude_ids)?;
+        let warnings = self.open_submission_warnings_for(payload, &exclude_ids);
         *self.open_submission_warnings.borrow_mut() = warnings;
         if !self.dry_run.allow(&format!(
             "file submit request for {} to {} (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)",
