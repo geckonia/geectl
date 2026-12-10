@@ -207,8 +207,11 @@ pub enum RequestCommand {
     /// and the payload carries `complete: false` with their names
     /// in `not_looked_up` — except a cut-off during setup with an
     /// empty todo, or during the last lookup, which leaves the
-    /// list empty, so `complete` is the authority. A SIGTERM cuts
-    /// the run off the same way. The exit code is 0 when every
+    /// list empty, so `complete` is the authority. The payload
+    /// also carries `cut_off` naming why the run stopped
+    /// (`"deadline"` or `"interrupted"`, `null` when complete).
+    /// A SIGTERM cuts the run off the same way. The exit code is 0
+    /// when every
     /// package was looked up and nothing needs action, 48 when any
     /// result is UNKNOWN or the run was cut off, else 49 when
     /// something needs action (DUE, MINE-DECLINED, a stale forward,
@@ -948,12 +951,7 @@ pub fn run(
                 )?;
                 let complete = run.cut_off.is_none();
                 let text = render_forward_check_text(&run);
-                let payload = json!({
-                    "results": run.results.iter().map(forward_check_json).collect::<Vec<_>>(),
-                    "count": run.results.len(),
-                    "complete": complete,
-                    "not_looked_up": run.not_looked_up,
-                });
+                let payload = forward_check_payload(&run);
                 exit_code = forward_check_exit_code(&run.results, complete);
                 Ok((payload, text))
             })
@@ -3878,6 +3876,15 @@ impl ForwardCheckCutOff {
             ForwardCheckCutOff::Signalled => "interrupted (SIGTERM)",
         }
     }
+
+    /// The JSON `cut_off` value for this cut-off: the machine-readable
+    /// reason the run stopped, mirroring the text marker.
+    fn json_value(self) -> &'static str {
+        match self {
+            ForwardCheckCutOff::Deadline => "deadline",
+            ForwardCheckCutOff::Signalled => "interrupted",
+        }
+    }
 }
 
 /// The outcome of a forward-check lookup run: one result per
@@ -4047,6 +4054,23 @@ fn forward_check_json(result: &ForwardCheckResult) -> Value {
         "request_creator": result.request_creator,
         "request_state": result.request_state,
         "current": result.current,
+    })
+}
+
+/// The top-level JSON payload for a forward-check run: one result
+/// per package, the count, whether the run looked up every package,
+/// the packages never looked up, and how the run was cut off, if it
+/// was — `null` when complete. The `cut_off` reason is what lets a
+/// machine consumer tell a deadline cut-off from an interrupted one
+/// when `not_looked_up` is empty (a cut-off during setup, or during
+/// the last lookup, leaves the list empty).
+fn forward_check_payload(run: &ForwardCheckRun) -> Value {
+    json!({
+        "results": run.results.iter().map(forward_check_json).collect::<Vec<_>>(),
+        "count": run.results.len(),
+        "complete": run.cut_off.is_none(),
+        "not_looked_up": run.not_looked_up,
+        "cut_off": run.cut_off.map(ForwardCheckCutOff::json_value),
     })
 }
 
@@ -7175,5 +7199,39 @@ mod tests {
         };
         let text = render_forward_check_text(&run);
         assert!(!text.contains("INCOMPLETE"), "{text}");
+    }
+
+    #[test]
+    fn forward_check_payload_carries_cut_off() {
+        // The JSON must disambiguate a cut-off run even when
+        // `not_looked_up` is empty: a cut-off during setup, or
+        // during the last lookup, leaves the list empty, so without
+        // the reason `complete: false` cannot tell a deadline from
+        // an interruption.
+        let run = ForwardCheckRun {
+            results: vec![forward_check_result(ForwardCheckVerdict::InFactory)],
+            not_looked_up: Vec::new(),
+            cut_off: None,
+        };
+        let payload = forward_check_payload(&run);
+        assert_eq!(payload["complete"], json!(true));
+        assert!(payload["cut_off"].is_null());
+        let run = ForwardCheckRun {
+            results: vec![forward_check_result(ForwardCheckVerdict::InFactory)],
+            not_looked_up: Vec::new(),
+            cut_off: Some(ForwardCheckCutOff::Signalled),
+        };
+        let payload = forward_check_payload(&run);
+        assert_eq!(payload["complete"], json!(false));
+        assert!(payload["not_looked_up"].as_array().unwrap().is_empty());
+        assert_eq!(payload["cut_off"], json!("interrupted"));
+        let run = ForwardCheckRun {
+            results: vec![forward_check_result(ForwardCheckVerdict::Unknown)],
+            not_looked_up: vec!["home:foo/bar".to_string()],
+            cut_off: Some(ForwardCheckCutOff::Deadline),
+        };
+        let payload = forward_check_payload(&run);
+        assert_eq!(payload["complete"], json!(false));
+        assert_eq!(payload["cut_off"], json!("deadline"));
     }
 }
