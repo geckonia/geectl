@@ -40,7 +40,7 @@ jobs:
       # assert below proves the derived toolchain is the one in use.
       - uses: ./.github/actions/read-rust-version
         id: toolchain
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
@@ -113,7 +113,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: beta
           components: rustfmt, clippy
@@ -145,7 +145,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/read-rust-version
         id: msrv
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.msrv.outputs.value }}
       # The shared step exports RUSTUP_TOOLCHAIN, so the MSRV is actually
@@ -181,7 +181,7 @@ jobs:
       # derived toolchain is the one in use.
       - uses: ./.github/actions/read-rust-version
         id: toolchain
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
           components: rustfmt, clippy
@@ -218,7 +218,7 @@ jobs:
       # derived toolchain is the one in use.
       - uses: ./.github/actions/read-rust-version
         id: toolchain
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           # Derived from Cargo.toml rust-version, not floating stable.
           toolchain: ${{ steps.toolchain.outputs.value }}
