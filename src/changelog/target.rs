@@ -19,6 +19,13 @@
 //!    step 3 stands in.
 //! 5. A plain git checkout's upstream ref.
 //!
+//! `resolve_changelog_target_server` is the directory-less half of
+//! the same precedence — the link origin, then the supplied devel —
+//! for a caller with no checkout, the worktree-less daemon, which
+//! holds both inputs already. Where the leaf fails closed, the
+//! variant returns `None`: with no checkout there is no GitRef or
+//! directory to fall back to, and no other project means no target.
+//!
 //! No step resolves, no target: the resolution fails closed
 //! (`InvalidInput`, exit 2), never targetless-green. A read that
 //! cannot be told apart from a new package (the package missing on
@@ -158,6 +165,45 @@ pub fn resolve_changelog_target(
     }))
 }
 
+/// The server half of `resolve_changelog_target`: the OBS precedence
+/// with no directory, for a caller that has no checkout — the
+/// worktree-less daemon. `own` is the project the checkout would
+/// commit to (the daemon's branch project), `package` the branch
+/// package, `devel` the already-resolved (devel project, devel
+/// package) — `None` when the caller resolved none. Returns the
+/// target when the precedence names another project, else `None`:
+/// a new package has no other project to compare against, and
+/// returning the branch's own project would compare the branch
+/// against itself. Public reads only; no credentials, nothing filed.
+pub fn resolve_changelog_target_server(
+    client: &ObsClient<'_>,
+    own: &str,
+    package: &str,
+    devel: Option<(String, String)>,
+) -> Result<Option<(String, String)>, GeectlError> {
+    // 1. Link origin (leaf step 2/3): a maintenance origin wins.
+    let origin = match client.link_target(own, package) {
+        Ok(origin) => origin,
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(target) = maintenance_origin(&origin)? {
+        return Ok(Some(target));
+    }
+    // 2. The supplied devel, when it names another project. The
+    // devel is an input, never re-read: re-reading `package_meta`
+    // would lose the git-index fallback the caller's step-1
+    // resolution already applied.
+    if let Some((project, package)) = devel {
+        validate_server_names(&project, &package)?;
+        if project != own {
+            return Ok(Some((project, package)));
+        }
+    }
+    // 3. Otherwise None — never origin-or-own.
+    Ok(None)
+}
+
 /// No resolvable target: fail closed (`InvalidInput`, exit 2 — the
 /// skill's `notarget` rc 2), never targetless-green. The reason
 /// names the fix.
@@ -226,15 +272,8 @@ fn obs_target(
         Err(err) => return Err(err),
     };
     // Maintenance work: the branched update project is the target.
-    let is_maintenance = origin.as_ref().is_some_and(|(project, _)| {
-        (project.starts_with("openSUSE:") || project.starts_with("SUSE:"))
-            && project != "openSUSE:Factory"
-    });
-    if is_maintenance {
-        if let Some((project, package)) = origin {
-            validate_server_names(&project, &package)?;
-            return Ok(Some((project, package)));
-        }
+    if let Some(target) = maintenance_origin(&origin)? {
+        return Ok(Some(target));
     }
     match client.package_meta("openSUSE:Factory", package) {
         Ok(meta) => match meta.devel {
@@ -260,6 +299,25 @@ fn obs_target(
         }
         Err(err) => Err(err),
     }
+}
+
+/// The link origin when it names a maintenance project: maintenance
+/// work compares against the branched update project. Any other
+/// origin — or no origin — leaves the caller to decide: the origin
+/// never becomes a target here, so it is not validated either.
+fn maintenance_origin(
+    origin: &Option<(String, String)>,
+) -> Result<Option<(String, String)>, GeectlError> {
+    let Some((project, package)) = origin else {
+        return Ok(None);
+    };
+    let is_maintenance = (project.starts_with("openSUSE:") || project.starts_with("SUSE:"))
+        && project != "openSUSE:Factory";
+    if !is_maintenance {
+        return Ok(None);
+    }
+    validate_server_names(project, package)?;
+    Ok(Some((project.clone(), package.clone())))
 }
 
 /// The link origin when the server named one -- validated, since
@@ -1167,6 +1225,142 @@ mod tests {
             );
         let client = ObsClient::new(&http);
         let err = resolve(&client, &pkg).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("invalid project"), "error: {err}");
+    }
+
+    #[test]
+    fn server_variant_returns_the_maintenance_link_origin() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            "<directory><linkinfo project=\"openSUSE:Maintenance:123\" package=\"foo\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            resolve_changelog_target_server(
+                &client,
+                "home:bob",
+                "foo",
+                Some(("devel:languages:python".to_string(), "foo".to_string())),
+            )
+            .unwrap(),
+            Some(("openSUSE:Maintenance:123".to_string(), "foo".to_string()))
+        );
+        // The maintenance origin wins: the supplied devel is never consulted.
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn server_variant_returns_the_supplied_devel() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            resolve_changelog_target_server(
+                &client,
+                "home:bob",
+                "foo",
+                Some(("devel:languages:python".to_string(), "foo".to_string())),
+            )
+            .unwrap(),
+            Some(("devel:languages:python".to_string(), "foo".to_string()))
+        );
+        // The devel is supplied, never re-read: one server read only.
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn server_variant_returns_none_for_a_new_package() {
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            ErrorKind::NotFound,
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            resolve_changelog_target_server(&client, "home:bob", "foo", None).unwrap(),
+            None
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn server_variant_returns_none_without_a_devel_or_maintenance_origin() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            resolve_changelog_target_server(&client, "home:bob", "foo", None).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn server_variant_returns_none_when_the_devel_names_the_own_project() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            resolve_changelog_target_server(
+                &client,
+                "home:bob",
+                "foo",
+                Some(("home:bob".to_string(), "foo".to_string())),
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn server_variant_with_a_failing_link_read_fails_closed() {
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            ErrorKind::ServerError,
+        );
+        let client = ObsClient::new(&http);
+        let err = resolve_changelog_target_server(
+            &client,
+            "home:bob",
+            "foo",
+            Some(("devel:languages:python".to_string(), "foo".to_string())),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn server_variant_with_an_invalid_maintenance_origin_fails_closed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            "<directory><linkinfo project=\"openSUSE:Maintenance:123\" package=\"bad name\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let err = resolve_changelog_target_server(&client, "home:bob", "foo", None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("invalid package"), "error: {err}");
+    }
+
+    #[test]
+    fn server_variant_with_an_invalid_supplied_devel_fails_closed() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let err = resolve_changelog_target_server(
+            &client,
+            "home:bob",
+            "foo",
+            Some(("bad name".to_string(), "foo".to_string())),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid project"), "error: {err}");
     }
