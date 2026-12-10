@@ -75,12 +75,6 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// The zones a timestamp-shaped header may carry: the canonical
-/// `UTC` plus `CET`/`CEST`, the only zones attested in real headers
-/// (165/6/6 occurrences across the tree). A garbage zone has no
-/// shape, so the gate fails closed on it.
-const KNOWN_TIMESTAMP_ZONES: [&str; 3] = ["UTC", "CET", "CEST"];
-
 /// The month name, `None` for an out-of-range month: a `Header`
 /// built by hand with `month: 0` or `month: 13` must not panic its
 /// renderer.
@@ -163,57 +157,6 @@ pub fn parse_header(line: &str) -> Option<Header> {
         author,
         timestamp,
     })
-}
-
-/// Whether a header line carries a timestamp shape: `Day Mon DD
-/// HH:MM:SS ZONE YYYY - Name <email>`, with the zone one of
-/// [`KNOWN_TIMESTAMP_ZONES`]. The date is shape-checked, not
-/// validated: a CET/CEST header has the shape but fails
-/// [`parse_header`]'s UTC demand, so the shape separates frozen
-/// history (a real timestamp in a known non-UTC zone) from a
-/// foreign-style header (no time, no separator) the source
-/// validator cannot read at all — and from a garbage zone, which
-/// is no real timestamp either.
-pub fn header_line_has_timestamp_shape(line: &str) -> bool {
-    let Some((date_part, author)) = line.split_once(" - ") else {
-        return false;
-    };
-    if author.trim().is_empty() {
-        return false;
-    }
-    let mut parts = date_part.split_whitespace();
-    let Some(weekday) = parts.next() else {
-        return false;
-    };
-    let Some(month) = parts.next() else {
-        return false;
-    };
-    let Some(day) = parts.next() else {
-        return false;
-    };
-    let Some(time) = parts.next() else {
-        return false;
-    };
-    let Some(zone) = parts.next() else {
-        return false;
-    };
-    let Some(year) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    WEEKDAYS.contains(&weekday)
-        && KNOWN_TIMESTAMP_ZONES.contains(&zone)
-        && month_number(month).is_some()
-        && !day.is_empty()
-        && day.bytes().all(|b| b.is_ascii_digit())
-        && time.split(":").count() == 3
-        && time
-            .split(":")
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        && year.len() == 4
-        && year.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A line of twenty or more dashes (trailing whitespace allowed)
@@ -568,44 +511,6 @@ mod tests {
         assert!(parse_header("Sat Feb 29 10:00:00 UTC 2020 - A <a@b.c>").is_some());
         assert!(parse_header("Wed May 27 16:31:48 CEST 2026 - A <a@b.c>").is_none());
         assert!(parse_header("Wed May 27 16:31:48 UTC 2026 - A <a@b.c>").is_some());
-    }
-
-    #[test]
-    fn timestamp_shape_covers_zones_but_not_foreign_headers() {
-        // A CET/CEST header has the shape: only the zone differs
-        // from the canonical form, so it is frozen history.
-        assert!(header_line_has_timestamp_shape(
-            "Thu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz"
-        ));
-        assert!(header_line_has_timestamp_shape(
-            "Fri Jun  5 13:38:32 CEST 2009 - coolo@novell.com"
-        ));
-        assert!(header_line_has_timestamp_shape(
-            "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>"
-        ));
-        // A garbage zone has no shape: it is no real timestamp,
-        // so the gate fails closed on it (issue #843).
-        assert!(!header_line_has_timestamp_shape(
-            "Thu Nov 29 19:06:23 XXX 2012 - sbrabec@suse.cz"
-        ));
-        assert!(!header_line_has_timestamp_shape(
-            "Thu Nov 29 19:06:23 FOO 2012 - sbrabec@suse.cz"
-        ));
-        // The Meego shape has no time and no separator: foreign.
-        assert!(!header_line_has_timestamp_shape(
-            "Sat Apr 14 2007 Tobias Blomberg <t@example.com>"
-        ));
-        // No separator, no zone, no author: all foreign.
-        assert!(!header_line_has_timestamp_shape(
-            "Wed May 27 16:31:48 UTC 2026 Jane Packager <jane@example.com>"
-        ));
-        assert!(!header_line_has_timestamp_shape(
-            "Mon Jan  1 00:00:00 2024 - x@example.com"
-        ));
-        assert!(!header_line_has_timestamp_shape(
-            "Wed May 27 16:31:48 UTC 2026 - "
-        ));
-        assert!(!header_line_has_timestamp_shape("hello - foo"));
     }
 
     #[test]
