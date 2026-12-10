@@ -411,6 +411,173 @@ fn request_forward_check_under_instance_refuses_the_plain_username() {
 }
 
 #[test]
+fn request_forward_check_due_verdict_exits_49() {
+    // A complete run whose verdict needs action exits 49: the
+    // stub answers every forward-check read for one pair — no
+    // own requests, the devel tree holds one spec, no forwards,
+    // Factory holds the package with different files, and the
+    // user maintains the package — so the verdict is DUE and the
+    // process exits 49, not 0.
+    let (addr, _rx) = serve_routes_queued(
+        "application/xml",
+        &[
+            (
+                "GET",
+                "/search/request",
+                &[
+                    (200, "<collection matches=\"0\"></collection>"),
+                    (200, "<collection matches=\"0\"></collection>"),
+                ],
+            ),
+            (
+                "GET",
+                "/public/source/devel:languages:python/python-foo",
+                &[(
+                    200,
+                    "<directory name=\"devel:languages:python/python-foo\" rev=\"2\" vrev=\"2\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"python-foo.spec\" md5=\"11111111111111111111111111111111\" size=\"120\" mtime=\"1700000000\"/></directory>",
+                )],
+            ),
+            (
+                "GET",
+                "/public/source/devel:languages:python/python-foo/_meta",
+                &[(
+                    200,
+                    "<package name=\"python-foo\" project=\"devel:languages:python\"><person userid=\"alice\" role=\"maintainer\"/></package>",
+                )],
+            ),
+            (
+                "GET",
+                "/public/source/devel:languages:python/_meta",
+                &[(
+                    200,
+                    "<project name=\"devel:languages:python\"></project>",
+                )],
+            ),
+            (
+                "GET",
+                "/public/source/openSUSE:Factory/python-foo/_meta",
+                &[(404, "")],
+            ),
+            (
+                "GET",
+                "/public/source/openSUSE:Factory",
+                &[(
+                    200,
+                    "<directory name=\"openSUSE:Factory\" rev=\"2\" vrev=\"2\" srcmd5=\"22222222222222222222222222222222\"><entry name=\"python-bar\" md5=\"11111111111111111111111111111111\" size=\"120\" mtime=\"1700000000\"/></directory>",
+                )],
+            ),
+            (
+                "GET",
+                "/public/source/openSUSE:Factory/python-foo",
+                &[(
+                    200,
+                    "<directory name=\"openSUSE:Factory/python-foo\" rev=\"2\" vrev=\"2\" srcmd5=\"22222222222222222222222222222222\"><entry name=\"python-foo.spec\" md5=\"22222222222222222222222222222222\" size=\"120\" mtime=\"1700000000\"/></directory>",
+                )],
+            ),
+            (
+                "GET",
+                "/source/devel:languages:python/python-foo/_history",
+                &[(
+                    200,
+                    "<revisionlist><revision rev=\"2\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1700000000</time><user>alice</user><comment>x</comment><requestid>99</requestid></revision></revisionlist>",
+                )],
+            ),
+        ],
+    );
+    let dir = TempDir::new();
+    write_instances_config(&dir, &format!("[instances]\nother = \"http://{addr}\"\n"));
+    write_dotenv(
+        &dir,
+        "GEECTL_OBS_USERNAME=alice\nGEECTL_OBS_APIKEY_OTHER=test-token\n",
+    );
+    let out = geectl_isolated(&dir)
+        .env("GEECTL_DOTENV", "1")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .args([
+            "request",
+            "forward-check",
+            "--user",
+            "alice",
+            "devel:languages:python",
+            "python-foo",
+        ])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(49),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["results"][0]["verdict"], "DUE");
+    assert_eq!(value["complete"], true);
+}
+
+#[test]
+fn request_forward_check_zero_deadline_exits_48() {
+    // A zero deadline cuts the run off before the first lookup:
+    // the pair reports UNKNOWN with the deadline detail, the run
+    // reads incomplete, and the process exits 48. The stub serves
+    // only the project meta the setup read needs — no search
+    // request may arrive at all, which pins that no lookup ran.
+    let (addr, rx) = serve_routes_queued(
+        "application/xml",
+        &[(
+            "GET",
+            "/public/source/devel:languages:python/_meta",
+            &[(200, "<project name=\"devel:languages:python\"></project>")],
+        )],
+    );
+    let dir = TempDir::new();
+    write_instances_config(&dir, &format!("[instances]\nother = \"http://{addr}\"\n"));
+    write_dotenv(
+        &dir,
+        "GEECTL_OBS_USERNAME=alice\nGEECTL_OBS_APIKEY_OTHER=test-token\n",
+    );
+    let out = geectl_isolated(&dir)
+        .env("GEECTL_DOTENV", "1")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .args([
+            "request",
+            "forward-check",
+            "--user",
+            "alice",
+            "--deadline-secs",
+            "0",
+            "devel:languages:python",
+            "python-foo",
+        ])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(48),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["results"][0]["verdict"], "UNKNOWN");
+    assert_eq!(value["results"][0]["detail"], "not looked up (deadline)");
+    assert_eq!(value["complete"], false);
+    assert_eq!(
+        value["not_looked_up"][0],
+        "devel:languages:python/python-foo"
+    );
+    let requests: Vec<(String, String, String)> = rx.try_iter().collect();
+    assert!(
+        !requests
+            .iter()
+            .any(|(_, target, _)| target.starts_with("/search/request")),
+        "no lookup ran: {requests:?}"
+    );
+}
+
+#[test]
 fn real_environment_overrides_dotenv() {
     let dir = TempDir::new();
     write_dotenv(&dir, "GEECTL_OBS_URL=https://file.example.com\n");
