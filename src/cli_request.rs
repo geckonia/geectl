@@ -3887,6 +3887,9 @@ impl ForwardCheckCutOff {
 /// any other lookup failure is that package's UNKNOWN row. The
 /// deadline is checked before every lookup, so a slow lookup
 /// cannot start past it — but one already running finishes first.
+/// The flag is checked once more after the loop, so a signal
+/// during setup still cuts off an empty todo instead of reading
+/// complete.
 /// The outcome of a forward-check lookup run: one result per
 /// package, the packages never looked up, and how the run was
 /// cut off, if it was.
@@ -3939,6 +3942,13 @@ fn forward_check_lookups(
         if cut_off.is_none() && interrupted.load(Ordering::Relaxed) {
             cut_off = Some(ForwardCheckCutOff::Signalled);
         }
+    }
+    // A SIGTERM during setup, or after the last lookup's
+    // post-lookup check, still cuts the run off: with an empty
+    // todo the loop body never runs, so without this the flag
+    // would be silently ignored and the run would read complete.
+    if cut_off.is_none() && interrupted.load(Ordering::Relaxed) {
+        cut_off = Some(ForwardCheckCutOff::Signalled);
     }
     Ok(ForwardCheckRun {
         results,
@@ -6978,6 +6988,23 @@ mod tests {
         assert_eq!(run.results[0].verdict, ForwardCheckVerdict::Unknown);
         assert_eq!(run.results[0].detail, "not looked up (interrupted)");
         assert_eq!(run.not_looked_up, vec!["home:foo/bar"]);
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Signalled));
+    }
+
+    #[test]
+    fn forward_check_lookups_sigterm_during_setup_cuts_off_an_empty_todo() {
+        // With no packages the loop body never runs, so a SIGTERM
+        // during setup would be silently ignored with exit 0
+        // without the after-loop flag check: the run must read
+        // cut off, with no results and nothing left unlooked.
+        let todo: Vec<(String, String)> = Vec::new();
+        let interrupted = AtomicBool::new(true);
+        let run = forward_check_lookups(&todo, None, Instant::now(), &interrupted, |_, _| {
+            Ok(forward_check_result(ForwardCheckVerdict::InFactory))
+        })
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 0);
+        assert!(run.not_looked_up.is_empty());
         assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Signalled));
     }
 
