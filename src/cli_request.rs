@@ -211,7 +211,8 @@ pub enum RequestCommand {
     /// the run off the same way. The exit code is 0 when every
     /// package was looked up and nothing needs action, 48 when any
     /// result is UNKNOWN or the run was cut off, else 49 when
-    /// something needs action (DUE, MINE-DECLINED, a stale forward).
+    /// something needs action (DUE, MINE-DECLINED, a stale forward,
+    /// FOREIGN-DECLINED).
     ForwardCheck {
         /// The devel project and package: `<project> <package>` or
         /// `project/package` words. Exactly one pair, or `--batch`,
@@ -4009,8 +4010,11 @@ fn forward_check_exit_code(results: &[ForwardCheckResult], complete: bool) -> u8
 
 /// Whether one result needs action from the caller: a forward to
 /// file (DUE), a declined forward of theirs to fix (MINE-DECLINED),
-/// or a forward that no longer carries the current sources (a
-/// stale forward, `current: false`).
+/// a forward that no longer carries the current sources (a stale
+/// forward, `current: false`), or an older declined forward of
+/// someone else's (FOREIGN-DECLINED, always `current: false`):
+/// the current sources were never declined, so the caller checks
+/// the old decline's reason before filing.
 fn forward_check_needs_action(result: &ForwardCheckResult) -> bool {
     matches!(
         result.verdict,
@@ -6933,6 +6937,19 @@ mod tests {
         let mut current = forward_check_result(ForwardCheckVerdict::Forwarded);
         current.current = Some(true);
         assert_eq!(forward_check_exit_code(&[current], true), 0);
+        // FOREIGN-DECLINED is built with `current: Some(false)` (the
+        // declined forward is for older sources), and it needs action:
+        // the caller is eligible and the current sources were never
+        // declined, so they check the old decline's reason before
+        // filing. Its sibling DECLINED names a declined forward of
+        // the current sources, which the caller cannot fix, so it
+        // stays 0.
+        let mut foreign = forward_check_result(ForwardCheckVerdict::ForeignDeclined);
+        foreign.current = Some(false);
+        assert_eq!(forward_check_exit_code(&[foreign], true), 49);
+        let mut declined = forward_check_result(ForwardCheckVerdict::Declined);
+        declined.current = Some(true);
+        assert_eq!(forward_check_exit_code(&[declined], true), 0);
     }
 
     #[test]
