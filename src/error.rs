@@ -915,6 +915,21 @@ mod tests {
     }
 
     #[test]
+    fn exit_codes_reserve_the_forward_check_outcome_codes() {
+        // The forward-check outcome codes 48 and 49 live outside
+        // the error kinds: no error kind may exit with them, or a
+        // failure would read as a forward-check verdict.
+        for kind in ErrorKind::all() {
+            assert!(
+                kind.exit_code() < 48,
+                "error kind {} exits with {}, which is a forward-check outcome code",
+                kind.code(),
+                kind.exit_code()
+            );
+        }
+    }
+
+    #[test]
     fn serde_name_matches_code_for_every_kind() {
         // The derived serde name and the stable code() are one
         // value: the serde form is what `skipped_items[].kind`

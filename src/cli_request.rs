@@ -892,12 +892,13 @@ pub fn run(
                 None if !packages.is_empty() => parse_forward_check_pairs(&packages, "arguments")?,
                 None => Vec::new(),
             };
-            // The deadline and the SIGTERM flag share one cut-off:
-            // the clock starts here, before any lookup, and the
-            // flag is cleared and armed here, so a run cut off
-            // either way reports the packages it never reached
-            // as UNKNOWN instead of printing nothing.
-            let started = Instant::now();
+            // The SIGTERM flag is cleared and armed here, before
+            // any lookup, so a run cut off either way reports
+            // the packages it never reached as UNKNOWN instead
+            // of printing nothing. The deadline clock does NOT
+            // start here: it starts after setup, just before
+            // the lookups, so the --mine listing and the Gitea
+            // discovery cannot consume the budget.
             let deadline = deadline_secs.map(Duration::from_secs);
             arm_forward_check_interrupt(debug);
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
@@ -916,6 +917,11 @@ pub fn run(
                 // in git, and never otherwise, so a run over
                 // OBS-kept projects needs no token.
                 let gitea = forward_check_gitea(&gitea_http, debug, instance, client, &todo)?;
+                // The deadline clock starts here, after setup:
+                // the listing and the discovery above are
+                // blocking network reads, and the deadline
+                // covers the lookups only.
+                let started = Instant::now();
                 let run = forward_check_lookups(
                     &todo,
                     deadline,
@@ -930,6 +936,7 @@ pub fn run(
                                 gitea
                                     .as_ref()
                                     .map(|gitea| gitea as &dyn MaintainershipReader),
+                                forward_check_interrupted_flag(),
                             ),
                             project,
                             package,
@@ -3822,6 +3829,14 @@ fn forward_check_interrupted_flag() -> &'static Arc<AtomicBool> {
 /// Clear and arm the SIGTERM cut-off for a forward-check run: a
 /// SIGTERM during the run stops new lookups, and the run reports
 /// the unreached packages as UNKNOWN with the partial payload.
+/// The handler stays installed for the run: it only sets the
+/// flag, so a second SIGTERM sets it again instead of killing
+/// the process. The run still ends promptly after the first
+/// signal — the flag is checked between the decision steps as
+/// well as between lookups — so no second signal is needed.
+/// (Restoring the default disposition would need an unsafe
+/// signal call, which this crate forbids, and the registry's
+/// safe unregister leaves the handler installed.)
 /// Registration failure degrades to the deadline only: the run
 /// still cuts off on time, just not on the signal.
 fn arm_forward_check_interrupt(debug: &Debug) {
@@ -3916,6 +3931,14 @@ fn forward_check_lookups(
             continue;
         }
         results.push(lookup(project, package)?);
+        // A SIGTERM during this lookup cuts the run off here,
+        // not at the next loop top: the remaining packages
+        // report UNKNOWN, and a signal during the last lookup
+        // still marks the run cut off instead of reading
+        // complete.
+        if cut_off.is_none() && interrupted.load(Ordering::Relaxed) {
+            cut_off = Some(ForwardCheckCutOff::Signalled);
+        }
     }
     Ok(ForwardCheckRun {
         results,
@@ -6955,6 +6978,31 @@ mod tests {
         assert_eq!(run.results[0].verdict, ForwardCheckVerdict::Unknown);
         assert_eq!(run.results[0].detail, "not looked up (interrupted)");
         assert_eq!(run.not_looked_up, vec!["home:foo/bar"]);
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Signalled));
+    }
+
+    #[test]
+    fn forward_check_lookups_sigterm_during_a_lookup_cuts_off() {
+        // A SIGTERM arriving mid-lookup cuts the run off at that
+        // lookup, not at the next loop top: the lookup that was
+        // running keeps its result, the rest report UNKNOWN, and
+        // a signal during the last lookup still marks the run cut
+        // off instead of reading complete.
+        let todo = vec![
+            ("home:foo".to_string(), "bar".to_string()),
+            ("home:foo".to_string(), "baz".to_string()),
+        ];
+        let interrupted = AtomicBool::new(false);
+        let run = forward_check_lookups(&todo, None, Instant::now(), &interrupted, |_, _| {
+            interrupted.store(true, Ordering::Relaxed);
+            Ok(forward_check_result(ForwardCheckVerdict::InFactory))
+        })
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 2);
+        assert_eq!(run.results[0].verdict, ForwardCheckVerdict::InFactory);
+        assert_eq!(run.results[1].verdict, ForwardCheckVerdict::Unknown);
+        assert_eq!(run.results[1].detail, "not looked up (interrupted)");
+        assert_eq!(run.not_looked_up, vec!["home:foo/baz"]);
         assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Signalled));
     }
 

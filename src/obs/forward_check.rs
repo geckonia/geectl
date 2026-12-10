@@ -60,6 +60,7 @@
 //! an unreadable base listing is UNKNOWN, never a guess.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::expanded_files_match;
@@ -238,6 +239,10 @@ struct Checker<'a> {
     /// The devel package's tree at each source revision asked
     /// about, so a forward's revision is read at most once.
     rev_trees: HashMap<String, Option<ExpandedTree>>,
+    /// The SIGTERM cut-off flag for this run: checked between the
+    /// decision steps, so a signal during a lookup stops it at the
+    /// next step instead of waiting for the whole decision.
+    interrupted: &'a AtomicBool,
 }
 
 /// A package's sources, expanded: the source md5 of the listing
@@ -276,13 +281,18 @@ impl<'a> ObsClient<'a> {
     /// Factory devel record, the open and declined forwards, the
     /// Factory copy, and the maintainer roles. `reader` serves
     /// the git-backed role read; a git-backed project with no
-    /// reader reads `UNKNOWN`, never a guess.
+    /// reader reads `UNKNOWN`, never a guess. A SIGTERM during
+    /// the check cuts it off at the next decision step:
+    /// `interrupted` is checked between the steps, so the
+    /// package reads UNKNOWN ("not looked up (interrupted)")
+    /// instead of a half-decided verdict.
     pub fn forward_check(
         &self,
         project: &str,
         package: &str,
         user: &str,
         reader: Option<&dyn MaintainershipReader>,
+        interrupted: &AtomicBool,
     ) -> Result<ForwardCheckResult, GeectlError> {
         validate_forward_check_user(user)?;
         for (label, value) in [("project", project), ("package", package)] {
@@ -300,6 +310,7 @@ impl<'a> ObsClient<'a> {
             project,
             package,
             rev_trees: HashMap::new(),
+            interrupted,
         };
         checker.decide()
     }
@@ -628,9 +639,30 @@ fn parse_json_with_comments(text: &str) -> Result<serde_json::Value, GeectlError
 // ---------- the decision ----------
 
 impl<'a> Checker<'a> {
+    /// The UNKNOWN row for a lookup cut off by SIGTERM
+    /// mid-decision: the flag is checked between the decision
+    /// steps, so a signal during a lookup stops it at the next
+    /// step instead of waiting for the whole decision to
+    /// finish. The detail matches the run cut-off's reason, so
+    /// the row reads the same as one the loop never reached.
+    fn cut_off_if_interrupted(&self) -> Option<ForwardCheckResult> {
+        if self.interrupted.load(Ordering::Relaxed) {
+            Some(self.result(
+                ForwardCheckVerdict::Unknown,
+                "not looked up (interrupted)".to_string(),
+                None,
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The full verdict for the package: the decision steps, then
     /// the role step when no earlier step decides.
     fn decide(&mut self) -> Result<ForwardCheckResult, GeectlError> {
+        if let Some(result) = self.cut_off_if_interrupted() {
+            return Ok(result);
+        }
         let (own, accepted) = self.one()?;
         if let Some(own) = own {
             if matches!(own.state, RequestState::New | RequestState::Review) {
@@ -667,9 +699,15 @@ impl<'a> Checker<'a> {
         // devel returns before the role step: the role step never
         // re-reads it, so it can never name a wrong devel this
         // check never saw.
+        if let Some(result) = self.cut_off_if_interrupted() {
+            return Ok(result);
+        }
         let wrong_devel = self.factory_devel()?;
         if let Some(wrong) = wrong_devel {
             return Ok(self.result(ForwardCheckVerdict::WrongDevel, wrong, None));
+        }
+        if let Some(result) = self.cut_off_if_interrupted() {
+            return Ok(result);
         }
         let devel = match self.expanded_tree(self.project, self.package, None)? {
             Some(tree) => tree,
@@ -681,6 +719,9 @@ impl<'a> Checker<'a> {
                 ));
             }
         };
+        if let Some(result) = self.cut_off_if_interrupted() {
+            return Ok(result);
+        }
         let reqs = self.forwards(
             vec![
                 RequestState::New,
@@ -690,6 +731,9 @@ impl<'a> Checker<'a> {
             None,
         )?;
         for request in &reqs {
+            if let Some(result) = self.cut_off_if_interrupted() {
+                return Ok(result);
+            }
             if matches!(request.state, RequestState::New | RequestState::Review) {
                 let current = self.carries(&devel, request.rev.as_deref())?;
                 let age = if current { "current" } else { "stale" };
@@ -722,6 +766,9 @@ impl<'a> Checker<'a> {
                 ));
             }
         }
+        if let Some(result) = self.cut_off_if_interrupted() {
+            return Ok(result);
+        }
         let factory = self.expanded_tree(FACTORY_PROJECT, self.package, None)?;
         if let Some(factory) = &factory {
             if expanded_files_match(&factory.files, &devel.files) {
@@ -729,8 +776,14 @@ impl<'a> Checker<'a> {
             }
         }
         if factory.is_some() {
+            if let Some(result) = self.cut_off_if_interrupted() {
+                return Ok(result);
+            }
             let since = self.last_change()?;
             for request in &self.forwards(vec![RequestState::Accepted], Some(&since))? {
+                if let Some(result) = self.cut_off_if_interrupted() {
+                    return Ok(result);
+                }
                 if request.when.as_str() < since.as_str() {
                     continue;
                 }
@@ -754,6 +807,9 @@ impl<'a> Checker<'a> {
         }
         let mut older: Vec<(&HopRequest, String)> = Vec::new();
         for request in &reqs {
+            if let Some(result) = self.cut_off_if_interrupted() {
+                return Ok(result);
+            }
             if request.state != RequestState::Declined {
                 continue;
             }
@@ -782,6 +838,9 @@ impl<'a> Checker<'a> {
             }
             older.push((request, why));
         }
+        if let Some(result) = self.cut_off_if_interrupted() {
+            return Ok(result);
+        }
         self.role(factory.is_none(), &accepted, &older)
     }
 
@@ -794,6 +853,9 @@ impl<'a> Checker<'a> {
         accepted: &HashSet<u64>,
         older: &[(&HopRequest, String)],
     ) -> Result<ForwardCheckResult, GeectlError> {
+        if let Some(result) = self.cut_off_if_interrupted() {
+            return Ok(result);
+        }
         match self.resolve_role()? {
             ForwardRole::Blocked { reviewers } => Ok(self.result(
                 ForwardCheckVerdict::Maintainers,
@@ -814,6 +876,9 @@ impl<'a> Checker<'a> {
                     // `yours_new` reads what Factory ever held
                     // once and carries it back: the Deleted check
                     // below never re-reads it.
+                    if let Some(result) = self.cut_off_if_interrupted() {
+                        return Ok(result);
+                    }
                     let (created_by_you, held) = self.yours_new(accepted)?;
                     if !created_by_you {
                         if held == FactoryHeld::Deleted {
@@ -1640,6 +1705,24 @@ mod tests {
         ObsClient::with_credentials(http, basic_credentials()).unwrap()
     }
 
+    #[test]
+    fn forward_check_preset_interrupt_returns_unknown_without_deciding() {
+        // A SIGTERM that arrived before the decision started cuts
+        // the lookup off at the first step: no OBS call is made,
+        // and the package reads UNKNOWN with the interrupted
+        // detail instead of a half-decided verdict.
+        let http = FakeHttp::new();
+        let client = obs_client(&http);
+        let interrupted = AtomicBool::new(true);
+        let result = client
+            .forward_check(PROJECT, PACKAGE, USER, None, &interrupted)
+            .expect("an interrupted lookup is a row, not an error");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert_eq!(result.detail, "not looked up (interrupted)");
+        assert_eq!(result.project, PROJECT);
+        assert_eq!(result.package, PACKAGE);
+    }
+
     /// A `MaintainershipReader` serving canned bodies: the
     /// maintainership body it parses, and the workflow config
     /// body (`None` when the repo carries none). A failing read
@@ -2040,7 +2123,7 @@ mod tests {
     fn check(http: &FakeHttp) -> ForwardCheckResult {
         let client = obs_client(http);
         client
-            .forward_check(PROJECT, PACKAGE, USER, None)
+            .forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false))
             .expect("forward check decides")
     }
 
@@ -2364,7 +2447,7 @@ mod tests {
             );
         let client = obs_client(&http);
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, None)
+            .forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false))
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Gone);
         assert_eq!(result.detail, format!("no longer in {PROJECT}"));
@@ -2383,7 +2466,7 @@ mod tests {
             );
         let client = obs_client(&http);
         let err = client
-            .forward_check(PROJECT, PACKAGE, USER, None)
+            .forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false))
             .expect_err("a hidden package fails closed");
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -2430,7 +2513,7 @@ mod tests {
             &collection(&[open_forward(1003, "bob", "abc")]),
         );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -2450,7 +2533,7 @@ mod tests {
             &collection(&[open_forward(1004, "bob", &sha)]),
         );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -2580,7 +2663,7 @@ mod tests {
             );
         let client = obs_client(&http);
         let err = client
-            .forward_check(PROJECT, PACKAGE, USER, None)
+            .forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
@@ -2688,7 +2771,13 @@ mod tests {
             );
         let client = obs_client(&http);
         let result = client
-            .forward_check(PROJECT, "python-authlib", USER, None)
+            .forward_check(
+                PROJECT,
+                "python-authlib",
+                USER,
+                None,
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
         assert!(result.detail.chars().count() <= 160);
@@ -2746,7 +2835,7 @@ mod tests {
             );
         let client = obs_client(&http);
         let result = client
-            .forward_check(PROJECT, package, USER, None)
+            .forward_check(PROJECT, package, USER, None, &AtomicBool::new(false))
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
         assert!(result.detail.chars().count() <= 160);
@@ -2789,7 +2878,13 @@ mod tests {
             );
         let client = obs_client(&http);
         let result = client
-            .forward_check(PROJECT, "python-authlib", USER, None)
+            .forward_check(
+                PROJECT,
+                "python-authlib",
+                USER,
+                None,
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::WrongDevel);
         assert!(result
@@ -2997,7 +3092,7 @@ mod tests {
         );
         let client = obs_client(&http);
         let err = client
-            .forward_check(PROJECT, PACKAGE, USER, None)
+            .forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false))
             .expect_err("out-of-range history time fails closed");
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -3127,6 +3222,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
         };
         let devel = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -3158,6 +3254,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
         };
         let err = match checker.expanded_tree(PROJECT, PACKAGE, None) {
             Ok(_) => panic!("an unreadable _link must fail the expansion"),
@@ -3426,7 +3523,7 @@ mod tests {
                 ErrorKind::ServerError,
             );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3455,7 +3552,7 @@ mod tests {
                 &directory_xml(OTHER_MD5, &[("python-foo.spec", TARGET_MD5)]),
             );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3478,7 +3575,7 @@ mod tests {
                 "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"abc\"/>",
             );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3503,7 +3600,7 @@ mod tests {
                 &format!("<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{sha}\"/>"),
             );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3529,7 +3626,7 @@ mod tests {
                 ErrorKind::ServerError,
             );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3562,7 +3659,7 @@ mod tests {
                 ErrorKind::ServerError,
             );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3590,7 +3687,7 @@ mod tests {
                 ErrorKind::NotFound,
             );
         let client = obs_client(&http);
-        let result = client.forward_check(PROJECT, PACKAGE, USER, None);
+        let result = client.forward_check(PROJECT, PACKAGE, USER, None, &AtomicBool::new(false));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -3655,6 +3752,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
         };
         let tree = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -3720,6 +3818,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
         };
         let tree = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -3773,6 +3872,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
         };
         let tree = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -3820,6 +3920,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
         };
         let err = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -3864,6 +3965,7 @@ mod tests {
             project: PROJECT,
             package: PACKAGE,
             rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
         };
         let err = match checker.expanded_tree(PROJECT, PACKAGE, None) {
             Ok(_) => panic!("a failing target listing must fail the expansion"),
@@ -3925,7 +4027,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Due);
     }
@@ -3948,7 +4056,13 @@ mod tests {
             Ok(Some("// reviewers\n{\"Reviewers\": [\"+carol\"]}")),
         );
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Maintainers);
         assert_eq!(result.detail, "reviewer role set: carol");
@@ -3969,7 +4083,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Err(ErrorKind::NotFound), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
         assert!(result.detail.contains("has no _maintainership.json"));
@@ -3998,7 +4118,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Err(ErrorKind::NotFound), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Maintainers);
         assert_eq!(result.detail, "reviewer role set: carol");
@@ -4060,7 +4186,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Due);
         assert_eq!(
@@ -4089,7 +4221,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Due);
         assert_eq!(
@@ -4118,7 +4256,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Due);
         assert_eq!(
@@ -4156,7 +4300,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok("not json at all"), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
         assert!(result
@@ -4186,7 +4336,13 @@ mod tests {
         let reader =
             FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(Some("{invalid")));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
         assert!(result.detail.contains("workflow.config did not parse"));
@@ -4224,7 +4380,7 @@ mod tests {
             );
         let client = obs_client(&http);
         let result = client
-            .forward_check(PROJECT, PACKAGE, user, None)
+            .forward_check(PROJECT, PACKAGE, user, None, &AtomicBool::new(false))
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Gone);
         assert_eq!(result.detail, format!("no longer in {PROJECT}"));
@@ -4249,7 +4405,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Due);
         assert_eq!(
@@ -4292,7 +4454,13 @@ mod tests {
             Ok(None),
         );
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Due);
     }
@@ -4314,7 +4482,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
         assert!(result.detail.contains("whose ref this cannot read"));
@@ -4337,7 +4511,13 @@ mod tests {
         let client = obs_client(&http);
         let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
         let result = client
-            .forward_check(PROJECT, PACKAGE, USER, Some(&reader))
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
             .expect("forward check decides");
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
         assert!(result.detail.contains("whose ref this cannot read"));

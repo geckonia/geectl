@@ -1398,8 +1398,8 @@ fn run_branch_checkout(
         Ok(cli) => cli,
         Err(code) => return code,
     };
-    let text = match run(cli, debug, Format::Text, "osc-shim") {
-        Ok((text, _)) => text,
+    let (text, branch_code) = match run(cli, debug, Format::Text, "osc-shim") {
+        Ok((text, code)) => (text, code),
         Err(err) => {
             write_error(&err, Format::Text);
             return ExitCode::from(err.exit_code() as u8);
@@ -1410,6 +1410,13 @@ fn run_branch_checkout(
         // other write failure reports through the text channel.
         write_error(&err, Format::Text);
         return ExitCode::from(err.exit_code() as u8);
+    }
+    // The branch step's outcome code is the run's: a nonzero
+    // code means the shim ran in outcome mode (a forward
+    // check), so the checkout must not run and the code is
+    // the exit code.
+    if branch_code != 0 {
+        return ExitCode::from(branch_code);
     }
     if !live {
         // The plan above names the branch that would land; the
