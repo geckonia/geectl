@@ -112,11 +112,13 @@ pub enum BuildCommand {
     /// the plain build and each multibuild flavour on Tumbleweed
     /// and Leap 16 by default, x86_64 and aarch64. GREEN needs a
     /// green build from the current sources and no red that is
-    /// this change's failure. Polls while the verdict is PENDING
-    /// until the deadline passes. The verdict is in the JSON
-    /// payload's `verdict` field; the process exits 0 for any
-    /// verdict. A deadline timeout exits 5 and means the verdict
-    /// is still PENDING, never BLOCKED-UPSTREAM.
+    /// this change's failure; with `--require-all` every judged
+    /// cell must be green from the current sources, or a judged
+    /// pre-existing, before the verdict is GREEN. Polls while the
+    /// verdict is PENDING until the deadline passes. The verdict
+    /// is in the JSON payload's `verdict` field; the process exits
+    /// 0 for any verdict. A deadline timeout exits 5 and means
+    /// the verdict is still PENDING, never BLOCKED-UPSTREAM.
     Verdict {
         /// The project the package is in.
         project: String,
@@ -146,6 +148,12 @@ pub enum BuildCommand {
         /// link-origin comparison).
         #[arg(long)]
         all: bool,
+        /// Return GREEN only when every judged cell is green from
+        /// the current sources, or a judged pre-existing: while
+        /// any judged cell is still in flight, the verdict stays
+        /// PENDING and the wait keeps polling until the deadline.
+        #[arg(long)]
+        require_all: bool,
         /// The submit target: when it is openSUSE:Factory or a
         /// Factory staging target, Leap 16 repositories drop out of
         /// the judged scope. Cannot combine with `--repo`,
@@ -804,11 +812,13 @@ pub fn run_build(
             repos,
             arches,
             all,
+            require_all,
             target,
             deadline_secs,
             event_bus,
         } => {
-            let scope = verdict_scope(repo, arch, repos, arches, all, target)?;
+            let mut scope = verdict_scope(repo, arch, repos, arches, all, target)?;
+            scope.require_all = require_all;
             let outcome =
                 client.build_verdict(&project, &package, &scope, deadline_secs, event_bus)?;
             Ok((
@@ -2353,6 +2363,7 @@ fn verdict_scope(
         all,
         repo,
         arch,
+        require_all: false,
         leap: {
             // The target's first segment: a Factory target, or a
             // Factory staging target, drops Leap from the scope.
@@ -5712,6 +5723,7 @@ mod tests {
                 repos,
                 arches,
                 all,
+                require_all,
                 target,
                 deadline_secs,
                 event_bus,
@@ -5723,9 +5735,20 @@ mod tests {
                 assert_eq!(repos, None);
                 assert_eq!(arches, None);
                 assert!(!all);
+                assert!(!require_all);
                 assert_eq!(target, None);
                 assert_eq!(deadline_secs, 80);
                 assert!(!event_bus);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_verdict_require_all() {
+        match parse_build(&["verdict", "home:foo", "testpkg", "--require-all"]) {
+            BuildCommand::Verdict { require_all, .. } => {
+                assert!(require_all);
             }
             other => panic!("unexpected: {other:?}"),
         }

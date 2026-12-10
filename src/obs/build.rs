@@ -3676,6 +3676,7 @@ impl<'a> ObsClient<'a> {
             not_judged: classification.not_judged,
             origin_codes,
             origin_never_built,
+            require_all: scope.require_all,
             origin: origin.map(|(project, _)| project),
             who,
             last_commit: read.last_commit,
@@ -5111,6 +5112,9 @@ pub struct VerdictScope {
     /// Judge Leap 16 repositories: false when the submit target is
     /// openSUSE:Factory, whose gate never needs Leap green.
     pub leap: bool,
+    /// Return GREEN only when every judged cell is green from the
+    /// current sources, or a judged pre-existing (`--require-all`).
+    pub require_all: bool,
 }
 
 impl Default for VerdictScope {
@@ -5122,6 +5126,7 @@ impl Default for VerdictScope {
             repo: None,
             arch: None,
             leap: true,
+            require_all: false,
         }
     }
 }
@@ -5362,7 +5367,9 @@ impl VerdictOutcome {
 
     /// A GREEN verdict: one judged build green from the current
     /// sources, naming the still-building remainder, the
-    /// older-source pending, and the pre-existing note.
+    /// older-source pending, and the pre-existing note; with no
+    /// green build — every judged cell pre-existing — the line
+    /// names the pre-existing reds instead.
     pub fn green(
         who: &str,
         green: Vec<String>,
@@ -5391,13 +5398,21 @@ impl VerdictOutcome {
         if !old.is_empty() {
             rest.push_str(&format!("; {}", summarize(&old, 4)));
         }
-        let line = format!(
-            "GREEN — {who}: {}{}{}{}",
-            summarize(&green_items, 8),
-            rest,
-            Self::pre_note(&pre_existing),
-            Self::notes(&not_judged),
-        );
+        let line = if green.is_empty() {
+            format!(
+                "GREEN — {who}: PRE-EXISTING: {}{}",
+                summarize(&pre_existing_triples(&pre_existing), 4),
+                Self::notes(&not_judged)
+            )
+        } else {
+            format!(
+                "GREEN — {who}: {}{}{}{}",
+                summarize(&green_items, 8),
+                rest,
+                Self::pre_note(&pre_existing),
+                Self::notes(&not_judged),
+            )
+        };
         VerdictOutcome {
             verdict: BuildVerdict::Green,
             line,
@@ -6158,6 +6173,11 @@ struct VerdictFinish {
     /// (#1063). Computed in `check_verdict`, which reads the
     /// origin's job history.
     origin_never_built: HashSet<(String, String, String)>,
+    /// GREEN only when every judged cell is green from the
+    /// current sources, or a judged pre-existing: with it, a
+    /// green cell beside a pending one stays PENDING
+    /// (`--require-all`, #1065).
+    require_all: bool,
     origin: Option<String>,
     who: String,
     last_commit: Option<u64>,
@@ -6320,6 +6340,23 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
         ));
     }
     if !green.is_empty() {
+        // --require-all (#1065): GREEN only when every judged
+        // cell is green from the current sources, or a judged
+        // pre-existing — anything still pending keeps the verdict
+        // PENDING, so the wait keeps polling until the deadline.
+        if !input.require_all || pending.is_empty() {
+            return Ok(VerdictOutcome::green(
+                &input.who,
+                green,
+                pending_pairs(&pending),
+                pre_existing,
+                input.not_judged,
+            ));
+        }
+    }
+    // --require-all with nothing green: all-pre-existing is still
+    // GREEN, once nothing is pending.
+    if input.require_all && green.is_empty() && !pre_existing.is_empty() && pending.is_empty() {
         return Ok(VerdictOutcome::green(
             &input.who,
             green,
@@ -7811,6 +7848,7 @@ mod tests {
             not_judged: classification.not_judged,
             origin_codes,
             origin_never_built,
+            require_all: false,
             origin,
             who: "testproject/testpkg sources 0123456789ab".to_string(),
             last_commit: Some(1_700_000_000),
@@ -7833,6 +7871,7 @@ mod tests {
             not_judged: classification.not_judged,
             origin_codes: HashMap::new(),
             origin_never_built: HashSet::new(),
+            require_all: false,
             origin: None,
             who: "testproject/testpkg sources 0123456789ab".to_string(),
             last_commit: Some(1_700_000_000),
@@ -7863,6 +7902,7 @@ mod tests {
             not_judged: classification.not_judged,
             origin_codes: HashMap::new(),
             origin_never_built: HashSet::new(),
+            require_all: false,
             origin: None,
             who: "testproject/testpkg sources 0123456789ab".to_string(),
             last_commit,
@@ -9259,6 +9299,212 @@ mod tests {
                 "its sources are unknown".to_string(),
             )]
         );
+    }
+
+    fn finish_require_all(
+        classification: VerdictClassification,
+        failed: Vec<(VerdictCell, Option<JobCurrency>)>,
+        ok: Vec<(VerdictCell, JobCurrency)>,
+        origin_codes: HashMap<(String, String, String), OriginCell>,
+        origin: Option<String>,
+    ) -> Result<VerdictOutcome, GeectlError> {
+        finish_verdict(VerdictFinish {
+            red: classification.red,
+            red_cells: classification
+                .red_cells
+                .into_iter()
+                .map(|cell| (cell, Some(currency(true))))
+                .collect(),
+            failed,
+            ok,
+            pending: classification.pending,
+            pre_existing: classification.pre_existing,
+            not_judged: classification.not_judged,
+            origin_codes,
+            origin_never_built: HashSet::new(),
+            require_all: true,
+            origin,
+            who: "testproject/testpkg sources 0123456789ab".to_string(),
+            last_commit: Some(1_700_000_000),
+            last_job_ends: HashMap::new(),
+            now: 1_700_003_600,
+        })
+    }
+
+    #[test]
+    fn finish_verdict_require_all_green_with_pending_is_pending() {
+        // With --require-all a green cell beside a still-building
+        // one stays PENDING: without the flag the same matrix is
+        // GREEN (see finish_verdict_green_from_current_sources).
+        let results = verdict_matrix(&[
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+            (
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "testpkg",
+                "building",
+                false,
+                None,
+            ),
+        ]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let ok = classification
+            .ok
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, currency(true)))
+            .collect();
+        let outcome = finish_require_all(classification, vec![], ok, HashMap::new(), None).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.green.is_empty());
+        assert_eq!(
+            outcome.pending,
+            vec![(
+                "building".to_string(),
+                "openSUSE_Leap_16.0/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+    }
+
+    #[test]
+    fn finish_verdict_require_all_green_without_pending_is_green() {
+        // Every judged cell green from the current sources is
+        // GREEN under --require-all too.
+        let results = verdict_matrix(&[
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+            (
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+        ]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let ok = classification
+            .ok
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, currency(true)))
+            .collect();
+        let outcome = finish_require_all(classification, vec![], ok, HashMap::new(), None).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert_eq!(
+            outcome.green,
+            vec![
+                "openSUSE_Factory/x86_64".to_string(),
+                "openSUSE_Leap_16.0/x86_64".to_string(),
+            ]
+        );
+        assert!(outcome.pending.is_empty());
+    }
+
+    #[test]
+    fn finish_verdict_require_all_older_source_pending_is_pending() {
+        // A green cell beside an older-source one stays PENDING
+        // under --require-all: the older cell must rebuild first.
+        let results = verdict_matrix(&[
+            (
+                "openSUSE_Factory",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+            (
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "testpkg",
+                "succeeded",
+                false,
+                None,
+            ),
+        ]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let ok = classification
+            .ok
+            .clone()
+            .into_iter()
+            .map(|cell| {
+                if cell.repository == "openSUSE_Factory" {
+                    (cell, currency(true))
+                } else {
+                    (
+                        cell,
+                        currency_with(false, "0123456789abcdef0123456789abcdef"),
+                    )
+                }
+            })
+            .collect();
+        let outcome = finish_require_all(classification, vec![], ok, HashMap::new(), None).unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.green.is_empty());
+        assert_eq!(outcome.pending.len(), 1);
+        assert_eq!(outcome.pending[0].0, "built from older sources");
+        assert_eq!(outcome.pending[0].1, "openSUSE_Leap_16.0/x86_64");
+    }
+
+    #[test]
+    fn finish_verdict_require_all_all_pre_existing_is_green() {
+        // Every judged cell a pre-existing red, nothing pending:
+        // GREEN under --require-all, with the line naming the
+        // pre-existing reds instead of an empty green list.
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, Some(currency(true))))
+            .collect();
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "failed", None);
+        let outcome = finish_require_all(
+            classification,
+            failed,
+            vec![],
+            origin,
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert!(outcome.green.is_empty());
+        assert!(outcome.pending.is_empty());
+        assert_eq!(outcome.pre_existing.len(), 1);
+        assert!(outcome
+            .line
+            .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: "));
     }
 
     #[test]
