@@ -111,11 +111,12 @@ pub enum BuildCommand {
     /// Judge one package's build verdict over the judged scope:
     /// the plain build and each multibuild flavour on Tumbleweed
     /// and Leap 16 by default, x86_64 and aarch64. GREEN needs a
-    /// green build from the current sources and no red that is
-    /// this change's failure; with `--require-all` every judged
-    /// cell must be green from the current sources, or a judged
-    /// pre-existing, before the verdict is GREEN. Polls while the
-    /// verdict is PENDING until the deadline passes. The verdict
+    /// green build from the current sources, or every judged cell
+    /// pre-existing, and no red that is this change's failure;
+    /// with `--require-all` every judged cell must be green from
+    /// the current sources, or a judged pre-existing, before the
+    /// verdict is GREEN. Polls while the verdict is PENDING until
+    /// the deadline passes. The verdict
     /// is in the JSON payload's `verdict` field; the process exits
     /// 0 for any verdict. A deadline timeout exits 5 and means
     /// the verdict is still PENDING, never BLOCKED-UPSTREAM.
@@ -151,7 +152,10 @@ pub enum BuildCommand {
         /// Return GREEN only when every judged cell is green from
         /// the current sources, or a judged pre-existing: while
         /// any judged cell is still in flight, the verdict stays
-        /// PENDING and the wait keeps polling until the deadline.
+        /// PENDING and the wait keeps polling until the deadline,
+        /// except QUEUED-STUCK (only scheduled cells left, 30+
+        /// minutes idle) and BLOCKED-UPSTREAM (every pending cell
+        /// blocked in the link origin too), which are terminal.
         #[arg(long)]
         require_all: bool,
         /// The submit target, PROJECT[/PACKAGE]: when it is
