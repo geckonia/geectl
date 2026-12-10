@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-gitea-pool-create 1  "geectl-gitea-pool-create 0.3.6" 
+.TH geectl-gitea-pool-create 1  "geectl-gitea-pool-create 0.3.7" 
 .SH NAME
 geectl\-gitea\-pool\-create \- Create a package from the pool template: generate the pool repository from the template (with its Git Content files), create the OBS package tracking it, and verify the package reports as git\-backed. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the creation. The repository lands in the pool org (`\-\-org` says otherwise) and the OBS package tracks the new repository\*(Aqs default branch — the template\*(Aqs default branch, read back from the created repository. The OBS sync lands asynchronously: the leaf does not wait for it; verify with `remote package\-scmsync`
 .SH SYNOPSIS
@@ -33,4 +33,4 @@ Print help
 <\fIPACKAGE\fR>
 The package to create: the pool repository is `pool/<package>` (or `<org>/<package>` with `\-\-org`), and the OBS package carries the same name
 .SH VERSION
-v0.3.6
+v0.3.7
