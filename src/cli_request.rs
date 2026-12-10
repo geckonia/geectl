@@ -205,11 +205,13 @@ pub enum RequestCommand {
     /// With `--deadline-secs N` the run stops starting new lookups
     /// after N seconds; the packages not looked up report UNKNOWN
     /// and the payload carries `complete: false` with their names
-    /// in `not_looked_up`. A SIGTERM cuts the run off the same
-    /// way. The exit code is 0 when every package was looked up
-    /// and nothing needs action, 48 when any result is UNKNOWN or
-    /// the run was cut off, else 49 when something needs action
-    /// (DUE, MINE-DECLINED, a stale forward).
+    /// in `not_looked_up` — except a cut-off during setup with an
+    /// empty todo, or during the last lookup, which leaves the
+    /// list empty, so `complete` is the authority. A SIGTERM cuts
+    /// the run off the same way. The exit code is 0 when every
+    /// package was looked up and nothing needs action, 48 when any
+    /// result is UNKNOWN or the run was cut off, else 49 when
+    /// something needs action (DUE, MINE-DECLINED, a stale forward).
     ForwardCheck {
         /// The devel project and package: `<project> <package>` or
         /// `project/package` words. Exactly one pair, or `--batch`,
@@ -3880,8 +3882,10 @@ impl ForwardCheckCutOff {
 /// Run the forward-check lookups over `todo` in order, stopping
 /// before any new lookup once the deadline has passed or SIGTERM
 /// was received: the packages never reached report UNKNOWN, and
-/// their `project/package` names come back in `not_looked_up`, so
-/// the caller can tell a cut-off run from a complete one. A
+/// their `project/package` names come back in `not_looked_up`
+/// (empty when the cut-off hit during setup with an empty todo
+/// or during the last lookup); the `cut_off` field marks the run
+/// cut off either way. A
 /// lookup error that is the caller's fault (InvalidInput,
 /// ConfigError) aborts the run, like the single-package path;
 /// any other lookup failure is that package's UNKNOWN row. The
@@ -4090,7 +4094,7 @@ fn render_forward_check_text(run: &ForwardCheckRun) -> String {
             )
         } else if !results.is_empty() {
             format!(
-                "# INCOMPLETE: stopped ({}) after the last package was looked up",
+                "# INCOMPLETE: stopped ({}) after the last package was attempted",
                 cut_off.marker()
             )
         } else {
@@ -7050,9 +7054,11 @@ mod tests {
     #[test]
     fn forward_check_lookups_sigterm_during_the_last_lookup_leaves_nothing_unlooked() {
         // A signal during the last lookup still marks the run cut
-        // off, but every package was looked up: nothing is left
-        // in not_looked_up, so the INCOMPLETE line must not claim
-        // packages went unlooked.
+        // off, but nothing is left in not_looked_up, so the
+        // INCOMPLETE line must not claim packages went unlooked.
+        // It says "attempted", not "looked up": a real lookup can
+        // be cut off mid-decision, so the last package may not
+        // have been fully looked up.
         let todo = vec![
             ("home:foo".to_string(), "bar".to_string()),
             ("home:foo".to_string(), "baz".to_string()),
@@ -7077,7 +7083,7 @@ mod tests {
         let text = render_forward_check_text(&run);
         assert!(
             text.contains(
-                "# INCOMPLETE: stopped (interrupted (SIGTERM)) after the last package was looked up"
+                "# INCOMPLETE: stopped (interrupted (SIGTERM)) after the last package was attempted"
             ),
             "{text}"
         );
@@ -7132,7 +7138,7 @@ mod tests {
         let text = render_forward_check_text(&run);
         assert!(
             text.contains(
-                "# INCOMPLETE: stopped (interrupted (SIGTERM)) after the last package was looked up"
+                "# INCOMPLETE: stopped (interrupted (SIGTERM)) after the last package was attempted"
             ),
             "{text}"
         );
