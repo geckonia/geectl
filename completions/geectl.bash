@@ -3632,7 +3632,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__build__subcmd__verdict)
-            opts="-h --repo --arch --repos --arches --all --target --deadline-secs --event-bus --format --debug --debug-body --live --instance --help"
+            opts="-h --repo --arch --repos --arches --all --require-all --target --deadline-secs --event-bus --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

@@ -4163,6 +4163,7 @@ mod tests {
             pending: vec![],
             pre_existing: vec![],
             not_judged: vec![],
+            reference: None,
         }
     }
 

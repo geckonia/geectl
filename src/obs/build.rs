@@ -3458,15 +3458,40 @@ impl<'a> ObsClient<'a> {
         } else {
             None
         };
-        let origin_codes = match &origin {
-            Some((origin_project, origin_package)) => {
-                let origin_query = ResultsQuery {
-                    package: Some(origin_package.clone()),
+        // The comparison reference: the link origin when the
+        // package has one, else the submit target (#1066). The
+        // link origin still feeds the sources read below — the
+        // target never does. The reference is resolved only when
+        // the gated origin fetch ran, so an unscoped verdict or a
+        // matrix of only skipped cells reads no reference at all.
+        let reference: Option<VerdictReference> = if origin_fetched {
+            match &origin {
+                Some((project, package)) => Some(VerdictReference {
+                    project: project.clone(),
+                    package: package.clone(),
+                    kind: VerdictReferenceKind::Link,
+                }),
+                None => scope
+                    .target
+                    .as_ref()
+                    .map(|(project, package)| VerdictReference {
+                        project: project.clone(),
+                        package: package.clone(),
+                        kind: VerdictReferenceKind::Target,
+                    }),
+            }
+        } else {
+            None
+        };
+        let origin_codes = match &reference {
+            Some(reference) => {
+                let reference_query = ResultsQuery {
+                    package: Some(reference.package.clone()),
                     multibuild: true,
                     ..Default::default()
                 };
-                let origin_results = self.results(origin_project, &origin_query)?;
-                origin_result_cells(&origin_results, origin_package)
+                let reference_results = self.results(&reference.project, &reference_query)?;
+                origin_result_cells(&reference_results, &reference.package)
             }
             None => HashMap::new(),
         };
@@ -3474,16 +3499,20 @@ impl<'a> ObsClient<'a> {
             cells,
             not_judged,
             &origin_codes,
-            origin.as_ref().map(|(project, _)| project.as_str()),
+            reference
+                .as_ref()
+                .map(|reference| reference.project.as_str()),
         );
         if !classification.red.is_empty() {
-            return Ok(VerdictOutcome::failed(
+            let mut outcome = VerdictOutcome::failed(
                 &who,
                 classification.red,
                 pending_pairs(&classification.pending),
                 classification.pre_existing,
                 classification.not_judged,
-            ));
+            );
+            outcome.reference = reference;
+            return Ok(outcome);
         }
         if classification.failed.is_empty()
             && classification.red_cells.is_empty()
@@ -3605,16 +3634,18 @@ impl<'a> ObsClient<'a> {
             }
         }
         // The never-built check (#1063): for a red or `failed`
-        // cell the origin has the cell for but with a different
-        // code, the origin's job history decides whether the cell
-        // ever built there. A key the origin lacks needs no read:
-        // it is judged on its own currency, never pre-existing.
-        // Stale cells wait on their own currency, so they need no
-        // read either; a `failed` cell with no recorded job needs
-        // none — the never-built rule applies only to a failure
-        // known to be from the current sources.
+        // cell the reference has the cell for but with a different
+        // code, the reference's job history decides whether the
+        // cell ever built there — the link origin or the submit
+        // target alike (#1066). A key the reference lacks needs
+        // no read: it is judged on its own currency, never
+        // pre-existing. Stale cells wait on their own currency,
+        // so they need no read either; a `failed` cell with no
+        // recorded job needs none — the never-built rule applies
+        // only to a failure known to be from the current sources.
         let mut origin_never_built: HashSet<(String, String, String)> = HashSet::new();
-        if let Some((origin_project, origin_package)) = &origin {
+        if let Some(reference) = &reference {
+            let (origin_project, origin_package) = (&reference.project, &reference.package);
             let mut seen: Vec<(String, String, String)> = Vec::new();
             let mut check = |cell: &VerdictCell,
                              currency: &Option<JobCurrency>,
@@ -3666,7 +3697,7 @@ impl<'a> ObsClient<'a> {
                 check(cell, currency, false)?;
             }
         }
-        finish_verdict(VerdictFinish {
+        let mut outcome = finish_verdict(VerdictFinish {
             red: classification.red,
             failed,
             red_cells,
@@ -3677,7 +3708,9 @@ impl<'a> ObsClient<'a> {
             origin_codes,
             origin_never_built,
             require_all: scope.require_all,
-            origin: origin.map(|(project, _)| project),
+            origin: reference
+                .as_ref()
+                .map(|reference| reference.project.clone()),
             who,
             last_commit: read.last_commit,
             last_job_ends,
@@ -3685,7 +3718,9 @@ impl<'a> ObsClient<'a> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs())
                 .unwrap_or(0),
-        })
+        })?;
+        outcome.reference = reference;
+        Ok(outcome)
     }
 
     /// The current sources for one verdict judgement: what the
@@ -5115,6 +5150,10 @@ pub struct VerdictScope {
     /// Return GREEN only when every judged cell is green from the
     /// current sources, or a judged pre-existing (`--require-all`).
     pub require_all: bool,
+    /// The submit target as the comparison reference when the
+    /// package has no link origin: (project, package), the
+    /// package defaulting to the judged package (#1066).
+    pub target: Option<(String, String)>,
 }
 
 impl Default for VerdictScope {
@@ -5127,6 +5166,7 @@ impl Default for VerdictScope {
             arch: None,
             leap: true,
             require_all: false,
+            target: None,
         }
     }
 }
@@ -5277,6 +5317,33 @@ fn pre_existing_triples(pre_existing: &[PreExistingCell]) -> Vec<(String, String
         .collect()
 }
 
+/// The comparison reference a verdict judged reds against: the
+/// link origin, or the submit target when the package has no link
+/// (#1066).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerdictReference {
+    pub project: String,
+    pub package: String,
+    pub kind: VerdictReferenceKind,
+}
+
+/// Where the comparison reference came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerdictReferenceKind {
+    Link,
+    Target,
+}
+
+impl VerdictReferenceKind {
+    /// The payload code for the kind: `link` or `target`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            VerdictReferenceKind::Link => "link",
+            VerdictReferenceKind::Target => "target",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerdictOutcome {
     pub verdict: BuildVerdict,
@@ -5291,6 +5358,9 @@ pub struct VerdictOutcome {
     /// Reds the link origin has too, each with the origin cell it
     /// was compared with.
     pub pre_existing: Vec<PreExistingCell>,
+    /// The comparison reference the reds were judged against, if
+    /// any: the link origin, or the submit target (#1066).
+    pub reference: Option<VerdictReference>,
     /// (code, label) rows outside the judged scope, plus rows the
     /// origin does not build.
     pub not_judged: Vec<(String, String)>,
@@ -5348,6 +5418,7 @@ impl VerdictOutcome {
             pending,
             pre_existing,
             not_judged,
+            reference: None,
         }
     }
 
@@ -5362,6 +5433,7 @@ impl VerdictOutcome {
             pending: Vec::new(),
             pre_existing: Vec::new(),
             not_judged,
+            reference: None,
         }
     }
 
@@ -5421,6 +5493,7 @@ impl VerdictOutcome {
             pending,
             pre_existing,
             not_judged,
+            reference: None,
         }
     }
 
@@ -5455,6 +5528,7 @@ impl VerdictOutcome {
             pending,
             pre_existing,
             not_judged,
+            reference: None,
         }
     }
 
@@ -5470,6 +5544,7 @@ impl VerdictOutcome {
             pending: Vec::new(),
             pre_existing: Vec::new(),
             not_judged,
+            reference: None,
         }
     }
 
@@ -5496,11 +5571,12 @@ impl VerdictOutcome {
             pending,
             pre_existing,
             not_judged,
+            reference: None,
         }
     }
 
     /// A BLOCKED-UPSTREAM verdict: every pending cell is `blocked`,
-    /// blocked in the link origin too.
+    /// blocked in the comparison reference too.
     pub fn blocked_upstream(
         who: &str,
         pending: Vec<(String, String, String)>,
@@ -5522,6 +5598,7 @@ impl VerdictOutcome {
             pending,
             pre_existing,
             not_judged,
+            reference: None,
         }
     }
 }
@@ -10505,6 +10582,120 @@ mod tests {
         // Results, directory, origin results, history, link,
         // origin history, judged job history, origin job history.
         assert_eq!(http.get_calls().len(), 8);
+    }
+
+    #[test]
+    fn build_verdict_target_same_red_is_pre_existing() {
+        // An unlinked package judges its reds against the submit
+        // target: the same `failed` in the target is pre-existing,
+        // and the outcome names the target reference (#1066).
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"failed\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"openSUSE:Factory\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"failed\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"failed\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let scope = VerdictScope {
+            target: Some(("openSUSE:Factory".to_string(), "testpkg".to_string())),
+            ..VerdictScope::default()
+        };
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &scope, 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert!(outcome.red.is_empty());
+        assert_eq!(outcome.pre_existing.len(), 1);
+        assert_eq!(
+            outcome.pre_existing[0].origin_code.as_deref(),
+            Some("failed")
+        );
+        assert_eq!(
+            outcome.reference,
+            Some(VerdictReference {
+                project: "openSUSE:Factory".to_string(),
+                package: "testpkg".to_string(),
+                kind: VerdictReferenceKind::Target,
+            })
+        );
+        // Results, directory, target results, history, job history.
+        assert_eq!(http.get_calls().len(), 5);
+    }
+
+    #[test]
+    fn build_verdict_target_cross_code_built_before_is_red() {
+        // The target reference follows the same rules as the link
+        // origin: a cross-code red in a target that has built the
+        // cell before is this change's failure (#1066, #1063).
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"failed\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "<directory><entry name=\"testpkg.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/_result?package=testpkg&multibuild=1",
+                "<resultlist state=\"abc\"><result project=\"openSUSE:Factory\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result></resultlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
+                "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/testproject/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"failed\" srcmd5=\"0123456789abcdef0123456789abcdef\"/></jobhistlist>",
+            )
+            .with_get(
+                "https://api.opensuse.org/build/openSUSE:Factory/openSUSE_Factory/x86_64/_jobhistory?package=testpkg&limit=1&code=succeeded",
+                "<jobhistlist><jobhist package=\"testpkg\" code=\"succeeded\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></jobhistlist>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let scope = VerdictScope {
+            target: Some(("openSUSE:Factory".to_string(), "testpkg".to_string())),
+            ..VerdictScope::default()
+        };
+        let outcome = client
+            .build_verdict("testproject", "testpkg", &scope, 0, false)
+            .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Failed);
+        assert!(outcome.pre_existing.is_empty());
+        assert_eq!(
+            outcome.red,
+            vec![(
+                "failed".to_string(),
+                "openSUSE_Factory/x86_64".to_string(),
+                String::new(),
+            )]
+        );
+        assert_eq!(
+            outcome.reference,
+            Some(VerdictReference {
+                project: "openSUSE:Factory".to_string(),
+                package: "testpkg".to_string(),
+                kind: VerdictReferenceKind::Target,
+            })
+        );
+        // Results, directory, target results, history, judged job
+        // history, target job history.
+        assert_eq!(http.get_calls().len(), 6);
     }
 
     #[test]

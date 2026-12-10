@@ -154,12 +154,17 @@ pub enum BuildCommand {
         /// PENDING and the wait keeps polling until the deadline.
         #[arg(long)]
         require_all: bool,
-        /// The submit target: when it is openSUSE:Factory or a
-        /// Factory staging target, Leap 16 repositories drop out of
-        /// the judged scope. Cannot combine with `--repo`,
-        /// `--arch`, or `--all`: those judge one repository on every
-        /// architecture, one architecture in every repository, or every
-        /// cell, where the Leap drop-out never applies.
+        /// The submit target, PROJECT[/PACKAGE]: when it is
+        /// openSUSE:Factory or a Factory staging target, Leap 16
+        /// repositories drop out of the judged scope. When the
+        /// package has no link origin, the target is also the
+        /// comparison reference: reds the target has too read as
+        /// pre-existing, under the same rules as the origin. The
+        /// package defaults to the judged package. Cannot combine
+        /// with `--repo`, `--arch`, or `--all`: those judge one
+        /// repository on every architecture, one architecture in
+        /// every repository, or every cell, where the Leap drop-out
+        /// never applies.
         #[arg(long, conflicts_with_all = ["repo", "arch", "all"])]
         target: Option<String>,
         /// Deadline in seconds: the wait fails with a timeout past
@@ -817,7 +822,7 @@ pub fn run_build(
             deadline_secs,
             event_bus,
         } => {
-            let mut scope = verdict_scope(repo, arch, repos, arches, all, target)?;
+            let mut scope = verdict_scope(repo, arch, repos, arches, all, target, &package)?;
             scope.require_all = require_all;
             let outcome =
                 client.build_verdict(&project, &package, &scope, deadline_secs, event_bus)?;
@@ -2320,6 +2325,13 @@ pub(crate) fn verdict_payload(project: &str, package: &str, outcome: &VerdictOut
             .iter()
             .map(|(code, label)| json!({"code": code, "label": label}))
             .collect::<Vec<_>>(),
+        "reference": outcome.reference.as_ref().map(|reference| {
+            json!({
+                "project": reference.project,
+                "package": reference.package,
+                "kind": reference.kind.code(),
+            })
+        }),
     })
 }
 
@@ -2338,6 +2350,7 @@ fn verdict_scope(
     arches: Option<String>,
     all: bool,
     target: Option<String>,
+    package: &str,
 ) -> Result<VerdictScope, GeectlError> {
     let repos = match repos {
         Some(pattern) => Some(Regex::new(&pattern).map_err(|err| {
@@ -2357,6 +2370,28 @@ fn verdict_scope(
         })?),
         None => None,
     };
+    // The submit target as PROJECT[/PACKAGE]: the package
+    // defaults to the judged package, and both names must be
+    // valid OBS names (#1066). A second `/` lands in the package
+    // and fails the validation, so `PROJECT/A/B` is rejected.
+    let target = match target {
+        Some(target) => {
+            let (project, target_package) = match target.split_once('/') {
+                Some((project, package)) => (project, package),
+                None => (target.as_str(), package),
+            };
+            for (label, value) in [("project", project), ("package", target_package)] {
+                if !valid_obs_name(value) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!("invalid --target {target:?}: invalid OBS {label} name: {value:?}"),
+                    ));
+                }
+            }
+            Some((project.to_string(), target_package.to_string()))
+        }
+        None => None,
+    };
     Ok(VerdictScope {
         repos,
         arches,
@@ -2364,14 +2399,13 @@ fn verdict_scope(
         repo,
         arch,
         require_all: false,
+        target: target.clone(),
         leap: {
-            // The target's first segment: a Factory target, or a
-            // Factory staging target, drops Leap from the scope.
+            // A Factory target, or a Factory staging target,
+            // drops Leap from the scope.
             let target_project = target
-                .as_deref()
-                .unwrap_or("")
-                .split('/')
-                .next()
+                .as_ref()
+                .map(|(project, _)| project.as_str())
                 .unwrap_or("");
             !(target_project == "openSUSE:Factory"
                 || target_project.starts_with("openSUSE:Factory:"))
@@ -5799,7 +5833,16 @@ mod tests {
 
     #[test]
     fn verdict_scope_rejects_a_bad_regex() {
-        let err = verdict_scope(None, None, Some("[".to_string()), None, false, None).unwrap_err();
+        let err = verdict_scope(
+            None,
+            None,
+            Some("[".to_string()),
+            None,
+            false,
+            None,
+            "testpkg",
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
@@ -5812,6 +5855,7 @@ mod tests {
             None,
             false,
             Some("openSUSE:Factory".to_string()),
+            "testpkg",
         )
         .unwrap();
         assert!(!scope.leap);
@@ -5824,6 +5868,7 @@ mod tests {
             None,
             false,
             Some("openSUSE:Factory:Staging:A".to_string()),
+            "testpkg",
         )
         .unwrap();
         assert!(!scope.leap);
@@ -5834,9 +5879,71 @@ mod tests {
             None,
             false,
             Some("openSUSE:Leap:16.0".to_string()),
+            "testpkg",
         )
         .unwrap();
         assert!(scope.leap);
+    }
+
+    #[test]
+    fn verdict_scope_target_parses_project_and_package() {
+        // PROJECT alone defaults the package to the judged one.
+        let scope = verdict_scope(
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("openSUSE:Factory".to_string()),
+            "testpkg",
+        )
+        .unwrap();
+        assert_eq!(
+            scope.target,
+            Some(("openSUSE:Factory".to_string(), "testpkg".to_string()))
+        );
+        // PROJECT/PACKAGE names the package explicitly.
+        let scope = verdict_scope(
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("openSUSE:Factory/otherpkg".to_string()),
+            "testpkg",
+        )
+        .unwrap();
+        assert_eq!(
+            scope.target,
+            Some(("openSUSE:Factory".to_string(), "otherpkg".to_string()))
+        );
+        // No target: no reference.
+        let scope = verdict_scope(None, None, None, None, false, None, "testpkg").unwrap();
+        assert_eq!(scope.target, None);
+    }
+
+    #[test]
+    fn verdict_scope_target_rejects_bad_names() {
+        // An empty project, an empty package, and a second `/`
+        // are all invalid target shapes.
+        for target in [
+            "/testpkg",
+            "openSUSE:Factory/",
+            "openSUSE:Factory/a/b",
+            "openSUSE:Factory/a?b",
+        ] {
+            let err = verdict_scope(
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(target.to_string()),
+                "testpkg",
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "target: {target}");
+        }
     }
 
     #[test]
