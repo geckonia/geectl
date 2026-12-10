@@ -53,7 +53,7 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   gate applies EntrySequence only to the entries the commit adds, so an old
   entry's EntrySequence finding is frozen history there and never refuses the
   commit, except a descending-order EntrySequence whose pair's upper entry is
-  added (the finding names the upper entry's line), or an unparsable old header whose line carries no timestamp shape (a foreign-style header is repaired, not tolerated); a
+  added (the finding names the upper entry's line); a
   duplicated header (a short `* Day Mon DD YYYY Name` line matching
   the entry's own header, same date and author) is a finding; the
   newest local entry is newer than the target's newest (target

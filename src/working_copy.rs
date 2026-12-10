@@ -5900,12 +5900,7 @@ fn run_service_gate(client: &ObsClient, config: &Config, dir: &Path) -> Result<(
 /// header line, so when the added entry is the upper one of the
 /// pair the finding lands on the old entry's line — the finding
 /// carries the upper entry's line, and the finding refuses when
-/// that line is added. An unparsable-header EntrySequence is the second
-/// exception: the message cannot tell a frozen-history timestamp
-/// in a non-UTC zone from a foreign-style header, so the gate
-/// reads the shape off the staged header line — a timestamp shape
-/// stays frozen history, a foreign-style header refuses, since
-/// its minimal repair is sanctioned. Every other finding keeps
+/// that line is added. Every other finding keeps
 /// the file scope: ChangesFileFormat format already lints only the newest
 /// entries, and the file-ending check belongs to the file as a
 /// whole. A deletion carries
@@ -5953,14 +5948,8 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
         .collect();
     let mut added_spans: std::collections::HashMap<&str, Vec<(usize, usize)>> =
         std::collections::HashMap::new();
-    // The staged `.changes` texts, owned: the filter reads the
-    // header line an EntrySequence finding names, and `files` moves into
-    // `validate` below.
-    let mut staged_texts: std::collections::HashMap<&str, String> =
-        std::collections::HashMap::new();
     for name in &staged_changes {
         let staged_text = files.get(name).map(String::as_str).unwrap_or_default();
-        staged_texts.insert(name.as_str(), staged_text.to_string());
         let base_text = if base_names.contains(name.as_str()) {
             Some(normalize_changes_content(&git_bytes(
                 &wc.root,
@@ -5998,11 +5987,7 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
             // finding: the gate fails closed, never open.
             match added_spans.get(finding.file.as_str()) {
                 None => true,
-                Some(spans) => entry_sequence_finding_refuses(
-                    finding,
-                    spans,
-                    staged_texts.get(finding.file.as_str()).map(String::as_str),
-                ),
+                Some(spans) => entry_sequence_finding_refuses(finding, spans),
             }
         })
         .collect();
@@ -11065,14 +11050,11 @@ mod tests {
     }
 
     #[test]
-    fn changelog_gate_refuses_a_meego_style_old_header_under_a_new_entry() {
-        // A Meego-style old header (no time, no ` - ` separator)
-        // in the base file refuses, even under a valid new entry:
-        // the source validator reads every header the same way,
-        // so the finding is not frozen history — unlike a CET
-        // header, whose timestamp shape marks it as history. The
-        // minimal repair (adding the separator and a time) is
-        // sanctioned.
+    fn changelog_gate_passes_a_meego_style_old_header_under_a_new_entry() {
+        // Issue #1068: a Meego-style old header (no time, no ` - `
+        // separator) in the base file is frozen history under a
+        // valid new entry — the gate concerns itself only with new
+        // entries.
         const MEEGO_2007: &str = "Sat Apr 14 2007 Tobias Blomberg <t@example.com>";
         let dir = TempDirGuard::new("changelog-gate-meego-old");
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (MEEGO_2007, OLD_BODY)]);
@@ -11082,26 +11064,16 @@ mod tests {
             (MEEGO_2007, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        let err = run_changelog_gate(&wc).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
-        let message = err.to_string();
-        assert!(message.contains("commit refused"), "message: {message}");
-        assert!(
-            message.contains("foo.changes:13: EntrySequence"),
-            "message: {message}"
-        );
-        assert!(
-            message.contains("header does not parse"),
-            "message: {message}"
-        );
+        run_changelog_gate(&wc).unwrap();
     }
 
     #[test]
-    fn changelog_gate_refuses_a_garbage_zone_old_header_under_a_new_entry() {
-        // Issue #843: a garbage-zone old header (a timestamp shape
-        // with a zone no real header carries) refuses, even under
-        // a valid new entry — it is no real timestamp, so unlike a
-        // CET header it is not frozen history.
+    fn changelog_gate_passes_a_garbage_zone_old_header_under_a_new_entry() {
+        // Issue #1068, superseding #843 for old entries: a
+        // garbage-zone old header is frozen history under a valid
+        // new entry — the gate concerns itself only with new
+        // entries, so it does not police the old header's format.
+        // A garbage zone in an added entry still refuses.
         const GARBAGE_2012: &str = "Thu Nov 29 19:06:23 XXX 2012 - sbrabec@suse.cz";
         let dir = TempDirGuard::new("changelog-gate-garbage-zone-old");
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (GARBAGE_2012, OLD_BODY)]);
@@ -11111,18 +11083,30 @@ mod tests {
             (GARBAGE_2012, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        let err = run_changelog_gate(&wc).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
-        let message = err.to_string();
-        assert!(message.contains("commit refused"), "message: {message}");
-        assert!(
-            message.contains("foo.changes:13: EntrySequence"),
-            "message: {message}"
-        );
-        assert!(
-            message.contains("header does not parse"),
-            "message: {message}"
-        );
+        run_changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn changelog_gate_passes_source_validator_accepted_old_headers_under_a_new_entry() {
+        // Issue #1068: old headers the source validator accepts —
+        // no time, and a zone outside UTC/CET/CEST — are frozen
+        // history under a valid new entry.
+        const NO_TIME_2007: &str = "Wed Mar 14 2007 - a@example.org";
+        const EST_2012: &str = "Thu Nov 29 19:06:23 EST 2012 - a@example.org";
+        let dir = TempDirGuard::new("changelog-gate-accepted-old-headers");
+        let base = changes_file_entries(&[
+            (UTC_2025, OLD_BODY),
+            (NO_TIME_2007, OLD_BODY),
+            (EST_2012, OLD_BODY),
+        ]);
+        let staged = changes_file_entries(&[
+            (NEW_HEADER, NEW_BODY),
+            (UTC_2025, OLD_BODY),
+            (NO_TIME_2007, OLD_BODY),
+            (EST_2012, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        run_changelog_gate(&wc).unwrap();
     }
 
     #[test]
@@ -11192,7 +11176,7 @@ mod tests {
             message: "reworded".to_string(),
             upper_line: Some(2),
         };
-        assert!(entry_sequence_finding_refuses(&finding, &[(1, 6)], None));
+        assert!(entry_sequence_finding_refuses(&finding, &[(1, 6)]));
         // And without the structured line, the same reworded
         // message attributes nothing: the message alone carries
         // no attribution.
@@ -11203,16 +11187,11 @@ mod tests {
             message: "reworded".to_string(),
             upper_line: None,
         };
-        assert!(!entry_sequence_finding_refuses(
-            &unattributed,
-            &[(1, 6)],
-            None
-        ));
-        // The same holds for an unparsable header: a reworded
-        // finding still refuses when the entry at its line has no
-        // parsed header and no timestamp shape — and stays frozen
-        // history when the shape is there (CET).
-        let foreign = "-------------------------------------------------------------------\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Initial package\n";
+        assert!(!entry_sequence_finding_refuses(&unattributed, &[(1, 6)]));
+        // The same holds for an unparsable header on an old line:
+        // the finding refuses only through the added spans, never
+        // through the header's format — a foreign-style header and
+        // a CET header are equally frozen history.
         let finding = Finding {
             rule: Rule::EntrySequence,
             file: "foo.changes".to_string(),
@@ -11220,9 +11199,7 @@ mod tests {
             message: "reworded".to_string(),
             upper_line: None,
         };
-        assert!(entry_sequence_finding_refuses(&finding, &[], Some(foreign)));
-        let cet = "-------------------------------------------------------------------\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n";
-        assert!(!entry_sequence_finding_refuses(&finding, &[], Some(cet)));
+        assert!(!entry_sequence_finding_refuses(&finding, &[]));
     }
 
     const REV1: &str = "1";
@@ -16665,12 +16642,11 @@ mod tests {
 
     #[test]
     fn commit_obs_refuses_a_meego_style_old_header() {
-        // The #993 case end to end: a canonical entry prepended
-        // over a Meego-style old entry. The prepend succeeds, but
-        // the changelog gate refuses the commit with EntrySequence on the old
-        // header line — the strictness is correct (the source
-        // validator reads every header the same way), so the
-        // refusal names the repair.
+        // A new `.changes` file whose second entry is Meego-style:
+        // the base carries no `.changes` file, so the whole file is
+        // the submission and the unparsable header refuses. A
+        // Meego-style entry already in the base is frozen history
+        // instead (see the gate tests).
         let http = checkout_http();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);

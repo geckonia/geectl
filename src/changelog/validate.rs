@@ -24,8 +24,7 @@
 
 use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
-    added_entry_spans, header_line_has_timestamp_shape, normalize_changes_content, parse_changes,
-    ChangesFile, Entry,
+    added_entry_spans, normalize_changes_content, parse_changes, ChangesFile, Entry,
 };
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
@@ -704,25 +703,16 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
 }
 
 /// Whether an EntrySequence finding refuses the submission, given the added-entry
-/// spans of its file and the new text. A finding inside an added
-/// span refuses. A descending-order EntrySequence refuses when the upper entry
-/// of its pair is added — the finding carries that line
-/// structurally (`upper_line`), never parsed out of its message, so
-/// rewording the message cannot change the verdict. An
-/// unparsable-header EntrySequence on an old line refuses when the header has
-/// no timestamp shape. Which finding is an unparsable header is
-/// read structurally too — the entry at the finding's line has no
-/// parsed header — never out of the message, so rewording the
-/// message cannot change the verdict either. Anything else is
-/// frozen history. Without the new text there is nothing to
-/// classify against, so the finding is not kept on this account;
-/// an unreadable header line keeps the finding: the gate fails
-/// closed, never open.
-pub(crate) fn entry_sequence_finding_refuses(
-    finding: &Finding,
-    spans: &[(usize, usize)],
-    new_text: Option<&str>,
-) -> bool {
+/// spans of its file. A finding inside an added span refuses. A descending-order
+/// EntrySequence refuses when the upper entry of its pair is added — the finding
+/// carries that line structurally (`upper_line`), never parsed out of its message,
+/// so rewording the message cannot change the verdict. Anything else is frozen
+/// history: the validator concerns itself only with new entries, so an
+/// unparsable-header EntrySequence on an old line never refuses, whatever the old
+/// header's format — no time, a zone the canonical shape does not know, a garbage
+/// zone, a separator-less Meego form. Old entries change only through the
+/// whole-file normalization, which already ran on the snapshots.
+pub(crate) fn entry_sequence_finding_refuses(finding: &Finding, spans: &[(usize, usize)]) -> bool {
     if spans
         .iter()
         .any(|(lo, hi)| finding.line >= *lo && finding.line <= *hi)
@@ -740,36 +730,7 @@ pub(crate) fn entry_sequence_finding_refuses(
             return true;
         }
     }
-    // An unparsable-header EntrySequence on an old line refuses when the
-    // header has no timestamp shape: a foreign-style header the
-    // source validator cannot read, whose minimal repair is
-    // sanctioned — unlike a timestamp-shaped header with a known
-    // non-UTC zone (CET/CEST), which is frozen history. The
-    // finding is classified structurally — the entry at its line
-    // has no parsed header — never out of its message, so
-    // rewording the message cannot change the verdict. The shape
-    // is read off the new header line. A line that cannot be read
-    // keeps the finding: the gate fails closed, never open.
-    // Without the new text there is nothing to classify against,
-    // so the finding is not kept on this account.
-    let Some(text) = new_text else {
-        return false;
-    };
-    let unparsable_header = parse_changes(text)
-        .entries
-        .iter()
-        .any(|entry| entry.header_line == finding.line && entry.header.is_none());
-    if !unparsable_header {
-        return false;
-    }
-    match finding
-        .line
-        .checked_sub(1)
-        .and_then(|index| text.lines().nth(index))
-    {
-        Some(header) => !header_line_has_timestamp_shape(header),
-        None => true,
-    }
+    false
 }
 
 /// One local `.changes` file's place in the submission: the spans
@@ -798,9 +759,8 @@ struct SubmissionScope {
 /// entry spans — a format lint on an old entry is frozen history,
 /// even when `--entries` lints it. An EntrySequence finding in an old entry
 /// is kept only when `entry_sequence_finding_refuses` says the submission is
-/// responsible (inside an added span, the upper entry of a
-/// descending pair, or a foreign-style header with no timestamp
-/// shape). A file the target lacks is the submission whole, even
+/// responsible (inside an added span, or the upper entry of a
+/// descending pair). A file the target lacks is the submission whole, even
 /// with no parsable entries, so its empty-file/first-line findings
 /// survive. A file the submission deletes counts as touched too:
 /// the report names the deletion (SpecHasChangesFile) instead of passing silently.
@@ -869,8 +829,7 @@ pub(crate) fn scope_to_submission(
                 && any_touched;
         };
         if finding.rule == Rule::EntrySequence {
-            let text = local.files.get(finding.file.as_str()).map(String::as_str);
-            return entry_sequence_finding_refuses(finding, &scope.spans, text);
+            return entry_sequence_finding_refuses(finding, &scope.spans);
         }
         if finding.line == 0 {
             // A file-level finding (entries removed, too many new
@@ -7931,6 +7890,24 @@ mod tests {
     }
 
     #[test]
+    fn submission_keeps_a_garbage_zone_new_entry() {
+        // Issue #843's new-entry side: a garbage zone in an entry
+        // the submission itself adds still refuses — the validator
+        // concerns itself with new entries, and the new entry is
+        // unparsable.
+        let sep = "-".repeat(67);
+        let local_changes = format!(
+            "{sep}\nThu Nov 29 19:06:23 XXX 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target_changes = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let entry_sequence = scoped_entry_sequence(&local_changes, &target_changes);
+        assert_eq!(entry_sequence.len(), 1, "findings: {entry_sequence:?}");
+        assert!(entry_sequence[0].message.contains("header does not parse"));
+    }
+
+    #[test]
     fn submission_ignores_timestamp_shaped_old_headers() {
         // The old CET/CEST headers are frozen history: the
         // submission adds a valid new entry over them and the EntrySequence
@@ -7947,11 +7924,28 @@ mod tests {
     }
 
     #[test]
-    fn submission_refuses_a_foreign_style_old_header() {
-        // An old header with no timestamp shape is not frozen
-        // history: the source validator cannot read it at all, so
-        // its minimal repair is sanctioned and the submission
-        // refuses.
+    fn submission_ignores_source_validator_accepted_old_headers() {
+        // Issue #1068: the `changelog validate --target-dir` path
+        // scopes the same way as the commit gate — old headers the
+        // source validator accepts (no time, an EST zone) are frozen
+        // history under a valid new entry.
+        let sep = "-".repeat(67);
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>\n\n- Initial package\n\n{sep}\nWed Mar 14 2007 - a@example.org\n\n- Initial package\n\n{sep}\nThu Nov 29 19:06:23 EST 2012 - a@example.org\n\n- Initial package\n"
+        );
+        let target_changes = format!(
+            "{sep}\nTue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>\n\n- Initial package\n\n{sep}\nWed Mar 14 2007 - a@example.org\n\n- Initial package\n\n{sep}\nThu Nov 29 19:06:23 EST 2012 - a@example.org\n\n- Initial package\n"
+        );
+        let entry_sequence = scoped_entry_sequence(&local_changes, &target_changes);
+        assert!(entry_sequence.is_empty(), "findings: {entry_sequence:?}");
+    }
+
+    #[test]
+    fn submission_ignores_a_foreign_style_old_header() {
+        // Issue #1068: an old header with no timestamp shape is
+        // frozen history like any other old header — the validator
+        // concerns itself only with new entries, so the submission
+        // ignores it.
         let sep = "-".repeat(67);
         let local_changes = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Initial package\n"
@@ -7960,8 +7954,7 @@ mod tests {
             "{sep}\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Initial package\n"
         );
         let entry_sequence = scoped_entry_sequence(&local_changes, &target_changes);
-        assert_eq!(entry_sequence.len(), 1, "findings: {entry_sequence:?}");
-        assert!(entry_sequence[0].message.contains("header does not parse"));
+        assert!(entry_sequence.is_empty(), "findings: {entry_sequence:?}");
     }
 
     #[test]
