@@ -3671,7 +3671,9 @@ impl<'a> ObsClient<'a> {
                 };
                 // The same-code comparison covers a `failed` cell
                 // too: `is_pre_existing_against` returns true
-                // exactly when the origin has the same code.
+                // when the origin has the same code — except for
+                // `unresolvable`, which also needs matching
+                // capabilities or identical cleaned detail.
                 let same_code = is_pre_existing_against(cell, origin_cell);
                 if same_code {
                     return Ok(());
@@ -6432,8 +6434,8 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
     }
     // Nothing green: all-pre-existing is still GREEN, once nothing
     // is pending — with or without --require-all: every judged cell
-    // is a failure that predates this change, so there is nothing
-    // left to wait for.
+    // predates this change or was never built by the origin, so
+    // there is nothing left to wait for.
     if green.is_empty() && !pre_existing.is_empty() && pending.is_empty() {
         return Ok(VerdictOutcome::green(
             &input.who,
