@@ -3669,11 +3669,10 @@ impl<'a> ObsClient<'a> {
                 let Some(origin_cell) = origin_codes.get(&key) else {
                     return Ok(());
                 };
-                let same_code = if is_failed {
-                    origin_cell.code == "failed"
-                } else {
-                    is_pre_existing_against(cell, origin_cell)
-                };
+                // The same-code comparison covers a `failed` cell
+                // too: `is_pre_existing_against` returns true
+                // exactly when the origin has the same code.
+                let same_code = is_pre_existing_against(cell, origin_cell);
                 if same_code {
                     return Ok(());
                 }
@@ -6431,9 +6430,11 @@ fn finish_verdict(input: VerdictFinish) -> Result<VerdictOutcome, GeectlError> {
             ));
         }
     }
-    // --require-all with nothing green: all-pre-existing is still
-    // GREEN, once nothing is pending.
-    if input.require_all && green.is_empty() && !pre_existing.is_empty() && pending.is_empty() {
+    // Nothing green: all-pre-existing is still GREEN, once nothing
+    // is pending — with or without --require-all: every judged cell
+    // is a failure that predates this change, so there is nothing
+    // left to wait for.
+    if green.is_empty() && !pre_existing.is_empty() && pending.is_empty() {
         return Ok(VerdictOutcome::green(
             &input.who,
             green,
@@ -8185,7 +8186,7 @@ mod tests {
             }]
         );
         let outcome = finish_simple(classification, vec![], vec![]).unwrap();
-        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert!(outcome
             .line
             .contains("PRE-EXISTING: unresolvable: openSUSE_Factory/x86_64"));
@@ -9085,7 +9086,12 @@ mod tests {
             never_built,
         )
         .unwrap();
-        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert!(outcome.green.is_empty());
+        assert!(outcome.pending.is_empty());
+        assert!(outcome
+            .line
+            .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: "));
         assert_eq!(
             outcome.pre_existing,
             vec![PreExistingCell {
@@ -9259,7 +9265,12 @@ mod tests {
             never_built,
         )
         .unwrap();
-        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert!(outcome.green.is_empty());
+        assert!(outcome.pending.is_empty());
+        assert!(outcome
+            .line
+            .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: "));
         assert_eq!(
             outcome.pre_existing,
             vec![PreExistingCell {
@@ -9568,6 +9579,47 @@ mod tests {
             .collect();
         let origin = origin_cell("openSUSE_Factory", "x86_64", "", "failed", None);
         let outcome = finish_require_all(
+            classification,
+            failed,
+            vec![],
+            origin,
+            Some("openSUSE:Factory".to_string()),
+        )
+        .unwrap();
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert!(outcome.green.is_empty());
+        assert!(outcome.pending.is_empty());
+        assert_eq!(outcome.pre_existing.len(), 1);
+        assert!(outcome
+            .line
+            .starts_with("GREEN — testproject/testpkg sources 0123456789ab: PRE-EXISTING: "));
+    }
+
+    #[test]
+    fn finish_verdict_all_pre_existing_is_green() {
+        // Every judged cell a pre-existing red, nothing pending:
+        // GREEN without --require-all too — the flag only holds
+        // GREEN while cells are still in flight, and a settled
+        // all-pre-existing matrix has nothing left to wait for.
+        let results = verdict_matrix(&[(
+            "openSUSE_Factory",
+            "x86_64",
+            "testpkg",
+            "failed",
+            false,
+            None,
+        )]);
+        let (cells, not_judged, _) =
+            verdict_cells(&results, "testpkg", &VerdictScope::default(), "testproject");
+        let classification = classify_verdict_cells(cells, not_judged, &HashMap::new(), None);
+        let failed = classification
+            .failed
+            .clone()
+            .into_iter()
+            .map(|cell| (cell, Some(currency(true))))
+            .collect();
+        let origin = origin_cell("openSUSE_Factory", "x86_64", "", "failed", None);
+        let outcome = finish_with_origin(
             classification,
             failed,
             vec![],
@@ -10381,7 +10433,7 @@ mod tests {
     }
 
     #[test]
-    fn build_verdict_pre_existing_unresolvable_is_pending() {
+    fn build_verdict_pre_existing_unresolvable_is_green() {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
@@ -10411,7 +10463,8 @@ mod tests {
         let outcome = client
             .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
             .unwrap();
-        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
+        assert!(outcome.pending.is_empty());
         assert_eq!(
             outcome.pre_existing,
             vec![PreExistingCell {
@@ -10567,8 +10620,9 @@ mod tests {
         let outcome = client
             .build_verdict("testproject", "testpkg", &VerdictScope::default(), 0, false)
             .unwrap();
-        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert!(outcome.red.is_empty());
+        assert!(outcome.pending.is_empty());
         assert_eq!(
             outcome.pre_existing,
             vec![PreExistingCell {
@@ -10618,8 +10672,9 @@ mod tests {
         let outcome = client
             .build_verdict("testproject", "testpkg", &scope, 0, false)
             .unwrap();
-        assert_eq!(outcome.verdict, BuildVerdict::Pending);
+        assert_eq!(outcome.verdict, BuildVerdict::Green);
         assert!(outcome.red.is_empty());
+        assert!(outcome.pending.is_empty());
         assert_eq!(outcome.pre_existing.len(), 1);
         assert_eq!(
             outcome.pre_existing[0].origin_code.as_deref(),
