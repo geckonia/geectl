@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-gitea-repo-delete 1  "geectl-gitea-repo-delete 0.3.6" 
+.TH geectl-gitea-repo-delete 1  "geectl-gitea-repo-delete 0.3.7" 
 .SH NAME
 geectl\-gitea\-repo\-delete \- Delete a repository. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the deletion. The library refuses without `\-\-force`, even live. Two guards refuse with or without `\-\-force`: the product ship status guard refuses a pool repo while its package is still in openSUSE:Factory or shipped on a maintained product, and a repo that is the scmsync source for a package that is a devel source for Factory, in Factory, or shipped in a product; the release branches guard refuses a pool repo that still carries release branches. Retire the release branches and drop the package from Factory and every maintained product first, or pass `\-\-i\-know\-this\-destroys\-shipped\-history` to acknowledge the deletion destroys shipped history
 .SH SYNOPSIS
@@ -24,4 +24,4 @@ The repository owner
 <\fIREPO\fR>
 The repository name
 .SH VERSION
-v0.3.6
+v0.3.7

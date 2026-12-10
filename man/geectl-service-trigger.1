@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-service-trigger 1  "geectl-service-trigger 0.3.6" 
+.TH geectl-service-trigger 1  "geectl-service-trigger 0.3.7" 
 .SH NAME
 geectl\-service\-trigger \- Trigger a server\-side run of a package\*(Aqs services. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the trigger. The trigger only queues the run: the server runs the services asynchronously, so a successful trigger says the run was queued. How the outcome is checked depends on what ran: `service state` for a service run, or the `_scmsync.obsinfo` `commit:` line matching the pushed head for a git\-backed package with no `_service` file. That trigger is the scmsync re\-sync instead: native scmsync never re\-syncs on its own, so the trigger is the sync mechanism, and the re\-sync records no service state
 .SH SYNOPSIS
@@ -21,4 +21,4 @@ The project the package lives in
 <\fIPACKAGE\fR>
 The package to trigger the services of
 .SH VERSION
-v0.3.6
+v0.3.7
