@@ -284,7 +284,7 @@ impl<'a> ObsClient<'a> {
     /// reader reads `UNKNOWN`, never a guess. A SIGTERM during
     /// the check cuts it off at the next decision step:
     /// `interrupted` is checked between the steps, so the
-    /// package reads UNKNOWN ("not looked up (interrupted)")
+    /// package reads UNKNOWN ("lookup cut off (interrupted)")
     /// instead of a half-decided verdict.
     pub fn forward_check(
         &self,
@@ -643,13 +643,15 @@ impl<'a> Checker<'a> {
     /// mid-decision: the flag is checked between the decision
     /// steps, so a signal during a lookup stops it at the next
     /// step instead of waiting for the whole decision to
-    /// finish. The detail matches the run cut-off's reason, so
-    /// the row reads the same as one the loop never reached.
+    /// finish. The detail says the lookup was cut off, not that
+    /// it never started: the loop's "not looked up" rows are the
+    /// ones it never reached, and this row's package is not
+    /// among them.
     fn cut_off_if_interrupted(&self) -> Option<ForwardCheckResult> {
         if self.interrupted.load(Ordering::Relaxed) {
             Some(self.result(
                 ForwardCheckVerdict::Unknown,
-                "not looked up (interrupted)".to_string(),
+                "lookup cut off (interrupted)".to_string(),
                 None,
             ))
         } else {
@@ -1709,8 +1711,10 @@ mod tests {
     fn forward_check_preset_interrupt_returns_unknown_without_deciding() {
         // A SIGTERM that arrived before the decision started cuts
         // the lookup off at the first step: no OBS call is made,
-        // and the package reads UNKNOWN with the interrupted
-        // detail instead of a half-decided verdict.
+        // and the package reads UNKNOWN with the cut-off detail
+        // instead of a half-decided verdict. The detail says the
+        // lookup was cut off, which holds whether the signal
+        // arrived before the first step or mid-decision.
         let http = FakeHttp::new();
         let client = obs_client(&http);
         let interrupted = AtomicBool::new(true);
@@ -1718,7 +1722,7 @@ mod tests {
             .forward_check(PROJECT, PACKAGE, USER, None, &interrupted)
             .expect("an interrupted lookup is a row, not an error");
         assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
-        assert_eq!(result.detail, "not looked up (interrupted)");
+        assert_eq!(result.detail, "lookup cut off (interrupted)");
         assert_eq!(result.project, PROJECT);
         assert_eq!(result.package, PACKAGE);
     }
