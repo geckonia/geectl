@@ -346,6 +346,62 @@ fn newest_entry(file: &ChangesFile) -> Option<&Entry> {
     file.entries.first()
 }
 
+/// Files that need no `Source:`/`Patch:` reference to be legitimate
+/// package content: the skip set of obs-service-source_validator's
+/// `20-files-present-and-referenced`, plus the conventional files
+/// geectl has always exempted (`baselibs.conf`, `*-rpmlintrc`,
+/// keyrings). Upstream only warns about that last group instead of
+/// skipping it, but geectl's gates fail closed where upstream warns:
+/// those files are conventionally unlisted, so flagging them would
+/// red every conventional package instead of catching strays.
+/// Anything else must be named by the spec.
+pub(crate) fn is_reference_exempt(file: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "MD5SUMS",
+        "MD5SUMS.meta",
+        "Makefile",
+        "AGENTS.md",
+        "README.autobuild",
+        "bigpack",
+        "prepare-build.sh",
+        "minmem",
+        "needed_space_in_mb",
+        "pre_checkin.sh",
+        "newestfile",
+        ".osc",
+        ".bsinfo",
+        ".bsnote",
+        ".check_if_valid_source_dir",
+        ".setup",
+        ".obs",
+        "ready",
+        "PKGBUILD",
+        "appimage.yml",
+        ".emacs.backup",
+        "baselibs.conf",
+    ];
+    const SUFFIXES: &[&str] = &[
+        ".spec",
+        ".spec.in",
+        ".changes",
+        ".changes.in",
+        ".lsm",
+        ".test",
+        ".dsc",
+        ".obscpio",
+        ".obsinfo",
+        ".orig",
+        ".keyring",
+        "-rpmlintrc",
+        "~",
+    ];
+    file.starts_with('_')
+        || file.starts_with('.')
+        || file.starts_with("debian.")
+        || EXACT.contains(&file)
+        || SUFFIXES.iter().any(|suffix| file.ends_with(suffix))
+}
+
 fn newest_timestamp(file: &ChangesFile) -> Option<i64> {
     newest_entry(file).and_then(|e| e.header.as_ref().map(|h| h.timestamp))
 }
@@ -477,11 +533,7 @@ pub fn validate(
         })
         .collect();
     for file in local.files.keys() {
-        if file.ends_with(".spec")
-            || file.ends_with(".changes")
-            || file.starts_with('_')
-            || file.starts_with('.')
-        {
+        if is_reference_exempt(file) {
             continue;
         }
         let named = referenced
@@ -4348,6 +4400,37 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == Rule::FilesReferencedInSpec && f.file == "stray.txt"));
+    }
+
+    #[test]
+    fn files_referenced_in_spec_exempts_service_and_helper_files() {
+        // The shared skip set (see is_reference_exempt): service
+        // state, helper scripts, Debian/DSC inputs, the npm
+        // node_modules cpio, and conventional unlisted files need
+        // no Source:/Patch: reference.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+            ("node_modules.obscpio", "binary"),
+            ("foo.obsinfo", "xml"),
+            ("pre_checkin.sh", "sh"),
+            ("baselibs.conf", "conf"),
+            ("foo.keyring", "key"),
+            ("foo-rpmlintrc", "rc"),
+            ("_service", "xml"),
+            ("stray.txt", "nothing references me"),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        let unreferenced: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::FilesReferencedInSpec)
+            .collect();
+        assert_eq!(unreferenced.len(), 1);
+        assert_eq!(unreferenced[0].file, "stray.txt");
     }
 
     #[test]

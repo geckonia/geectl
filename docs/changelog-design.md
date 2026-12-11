@@ -62,8 +62,10 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   the spec) or a `Source:` (glob; `%{...}` is a wildcard, over the
   value's basename).
 - FilesReferencedInSpec — every file in the directory is referenced in the spec as a
-  `Source:` or `Patch:` (glob; `%{...}` is a wildcard);
-  `.spec`/`.changes` files and `_`-prefixed files are excluded.
+  `Source:` or `Patch:` (glob; `%{...}` is a wildcard); the
+  reference-exempt set needs no reference (service/link state,
+  helper scripts, Debian/DSC inputs, VCS metadata — the
+  source-validator skip set).
 - VersionTag — `Version:` is present and a single token.
 - EntryNeedsDetail — a bare `Update to <version>` entry with no other substantive
   line is a finding, whether or not the upstream NEWS section for

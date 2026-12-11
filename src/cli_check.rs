@@ -30,10 +30,11 @@
 //! own tags, so a Source: naming one version while another is
 //! committed fails instead of passing on the glob. Other macros stay
 //! wildcards, as in changelog validation's FilesReferencedInSpec rule, which this leaf
-//! mirrors for the committed package. The package itself (`.spec`, `.changes`), OBS state
-//! (`_`-prefixed files), hidden files, and the build-side files no
-//! spec ever names (`baselibs.conf`, `pre_checkin.sh`, `*.keyring`,
-//! `*-rpmlintrc`) need no entry. Links are expanded, so a linked
+//! mirrors for the committed package. Files that need no entry are
+//! the shared reference-exempt set — service/link state, helper
+//! scripts, Debian/DSC inputs, VCS metadata, conventionally
+//! unlisted files — see `crate::changelog::validate::is_reference_exempt`.
+//! Links are expanded, so a linked
 //! package is checked against the files the build sees. Service and
 //! backend outputs (`.obscpio` archives — the `obs_scm` intermediate
 //! and the backend's `build.specials` dotfile pack — and the `.obsinfo`
@@ -276,20 +277,11 @@ struct MissingSource {
 }
 
 /// Whether a committed file needs no `Source:`/`Patch:` line:
-/// the exempt set the module doc lists. Everything else
-/// unreferenced is a stray file.
+/// the shared reference-exempt set (see
+/// [`crate::changelog::validate::is_reference_exempt`]). Everything
+/// else unreferenced is a stray file.
 fn needs_no_source_line(file: &str) -> bool {
-    file.ends_with(".spec")
-        || file.ends_with(".changes")
-        || file.starts_with('_')
-        || file.starts_with('.')
-        || file == "baselibs.conf"
-        || file == "pre_checkin.sh"
-        || file.ends_with(".keyring")
-        || file.ends_with("-rpmlintrc")
-        || file.ends_with(".obscpio")
-        || file.ends_with(".obsinfo")
-        || file.ends_with(".spec.in")
+    crate::changelog::validate::is_reference_exempt(file)
 }
 
 /// The revision pin for a spec read off an expanded listing: the
@@ -1596,6 +1588,11 @@ mod tests {
             "foo.obsinfo",
             "openmoji.obsinfo",
             "gcc.spec.in",
+            "Makefile",
+            "debian.control",
+            "foo.dsc",
+            "fix-crash.patch.orig",
+            "README~",
         ] {
             assert!(needs_no_source_line(exempt), "{exempt}");
         }
