@@ -106,6 +106,7 @@ pub mod pull_request_handle;
 pub mod rpm;
 pub mod spec;
 pub mod url;
+pub mod validators;
 pub mod version;
 pub mod working_copy;
 
