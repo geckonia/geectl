@@ -108,7 +108,18 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   entries vs the target; older
   entries match the target's up to the whole-file normalization
   `generate --write` applies (sanctioned exceptions are named in
-  the message for the human to judge).
+  the message for the human to judge). The lint also checks shape and
+  content, not just format: a version update's detail bullets nest as
+  `* ` sub-bullets under the update line (a flat detail bullet after
+  the update line and before its first sub-bullet is a finding; once
+  the group has sub-bullets, a flat bullet starts a new group, and a
+  second update line — or a component update line — starts a new
+  group of its own); a tarball add
+  naming any version the entry claims — the main update line, a
+  second one, or a component update (`Update bar to 3.0`, whose
+  claimed version must be dotted, so a prose timeout claims
+  nothing) — or a drop pairing with such
+  an add, is packaging noise.
 - BugReferences — bug references: a `bnc#` reference (use `boo#`/`bsc#`),
   incomplete CVE ids, a bare `CVE(s)` or
   security claim with no full id, and a CVE named as not fixed /
