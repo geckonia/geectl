@@ -1,3 +1,5 @@
+# `changelog` — `.changes` validation and generation
+
 `changelog validate`, `changelog generate` and `changelog identity` work on a package directory on disk,
 before filing, and file nothing. `commit` runs the changelog gate on the
 staged `.changes` entries, before anything is filed.
@@ -118,13 +120,17 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   naming any version the entry claims — the main update line, a
   second one, or a component update (`Update bar to 3.0`, whose
   claimed version must be dotted, so a prose timeout claims
-  nothing) — or a drop pairing with such
-  an add, is packaging noise; any denylisted signal-termination
+  nothing) — that pairs with a drop of the same stem, or a drop
+  pairing with such an add, is packaging noise; a lone add naming
+  a claimed version is a real source addition, not bookkeeping.
+  Any denylisted signal-termination
   phrasing (a SIGTERM ending the run, in the incident wording — `a
   SIGTERM cuts the run off the same way` — or its closest
   documenting variants) is a finding — signal handling is fixed,
   never documented. The denylist is a plain case-insensitive
-  substring match: it catches repeats of the known-bad phrasing,
+  substring match at word boundaries, read over a bullet joined
+  with its continuation lines (a 67-col wrap splits the phrasing
+  across lines): it catches repeats of the known-bad phrasing,
   not rewordings, and content judgement stays with the entry
   author and review, not the validator.
 - BugReferences — bug references: a `bnc#` reference (use `boo#`/`bsc#`),
@@ -188,7 +194,10 @@ nested under it as `* ` sub-bullets — patch add/drop lines, source
 add/remove lines, `Requires:` / `BuildRequires:` add/drop lines, and the
 license line, each with an explicit `TODO` reason slot for a gap the diff
 leaves. A tarball rename between the two versions is recorded by the
-version line alone and never listed. A `-m` message naming signal
+version line alone and never listed — the rename compares by the one
+RPM ordering, so RPM-equal versions (`v2.0` and `2.0`) are the same
+release, there is no version line, and the tarball change is listed.
+A `-m` message naming signal
 handling is refused outright. A packaging-only change has no version
 line and no header to nest under, so its lines stay flat first-level
 bullets. The upstream NEWS section for the new version, extracted from the source
