@@ -88,11 +88,13 @@ use crate::error::GeectlError;
 use crate::obs::payload::shell_quote;
 use crate::obs::services::parse_services;
 use crate::obs::BuildDep;
+use crate::obs::DirectoryListing;
 use crate::obs::ObsClient;
 use crate::obs::ServiceDef;
 use crate::obs::ServiceParam;
 use crate::obs_name::valid_obs_name;
 use crate::url::encode_path_segment;
+use crate::validators::{partition_findings, ValidatorRegistry};
 
 /// The default build image: Tumbleweed `latest`. One image, one
 /// target — a Leap pool build stays OBS-ONLY.
@@ -846,6 +848,13 @@ pub struct PrecommitRecord {
     /// gate run.
     #[serde(default)]
     pub services_skipped: Vec<String>,
+    /// The source-vs-base validator warnings of this run: one
+    /// rendered line per warning finding. Empty when the check
+    /// had nothing to report, or when no checkout named a base
+    /// to compare against. An error finding refuses the gate
+    /// instead of landing here.
+    #[serde(default)]
+    pub warnings: Vec<String>,
     /// True for a dry run: nothing was touched.
     pub dry_run: bool,
 }
@@ -9719,6 +9728,47 @@ pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
     ".tzst",
 ];
 
+/// The `*.spec` files of a source directory, as `(name, raw
+/// content)` pairs: top-level regular files only, like
+/// `refuse_obscpio_and_tarball`, sorted by name so the validators
+/// see a stable order. Contents are read lossy — a Latin-1 byte
+/// must not fail the gate.
+fn local_spec_files(source_dir: &Path) -> Result<Vec<(String, String)>, GeectlError> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(source_dir).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("cannot list source directory {}: {e}", source_dir.display()),
+        )
+    })? {
+        let entry = entry.map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot list source directory {}: {e}", source_dir.display()),
+            )
+        })?;
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".spec") {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    let mut files = Vec::new();
+    for name in names {
+        let bytes = fs::read(source_dir.join(&name)).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot read {}: {e}", source_dir.join(&name).display()),
+            )
+        })?;
+        files.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    Ok(files)
+}
+
 /// Whether an `.obsinfo` stem identifies an `.obscpio` archive:
 /// obs_scm writes `<name>.obsinfo` beside `<name>-<version>.obscpio`
 /// (live: `gamescope.obsinfo` beside `gamescope-3.17.0.obscpio`),
@@ -10096,13 +10146,123 @@ impl<'a> LocalBuild<'a> {
         };
         let source_dir = require_source_dir(source_dir)?;
         refuse_obscpio_and_tarball(&source_dir)?;
+        let warnings =
+            self.run_source_validators(&source_dir, project, &ValidatorRegistry::new())?;
         let pre_checkin = self.run_precheckin(&source_dir, deadline, dry_run)?;
         Ok(PrecommitRecord {
             services,
             pre_checkin,
             services_skipped,
+            warnings,
             dry_run,
         })
+    }
+
+    /// Run the source-vs-base validators over the source
+    /// directory: the local `*.spec` files against the base
+    /// revision's, from the OBS package the checkout names. A
+    /// checkout-less source directory carries no base to compare
+    /// against, and a package with no spec on either side has
+    /// nothing to compare: both skip with a debug note. An error
+    /// finding refuses the gate; a warning finding is returned
+    /// for the record. A base read that fails for any reason
+    /// other than a missing package propagates: a failed read
+    /// must not silently skip the check.
+    fn run_source_validators(
+        &self,
+        source_dir: &Path,
+        project: Option<&str>,
+        registry: &ValidatorRegistry,
+    ) -> Result<Vec<String>, GeectlError> {
+        let context = resolve_service_context(source_dir, project)?;
+        let (Some(project), Some(package)) = (context.project, context.package) else {
+            self.debug.emit(
+                "decision: no checkout project and package for the source directory; skipping the source-vs-base validators",
+            );
+            return Ok(Vec::new());
+        };
+        let new_files = local_spec_files(source_dir)?;
+        if new_files.is_empty() {
+            self.debug.emit(&format!(
+                "decision: no .spec file in {}; skipping the source-vs-base validators",
+                source_dir.display()
+            ));
+            return Ok(Vec::new());
+        }
+        let Some(base_files) = self.base_spec_files(&project, &package)? else {
+            self.debug.emit(&format!(
+                "decision: no package {project}/{package} on the server; skipping the source-vs-base validators (first submission)"
+            ));
+            return Ok(Vec::new());
+        };
+        let (errors, warnings) = partition_findings(registry.run(&new_files, Some(&base_files)));
+        if !errors.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing the precommit gate for {project}/{package}: {}",
+                    errors.join("; ")
+                ),
+            ));
+        }
+        Ok(warnings)
+    }
+
+    /// The base revision's `*.spec` files of an OBS package, as
+    /// `(name, content)` pairs, or `None` when the package does
+    /// not exist on the server yet. Reads ride the route the
+    /// credentials allow. A listed spec that cannot be read fails
+    /// the check — a file that disappears between listing and
+    /// read must not silently skip it.
+    fn base_spec_files(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<Vec<(String, String)>>, GeectlError> {
+        let listing = match self.obs_listing(project, package) {
+            Ok(listing) => listing,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| name.ends_with(".spec"))
+            .collect();
+        names.sort_unstable();
+        let mut files = Vec::new();
+        for name in names {
+            let text = self.obs_spec_text(project, package, name)?;
+            files.push((name.to_string(), text));
+        }
+        Ok(Some(files))
+    }
+
+    /// Read one spec file of a package, on the route the
+    /// credentials allow. A missing file is `NotFound`, never an
+    /// empty read.
+    fn obs_spec_text(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+    ) -> Result<String, GeectlError> {
+        if self.obs.has_auth() {
+            self.obs.authed_cat(project, package, file)
+        } else {
+            self.obs.cat(project, package, file, None)
+        }
+    }
+
+    /// List a package's files, on the route the credentials
+    /// allow. A missing package is `NotFound`.
+    fn obs_listing(&self, project: &str, package: &str) -> Result<DirectoryListing, GeectlError> {
+        if self.obs.has_auth() {
+            self.obs.authed_directory_listing(project, package, &[])
+        } else {
+            self.obs.directory_listing(project, package, None, false)
+        }
     }
 
     /// Run `spec-cleaner` on `spec` in the container. `spec` is a
@@ -27269,6 +27429,198 @@ exit 0
                 .precommit(&src, Some("home:alice"), 3600, false)
                 .unwrap();
             assert_eq!(record.services.project.as_deref(), Some("home:alice"));
+        }
+
+        #[test]
+        fn precommit_warns_when_the_new_spec_drops_a_copyright_holder() {
+            // The base revision carries the Ioda-Net holder and the
+            // local spec drops it: the gate still passes — a warning,
+            // never a refusal — but the record names the holder.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert_eq!(record.warnings.len(), 1);
+            assert!(
+                record.warnings[0].contains("copyright-holder-removed"),
+                "warning names the rule: {}",
+                record.warnings[0]
+            );
+            assert!(
+                record.warnings[0].contains("Ioda-Net"),
+                "warning names the dropped holder: {}",
+                record.warnings[0]
+            );
+        }
+
+        #[test]
+        fn precommit_passes_quietly_when_copyright_holders_match() {
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert!(record.warnings.is_empty());
+        }
+
+        #[test]
+        fn precommit_skips_the_copyright_check_without_a_checkout() {
+            // No checkout names a base to compare against, so the
+            // check never reads: the fake serves nothing, and a
+            // read would fail the gate instead of passing quietly.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let record = vertical.precommit(&src, None, 3600, false).unwrap();
+            assert!(record.warnings.is_empty());
+        }
+
+        #[test]
+        fn precommit_skips_the_copyright_check_for_a_first_submission() {
+            // The package does not exist on the server yet, so
+            // there is no base to compare against.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new().with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo",
+                ErrorKind::NotFound,
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert!(record.warnings.is_empty());
+        }
+
+        #[test]
+        fn precommit_validators_refuse_on_an_error_finding() {
+            // An error finding refuses the gate: a fake validator
+            // that always errors, run through the same seam the
+            // gate uses.
+            use crate::validators::{Finding, SourceValidator};
+            struct ErrorValidator;
+            impl SourceValidator for ErrorValidator {
+                fn name(&self) -> &'static str {
+                    "fake-error"
+                }
+
+                fn validate(
+                    &self,
+                    _new_files: &[(String, String)],
+                    _base_files: Option<&[(String, String)]>,
+                ) -> Vec<Finding> {
+                    vec![Finding::error("fake-rule", "fake problem".to_string())]
+                }
+            }
+            static ERROR_VALIDATOR: ErrorValidator = ErrorValidator;
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let mut registry = ValidatorRegistry::new();
+            registry.register(&ERROR_VALIDATOR);
+            let err = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("fake-rule"),
+                "refusal names the error finding: {err}"
+            );
         }
 
         #[test]
