@@ -411,7 +411,9 @@ own `<directory>` documents. `package_log` reads the package history
 reversed) through `/source`, which has a credentialed route only, so
 it reads with the client's credentials. `revision_patch` diffs one
 revision against the previous one (revision 1 has nothing to diff
-against) with per-file unified diffs. `search_packages` and
+against) with per-file unified diffs (a file whose bytes are not
+valid UTF-8 is listed binary with its md5 and size instead of a
+diff). `search_packages` and
 `search_projects` match a substring against name, title, and
 description — the search is a substring match — and the term is
 non-empty and `'`-free. `search_packages_by_scmsync` matches a

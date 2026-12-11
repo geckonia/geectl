@@ -564,8 +564,21 @@ pub struct FilePatch {
     /// Whether the file was added, modified, or deleted.
     pub status: FilePatchStatus,
     /// Unified diff of the file's contents (`---`/`+++`/`@@`
-    /// form); empty for an unchanged file, which never appears here.
+    /// form); empty for an unchanged file, which never appears here,
+    /// and empty for a binary file (see `binary`).
     pub diff: String,
+    /// Whether the file's contents are not valid UTF-8 (a binary
+    /// file): no text diff is rendered for it; `md5` and `size`
+    /// carry the file's identity instead.
+    pub binary: bool,
+    /// md5 of the file's contents, when the listing carries it. Set
+    /// only for a binary file: for an added or modified binary file
+    /// the new side's md5, for a deleted one the old side's.
+    pub md5: Option<String>,
+    /// Size in bytes, when the listing carries it. Set only for a
+    /// binary file: for an added or modified binary file the new
+    /// side's size, for a deleted one the old side's.
+    pub size: Option<u64>,
 }
 
 /// The per-file diff of one revision against the previous one.
