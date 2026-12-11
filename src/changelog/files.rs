@@ -31,6 +31,7 @@ pub fn needs_no_source_line(file: &str) -> bool {
         || file.ends_with(".test")
         || file == "PKGBUILD"
         || file == "appimage.yml"
+        || file == "AGENTS.md"
         || file == "baselibs.conf"
         || file == "pre_checkin.sh"
         || file == "Makefile"
@@ -48,50 +49,12 @@ pub fn needs_no_source_line(file: &str) -> bool {
         || is_debian_packaging_file(file)
 }
 
-/// The `debian.*` names the source validator skips, enumerated — not a
-/// blanket `debian.*` prefix: the script lists the packaging files and
-/// the `debian.<package>.<kind>` shapes, and nothing else.
+/// The `debian.*` names the source validator skips, as a blanket
+/// prefix: the script skips `debian.*` as a blanket case pattern, and
+/// the packaging-file kinds are open-ended, so enumerating them misses
+/// real ones (`debian.foo.docs`, `debian.foo.examples`, ...).
 fn is_debian_packaging_file(file: &str) -> bool {
-    const DEBIAN_FILES: &[&str] = &[
-        "debian.changelog",
-        "debian.compat",
-        "debian.control",
-        "debian.copyright",
-        "debian.manpages",
-        "debian.postinst",
-        "debian.postrm",
-        "debian.preinst",
-        "debian.prerm",
-        "debian.rules",
-        "debian.series",
-        "debian.tar.gz",
-        "debian.triggers",
-        "debian.format",
-    ];
-    if DEBIAN_FILES.contains(&file) {
-        return true;
-    }
-    let Some(rest) = file.strip_prefix("debian.") else {
-        return false;
-    };
-    let Some((_, kind)) = rest.split_once('.') else {
-        return false;
-    };
-    matches!(
-        kind,
-        "default"
-            | "dirs"
-            | "files"
-            | "init"
-            | "install"
-            | "logrotate"
-            | "manpages"
-            | "postinst"
-            | "postrm"
-            | "preinst"
-            | "prerm"
-            | "lintian-overrides"
-    )
+    file.starts_with("debian.")
 }
 
 #[cfg(test)]
@@ -131,6 +94,7 @@ mod tests {
             "foo.test",
             "PKGBUILD",
             "appimage.yml",
+            "AGENTS.md",
             "Makefile",
             "README.autobuild",
             "bigpack",
@@ -167,17 +131,16 @@ mod tests {
             "debian.foo.preinst",
             "debian.foo.prerm",
             "debian.foo.lintian-overrides",
+            "debian.foo",
+            "debian.foo.bar",
+            "debian.foo.docs",
+            "debian.foo.examples",
+            "debian.foo.links",
+            "debian.foo.maintscript",
         ] {
             assert!(needs_no_source_line(exempt), "{exempt}");
         }
-        for needed in [
-            "foo-2.0.tar.gz",
-            "fix-crash.patch",
-            "stray.txt",
-            "README",
-            "debian.foo",
-            "debian.foo.bar",
-        ] {
+        for needed in ["foo-2.0.tar.gz", "fix-crash.patch", "stray.txt", "README"] {
             assert!(!needs_no_source_line(needed), "{needed}");
         }
     }

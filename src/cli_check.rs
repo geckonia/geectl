@@ -50,7 +50,9 @@
 
 use crate::auth::{Credentials, EnvObsAuth};
 use crate::changelog::files::needs_no_source_line;
-use crate::changelog::spec::{expand_source_value, parse_spec, source_value_matches_expanded};
+use crate::changelog::spec::{
+    expand_source_value, has_unresolved_macro, parse_spec, source_value_matches_expanded,
+};
 use crate::cli_remote::obs_endpoint;
 use crate::config;
 use crate::debug::Debug;
@@ -63,6 +65,7 @@ use crate::obs::RevisionSpec;
 use crate::rpm::{
     count_shared_paths, find_install_conflicts, read_rpm, render_conflict, InstallConflict, RpmFile,
 };
+use crate::working_copy::md5_of_file;
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -668,7 +671,11 @@ fn check_url_sources(
             reason: None,
             detail: None,
         };
-        if expanded.contains("%{") || expanded.contains('*') {
+        if has_unresolved_macro(
+            &entry.value,
+            entry.name.as_deref(),
+            entry.version.as_deref(),
+        ) {
             report.reason = Some("unresolved macro".to_string());
         } else if let Some(expected) = committed.get(local) {
             pending.push((reports.len(), url.to_string(), expected.clone()));
@@ -892,7 +899,10 @@ fn source_urls_dir(
                 format!("cannot stat {}: {e}", entry.path().display()),
             )
         })?;
-        if file_type.is_file() {
+        // file_type() does not follow symlinks, so a symlinked .spec
+        // was ignored entirely; follow the link and count it when it
+        // lands on a file.
+        if file_type.is_file() || (file_type.is_symlink() && entry.path().is_file()) {
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
@@ -909,13 +919,7 @@ fn source_urls_dir(
     }
     let mut committed: HashMap<String, String> = HashMap::new();
     for name in &names {
-        let bytes = fs::read(dir.join(name)).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot read {}: {e}", dir.join(name).display()),
-            )
-        })?;
-        committed.insert(name.clone(), format!("{:x}", md5::compute(&bytes)));
+        committed.insert(name.clone(), md5_of_file(&dir.join(name))?);
     }
     let mut entries: Vec<SourceEntry> = Vec::new();
     for spec_name in &spec_names {
@@ -1725,6 +1729,8 @@ mod tests {
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{name}-%{version}.tar.gz\n";
     const URL_UNRESOLVED_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{upstream}.tar.gz\n";
+    const URL_ESCAPED_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-%%{version}.tar.gz\n";
     const URL_MISSING_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/missing-1.0.tar.gz\n";
     const NON_URL_SPEC: &str =
@@ -1914,6 +1920,39 @@ mod tests {
     }
 
     #[test]
+    fn source_urls_remote_matches_an_escaped_macro_literally() {
+        // `%%{version}` is a literal `%{version}` in the file name,
+        // not an unresolved macro: the download is attempted and the
+        // committed file matches.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-%{version}.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_ESCAPED_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: LISTING_MD5.to_string(),
+            size: 23,
+        }]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(
+            payload["sources"][0]["url"],
+            "https://example.com/foo-%{version}.tar.gz"
+        );
+        assert_eq!(payload["sources"][0]["file"], "foo-%{version}.tar.gz");
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["https://example.com/foo-%{version}.tar.gz".to_string()]
+        );
+    }
+
+    #[test]
     fn source_urls_remote_skips_a_source_with_no_committed_file() {
         let http = FakeHttp::new()
             .with_get(
@@ -1994,6 +2033,44 @@ mod tests {
             downloader.seen.borrow().as_slice(),
             ["https://example.com/foo-2.0.tar.gz".to_string()]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn source_urls_dir_follows_a_symlinked_spec() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real.txt");
+        std::fs::write(&real, URL_SPEC).unwrap();
+        std::os::unix::fs::symlink(&real, temp.path().join("foo.spec")).unwrap();
+        std::fs::write(temp.path().join("foo-2.0.tar.gz"), b"tarball-bytes").unwrap();
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: format!("{:x}", md5::compute(b"tarball-bytes")),
+            size: 13,
+        }]);
+        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["https://example.com/foo-2.0.tar.gz".to_string()]
+        );
+    }
+
+    #[test]
+    fn source_urls_dir_matches_a_large_downloaded_file() {
+        // A tarball larger than any single read chunk: the streamed
+        // hash must match the one-shot digest.
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("foo.spec"), URL_SPEC).unwrap();
+        let big = vec![b'x'; 1024 * 1024];
+        std::fs::write(temp.path().join("foo-2.0.tar.gz"), &big).unwrap();
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: format!("{:x}", md5::compute(&big)),
+            size: big.len() as u64,
+        }]);
+        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "match");
     }
 
     #[test]
