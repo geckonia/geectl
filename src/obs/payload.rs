@@ -2862,6 +2862,21 @@ pub enum SourceLinkStatus {
     NoLink,
 }
 
+/// The outcome of the target-relative `.changes` check: the
+/// source's link status when the check ran, or the reason it
+/// was skipped. A skipped check files as before — the skip is
+/// recorded in the plan, like `TargetDevelCheck`'s skips.
+enum ChangesCheck {
+    /// The check ran: the source's link status.
+    Checked(SourceLinkStatus),
+    /// The source package does not exist for this caller, so
+    /// there is nothing to compare.
+    SkippedNoSource,
+    /// A non-Factory dry-run without credentials plans without
+    /// verifying, like `check_target`.
+    SkippedDryRunWithoutCredentials,
+}
+
 impl SourceLinkStatus {
     /// The status spelling: `links_to_target`,
     /// `links_elsewhere`, `link_broken`, `no_link`.
@@ -4165,11 +4180,14 @@ impl<'a> SrFiling<'a> {
                 | None => {}
             }
             match &changes_link {
-                Some(Some(link)) => self.dry_run.note(&link.describe()),
-                Some(None) => self.dry_run.note(&format!(
+                Some(ChangesCheck::Checked(link)) => self.dry_run.note(&link.describe()),
+                Some(ChangesCheck::SkippedNoSource) => self.dry_run.note(&format!(
                     "source .changes check skipped: {}/{} not found",
                     payload.source_project, payload.source_package
                 )),
+                Some(ChangesCheck::SkippedDryRunWithoutCredentials) => self.dry_run.note(
+                    "source .changes check skipped: no OBS credentials in dry-run; the live filing checks the source .changes against the target first",
+                ),
                 None => {}
             }
             for note in dry_run_supersede {
@@ -4504,19 +4522,32 @@ impl<'a> SrFiling<'a> {
     /// are skipped too. A source package that does not exist for
     /// this caller skips the whole check, like the version guard
     /// skips a missing source: there is nothing to compare, and
-    /// the server still decides the filing. The link status comes
-    /// from the source listing's `<linkinfo>`: the source links
-    /// to the target, links elsewhere, carries a broken `_link`,
+    /// the server still decides the filing. A non-Factory dry-run
+    /// without credentials plans without verifying, like
+    /// `check_target`: the check needs a read, and the plan
+    /// records the skip. The link status comes from the source
+    /// listing's `<linkinfo>`: the source links to the target,
+    /// links elsewhere, carries a broken `_link`,
     /// or carries no `_link` — only a listing with no `_link`
     /// entry at all reads as no link.
-    /// Returns `None` when the source package is missing and the
-    /// check is skipped.
     fn check_changes_against_target(
         &self,
         payload: &SrPayload,
-    ) -> Result<Option<SourceLinkStatus>, GeectlError> {
+    ) -> Result<ChangesCheck, GeectlError> {
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
+        // A non-Factory dry-run without credentials plans
+        // without verifying, like `check_target`: the check
+        // needs a read, and the plan records the skip.
+        if payload.target_project != FACTORY_PROJECT
+            && !self.obs.has_auth()
+            && self.dry_run.enabled()
+        {
+            self.debug.emit(
+                "decision: no OBS credentials in dry-run; skipping the target-relative changelog check",
+            );
+            return Ok(ChangesCheck::SkippedDryRunWithoutCredentials);
+        }
         // The source listing: a missing source skips the check —
         // there is nothing to compare — and the listing carries
         // the link status with it, so no second read is needed.
@@ -4529,7 +4560,7 @@ impl<'a> SrFiling<'a> {
                     self.debug.emit(&format!(
                     "decision: no package {source}; skipping the target-relative changelog check"
                 ));
-                    return Ok(None);
+                    return Ok(ChangesCheck::SkippedNoSource);
                 }
                 Err(err) => return Err(err),
             };
@@ -4566,7 +4597,7 @@ impl<'a> SrFiling<'a> {
             self.debug.emit(&format!(
                 "decision: no .changes file in {source}; skipping the target-relative changelog check"
             ));
-            return Ok(Some(link_status));
+            return Ok(ChangesCheck::Checked(link_status));
         }
         // The target listing: a 404 means the package does not
         // exist yet — a first submission — so the target snapshot
@@ -4609,7 +4640,7 @@ impl<'a> SrFiling<'a> {
                 ),
             ));
         }
-        Ok(Some(link_status))
+        Ok(ChangesCheck::Checked(link_status))
     }
 
     /// The `.changes` files of a package as a snapshot: every
@@ -6859,7 +6890,11 @@ mod tests {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/_meta",
             "<project name=\"openSUSE:Backports:SLE-16.0\"><title>Community packages for SLE-16.0</title><scmsync>https://src.opensuse.org/products/PackageHub#leap-16.0</scmsync></project>",
-        );
+        )
+        .with_get(
+                "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo",
+                "<directory name=\"home:alice:branches:devel:tools/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let http = http.with_get(
             &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
             "<collection matches=\"0\"></collection>",
@@ -6910,7 +6945,11 @@ mod tests {
         let http = http.with_get(
             &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
             "<collection matches=\"0\"></collection>",
-        );
+        )
+        .with_get(
+                "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo",
+                "<directory name=\"home:alice:branches:devel:tools/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -6924,10 +6963,17 @@ mod tests {
         );
         assert_eq!(
             http.get_calls(),
-            vec![(
-                warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo"
+                        .to_string(),
+                    true
+                ),
+                (
+                    warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
+                    true
+                )
+            ]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -6967,7 +7013,11 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/_meta",
                 "<project name=\"openSUSE:Backports:SLE-16.0\"><title>Community packages for SLE-16.0</title><scmsync>https://src.opensuse.org/products/PackageHub#leap-16.0</scmsync></project>",
             )
-            .with_get(&guard_search, "<collection matches=\"0\"></collection>");
+            .with_get(&guard_search, "<collection matches=\"0\"></collection>")
+        .with_get(
+                "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo",
+                "<directory name=\"home:alice:branches:devel:tools/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let http = http.with_get(
             &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
             "<collection matches=\"0\"></collection>",
@@ -8889,7 +8939,11 @@ mod tests {
     #[test]
     fn file_dry_run_returns_none_and_reads_only_the_factory_record() {
         let http =
-            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo");
+            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
+                .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -8904,6 +8958,10 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:languages:python", "foo"), true)
@@ -8927,6 +8985,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] target devel verification skipped: home:scarabeus_iv/foo is a home/branch project, not a devel project".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede the open submit request from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
             ]
@@ -8938,12 +8997,19 @@ mod tests {
         // The warnings search is advisory: a search the filing
         // cannot read leaves the warnings empty and the filing
         // proceeds — the plan names the gap.
-        let http =
-            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
-                .with_get_error(
-                    &warnings_search_url("devel:languages:python", "foo"),
-                    ErrorKind::ServerError,
-                );
+        let http = with_factory_meta_recording_target(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+        )
+        .with_get_error(
+            &warnings_search_url("devel:languages:python", "foo"),
+            ErrorKind::ServerError,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -8965,7 +9031,11 @@ mod tests {
         // guard refuses a non-home cleanup at filing, so a home
         // cleanup payload is what reaches filing here.
         let http =
-            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo");
+            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
+                .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -8973,7 +9043,7 @@ mod tests {
         assert_eq!(filing.refile(&payload(), "42").unwrap(), None);
         // One Factory record read per filing: file and refile
         // each verify the target against the Factory record.
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9221,6 +9291,10 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9237,7 +9311,7 @@ mod tests {
         // The guard read the target project meta first, then the
         // version-guard spec reads ran, then the open-request
         // search ran, then the filing POST.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -9258,6 +9332,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
                 "Name: foo\nRelease: 1\n",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9271,7 +9349,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9293,6 +9371,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
                 "Name: foo\nVersion: \nRelease: 1\n",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9306,7 +9388,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9330,6 +9412,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 "Name: foo\nRelease: 1\n",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9343,7 +9429,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9364,6 +9450,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
                 "Name: foo\nVersion: %{version}\nRelease: 1\n",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9377,7 +9467,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9507,6 +9597,10 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+        .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                ErrorKind::NotFound,
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9520,7 +9614,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -9588,6 +9682,10 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.tar.gz\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9601,7 +9699,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -9652,6 +9750,10 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9665,7 +9767,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -9690,6 +9792,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
                 "<directory name=\"home:scarabeus_iv/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"baz.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9703,7 +9809,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9812,6 +9918,10 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"bar.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -9834,14 +9944,18 @@ mod tests {
         // only the Factory record, so it still prints "would file"
         // for a filing the live path would refuse as a downgrade.
         let http =
-            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo");
+            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
+                .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.file(&payload()).unwrap(), None);
         // The Factory record read ran: the dry-run verifies
         // the target against the Factory record.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line
@@ -9858,14 +9972,18 @@ mod tests {
         // still prints "would file" for a filing the live path
         // would refuse as a downgrade.
         let http =
-            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo");
+            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
+                .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         assert_eq!(filing.refile(&payload(), "1397357").unwrap(), None);
         // The Factory record read ran: the dry-run verifies
         // the target against the Factory record.
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
         assert!(http.post_calls().is_empty());
         assert!(
             dry.plan().iter().any(|line| line
@@ -12653,6 +12771,7 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
             ]
         );
@@ -13070,6 +13189,7 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] openSUSE:Factory/foo has no package yet: first submission from devel:languages:python/foo proceeds".to_string(),
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
             ]
         );
@@ -13303,6 +13423,7 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede submit request 1398492 with the new request (unverified: dry-run does not check the old request is open for this target)".to_string(),
                 "[dry-run] would: supersede all other open submit requests from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
             ]
@@ -13575,6 +13696,10 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/request?cmd=create&addrevision=1",
                 "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -13604,6 +13729,10 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:other", "foo"), true),
@@ -13674,7 +13803,11 @@ mod tests {
         .with_get(
             "https://api.opensuse.org/source/devel:other/foo/_meta",
             "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
-        );
+        )
+        .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -13691,6 +13824,10 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:other", "foo"), true)
@@ -13711,6 +13848,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of devel:other/foo".to_string(),
                 "[dry-run] verified devel:other/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
             ]
         );
@@ -13762,6 +13900,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/devel:other/_meta",
                 "<project name=\"devel:other\"><title>Other</title></project>",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
@@ -13783,6 +13925,10 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
                 (warnings_search_url("devel:other", "foo"), true)
             ]
         );
@@ -13801,6 +13947,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] devel:other/foo has no package yet: first submission from devel:languages:python/foo proceeds".to_string(),
                 "[dry-run] verified devel:other/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
             ]
         );
@@ -13820,6 +13967,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/devel:other/_meta",
                 "<project name=\"devel:other\"><title>Other</title></project>",
+            )
+        .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
@@ -13894,6 +14045,7 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] target devel verification skipped: no OBS credentials in dry-run; the live filing verifies devel:other/foo first".to_string(),
+                "[dry-run] source .changes check skipped: no OBS credentials in dry-run; the live filing checks the source .changes against the target first".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
             ]
         );
@@ -14038,7 +14190,11 @@ mod tests {
         .with_get(
             "https://api.opensuse.org/source/devel:other/foo/_meta",
             "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:something\" package=\"foo\"/></package>",
-        );
+        )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:devel:other/foo",
+                "<directory name=\"home:scarabeus_iv:branches:devel:other/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
@@ -14053,6 +14209,11 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv:branches:devel:other/foo"
+                        .to_string(),
                     true
                 ),
                 (warnings_search_url("devel:other", "foo"), true)
@@ -14073,6 +14234,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] target devel verification skipped: home:scarabeus_iv:branches:devel:other/foo is a home/branch project, not a devel project".to_string(),
                 "[dry-run] verified devel:other/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede the open submit request from home:scarabeus_iv:branches:devel:other/foo to devel:other/foo with the new request".to_string(),
             ]
         );
@@ -14635,6 +14797,7 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] target devel verification skipped: home:scarabeus_iv/foo is a home/branch project, not a devel project".to_string(),
+                "[dry-run] source .changes check skipped: no OBS credentials in dry-run; the live filing checks the source .changes against the target first".to_string(),
                 "[dry-run] would: supersede the open submit request from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
             ]
@@ -14797,6 +14960,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
                 &gsl_obsinfo(GSL_HEAD),
+            )
+        .with_get(
+                "https://api.opensuse.org/source/science/gsl",
+                "<directory name=\"science/gsl\"><entry name=\"gsl.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let head = freshness_scm_head(OTHER_HEAD);
@@ -14822,6 +14989,10 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/science/gsl".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:languages:python", "gsl"), true),
@@ -15175,6 +15346,10 @@ mod tests {
                 .with_get(
                     "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
                     &gsl_obsinfo(GSL_HEAD),
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/science/gsl",
+                    "<directory name=\"science/gsl\"><entry name=\"gsl.spec\"/></directory>",
                 );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -15269,6 +15444,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/science/gsl/_meta",
                 gsl_source_meta(),
+            )
+        .with_get(
+                "https://api.opensuse.org/source/science/gsl",
+                "<directory name=\"science/gsl\"><entry name=\"gsl.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -15294,6 +15473,10 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/science/gsl".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:languages:python", "gsl"), true),
@@ -15329,6 +15512,10 @@ mod tests {
                 .with_get_error(
                     "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
                     ErrorKind::NotFound,
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/science/gsl",
+                    "<directory name=\"science/gsl\"><entry name=\"gsl.spec\"/></directory>",
                 );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let head = freshness_scm_head(GSL_HEAD);
@@ -15367,6 +15554,10 @@ mod tests {
         .with_get(
             "https://api.opensuse.org/source/science/gsl/_scmsync.obsinfo",
             "mtime: 1774534342\nurl: https://src.opensuse.org/adamm/gsl.git\nrevision: factory\n",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/science/gsl",
+            "<directory name=\"science/gsl\"><entry name=\"gsl.spec\"/></directory>",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let head = freshness_scm_head(GSL_HEAD);
@@ -15529,7 +15720,7 @@ mod tests {
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
         );
-        assert_eq!(http.get_calls()[5].0, search_url);
+        assert_eq!(http.get_calls()[6].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -15603,7 +15794,7 @@ mod tests {
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
         );
-        assert_eq!(http.get_calls()[5].0, search_url);
+        assert_eq!(http.get_calls()[6].0, search_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -15990,11 +16181,11 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
         );
         assert_eq!(
-            http.get_calls()[2].0,
+            http.get_calls()[3].0,
             "https://api.opensuse.org/source/devel:languages:python/_meta"
         );
         assert_eq!(
-            http.get_calls()[3].0,
+            http.get_calls()[4].0,
             "https://api.opensuse.org/request/1397357?withhistory=1"
         );
         let posted = http.post_calls();
@@ -16220,6 +16411,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/request/1401488?withhistory=1",
                 OLD_OTHER_HOP_XML,
+            )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -16232,7 +16427,7 @@ mod tests {
             "error names the old request's hop: {}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
         assert!(http.post_calls().is_empty());
     }
 
@@ -16312,7 +16507,11 @@ mod tests {
         .with_get(
             "https://api.opensuse.org/request/1397357?withhistory=1",
             r#"<request creator="scarabeus_iv" id="1397357"><action type="submit"><source project="home:scarabeus_iv" package="foo" /><target project="devel:languages:python" package="foo" /></action><state name="accepted" who="scarabeus_iv" when="2026-11-29T00:00:00" /></request>"#,
-        );
+        )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -16335,7 +16534,11 @@ mod tests {
         .with_get(
             "https://api.opensuse.org/request/1397357?withhistory=1",
             r#"<request creator="scarabeus_iv" id="1397357"><action type="delete"><target project="devel:languages:python" package="foo" /></action><state name="new" who="scarabeus_iv" when="2026-11-29T00:00:00" /></request>"#,
-        );
+        )
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -16354,12 +16557,19 @@ mod tests {
         // The named old request does not exist: the read fails
         // with NotFound before anything is filed — no filing
         // POST, no supersede.
-        let http =
-            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
-                .with_get_error(
-                    "https://api.opensuse.org/request/1397357?withhistory=1",
-                    ErrorKind::NotFound,
-                );
+        let http = with_factory_meta_recording_target(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/request/1397357?withhistory=1",
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
@@ -16371,13 +16581,17 @@ mod tests {
     #[test]
     fn refile_dry_run_returns_none_and_records_both_steps() {
         let http =
-            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo");
+            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
+                .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry);
         let payload = payload();
         assert_eq!(filing.refile(&payload, "1397357").unwrap(), None);
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -16394,6 +16608,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] target devel verification skipped: home:scarabeus_iv/foo is a home/branch project, not a devel project".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede submit request 1397357 with the new request (unverified: dry-run does not check the old request is open for this target)"
                     .to_string(),
                 "[dry-run] would: supersede all other open submit requests from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
@@ -16714,7 +16929,7 @@ mod tests {
         // the supersede POST — file before supersede, so
         // superseded_by always names a request that exists.
         assert_eq!(http.get_calls().len(), 8);
-        assert_eq!(http.get_calls()[6].0, sweep_url);
+        assert_eq!(http.get_calls()[7].0, sweep_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
