@@ -28,6 +28,7 @@
 //! and this module ports the mechanical parts.
 
 pub mod changes;
+pub mod files;
 pub mod generate;
 pub mod news;
 pub use crate::spec;
