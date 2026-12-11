@@ -340,24 +340,143 @@ fn subpackage_name(main: &str, args: &[&str]) -> Option<String> {
     }
 }
 
-/// A small glob: `*` matches any run, `?` one character.
-fn glob_match(pattern: &str, text: &str) -> bool {
+/// A small glob: `*` matches any run, `?` one character, and
+/// `[...]` one character of a class — `a-z` ranges, `!`/`^`
+/// negation, a `\` quoting the next character, a `]` first is a
+/// literal member — the bash pathname-expansion shape: an
+/// unterminated `[` is a literal `[`.
+/// The crate's shared glob: spec `Source:`/`Patch:` values match
+/// through it, and the precommit refusal matches a service's `file`
+/// parameter against an archive name through it — the service
+/// expands the value the same way, so the refusal must too.
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
     glob_here(&pat, 0, &txt, 0)
 }
 
-/// Iterative `*`/`?` glob, linear in the text per star: the
+/// The index just past the `]` closing the `[...]` class starting
+/// at `pat[start]`, or `None` when the class never closes — an
+/// unterminated `[` is a literal `[`, not a class.
+fn class_end(pat: &[char], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if i < pat.len() && (pat[i] == '!' || pat[i] == '^') {
+        i += 1;
+    }
+    // A `]` first is a literal member, not the closer.
+    if i < pat.len() && pat[i] == ']' {
+        i += 1;
+    }
+    while i < pat.len() {
+        // A `\` quotes the next character: an escaped `]` is a
+        // literal member, never the closer.
+        if pat[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if pat[i] == ']' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// One member of a `[...]` class at `pat[*i]`, advancing past
+/// it: a `\` quotes the next character, so `\-` is a literal `-`
+/// and `\]` a literal `]` — never a range operator or the closer.
+fn class_member(pat: &[char], i: &mut usize) -> char {
+    if pat[*i] == '\\' && *i + 1 < pat.len() {
+        *i += 2;
+        pat[*i - 1]
+    } else {
+        let c = pat[*i];
+        *i += 1;
+        c
+    }
+}
+
+/// Whether `c` is a member of the `[...]` class spanning
+/// `pat[start..end]` (`end` is the index just past the closing
+/// `]`): ranges, `!`/`^` negation, a `-` at either end literal.
+fn class_matches(pat: &[char], start: usize, end: usize, c: char) -> bool {
+    let mut i = start + 1;
+    let negated = if i < end && (pat[i] == '!' || pat[i] == '^') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut matched = false;
+    while i < end - 1 {
+        // A `]` first is a literal member; past that point a `]`
+        // would have closed the class, so none appears here.
+        let lo = class_member(pat, &mut i);
+        if i < end - 1 && pat[i] == '-' && i + 1 < end - 1 {
+            // `x-y`: a range, the closer excluded as the high end.
+            i += 1;
+            let hi = class_member(pat, &mut i);
+            if lo <= c && c <= hi {
+                matched = true;
+            }
+        } else if lo == c {
+            matched = true;
+        }
+    }
+    matched != negated
+}
+
+/// How many pattern characters the text character `c` consumes at
+/// `pi`: 1 for a literal or `?`, the class span for a matching
+/// `[...]`, 0 when the pattern at `pi` does not match `c`. A `*`
+/// never matches here — it falls through to the star branch — and
+/// an unterminated `[` is a literal `[`.
+fn single_match_len(pat: &[char], pi: usize, c: char) -> usize {
+    // A `\` quotes the next pattern character: `\*` is a literal
+    // `*`, `\[` a literal `[` — never a wildcard or a class.
+    if pat[pi] == '\\' && pi + 1 < pat.len() {
+        return if pat[pi + 1] == c { 2 } else { 0 };
+    }
+    // A terminated `[...]` class is tried before the literal: a
+    // literal `[` only ever matches an unterminated `[`.
+    if pat[pi] == '[' {
+        if let Some(end) = class_end(pat, pi) {
+            if class_matches(pat, pi, end, c) {
+                return end - pi;
+            }
+            return 0;
+        }
+        // Unterminated `[`: literal.
+        if c == '[' {
+            return 1;
+        }
+        return 0;
+    }
+    if pat[pi] == '?' || (pat[pi] != '*' && pat[pi] == c) {
+        return 1;
+    }
+    0
+}
+
+/// Iterative `*`/`?`/`[...]` glob, linear in the text per star: the
 /// recursive version backtracked over every split per `*`
 /// (exponential worst case).
 fn glob_here(pat: &[char], mut pi: usize, txt: &[char], mut ti: usize) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0;
     while ti < txt.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == '*' {
+        if pi < pat.len() {
+            // One text character against the pattern at `pi`: a
+            // literal, `?`, or a `[...]` class consumes its span;
+            // a `*` falls through to the star branch below.
+            let step = single_match_len(pat, pi, txt[ti]);
+            if step > 0 {
+                pi += step;
+                ti += 1;
+                continue;
+            }
+        }
+        if pi < pat.len() && pat[pi] == '*' {
             while pi < pat.len() && pat[pi] == '*' {
                 pi += 1;
             }
@@ -791,6 +910,46 @@ mod tests {
         let many_a = "a".repeat(25);
         assert!(!glob_match("*a*a*a*a*a*a*a*a*b", &many_a));
         assert!(glob_match("*a*a*a*a*a*a*a*a*", &many_a));
+    }
+
+    #[test]
+    fn glob_matches_character_classes() {
+        // A `[...]` class matches one character of the class: a
+        // range, a listed character, or — with `!` — anything but.
+        assert!(glob_match("foo-[0-9].obscpio", "foo-1.obscpio"));
+        assert!(!glob_match("foo-[0-9].obscpio", "foo-x.obscpio"));
+        assert!(glob_match("foo-[ab].obscpio", "foo-b.obscpio"));
+        assert!(!glob_match("foo-[ab].obscpio", "foo-c.obscpio"));
+        assert!(glob_match("foo-[!0-9].obscpio", "foo-x.obscpio"));
+        assert!(!glob_match("foo-[!0-9].obscpio", "foo-1.obscpio"));
+        // A `]` first is a literal member, not the closer.
+        assert!(glob_match("foo-[]a].obscpio", "foo-].obscpio"));
+        assert!(glob_match("foo-[]a].obscpio", "foo-a.obscpio"));
+        assert!(!glob_match("foo-[]a].obscpio", "foo-b.obscpio"));
+        // A `-` at either end is literal, not a range.
+        assert!(glob_match("foo-[a-].obscpio", "foo--.obscpio"));
+        assert!(!glob_match("foo-[a-].obscpio", "foo-b.obscpio"));
+        // An unterminated `[` is a literal `[`.
+        assert!(glob_match("foo-[.obscpio", "foo-[.obscpio"));
+        assert!(!glob_match("foo-[.obscpio", "foo-1.obscpio"));
+        // `*` inside a class is a literal member, not a wildcard.
+        assert!(glob_match("foo-[*].obscpio", "foo-*.obscpio"));
+        assert!(!glob_match("foo-[*].obscpio", "foo-1.obscpio"));
+        // `^` negates like `!` (bash 5.2).
+        assert!(glob_match("foo-[^0-9].obscpio", "foo-x.obscpio"));
+        assert!(!glob_match("foo-[^0-9].obscpio", "foo-1.obscpio"));
+        // A `\` quotes the next character: `\*` is a literal `*`,
+        // `\-` a literal `-` inside a class, `\]` a literal `]`.
+        assert!(glob_match("foo-\\*.obscpio", "foo-*.obscpio"));
+        assert!(!glob_match("foo-\\*.obscpio", "foo-1.obscpio"));
+        assert!(glob_match("foo-[a\\-z].obscpio", "foo--.obscpio"));
+        assert!(!glob_match("foo-[a\\-z].obscpio", "foo-b.obscpio"));
+        assert!(glob_match("foo-[\\]].obscpio", "foo-].obscpio"));
+        // A terminated `[...]` class is never a literal: `[ab]`
+        // matches one `a` or `b`, not the text `[ab]`.
+        assert!(!glob_match("[ab]", "[ab]"));
+        assert!(glob_match("[ab]", "a"));
+        assert!(!glob_match("foo-[0-9].obscpio", "foo-[0-9].obscpio"));
     }
 
     #[test]

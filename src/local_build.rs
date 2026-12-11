@@ -9722,14 +9722,14 @@ pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
 /// Whether an `.obsinfo` stem identifies an `.obscpio` archive:
 /// obs_scm writes `<name>.obsinfo` beside `<name>-<version>.obscpio`
 /// (live: `gamescope.obsinfo` beside `gamescope-3.17.0.obscpio`),
-/// so the archive stem equals the obsinfo stem or starts with it
-/// followed by `-`. A bare prefix without the dash is another
-/// package's file, not a match.
+/// so the archive stem starts with the obsinfo stem followed by
+/// `-`. A bare archive — one whose stem is just the obsinfo stem —
+/// is not one obs_scm wrote, so it does not count; a bare prefix
+/// without the dash is another package's file, not a match either.
 fn obsinfo_matches_archive(obsinfo_stem: &str, archive_stem: &str) -> bool {
-    archive_stem == obsinfo_stem
-        || archive_stem
-            .strip_prefix(obsinfo_stem)
-            .is_some_and(|rest| rest.starts_with('-'))
+    archive_stem
+        .strip_prefix(obsinfo_stem)
+        .is_some_and(|rest| rest.starts_with('-'))
 }
 
 /// The base name of a service output: a `_service:<name>:` placement
@@ -9743,31 +9743,18 @@ fn service_output_base_name(name: &str) -> &str {
 }
 
 /// Whether a `tar`/`recompress` `file` parameter value names an
-/// `.obscpio` archive: a literal name, or a `*` glob (`*.obscpio`,
-/// `foo-*.obscpio`) — the services expand the value as a shell glob
-/// over the outdir, so the refusal matches it the same way, not as
-/// a literal string. A `*.tar` value names tarballs, never an
-/// archive. Case-insensitive: the caller lowercases both sides.
+/// `.obscpio` archive: a literal name, or a glob (`*.obscpio`,
+/// Whether a `tar`/`recompress` `file` parameter value names an
+/// `.obscpio` archive: a literal name, or a glob (`*.obscpio`,
+/// `foo-*.obscpio`, `foo-?.obscpio`, `foo-[0-9].obscpio`) — the
+/// services expand the value with bash pathname expansion over the
+/// outdir, so the refusal matches it the same way, not as a literal
+/// string: the shared glob in [`crate::spec::glob_match`], not a
+/// second hand-rolled matcher.
+/// A `*.tar` value names tarballs, never an archive.
+/// Case-insensitive: the caller lowercases both sides.
 fn file_param_names_archive(pattern: &str, name: &str) -> bool {
-    let mut segments = pattern.split('*');
-    let Some(first) = segments.next() else {
-        return false;
-    };
-    let Some(mut rest) = name.strip_prefix(first) else {
-        return false;
-    };
-    let mut last = "";
-    for segment in segments {
-        last = segment;
-        if segment.is_empty() {
-            continue;
-        }
-        let Some(at) = rest.find(segment) else {
-            return false;
-        };
-        rest = &rest[at + segment.len()..];
-    }
-    last.is_empty() || name.ends_with(last)
+    crate::spec::glob_match(pattern, name)
 }
 
 /// Refuse a source directory carrying both a source `.obscpio`
@@ -27264,7 +27251,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
@@ -27275,7 +27262,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             let message = err.to_string();
             assert!(
-                message.contains("foo.obscpio"),
+                message.contains("foo-1.0.obscpio"),
                 "refusal names the .obscpio: {message}"
             );
             assert!(
@@ -27291,7 +27278,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.gz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
@@ -27302,7 +27289,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             let message = err.to_string();
             assert!(
-                message.contains("foo.obscpio"),
+                message.contains("foo-1.0.obscpio"),
                 "refusal names the .obscpio: {message}"
             );
             assert!(
@@ -27365,7 +27352,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(
                 src.join("_service"),
@@ -27381,7 +27368,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             let message = err.to_string();
             assert!(
-                message.contains("foo.obscpio"),
+                message.contains("foo-1.0.obscpio"),
                 "refusal names the .obscpio: {message}"
             );
             assert!(
@@ -27400,7 +27387,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tbz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
@@ -27422,7 +27409,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tlz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
@@ -27444,7 +27431,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.taz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
@@ -27467,7 +27454,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.Z"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
@@ -27491,8 +27478,8 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
-            fs::write(src.join("bar.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
+            fs::write(src.join("bar-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("bar.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
@@ -27505,7 +27492,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             let message = err.to_string();
             assert!(
-                message.contains(".obscpio archives (bar.obscpio, foo.obscpio)"),
+                message.contains(".obscpio archives (bar-1.0.obscpio, foo-1.0.obscpio)"),
                 "plural .obscpio phrasing: {message}"
             );
             assert!(
@@ -27552,6 +27539,27 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            vertical.precommit(&src, None, 3600, false).unwrap();
+        }
+
+        #[test]
+        fn precommit_accepts_a_bare_obscpio_beside_its_obsinfo_and_a_tarball() {
+            // obs_scm always versions its archive
+            // (`<name>-<version>.obscpio`, live:
+            // `gamescope-3.17.0.obscpio`), so a bare `.obscpio`
+            // beside its `.obsinfo` is not one of its archives:
+            // the `.obsinfo` does not identify it, and the gate
+            // passes the pair.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
@@ -27652,6 +27660,114 @@ exit 0
                 message.contains("bar-1.0.tar.gz"),
                 "refusal names the tarball: {message}"
             );
+        }
+
+        #[test]
+        fn precommit_refuses_an_obscpio_named_by_a_recompress_service_question_glob() {
+            // The `file` parameter is a glob: `?` matches one
+            // character, so `foo-?.obscpio` names `foo-1.obscpio`
+            // just as `*.obscpio` names any archive.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo-1.obscpio"), "cpio").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"recompress\" mode=\"buildtime\"><param name=\"file\">foo-?.obscpio</param><param name=\"compression\">xz</param></service></services>",
+            )
+            .unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("foo-1.obscpio"),
+                "refusal names the .obscpio: {message}"
+            );
+            assert!(
+                message.contains("foo-1.0.tar.gz"),
+                "refusal names the tarball: {message}"
+            );
+        }
+
+        #[test]
+        fn precommit_refuses_an_obscpio_named_by_a_recompress_service_bracket_glob() {
+            // The `file` parameter is a bash glob: `[0-9]` matches
+            // one digit, so `foo-[0-9].obscpio` names `foo-1.obscpio`
+            // just as `foo-?.obscpio` does.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo-1.obscpio"), "cpio").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"recompress\" mode=\"buildtime\"><param name=\"file\">foo-[0-9].obscpio</param><param name=\"compression\">xz</param></service></services>",
+            )
+            .unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("foo-1.obscpio"),
+                "refusal names the .obscpio: {message}"
+            );
+            assert!(
+                message.contains("foo-1.0.tar.gz"),
+                "refusal names the tarball: {message}"
+            );
+        }
+
+        #[test]
+        fn precommit_accepts_an_obscpio_when_a_bracket_glob_names_no_archive() {
+            // `[0-9]` matches one digit only: `foo-[0-9].obscpio`
+            // does not name `foo-x.obscpio`, so the archive counts
+            // for nothing and the gate passes it.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo-x.obscpio"), "cpio").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"recompress\" mode=\"buildtime\"><param name=\"file\">foo-[0-9].obscpio</param><param name=\"compression\">xz</param></service></services>",
+            )
+            .unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            vertical.precommit(&src, None, 3600, false).unwrap();
+        }
+
+        #[test]
+        fn precommit_accepts_an_obscpio_when_a_question_glob_names_no_archive() {
+            // `?` matches exactly one character: `foo-?.obscpio`
+            // does not name `foo-12.obscpio`, so the archive counts
+            // for nothing and the gate passes it.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo-12.obscpio"), "cpio").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"recompress\" mode=\"buildtime\"><param name=\"file\">foo-?.obscpio</param><param name=\"compression\">xz</param></service></services>",
+            )
+            .unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            vertical.precommit(&src, None, 3600, false).unwrap();
         }
 
         #[test]
@@ -27774,7 +27890,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
             fs::write(
@@ -27798,7 +27914,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             let message = err.to_string();
             assert!(
-                message.contains("foo.obscpio"),
+                message.contains("foo-1.0.obscpio"),
                 "refusal names the .obscpio: {message}"
             );
             assert!(
@@ -28658,7 +28774,7 @@ exit 0
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
-            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
             fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
             fs::write(
@@ -28681,7 +28797,7 @@ exit 0
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             let message = err.to_string();
             assert!(
-                message.contains("foo.obscpio"),
+                message.contains("foo-1.0.obscpio"),
                 "refusal names the .obscpio: {message}"
             );
             assert!(
