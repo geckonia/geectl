@@ -9719,18 +9719,79 @@ pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
     ".tzst",
 ];
 
-/// Refuse a source directory carrying both an `.obscpio` archive
-/// and a tarball: one source mechanism, not both. A `_service`
-/// with a `buildtime` `tar` service commits the `.obscpio` and no
-/// tarball; a `manual` one commits the tarball and no `.obscpio` —
-/// carrying both is a decline ("please pick .obscpio or tarball,
-/// we don't need both"). `build.specials.obscpio` is OBS's own
-/// generated file, not a committed source archive, so it does not
-/// count. Only top-level regular files count: a subdirectory is
-/// not a source archive, and neither is a symlink — even one
-/// pointing at a regular file.
+/// Whether an `.obsinfo` stem identifies an `.obscpio` archive:
+/// obs_scm writes `<name>.obsinfo` beside `<name>-<version>.obscpio`
+/// (live: `gamescope.obsinfo` beside `gamescope-3.17.0.obscpio`),
+/// so the archive stem equals the obsinfo stem or starts with it
+/// followed by `-`. A bare prefix without the dash is another
+/// package's file, not a match.
+fn obsinfo_matches_archive(obsinfo_stem: &str, archive_stem: &str) -> bool {
+    archive_stem == obsinfo_stem
+        || archive_stem
+            .strip_prefix(obsinfo_stem)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// The base name of a service output: a `_service:<name>:` placement
+/// prefix is not part of the file's identity, so it is stripped
+/// before an archive is matched against its `.obsinfo` or a
+/// service's `file` parameter.
+fn service_output_base_name(name: &str) -> &str {
+    name.strip_prefix("_service:")
+        .and_then(|rest| rest.split_once(':').map(|(_, base)| base))
+        .unwrap_or(name)
+}
+
+/// Whether a `tar`/`recompress` `file` parameter value names an
+/// `.obscpio` archive: a literal name, or a `*` glob (`*.obscpio`,
+/// `foo-*.obscpio`) — the services expand the value as a shell glob
+/// over the outdir, so the refusal matches it the same way, not as
+/// a literal string. A `*.tar` value names tarballs, never an
+/// archive. Case-insensitive: the caller lowercases both sides.
+fn file_param_names_archive(pattern: &str, name: &str) -> bool {
+    let mut segments = pattern.split('*');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let mut last = "";
+    for segment in segments {
+        last = segment;
+        if segment.is_empty() {
+            continue;
+        }
+        let Some(at) = rest.find(segment) else {
+            return false;
+        };
+        rest = &rest[at + segment.len()..];
+    }
+    last.is_empty() || name.ends_with(last)
+}
+
+/// Refuse a source directory carrying both a source `.obscpio`
+/// archive and a tarball: one source mechanism, not both. Only an
+/// `obs_scm`/`tar_scm` archive counts: one with a matching
+/// `.obsinfo` beside it, or one a `tar`/`recompress` service names
+/// in its `file` parameter. A `node_modules.obscpio` — a dependency
+/// archive that ships next to the upstream tarball by design — is
+/// not a source archive, and neither is any other `.obscpio` no
+/// `obs_scm`/`tar_scm` signal identifies. A `_service` with a
+/// `buildtime` `tar` service commits the `.obscpio` and no tarball;
+/// a `manual` one commits the tarball and no `.obscpio` — carrying
+/// both is a decline ("please pick .obscpio or tarball, we don't
+/// need both"). `build.specials.obscpio` is OBS's own generated
+/// file, not a committed source archive, so it does not count. Only
+/// top-level regular files count: a subdirectory is not a source
+/// archive, and neither is a symlink — even one pointing at a
+/// regular file. The `_service` read is best-effort: a missing or
+/// malformed file names nothing — the malformed case is the service
+/// run's error, and the build flow's gate deliberately ignores a
+/// `_service` that turned malformed after the run.
 fn refuse_obscpio_and_tarball(source_dir: &Path) -> Result<(), GeectlError> {
     let mut obscpio = Vec::new();
+    let mut obsinfo_stems = Vec::new();
     let mut tarballs = Vec::new();
     for entry in fs::read_dir(source_dir).map_err(|e| {
         GeectlError::new(
@@ -9751,6 +9812,17 @@ fn refuse_obscpio_and_tarball(source_dir: &Path) -> Result<(), GeectlError> {
         let lower = name.to_lowercase();
         if lower.ends_with(".obscpio") && lower != "build.specials.obscpio" {
             obscpio.push(name);
+        } else if lower.ends_with(".obsinfo") {
+            let base = service_output_base_name(&lower);
+            // A bare `.obsinfo` names no archive: its empty stem
+            // is not an `.obsinfo` presence, so it neither
+            // identifies an archive nor switches the `tar` fallback
+            // off the way a real `.obsinfo` does.
+            if let Some(stem) = base.strip_suffix(".obsinfo") {
+                if !stem.is_empty() {
+                    obsinfo_stems.push(stem.to_string());
+                }
+            }
         } else if TARBALL_SUFFIXES
             .iter()
             .any(|suffix| lower.ends_with(suffix))
@@ -9758,12 +9830,43 @@ fn refuse_obscpio_and_tarball(source_dir: &Path) -> Result<(), GeectlError> {
             tarballs.push(name);
         }
     }
-    if obscpio.is_empty() || tarballs.is_empty() {
+    // The `.obscpio` files a `tar`/`recompress` service names in its
+    // `file` parameter, lowercased for the glob match; an empty value
+    // names nothing.
+    let named: Vec<String> = read_local_services(source_dir)
+        .unwrap_or_default()
+        .iter()
+        .filter(|def| def.name == "tar" || def.name == "recompress")
+        .flat_map(|def| {
+            def.params
+                .iter()
+                .filter(|param| param.name == "file" && !param.value.is_empty())
+                .map(|param| param.value.to_lowercase())
+        })
+        .collect();
+    let mut counted: Vec<String> = obscpio
+        .into_iter()
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            let base = service_output_base_name(&lower);
+            let Some(stem) = base.strip_suffix(".obscpio") else {
+                return false;
+            };
+            obsinfo_stems
+                .iter()
+                .any(|info| obsinfo_matches_archive(info, stem))
+                || named.iter().any(|pattern| {
+                    file_param_names_archive(pattern, base)
+                        || file_param_names_archive(pattern, &lower)
+                })
+        })
+        .collect();
+    if counted.is_empty() || tarballs.is_empty() {
         return Ok(());
     }
-    obscpio.sort();
+    counted.sort();
     tarballs.sort();
-    let obscpio_noun = if obscpio.len() == 1 {
+    let obscpio_noun = if counted.len() == 1 {
         "an .obscpio archive"
     } else {
         ".obscpio archives"
@@ -9779,7 +9882,7 @@ fn refuse_obscpio_and_tarball(source_dir: &Path) -> Result<(), GeectlError> {
             "source directory {} carries both {} ({}) and {} ({}): pick one source mechanism, not both",
             source_dir.display(),
             obscpio_noun,
-            obscpio.join(", "),
+            counted.join(", "),
             tarball_noun,
             tarballs.join(", "),
         ),
@@ -9825,8 +9928,10 @@ impl<'a> LocalBuild<'a> {
 
     /// The precommit gate: the `precommit`-mode service run, then
     /// `pre_checkin.sh` when the source directory carries one. The
-    /// gate refuses a source directory carrying both an `.obscpio`
-    /// archive and a tarball: one source mechanism, not both.
+    /// gate refuses a source directory carrying both a source
+    /// `.obscpio` archive and a tarball: one source mechanism, not
+    /// both — a `node_modules` or other non-source archive beside
+    /// the upstream tarball passes.
     /// The script step is part of the gate, not of the service
     /// mode: the mode filter alone runs services only. This leaf
     /// runs the full precommit selection - `trylocal`, `localonly`,
@@ -27152,13 +27257,15 @@ exit 0
 
         #[test]
         fn precommit_refuses_obscpio_and_tarball_together() {
-            // One source mechanism, not both: a `_service`-generated
-            // `.obscpio` beside a plain tarball is a decline, so the
-            // gate refuses it, naming both files.
+            // One source mechanism, not both: an `obs_scm`
+            // `.obscpio`, identified by its matching `.obsinfo`,
+            // beside a plain tarball is a decline, so the gate
+            // refuses it, naming both files.
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
@@ -27185,6 +27292,7 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.gz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
@@ -27258,6 +27366,7 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(
                 src.join("_service"),
                 "<services><service name=\"beta\" mode=\"trylocal\"/></services>",
@@ -27292,6 +27401,7 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tbz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
@@ -27313,6 +27423,7 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tlz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
@@ -27334,6 +27445,7 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.taz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
@@ -27356,6 +27468,7 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.Z"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
@@ -27380,6 +27493,8 @@ exit 0
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
             fs::write(src.join("bar.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
+            fs::write(src.join("bar.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
             fs::write(src.join("bar-1.0.tar.gz"), "tar").unwrap();
             let (podman, _) = stub_service_podman(dir.path(), &src);
@@ -27403,6 +27518,294 @@ exit 0
             );
         }
 
+        #[test]
+        fn precommit_accepts_a_node_modules_obscpio_beside_the_upstream_tarball() {
+            // Live (devel:tools/codenomad, geectl #1081): the
+            // `node_modules` service's dependency archive ships
+            // next to the upstream tarball by design — it is not a
+            // source archive, so the gate passes it.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("node_modules.obscpio"), "cpio").unwrap();
+            fs::write(src.join("codenomad-1.2.0.tar.gz"), "tar").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"node_modules\" mode=\"buildtime\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            vertical.precommit(&src, None, 3600, false).unwrap();
+        }
+
+        #[test]
+        fn precommit_accepts_an_unidentified_obscpio_beside_a_tarball() {
+            // The narrowed rule counts only `obs_scm`/`tar_scm`
+            // archives: a bare `.obscpio` with no matching `.obsinfo`
+            // and no `tar`/`recompress` service naming it is not
+            // identifiable as a source archive, so the gate passes
+            // it — the old refusal no longer fires on the bare pair.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            vertical.precommit(&src, None, 3600, false).unwrap();
+        }
+
+        #[test]
+        fn precommit_refuses_a_versioned_obscpio_with_its_obsinfo_beside_a_tarball() {
+            // obs_scm writes `<name>.obsinfo` beside
+            // `<name>-<version>.obscpio` (live: `gamescope.obsinfo`
+            // beside `gamescope-3.17.0.obscpio`), so the obsinfo
+            // stem matches the archive stem up to the `-` before the
+            // version — the pair is still refused.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
+            fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("foo-1.0.obscpio"),
+                "refusal names the .obscpio: {message}"
+            );
+            assert!(
+                message.contains("foo-1.0.tar.xz"),
+                "refusal names the tarball: {message}"
+            );
+        }
+
+        #[test]
+        fn precommit_refuses_an_obscpio_named_by_a_tar_service_beside_a_tarball() {
+            // No `.obsinfo`: the archive counts because the
+            // buildtime `tar` service names it in its `file`
+            // parameter — the committed `.obscpio` is the source the
+            // tarball is generated from.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"tar\" mode=\"buildtime\"><param name=\"file\">foo.obscpio</param></service></services>",
+            )
+            .unwrap();
+            fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("foo.obscpio"),
+                "refusal names the .obscpio: {message}"
+            );
+            assert!(
+                message.contains("foo-1.0.tar.xz"),
+                "refusal names the tarball: {message}"
+            );
+        }
+
+        #[test]
+        fn precommit_refuses_an_obscpio_named_by_a_recompress_service_glob() {
+            // The `file` parameter is a glob: `*.obscpio` names the
+            // archive just as a literal name does.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("bar.obscpio"), "cpio").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"recompress\" mode=\"buildtime\"><param name=\"file\">*.obscpio</param><param name=\"compression\">xz</param></service></services>",
+            )
+            .unwrap();
+            fs::write(src.join("bar-1.0.tar.gz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("bar.obscpio"),
+                "refusal names the .obscpio: {message}"
+            );
+            assert!(
+                message.contains("bar-1.0.tar.gz"),
+                "refusal names the tarball: {message}"
+            );
+        }
+
+        #[test]
+        fn precommit_accepts_a_node_modules_obscpio_when_a_recompress_service_names_only_tarballs()
+        {
+            // A `tar`/`recompress` service names the archive only
+            // through its `file` parameter: the standard recompress
+            // shape names `*.tar`, which is no `.obscpio` at all, so
+            // the `node_modules` archive beside the tarball passes.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("node_modules.obscpio"), "cpio").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"recompress\" mode=\"buildtime\"><param name=\"file\">*.tar</param><param name=\"compression\">xz</param></service></services>",
+            )
+            .unwrap();
+            fs::write(src.join("codenomad-1.2.0.tar.gz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            vertical.precommit(&src, None, 3600, false).unwrap();
+        }
+
+        #[test]
+        fn precommit_refusal_names_only_the_source_archive_beside_a_node_modules_obscpio() {
+            // Both archives sit beside the tarball, but only the
+            // `obs_scm` one counts: the refusal names it and not the
+            // `node_modules` archive.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("node_modules.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
+            fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical.precommit(&src, None, 3600, false).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("foo-1.0.obscpio"),
+                "refusal names the source .obscpio: {message}"
+            );
+            assert!(
+                !message.contains("node_modules.obscpio"),
+                "refusal names no non-source archive: {message}"
+            );
+        }
+
+        #[test]
+        fn refusal_strips_the_service_prefix_from_an_obscpio_and_its_obsinfo() {
+            // A `_service:<name>:` placement prefix is not part of
+            // the file's identity: the archive and its `.obsinfo`
+            // match through the strip, so the pair is refused just
+            // as the plain names are. Direct tests of the refusal:
+            // through `precommit` the pin is impossible, the service
+            // run deletes stale `_service:*` files before the
+            // refusal runs.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("_service:obs_scm:foo-1.0.obscpio"), "cpio").unwrap();
+            fs::write(src.join("_service:obs_scm:foo.obsinfo"), "info").unwrap();
+            fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
+            let err = refuse_obscpio_and_tarball(&src).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("_service:obs_scm:foo-1.0.obscpio"),
+                "refusal names the .obscpio: {message}"
+            );
+            assert!(
+                message.contains("foo-1.0.tar.xz"),
+                "refusal names the tarball: {message}"
+            );
+        }
+
+        #[test]
+        fn refusal_matches_a_recompress_file_param_against_the_stripped_base_name() {
+            // The `file` parameter matches the stripped base name: a
+            // recompress `file` of `foo-1.0.obscpio` names the
+            // `_service:recompress:`-prefixed archive. Direct test,
+            // as above: `precommit` deletes the prefixed file first.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("_service:recompress:foo-1.0.obscpio"), "cpio").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"recompress\" mode=\"buildtime\"><param name=\"file\">foo-1.0.obscpio</param><param name=\"compression\">xz</param></service></services>",
+            )
+            .unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "tar").unwrap();
+            let err = refuse_obscpio_and_tarball(&src).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("_service:recompress:foo-1.0.obscpio"),
+                "refusal names the .obscpio: {message}"
+            );
+            assert!(
+                message.contains("foo-1.0.tar.gz"),
+                "refusal names the tarball: {message}"
+            );
+        }
+
+        #[test]
+        fn precommit_skip_branch_refuses_an_obsinfo_matched_obscpio_despite_a_malformed_service_file(
+        ) {
+            // The `_service` read behind the refusal is best-effort:
+            // a `_service` that turns malformed between run and gate
+            // names nothing, but the `.obsinfo` signal still
+            // identifies the archive, so the gate still refuses.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
+            fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\"/><service name=\"beta\" mode=\"trylocal\"/><service name=\"gamma\" mode=\"manual\"/></services>",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+            let service_req = ServiceRunRequest::new(src.clone(), ServiceRunMode::Run);
+            let run = vertical
+                .service_run_with_deadline(&service_req, deadline)
+                .unwrap();
+            fs::write(src.join("_service"), "<services><service name=").unwrap();
+            let err = vertical
+                .precommit_with_deadline(&src, None, 3600, deadline, false, Some(&run))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("foo.obscpio"),
+                "refusal names the .obscpio: {message}"
+            );
+            assert!(
+                message.contains("foo-1.0.tar.xz"),
+                "refusal names the tarball: {message}"
+            );
+        }
         #[test]
         fn mount_source_returns_a_comma_free_path_unchanged() {
             let dir = TempDir::new();
@@ -28256,6 +28659,7 @@ exit 0
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
             fs::write(src.join("foo.obscpio"), "cpio").unwrap();
+            fs::write(src.join("foo.obsinfo"), "info").unwrap();
             fs::write(src.join("foo-1.0.tar.xz"), "tar").unwrap();
             fs::write(
                 src.join("_service"),
