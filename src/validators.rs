@@ -131,6 +131,22 @@ impl Default for ValidatorRegistry {
     }
 }
 
+/// Split findings by severity: the rendered error findings, and
+/// the rendered warning findings. The call site refuses on the
+/// errors and records the warnings — the split is shared so a
+/// new call site cannot silently drop one side.
+pub fn partition_findings(findings: Vec<Finding>) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for finding in findings {
+        match finding.severity {
+            Severity::Error => errors.push(finding.render()),
+            Severity::Warning => warnings.push(finding.render()),
+        }
+    }
+    (errors, warnings)
+}
+
 /// Warn when a spec drops a third-party `# Copyright` holder of
 /// its base revision: the first validator on the registry. Hand
 /// edits and template refreshes drop such lines, and nothing

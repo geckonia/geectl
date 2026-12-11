@@ -889,6 +889,10 @@ fn render_precommit(record: &PrecommitRecord) -> String {
     };
     text.push('\n');
     text.push_str(&line);
+    for warning in &record.warnings {
+        text.push('\n');
+        text.push_str(warning);
+    }
     text
 }
 
@@ -2213,6 +2217,7 @@ mod tests {
                 stderr: String::new(),
             },
             services_skipped: vec![],
+            warnings: vec![],
             dry_run: true,
         };
         let text = render_precommit(&record);
@@ -2234,6 +2239,7 @@ mod tests {
                 stderr: String::new(),
             },
             services_skipped: vec![],
+            warnings: vec![],
             dry_run: false,
         };
         let text = render_precommit(&record);
@@ -2255,6 +2261,7 @@ mod tests {
                 stderr: String::new(),
             },
             services_skipped: vec!["beta".to_string()],
+            warnings: vec![],
             dry_run: false,
         };
         assert!(render_precommit(&record)
@@ -2275,9 +2282,14 @@ mod tests {
                 stderr: String::new(),
             },
             services_skipped: vec![],
+            warnings: vec![
+                "warning: copyright-holder-removed: foo.spec: base copyright holder \"# Copyright (c) 2016 Ioda-Net Sàrl\" has no line in the new spec".to_string(),
+            ],
             dry_run: false,
         };
         assert!(render_precommit(&record).contains("pre_checkin.sh: not present"));
+        assert!(render_precommit(&record)
+            .contains("warning: copyright-holder-removed: foo.spec: base copyright holder"));
     }
 
     #[test]
