@@ -78,7 +78,12 @@ impl Finding {
 /// first submission — no base to compare against. A validator
 /// reads only the files it cares about and returns one finding
 /// per problem, each with its severity.
-pub trait SourceValidator {
+/// A validator is shared between the precommit gate and the SR
+/// filing check, and the gate runs across threads: it must be safe
+/// to share, so the trait carries `Send` + `Sync`. A validator
+/// holds no mutable state — it reads the files it is given and
+/// returns findings — so the bound costs nothing.
+pub trait SourceValidator: Send + Sync {
     /// The validator's name, for the debug channel.
     fn name(&self) -> &'static str;
 
@@ -376,6 +381,7 @@ mod tests {
     }
 
     /// The base and new file sets for one holder line each.
+    #[allow(clippy::type_complexity)]
     fn pair(base: &str, new: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
         (vec![spec_with(&[base])], vec![spec_with(&[new])])
     }
