@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-pull-request-submit 1  "geectl-pull-request-submit 0.3.7" 
+.TH geectl-pull-request-submit 1  "geectl-pull-request-submit 0.3.8" 
 .SH NAME
 geectl\-pull\-request\-submit \- File a submission from the working copy in the current directory: an OBS submit request from an OBS\-native checkout, a Gitea pull request from a git\-backed one. The checkout\*(Aqs backend decides; the other arm\*(Aqs flags are refused, except the submission text: `\-\-title`/`\-\-body` work on both arms, and on OBS they compose `\-\-description` (the title as the headline, the body after a blank line). Dry\-run by default; mutates only with `\-\-live`
 .SH SYNOPSIS
@@ -54,4 +54,4 @@ Open a second pull request for a base branch that already carries an open one by
 \fB\-h\fR, \fB\-\-help\fR
 Print help
 .SH VERSION
-v0.3.7
+v0.3.8
