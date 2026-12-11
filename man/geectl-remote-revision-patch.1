@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-remote-revision-patch 1  "geectl-remote-revision-patch 0.3.8" 
 .SH NAME
-geectl\-remote\-revision\-patch \- Show the per\-file diff of one revision against the previous one. Computed client\-side from per\-file reads (the library lists both revisions and cats each changed file); a differing binary file fails the call
+geectl\-remote\-revision\-patch \- Show the per\-file diff of one revision against the previous one. Computed client\-side from per\-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF\-8 is listed binary (`binary: true`, with its md5 and size) instead of a diff
 .SH SYNOPSIS
 \fBgeectl remote revision\-patch\fR [\fB\-h\fR|\fB\-\-help\fR] <\fIPROJECT\fR> <\fIPACKAGE\fR> <\fIREV\fR> 
 .SH DESCRIPTION
-Show the per\-file diff of one revision against the previous one. Computed client\-side from per\-file reads (the library lists both revisions and cats each changed file); a differing binary file fails the call
+Show the per\-file diff of one revision against the previous one. Computed client\-side from per\-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF\-8 is listed binary (`binary: true`, with its md5 and size) instead of a diff
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR
