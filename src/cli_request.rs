@@ -85,6 +85,7 @@ use crate::obs::{
     RequestReview, RequestSearch, RequestStaleness, RequestStalenessVerdict, RequestState,
     RequestStateInfo, ReviewState, ReviewTarget, SrFiling, SrPayload, FACTORY_PROJECT,
 };
+use crate::obs_name::valid_obs_name;
 use crate::plan::{add_plan, add_plan_lines};
 use crate::pull_request::{
     OpenPrReader, OpenSubmission, OpenSubmissions, PullRequestClient, PullRequestEndpoint,
@@ -918,6 +919,10 @@ pub fn run(
                 };
                 todo.sort();
                 todo.dedup();
+                // A bad name fails here, before any lookup runs,
+                // so one bad name cannot discard the results
+                // already collected.
+                validate_forward_check_todo(&todo)?;
                 // The Gitea client serves the git-backed role read
                 // only: it is built when a target project is kept
                 // in git, and never otherwise, so a run over
@@ -3830,12 +3835,14 @@ fn forward_check_interrupted_flag() -> &'static Arc<AtomicBool> {
 /// the unreached packages as UNKNOWN with the partial payload.
 /// The handler stays installed for the run: it only sets the
 /// flag, so a second SIGTERM sets it again instead of killing
-/// the process. The run still ends promptly after the first
-/// signal — the flag is checked between the decision steps as
-/// well as between lookups — so no second signal is needed.
-/// (Restoring the default disposition would need an unsafe
-/// signal call, which this crate forbids, and the registry's
-/// safe unregister leaves the handler installed.)
+/// the process. The run ends after the in-flight lookup
+/// finishes — the flag is checked between the decision steps as
+/// well as between lookups — so a slow lookup can delay it up
+/// to the read-timeout chain; that is bounded, not a hang, and
+/// SIGINT is the immediate stop. (Restoring the default
+/// disposition would need an unsafe signal call, which this
+/// crate forbids, and the registry's safe unregister leaves the
+/// handler installed.)
 /// Registration failure degrades to the deadline only: the run
 /// still cuts off on time, just not on the signal.
 fn arm_forward_check_interrupt(debug: &Debug) {
@@ -3904,14 +3911,55 @@ struct ForwardCheckRun {
     cut_off: Option<ForwardCheckCutOff>,
 }
 
+/// Validate the forward-check todo up front: every project and
+/// package name must be a valid OBS name, before any lookup
+/// runs. A bad name is the caller's fault, and failing here —
+/// instead of mid-batch inside the lookup — keeps one bad name
+/// from discarding the results already collected.
+fn validate_forward_check_todo(todo: &[(String, String)]) -> Result<(), GeectlError> {
+    for (project, package) in todo {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The cut-off in force now, if any: the deadline passed, or
+/// SIGTERM arrived. The deadline wins when both hit at once.
+/// One helper for all three check sites — before a lookup,
+/// after it, and after the loop — so a cut-off the loop top
+/// would miss is never silently complete.
+fn forward_check_cut_off(
+    deadline: Option<Duration>,
+    started: Instant,
+    interrupted: &AtomicBool,
+) -> Option<ForwardCheckCutOff> {
+    if let Some(deadline) = deadline {
+        if started.elapsed() >= deadline {
+            return Some(ForwardCheckCutOff::Deadline);
+        }
+    }
+    if interrupted.load(Ordering::Relaxed) {
+        return Some(ForwardCheckCutOff::Signalled);
+    }
+    None
+}
+
 /// Run the forward-check lookups over `todo` in order, stopping
 /// before any new lookup once the deadline has passed or SIGTERM
 /// was received. A lookup error that is the caller's fault
 /// (InvalidInput, ConfigError) aborts the run, like the
 /// single-package path; any other lookup failure is that
-/// package's UNKNOWN row. The deadline is checked before every
-/// lookup, so a slow lookup cannot start past it — but one
-/// already running finishes first. The flag is checked once more
+/// package's UNKNOWN row. The deadline is checked before and
+/// after every lookup, so a slow lookup cannot start past it —
+/// and one that runs past it still marks the run cut off
+/// instead of reading complete. The flag is checked once more
 /// after the loop, so a signal during setup still cuts off an
 /// empty todo instead of reading complete.
 fn forward_check_lookups(
@@ -3926,14 +3974,7 @@ fn forward_check_lookups(
     let mut cut_off = None;
     for (project, package) in todo {
         if cut_off.is_none() {
-            if let Some(deadline) = deadline {
-                if started.elapsed() >= deadline {
-                    cut_off = Some(ForwardCheckCutOff::Deadline);
-                }
-            }
-            if cut_off.is_none() && interrupted.load(Ordering::Relaxed) {
-                cut_off = Some(ForwardCheckCutOff::Signalled);
-            }
+            cut_off = forward_check_cut_off(deadline, started, interrupted);
         }
         if let Some(reason) = cut_off {
             results.push(ForwardCheckResult::unknown(
@@ -3945,21 +3986,23 @@ fn forward_check_lookups(
             continue;
         }
         results.push(lookup(project, package)?);
-        // A SIGTERM during this lookup cuts the run off here,
-        // not at the next loop top: the remaining packages
-        // report UNKNOWN, and a signal during the last lookup
-        // still marks the run cut off instead of reading
-        // complete.
-        if cut_off.is_none() && interrupted.load(Ordering::Relaxed) {
-            cut_off = Some(ForwardCheckCutOff::Signalled);
+        // A SIGTERM during this lookup, or the deadline passing
+        // during it, cuts the run off here, not at the next loop
+        // top: the remaining packages report UNKNOWN, and a
+        // signal or deadline during the last lookup still marks
+        // the run cut off instead of reading complete.
+        if cut_off.is_none() {
+            cut_off = forward_check_cut_off(deadline, started, interrupted);
         }
     }
     // A SIGTERM during setup, or after the last lookup's
     // post-lookup check, still cuts the run off: with an empty
     // todo the loop body never runs, so without this the flag
     // would be silently ignored and the run would read complete.
-    if cut_off.is_none() && interrupted.load(Ordering::Relaxed) {
-        cut_off = Some(ForwardCheckCutOff::Signalled);
+    // The deadline gets the same after-loop check, for a lookup
+    // that runs past it after its own post-lookup check.
+    if cut_off.is_none() {
+        cut_off = forward_check_cut_off(deadline, started, interrupted);
     }
     Ok(ForwardCheckRun {
         results,
@@ -3972,7 +4015,9 @@ fn forward_check_lookups(
 /// (InvalidInput, ConfigError) aborts the run, like the
 /// single-package path; any other lookup failure is that
 /// package's UNKNOWN row, so one unreadable package never
-/// fails the batch.
+/// fails the batch. The names are validated up front
+/// (`validate_forward_check_todo`), so the abort here is only
+/// for faults the upfront check cannot see.
 fn forward_check_lookup_result(
     outcome: Result<ForwardCheckResult, GeectlError>,
     project: &str,
@@ -4112,7 +4157,7 @@ fn render_forward_check_text(run: &ForwardCheckRun) -> String {
     if let Some(cut_off) = run.cut_off {
         // The line names what the cut-off skipped: the packages
         // never reached, or — when every package was looked up —
-        // that the signal arrived after the last lookup, or
+        // that the cut-off arrived after the last lookup, or
         // during setup when there was nothing to look up.
         let line = if !run.not_looked_up.is_empty() {
             format!(
@@ -7035,6 +7080,69 @@ mod tests {
     }
 
     #[test]
+    fn forward_check_lookups_deadline_passing_during_a_lookup_cuts_off() {
+        // A lookup that runs past the deadline cuts the run off
+        // at that lookup: the lookup that was running keeps its
+        // result, the rest report UNKNOWN, and the run reads cut
+        // off instead of complete.
+        let todo = vec![
+            ("home:foo".to_string(), "bar".to_string()),
+            ("home:foo".to_string(), "baz".to_string()),
+        ];
+        let interrupted = AtomicBool::new(false);
+        let run = forward_check_lookups(
+            &todo,
+            Some(Duration::from_millis(50)),
+            Instant::now(),
+            &interrupted,
+            |_, _| {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(forward_check_result(ForwardCheckVerdict::InFactory))
+            },
+        )
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 2);
+        assert_eq!(run.results[0].verdict, ForwardCheckVerdict::InFactory);
+        assert_eq!(run.results[1].verdict, ForwardCheckVerdict::Unknown);
+        assert_eq!(run.results[1].detail, "not looked up (deadline)");
+        assert_eq!(run.not_looked_up, vec!["home:foo/baz"]);
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Deadline));
+    }
+
+    #[test]
+    fn forward_check_lookups_deadline_passing_during_the_last_lookup_cuts_off() {
+        // A deadline passing during the last lookup still marks
+        // the run cut off, but nothing is left in not_looked_up:
+        // the run reads incomplete, not complete.
+        let todo = vec![("home:foo".to_string(), "bar".to_string())];
+        let interrupted = AtomicBool::new(false);
+        let run = forward_check_lookups(
+            &todo,
+            Some(Duration::from_millis(50)),
+            Instant::now(),
+            &interrupted,
+            |_, _| {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(forward_check_result(ForwardCheckVerdict::InFactory))
+            },
+        )
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 1);
+        assert_eq!(run.results[0].verdict, ForwardCheckVerdict::InFactory);
+        assert!(run.not_looked_up.is_empty());
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Deadline));
+        assert_eq!(
+            forward_check_exit_code(&run.results, run.cut_off.is_none()),
+            48
+        );
+        let text = render_forward_check_text(&run);
+        assert!(
+            text.contains("# INCOMPLETE: stopped (deadline) after the last package was attempted"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn forward_check_lookups_sigterm_cuts_off() {
         let todo = vec![("home:foo".to_string(), "bar".to_string())];
         let interrupted = AtomicBool::new(true);
@@ -7138,6 +7246,22 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn validate_forward_check_todo_rejects_an_invalid_name() {
+        let todo = vec![("home:foo".to_string(), "bad?name".to_string())];
+        let err = validate_forward_check_todo(&todo).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn validate_forward_check_todo_accepts_valid_names() {
+        let todo = vec![
+            ("home:foo".to_string(), "bar".to_string()),
+            ("openSUSE:Factory".to_string(), "baz-qux_1.2".to_string()),
+        ];
+        validate_forward_check_todo(&todo).expect("valid names pass");
     }
 
     #[test]
