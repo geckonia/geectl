@@ -113,7 +113,8 @@ pub enum ChangelogCommand {
     /// no tarball rename line) plus the upstream NEWS section for the new
     /// version, extracted from the source tarball. The output is a
     /// draft: what the diff cannot supply arrives as explicit
-    /// `TODO` slots for a human to fill. `--write` prepends the
+    /// `TODO` slots for a human to fill. A `-m` message carrying
+    /// a denylisted signal phrasing is refused outright. `--write` prepends the
     /// draft into the package's `.changes` file, and refuses an
     /// incomplete draft (EntryNeedsDetail needs-detail).
     Generate {

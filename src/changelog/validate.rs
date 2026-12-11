@@ -1095,9 +1095,24 @@ fn check_entry_format(
         }
         // No request numbers, staging orders, review status, or
         // branch/scratch-project names in the entry: those go in
-        // the SR message, not in the shipped file.
+        // the SR message, not in the shipped file. Signal handling
+        // is fixed, never documented: a denylisted phrasing is a
+        // finding too. One finding per line: a signal phrasing
+        // takes precedence, so a line naming both a signal
+        // phrasing and a request reports the signal.
         for (line_no, text) in entry.body_nonblank() {
-            if names_request(text) {
+            let signal = mentions_signal_handling(text);
+            if let Some(term) = signal {
+                report.findings.push(Finding {
+                    rule: Rule::ChangesFileFormat,
+                    file: changes_name.to_string(),
+                    line: line_no,
+                    upper_line: None,
+                    message: format!(
+                        "bullet mentions signal handling ({term}) — signal handling is fixed, never documented in .changes"
+                    ),
+                });
+            } else if names_request(text) {
                 report.findings.push(Finding {
                     rule: Rule::ChangesFileFormat,
                     file: changes_name.to_string(),
@@ -1238,6 +1253,35 @@ fn mentions_review_status(text: &str) -> bool {
         || contains_ci(text, "factory forward")
         || contains_ci(text, "forwarded to factory")
         || contains_ci(text, "forwarding to factory")
+}
+
+/// The denylisted signal-termination phrasings: the wording from
+/// the incident (`a SIGTERM cuts the run off the same way`)
+/// and its closest documenting variants — a SIGTERM ending the run.
+/// Plain case-insensitive substring match on the text: no stemming,
+/// no verb or clause analysis, no fuzzy matching.
+///
+/// Accepted limitation: the denylist catches repeats of the
+/// known-bad phrasing, not rewordings — a differently worded
+/// description of the same behaviour passes, and content judgement
+/// stays with the entry author and review, not the validator. A fix
+/// description that quotes the bad phrasing verbatim still trips
+/// it; reword to the gerund form (`Fix SIGTERM cutting the run
+/// off`), which does not contain the phrasing. Returns the matched
+/// entry, for the message.
+pub(crate) fn mentions_signal_handling(text: &str) -> Option<&'static str> {
+    const DENYLIST: [&str; 5] = [
+        "sigterm cuts the run off",
+        "sigterm terminates the run",
+        "sigterm kills the run",
+        "sigterm ends the run",
+        "sigterm stops the run",
+    ];
+    let lower = text.to_lowercase();
+    DENYLIST
+        .iter()
+        .find(|entry| lower.contains(*entry))
+        .copied()
 }
 
 /// Release archive suffixes, longest first: the stem read strips
@@ -8771,8 +8815,8 @@ mod tests {
             .iter()
             .filter(|f| f.rule == Rule::ChangesFileFormat)
             .collect();
-        // Three flat detail bullets after the version line and two
-        // tarball bookkeeping lines.
+        // Three flat detail bullets after the version line, two
+        // tarball bookkeeping lines, one signal clause.
         assert_eq!(
             format
                 .iter()
@@ -8788,6 +8832,13 @@ mod tests {
                 .filter(|f| f.message.contains("tarball"))
                 .count(),
             2,
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            format.iter().any(|f| f
+                .message
+                .contains("signal handling (sigterm cuts the run off)")),
             "findings: {:?}",
             report.findings
         );
@@ -8811,6 +8862,82 @@ mod tests {
             "findings: {:?}",
             report.findings
         );
+    }
+
+    #[test]
+    fn changes_file_format_flags_denylisted_signal_phrasings() {
+        // The denylist: the incident wording and its closest
+        // documenting variants — a SIGTERM ending the run. The match
+        // is a plain case-insensitive substring, so the incident
+        // wording flags in any case.
+        for bullet in [
+            "  * a SIGTERM cuts the run off the same way",
+            "  * A SIGTERM cuts the run off the same way",
+            "  * a sigterm cuts the run off the same way",
+            "  * SIGTERM cuts the run off",
+            "  * SIGTERM terminates the run",
+            "  * SIGTERM kills the run",
+            "  * SIGTERM ends the run",
+            "  * SIGTERM stops the run",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                (
+                    "foo.changes",
+                    &changes_file(&format!("- Update to 2.0\n{bullet}"), "- Initial package"),
+                ),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("signal handling")),
+                "bullet {bullet:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // The denylist must not flag entries that say the behaviour
+        // was FIXED: a fix wording uses the gerund, the infinitive,
+        // or the passive, none of which contains the documenting
+        // phrasing — and a bare SIGTERM mention is not a finding.
+        // Other signal mentions pass too: the denylist catches the
+        // known-bad phrasing, not rewordings.
+        for body in [
+            "- Update to 2.0\n  * Fix SIGTERM cutting the run off",
+            "- Update to 2.0\n  * Stop SIGTERM from cutting the run off",
+            "- Update to 2.0\n  * Fix the run being cut off by SIGTERM",
+            "- Update to 2.0\n  * Prevent SIGTERM from terminating the run",
+            "- Update to 2.0\n  * Fix SIGTERM terminating the run early",
+            "- Update to 2.0\n  * Do not let SIGTERM kill the run",
+            "- Update to 2.0\n  * Fix SIGTERM handling so the run completes",
+            "- Update to 2.0\n  * Fix the run being cut off",
+            "- Update to 2.0\n  * Fix a SIGTERM crash on start",
+            "- Update to 2.0\n  * Check the SIGINT flag after the lookups",
+            "- Update to 2.0\n  * Fix signal delivery on shutdown",
+            "- Update to 2.0\n  * Handle signals from the supervisor",
+            "- Update to 2.0\n  * Fix how the daemon handles incoming signals",
+            "- Update to 2.0\n  * Fix the signal handlers in the settings dialog",
+            "- Update to 2.0\n  * Handle signals from the worker thread",
+            "- Update to 2.0\n  * Fix signal strength reporting in the wifi driver",
+            "- Update to 2.0\n- Add signal-handler.patch",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("signal handling")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
     }
 
     #[test]
