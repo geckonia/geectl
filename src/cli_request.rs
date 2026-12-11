@@ -204,20 +204,21 @@ pub enum RequestCommand {
     /// DUE, or on MINE-DECLINED once the decline is fixed.
     ///
     /// With `--deadline-secs N` the run stops starting new lookups
-    /// after N seconds; the packages not looked up report UNKNOWN
-    /// and the payload carries `complete: false` with their names
+    /// after N seconds, and a run still going past the deadline
+    /// reports cut off even when every package was looked up: the
+    /// payload carries `complete: false` with `cut_off: "deadline"`.
+    /// The packages not looked up report UNKNOWN with their names
     /// in `not_looked_up` — except a cut-off during setup with an
     /// empty todo, or during the last lookup, which leaves the
     /// list empty, so `complete` is the authority. The payload
-    /// also carries `cut_off` naming why the run stopped
-    /// (`"deadline"` or `"interrupted"`, `null` when complete).
+    /// carries `cut_off` naming why the run stopped (`"deadline"`
+    /// or `"interrupted"`, `null` when complete).
     /// A SIGTERM cuts the run off the same way; a second SIGTERM
     /// kills the run at once, even mid-lookup. The exit code is 0
-    /// when every package was looked up and nothing needs action,
-    /// 48 when any
-    /// result is UNKNOWN or the run was cut off, else 49 when
-    /// something needs action (DUE, MINE-DECLINED, a stale forward,
-    /// FOREIGN-DECLINED).
+    /// when every package was looked up, nothing needs action,
+    /// and the run was not cut off; 48 when any result is UNKNOWN
+    /// or the run was cut off, else 49 when something needs action
+    /// (DUE, MINE-DECLINED, a stale forward, FOREIGN-DECLINED).
     ForwardCheck {
         /// The devel project and package: `<project> <package>` or
         /// `project/package` words. Exactly one pair, or `--batch`,
@@ -241,8 +242,10 @@ pub enum RequestCommand {
         #[arg(long)]
         user: Option<String>,
         /// Deadline in seconds: start no new lookups after it, and
-        /// report the packages not looked up as UNKNOWN. Without
-        /// it the run has no time limit.
+        /// report the packages not looked up as UNKNOWN. A run
+        /// still going past the deadline reports cut off even when
+        /// every package was looked up. Without it the run has no
+        /// time limit.
         #[arg(long)]
         deadline_secs: Option<u64>,
     },
@@ -3874,8 +3877,9 @@ fn arm_forward_check_interrupt(debug: &Debug) {
 
 /// How a forward-check run was cut off: the deadline passed, or
 /// SIGTERM arrived. A cut-off run can still have looked up every
-/// package — a signal during the last lookup cuts it off after
-/// the last result, with nothing left unlooked.
+/// package — a signal during the last lookup, or a deadline
+/// passing during it, cuts it off after the last result, with
+/// nothing left unlooked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForwardCheckCutOff {
     /// The deadline passed before the package was looked up.
@@ -4141,9 +4145,9 @@ fn forward_check_payload(run: &ForwardCheckRun) -> Value {
 /// cut off before the count never reads as "nothing due". A
 /// cut-off run adds an `# INCOMPLETE: ...` line naming why it
 /// stopped and what it skipped — the packages never reached, or
-/// that the signal arrived after the last lookup or during setup
-/// when every package was looked up — so the text cannot be
-/// mistaken for a complete run either.
+/// that the cut-off arrived during the last lookup or during
+/// setup when there was nothing to look up — so the text cannot
+/// be mistaken for a complete run either.
 fn render_forward_check_text(run: &ForwardCheckRun) -> String {
     let results = &run.results;
     let mut lines: Vec<String> = results
@@ -4173,8 +4177,8 @@ fn render_forward_check_text(run: &ForwardCheckRun) -> String {
     lines.push(format!("# {} package(s): {summary}", results.len()));
     if let Some(cut_off) = run.cut_off {
         // The line names what the cut-off skipped: the packages
-        // never reached, or — when every package was looked up —
-        // that the cut-off arrived after the last lookup, or
+        // never reached, or — when every package has a row —
+        // that the cut-off arrived during the last lookup, or
         // during setup when there was nothing to look up.
         let line = if !run.not_looked_up.is_empty() {
             format!(
@@ -4182,10 +4186,30 @@ fn render_forward_check_text(run: &ForwardCheckRun) -> String {
                 cut_off.marker()
             )
         } else if !results.is_empty() {
-            format!(
-                "# INCOMPLETE: stopped ({}) after the last package was attempted",
-                cut_off.marker()
-            )
+            // The deadline is never checked inside a lookup, so a
+            // deadline cut-off here usually means the last lookup
+            // ran to completion and was looked up. But a SIGTERM
+            // during that same lookup cuts it off mid-decision —
+            // its row is UNKNOWN with "lookup cut off" — and the
+            // deadline wins the marker when both hit at once; a
+            // failed lookup leaves an UNKNOWN row the same way.
+            // So the deadline arm claims "looked up" only when
+            // the last row carries a real verdict. The signal arm
+            // always says "attempted": the lookup may have been
+            // cut off mid-decision.
+            let last_looked_up = results
+                .last()
+                .is_some_and(|result| result.verdict != ForwardCheckVerdict::Unknown);
+            match cut_off {
+                ForwardCheckCutOff::Deadline if last_looked_up => format!(
+                    "# INCOMPLETE: stopped ({}) after the last package was looked up",
+                    cut_off.marker()
+                ),
+                _ => format!(
+                    "# INCOMPLETE: stopped ({}) after the last package was attempted",
+                    cut_off.marker()
+                ),
+            }
         } else {
             format!("# INCOMPLETE: stopped ({}) during setup", cut_off.marker())
         };
@@ -7152,6 +7176,78 @@ mod tests {
             forward_check_exit_code(&run.results, run.cut_off.is_none()),
             48
         );
+        let text = render_forward_check_text(&run);
+        assert!(
+            text.contains("# INCOMPLETE: stopped (deadline) after the last package was looked up"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn forward_check_lookups_deadline_and_signal_during_last_lookup_says_attempted() {
+        // A SIGTERM during the last lookup cuts it off
+        // mid-decision, and the deadline wins the marker when
+        // both hit at once: the row says "lookup cut off",
+        // so the INCOMPLETE line must not claim the package
+        // was looked up.
+        let todo = vec![("home:foo".to_string(), "bar".to_string())];
+        let interrupted = AtomicBool::new(false);
+        let run = forward_check_lookups(
+            &todo,
+            Some(Duration::from_millis(50)),
+            Instant::now(),
+            &interrupted,
+            |project, package| {
+                interrupted.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(ForwardCheckResult::unknown(
+                    project,
+                    package,
+                    "lookup cut off (interrupted)",
+                ))
+            },
+        )
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 1);
+        assert_eq!(run.results[0].verdict, ForwardCheckVerdict::Unknown);
+        assert_eq!(run.results[0].detail, "lookup cut off (interrupted)");
+        assert!(run.not_looked_up.is_empty());
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Deadline));
+        let text = render_forward_check_text(&run);
+        assert!(
+            text.contains("# INCOMPLETE: stopped (deadline) after the last package was attempted"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn forward_check_lookups_deadline_during_failed_last_lookup_says_attempted() {
+        // A deadline passing during a failed last lookup still
+        // marks the run cut off, but the package was never
+        // looked up — its row is the failure, not a verdict —
+        // so the INCOMPLETE line says "attempted", not
+        // "looked up".
+        let todo = vec![("home:foo".to_string(), "bar".to_string())];
+        let interrupted = AtomicBool::new(false);
+        let run = forward_check_lookups(
+            &todo,
+            Some(Duration::from_millis(50)),
+            Instant::now(),
+            &interrupted,
+            |project, package| {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(ForwardCheckResult::unknown(
+                    project,
+                    package,
+                    "lookup failed",
+                ))
+            },
+        )
+        .expect("lookups run");
+        assert_eq!(run.results.len(), 1);
+        assert_eq!(run.results[0].verdict, ForwardCheckVerdict::Unknown);
+        assert!(run.not_looked_up.is_empty());
+        assert_eq!(run.cut_off, Some(ForwardCheckCutOff::Deadline));
         let text = render_forward_check_text(&run);
         assert!(
             text.contains("# INCOMPLETE: stopped (deadline) after the last package was attempted"),

@@ -583,6 +583,10 @@ fn request_forward_check_zero_deadline_exits_48() {
 /// instead of waiting out the read timeout. The slow answer is
 /// served on its own thread, so the setup reads are not held
 /// behind it.
+// Only the unix-only second-SIGTERM test calls this helper, so
+// it is gated the same way: on Windows the test is compiled out
+// and the helper would be dead code.
+#[cfg(unix)]
 fn serve_forward_check_slow_search() -> (
     std::net::SocketAddr,
     std::sync::mpsc::Receiver<(String, String, String)>,
