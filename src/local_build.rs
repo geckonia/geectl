@@ -96,6 +96,7 @@ use crate::obs::ServiceParam;
 use crate::obs_name::valid_obs_name;
 use crate::url::encode_path_segment;
 use crate::validators::{partition_findings, ValidatorRegistry};
+use crate::working_copy::md5_of_file;
 
 /// The default build image: Tumbleweed `latest`. One image, one
 /// target — a Leap pool build stays OBS-ONLY.
@@ -10543,19 +10544,25 @@ impl<'a> LocalBuild<'a> {
             let output = container.exec(&argv, deadline)?;
             outcomes.push(match output.status.code() {
                 Some(0) => {
+                    // The download is hashed streamed, never read
+                    // whole into memory: the cap is 1 GiB, and a
+                    // full read would hold all of it at once. The
+                    // size comes from the file metadata.
                     let path = workdir.join(&dest);
-                    let bytes = fs::read(&path).map_err(|e| {
-                        GeectlError::new(
-                            ErrorKind::InternalError,
-                            format!("cannot read the downloaded {url}: {e}"),
-                        )
-                    })?;
-                    if bytes.len() as u64 > SOURCE_URL_MAX_BYTES {
+                    let size = fs::metadata(&path)
+                        .map_err(|e| {
+                            GeectlError::new(
+                                ErrorKind::InternalError,
+                                format!("cannot read the downloaded {url}: {e}"),
+                            )
+                        })?
+                        .len();
+                    if size > SOURCE_URL_MAX_BYTES {
                         ServiceUrlOutcome::TooLarge
                     } else {
                         ServiceUrlOutcome::Downloaded {
-                            md5: format!("{:x}", md5::compute(&bytes)),
-                            size: bytes.len() as u64,
+                            md5: md5_of_file(&path)?,
+                            size,
                         }
                     }
                 }

@@ -614,12 +614,18 @@ impl UrlSourceStatus {
 /// Split a `Source:` URL value at the `#/` rename: the download URL
 /// and the committed file name it lands as. Without a rename the
 /// file name is the URL path's last segment, without any query
-/// string.
+/// string or `#fragment` — a fragment is metadata, not part of the
+/// file name, and keeping it makes the name never match the
+/// committed file.
 fn split_url_rename(value: &str) -> (&str, &str) {
     if let Some((url, local)) = value.split_once("#/") {
         return (url, local);
     }
-    let path = value.split('?').next().unwrap_or(value);
+    let without_fragment = value.split('#').next().unwrap_or(value);
+    let path = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
     let local = path.rsplit('/').next().unwrap_or(path);
     (value, local)
 }
@@ -643,9 +649,11 @@ fn resolves_via_obscpio_for_name(local: &str, committed: &HashMap<String, String
 /// Check every URL `Source:` in `entries` against `committed`
 /// (committed file name → md5): expand `%{name}`/`%{version}`,
 /// apply the `#/` rename, download the downloadable ones in one
-/// container run, and compare hashes. Non-URL sources are not
-/// reported: only URL sources are checked. Returns the per-source
-/// report, in spec order.
+/// container run, and compare hashes. A plain file name carries no
+/// scheme and is not a URL source; a value with a scheme that is
+/// not http(s) is one, and is reported as skipped with the reason
+/// instead of silently dropped. Returns the per-source report, in
+/// spec order.
 fn check_url_sources(
     downloader: &dyn UrlDownloader,
     entries: &[SourceEntry],
@@ -660,6 +668,22 @@ fn check_url_sources(
             entry.version.as_deref(),
         );
         if !(expanded.starts_with("http://") || expanded.starts_with("https://")) {
+            // A URL the downloader cannot fetch is still a URL
+            // source: report it as skipped, so a package whose only
+            // URL source is ftp:// says so instead of reporting
+            // zero sources checked. A plain file name is not a URL
+            // source and stays unreported.
+            if expanded.contains("://") {
+                let (url, local) = split_url_rename(&expanded);
+                reports.push(UrlSourceReport {
+                    source: entry.value.clone(),
+                    url: url.to_string(),
+                    file: local.to_string(),
+                    status: UrlSourceStatus::Skipped,
+                    reason: Some("non-http(s) URL".to_string()),
+                    detail: None,
+                });
+            }
             continue;
         }
         let (url, local) = split_url_rename(&expanded);
@@ -687,7 +711,16 @@ fn check_url_sources(
         reports.push(report);
     }
     if !pending.is_empty() {
-        let urls: Vec<String> = pending.iter().map(|(_, url, _)| url.clone()).collect();
+        // One download per distinct URL: two specs naming the same
+        // Source: URL share the bytes, so the second costs no
+        // second container download. Each pending entry still
+        // compares the one download against its own committed file.
+        let mut urls: Vec<String> = Vec::new();
+        for (_, url, _) in &pending {
+            if !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
         let temp = tempfile::tempdir().map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
@@ -695,14 +728,25 @@ fn check_url_sources(
             )
         })?;
         let outcomes = downloader.download_urls(temp.path(), &urls)?;
-        assert_eq!(
-            outcomes.len(),
-            pending.len(),
-            "the downloader returns one outcome per URL, in order"
-        );
-        for ((index, _, expected), outcome) in pending.into_iter().zip(outcomes) {
+        if outcomes.len() != urls.len() {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "the downloader returned {} outcome(s) for {} URL(s)",
+                    outcomes.len(),
+                    urls.len()
+                ),
+            ));
+        }
+        let by_url: HashMap<&str, &ServiceUrlOutcome> = urls
+            .iter()
+            .map(String::as_str)
+            .zip(outcomes.iter())
+            .collect();
+        for (index, url, expected) in pending {
+            let outcome = by_url[url.as_str()];
             let (status, detail, reason) = match outcome {
-                ServiceUrlOutcome::Downloaded { md5, .. } if md5 == expected => {
+                ServiceUrlOutcome::Downloaded { md5, .. } if md5 == &expected => {
                     (UrlSourceStatus::Match, None, None)
                 }
                 ServiceUrlOutcome::Downloaded { md5, .. } => (
@@ -1731,6 +1775,12 @@ mod tests {
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{upstream}.tar.gz\n";
     const URL_ESCAPED_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-%%{version}.tar.gz\n";
+    const FTP_URL_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: ftp://example.com/foo-2.0.tar.gz\nSource1: foo-2.0.tar.gz\n";
+    const URL_FRAGMENT_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz#sha256=deadbeef\n";
+    const URL_SHARED_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nSource1: https://example.com/foo-2.0.tar.gz\n";
     const URL_MISSING_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/missing-1.0.tar.gz\n";
     const NON_URL_SPEC: &str =
@@ -1738,6 +1788,67 @@ mod tests {
 
     /// The listing md5 every `directory_xml` entry carries.
     const LISTING_MD5: &str = "0d62ceea6020d75154078a20d8c9f9ba";
+
+    #[test]
+    fn check_url_sources_errors_when_the_downloader_returns_too_few_outcomes() {
+        // A downloader that returns fewer outcomes than URLs is a
+        // clean internal error naming both counts, never a panic.
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: LISTING_MD5.to_string(),
+            size: 23,
+        }]);
+        let entries = vec![
+            SourceEntry {
+                spec: "foo.spec".to_string(),
+                kind: "Source",
+                value: "https://example.com/a.tar.gz".to_string(),
+                name: Some("foo".to_string()),
+                version: Some("2.0".to_string()),
+            },
+            SourceEntry {
+                spec: "foo.spec".to_string(),
+                kind: "Source",
+                value: "https://example.com/b.tar.gz".to_string(),
+                name: Some("foo".to_string()),
+                version: Some("2.0".to_string()),
+            },
+        ];
+        let committed: HashMap<String, String> = [
+            ("a.tar.gz".to_string(), LISTING_MD5.to_string()),
+            ("b.tar.gz".to_string(), LISTING_MD5.to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let err = check_url_sources(&downloader, &entries, &committed).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+        assert!(
+            err.to_string().contains("1 outcome(s) for 2 URL(s)"),
+            "error names both counts: {err}"
+        );
+    }
+
+    #[test]
+    fn split_url_rename_strips_a_fragment() {
+        assert_eq!(
+            split_url_rename("https://example.com/foo-2.0.tar.gz#sha256=abc"),
+            (
+                "https://example.com/foo-2.0.tar.gz#sha256=abc",
+                "foo-2.0.tar.gz"
+            )
+        );
+        assert_eq!(
+            split_url_rename("https://example.com/foo-2.0.tar.gz?x=1#frag"),
+            (
+                "https://example.com/foo-2.0.tar.gz?x=1#frag",
+                "foo-2.0.tar.gz"
+            )
+        );
+        // A `#/` rename still wins over the fragment rule.
+        assert_eq!(
+            split_url_rename("https://example.com/extra-1.0.tar.gz#/renamed-1.0.tar.gz"),
+            ("https://example.com/extra-1.0.tar.gz", "renamed-1.0.tar.gz")
+        );
+    }
 
     #[test]
     fn source_urls_remote_matches_a_downloaded_url() {
@@ -1775,6 +1886,66 @@ mod tests {
             downloader.seen.borrow().as_slice(),
             ["https://example.com/foo-2.0.tar.gz".to_string()]
         );
+    }
+
+    #[test]
+    fn source_urls_remote_reports_a_non_http_url_as_skipped() {
+        // An ftp:// Source: is a URL source the downloader cannot
+        // fetch: it is reported as skipped with the reason, not
+        // silently dropped — a package whose only URL source is
+        // ftp:// says so. The plain file name beside it is not a
+        // URL source and stays unreported, and nothing is downloaded.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                FTP_URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![]);
+        let (payload, rendered) =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            payload["sources"][0]["source"],
+            "ftp://example.com/foo-2.0.tar.gz"
+        );
+        assert_eq!(payload["sources"][0]["status"], "skipped");
+        assert_eq!(payload["sources"][0]["reason"], "non-http(s) URL");
+        assert_eq!(
+            rendered,
+            "project: home:alice package: foo\nftp://example.com/foo-2.0.tar.gz: skipped (non-http(s) URL)\nOK: clean — 0 URL Source(s) match their committed files, 1 skipped"
+        );
+        assert!(downloader.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn source_urls_remote_strips_a_fragment_from_the_local_name() {
+        // A `#fragment` is metadata, not part of the file name: the
+        // URL downloads, and the download is compared with the
+        // committed file the path names.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_FRAGMENT_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: LISTING_MD5.to_string(),
+            size: 23,
+        }]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(payload["sources"][0]["file"], "foo-2.0.tar.gz");
     }
 
     #[test]
@@ -2029,6 +2200,28 @@ mod tests {
         );
         assert_eq!(payload["sources"][0]["status"], "match");
         assert!(rendered.starts_with(&format!("directory: {}", temp.path().display())));
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["https://example.com/foo-2.0.tar.gz".to_string()]
+        );
+    }
+
+    #[test]
+    fn source_urls_dir_downloads_a_shared_url_once() {
+        // The same URL named by two specs costs one download: the
+        // downloader sees the URL once, and both reports still
+        // compare against their own committed file.
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("foo.spec"), URL_SHARED_SPEC).unwrap();
+        std::fs::write(temp.path().join("foo-2.0.tar.gz"), b"tarball-bytes").unwrap();
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: format!("{:x}", md5::compute(b"tarball-bytes")),
+            size: 13,
+        }]);
+        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(payload["sources"][1]["status"], "match");
         assert_eq!(
             downloader.seen.borrow().as_slice(),
             ["https://example.com/foo-2.0.tar.gz".to_string()]
