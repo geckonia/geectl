@@ -575,6 +575,15 @@ pub struct CommitReport {
     pub open_requests: Vec<String>,
     /// The files the commit sent (deletions included).
     pub files: Vec<String>,
+    /// Tracked files whose worktree differed from the index when
+    /// the report was built: edits the commit did not send. Empty
+    /// when the worktree matches the index.
+    pub unstaged: Vec<String>,
+    /// Files hidden from the worktree diff by an index flag:
+    /// assume-unchanged or skip-worktree. Their worktree content
+    /// is never compared, so an edit to one never appears in
+    /// `unstaged` — the flag is the only trace of it.
+    pub index_flags: Vec<String>,
     /// The outcome of the package-meta sync the commit ran after
     /// landing: the spec's Summary/Url/%description written into
     /// the package `_meta`. Never fails the commit — the commit
@@ -1928,6 +1937,168 @@ fn index_file_list(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
         &[],
     )?;
     Ok(split_nul(&out))
+}
+
+/// How a file is hidden from the worktree diff by the index:
+/// `assume-unchanged` trusts the index stat and never compares
+/// content; `skip-worktree` ignores worktree changes outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum IndexFlag {
+    AssumeUnchanged,
+    SkipWorktree,
+}
+
+impl IndexFlag {
+    /// The flag's name, as the plan and the refusal name it.
+    fn label(self) -> &'static str {
+        match self {
+            IndexFlag::AssumeUnchanged => "assume-unchanged",
+            IndexFlag::SkipWorktree => "skip-worktree",
+        }
+    }
+}
+
+/// The worktree state a commit leaves behind: tracked files whose
+/// worktree differs from the index, and files hidden by an index
+/// flag. The commit sends the index, never the worktree, so the
+/// first list is the edits it did not send and the second is the
+/// edits it could not even see.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct WorktreeState {
+    /// Tracked files whose worktree differs from the index.
+    unstaged: Vec<String>,
+    /// Files carrying an index flag, with the flag each carries.
+    index_flags: Vec<(String, IndexFlag)>,
+}
+
+/// The tracked files whose worktree differs from the index: the
+/// edits a commit would leave behind. Untracked files are not in
+/// this list, and neither are files hidden by an index flag
+/// (`assume-unchanged` / `skip-worktree`): git trusts the index
+/// for those and never compares content — see
+/// [`index_flagged_files`].
+fn unstaged_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
+    let out = git(
+        &wc.root,
+        "diff",
+        &[
+            "--name-only",
+            "--no-ext-diff",
+            "--no-color",
+            "--no-textconv",
+            "-z",
+        ],
+        &[],
+    )?;
+    let mut files = split_nul(&out);
+    files.sort();
+    Ok(files)
+}
+
+/// The files carrying an index flag that hides them from the
+/// worktree diff, with the flag each carries: `git ls-files -v`
+/// prints one status letter per file — `S` is skip-worktree and
+/// any lowercase letter is assume-unchanged (the letter names
+/// the file's status, the case names the flag). A file that is
+/// both reads as skip-worktree: the `S` is the operative flag.
+/// Unmerged, removed, and other unflagged states are not in
+/// this list.
+fn index_flagged_files(wc: &WorkingCopy) -> Result<Vec<(String, IndexFlag)>, GeectlError> {
+    let out = git(&wc.root, "ls-files", &["-v", "-z"], &[])?;
+    let mut flagged = Vec::new();
+    for entry in split_nul(&out) {
+        let mut chars = entry.chars();
+        let Some(flag) = chars.next() else {
+            continue;
+        };
+        if entry.as_bytes().get(1) != Some(&b' ') {
+            continue;
+        }
+        let Some(path) = entry.get(2..) else {
+            continue;
+        };
+        let kind = if flag == 'S' || flag == 's' {
+            IndexFlag::SkipWorktree
+        } else if flag.is_ascii_lowercase() {
+            IndexFlag::AssumeUnchanged
+        } else {
+            continue;
+        };
+        flagged.push((path.to_string(), kind));
+    }
+    flagged.sort();
+    Ok(flagged)
+}
+
+/// The worktree state a commit leaves behind, as one read: the
+/// unstaged files plus the index-flagged ones.
+fn worktree_state(wc: &WorkingCopy) -> Result<WorktreeState, GeectlError> {
+    Ok(WorktreeState {
+        unstaged: unstaged_files(wc)?,
+        index_flags: index_flagged_files(wc)?,
+    })
+}
+
+/// Name files for a refusal: the list itself up to ten, then a
+/// count — the shape `refuse_when_commit_inputs_moved` uses.
+fn named_files(files: &[String]) -> String {
+    if files.len() > 10 {
+        format!("{} and {} more", files[..10].join(", "), files.len() - 10)
+    } else {
+        files.join(", ")
+    }
+}
+
+/// Refuse a commit whose worktree is not clean, when the opt-in
+/// `--require-clean-worktree` flag is set: any unstaged edit or
+/// index-flagged file refuses, naming the files. Off by default:
+/// without the flag the commit sends the index and leaves the
+/// edits behind, and the plan and the report list them instead.
+fn refuse_when_worktree_not_clean(
+    wc: &WorkingCopy,
+    require_clean_worktree: bool,
+) -> Result<(), GeectlError> {
+    if !require_clean_worktree {
+        return Ok(());
+    }
+    let state = worktree_state(wc)?;
+    if state.unstaged.is_empty() && state.index_flags.is_empty() {
+        return Ok(());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !state.unstaged.is_empty() {
+        parts.push(format!("unstaged: {}", named_files(&state.unstaged)));
+    }
+    if !state.index_flags.is_empty() {
+        let named: Vec<String> = state
+            .index_flags
+            .iter()
+            .map(|(path, flag)| format!("{path} ({})", flag.label()))
+            .collect();
+        parts.push(format!("index flags: {}", named_files(&named)));
+    }
+    Err(GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "refusing to commit with --require-clean-worktree: {}",
+            parts.join("; ")
+        ),
+    ))
+}
+
+/// Record the worktree state in the dry-run plan: the unstaged
+/// files the commit would leave behind, and the index-flagged
+/// files it could not even see. The plan measures before the
+/// service gate runs, so a file the gate stages still shows as
+/// unstaged here; the report measures after the commit lands,
+/// so it lists only what actually stayed behind.
+fn note_worktree_state(dry_run: &DryRun, state: &WorktreeState) {
+    for name in &state.unstaged {
+        dry_run.note(&format!("unstaged: {name}"));
+    }
+    for (name, flag) in &state.index_flags {
+        dry_run.note(&format!("index flag ({}): {name}", flag.label()));
+    }
 }
 
 /// The files a rebase or merge left unmerged.
@@ -7008,7 +7179,10 @@ impl ServiceSkips {
 /// pushes the local commits and polls the OBS side until the sync
 /// picks the pushed head up. A successful commit updates this
 /// checkout's recorded base, on disk and in the struct. Returns
-/// `None` in dry-run.
+/// `None` in dry-run. The plan and the report list the worktree
+/// state the commit leaves behind (unstaged edits, index-flagged
+/// files); `require_clean_worktree` refuses the commit instead
+/// when either list is non-empty.
 #[allow(clippy::too_many_arguments)]
 pub fn commit(
     wc: &mut WorkingCopy,
@@ -7017,6 +7191,7 @@ pub fn commit(
     message: &str,
     skips: ServiceSkips,
     sync_meta: bool,
+    require_clean_worktree: bool,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
     bypass: DevelGuardBypass,
@@ -7030,6 +7205,10 @@ pub fn commit(
             "commit needs a non-empty --message",
         ));
     }
+    // The opt-in clean-worktree refusal runs before any guard
+    // that reads the server: it is local state only, and the
+    // plan refuses a commit the live path would refuse.
+    refuse_when_worktree_not_clean(wc, require_clean_worktree)?;
     // A maintained product is never written into directly: the
     // route is `maintenance maintenance-branch` plus a maintenance
     // incident request. The refusal runs before the dry-run plan,
@@ -7218,6 +7397,7 @@ fn record_commit_plan(
                     dry_run.note(&format!("would delete {name}"));
                 }
             }
+            note_worktree_state(dry_run, &worktree_state(wc)?);
             Ok(())
         }
         Backend::Git => {
@@ -7257,6 +7437,7 @@ fn record_commit_plan(
             for name in split_nul(&staged) {
                 dry_run.note(&format!("would commit {name}"));
             }
+            note_worktree_state(dry_run, &worktree_state(wc)?);
             let Base::Git { head: base_head } = &wc.base else {
                 return Err(GeectlError::new(
                     ErrorKind::WorkingCopyInconsistent,
@@ -7584,6 +7765,10 @@ fn commit_obs(
     // settled: the leaf reads the spec from the server, so only
     // now does it see the committed spec.
     let meta_sync = sync_meta_after_commit(client, wc, sync_meta, dry_run, bypass);
+    // Measured after the commit landed: the gate may have staged
+    // a file the plan listed as unstaged, so only now does the
+    // list name what actually stayed behind.
+    let state = worktree_state(wc)?;
     Ok(CommitReport {
         landed: Base::Obs {
             rev: new_rev.to_string(),
@@ -7592,6 +7777,12 @@ fn commit_obs(
         open_requests,
         files: committed_files,
         meta_sync,
+        unstaged: state.unstaged,
+        index_flags: state
+            .index_flags
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
     })
 }
 
@@ -8307,11 +8498,21 @@ fn commit_git(
     } else {
         sync_meta_after_commit(client, wc, sync_meta, dry_run, bypass)
     };
+    // Measured after the push landed: the gate may have staged a
+    // file the plan listed as unstaged, so only now does the
+    // list name what actually stayed behind.
+    let state = worktree_state(wc)?;
     Ok(CommitReport {
         landed: Base::Git { head },
         open_requests,
         files: split_nul(&changed),
         meta_sync,
+        unstaged: state.unstaged,
+        index_flags: state
+            .index_flags
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
     })
 }
 
@@ -13416,6 +13617,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -13443,6 +13645,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -13473,6 +13676,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &dry,
             DevelGuardBypass::Enforce,
@@ -14203,6 +14407,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -14299,6 +14504,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -14349,6 +14555,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -14379,6 +14586,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            false,
             false,
             None,
             &DryRun::new(false),
@@ -14420,6 +14628,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &dry,
             DevelGuardBypass::Enforce,
@@ -14447,6 +14656,7 @@ mod tests {
             &Config::default(),
             "test",
             ServiceSkips::all(),
+            false,
             false,
             None,
             &dry,
@@ -14478,6 +14688,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             false,
+            false,
             None,
             &dry,
             DevelGuardBypass::Bypass,
@@ -14507,6 +14718,7 @@ mod tests {
             &Config::default(),
             "subject\n\nbody line",
             ServiceSkips::all(),
+            false,
             false,
             None,
             &dry,
@@ -14552,6 +14764,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &dry,
             DevelGuardBypass::Enforce,
@@ -14593,6 +14806,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -14626,6 +14840,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -14903,6 +15118,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -14945,6 +15161,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -15003,6 +15220,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -15069,6 +15287,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -15172,6 +15391,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -15251,6 +15471,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -15334,6 +15555,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -15394,6 +15616,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -15415,6 +15638,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16231,6 +16455,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16283,6 +16508,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16337,6 +16563,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16400,6 +16627,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16429,6 +16657,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16488,6 +16717,7 @@ mod tests {
                 server: true,
             },
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16535,6 +16765,7 @@ mod tests {
                 server: false,
             },
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16575,6 +16806,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16622,6 +16854,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16662,6 +16895,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16700,6 +16934,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16750,6 +16985,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16777,6 +17013,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16831,6 +17068,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -16838,6 +17076,228 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_git_plan_lists_unstaged_and_index_flags() {
+        let dir = TempDirGuard::new("git-commit-plan-unstaged");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        // An edit past the staged state: the plan lists it as
+        // unstaged even though the staged half is committed.
+        write_file(&wc.root, "foo.spec", "Name: local edited\n");
+        // A staged file hidden by skip-worktree, and one hidden
+        // by assume-unchanged: both stay in the plan's
+        // would-commit list, and each gains its flag note.
+        write_file(&wc.root, "baz.txt", "baz\n");
+        git_ok(&wc.root, &["add", "baz.txt"]);
+        git_ok(&wc.root, &["update-index", "--skip-worktree", "baz.txt"]);
+        write_file(&wc.root, "qux.txt", "qux\n");
+        git_ok(&wc.root, &["add", "qux.txt"]);
+        git_ok(&wc.root, &["update-index", "--assume-unchanged", "qux.txt"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let dry_run = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            false,
+            false,
+            Some(&auth),
+            &dry_run,
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line == "[dry-run] unstaged: foo.spec"),
+            "plan: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line == "[dry-run] index flag (skip-worktree): baz.txt"),
+            "plan: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line == "[dry-run] index flag (assume-unchanged): qux.txt"),
+            "plan: {plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn commit_obs_plan_lists_unstaged_and_index_flags() {
+        let dir = TempDirGuard::new("obs-commit-plan-unstaged");
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        write_file(&dir.path, "bar.txt", "bar\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(
+            &dir.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("geectl base {REV1} {SRCMD5_1}"),
+            ],
+        );
+        record_obs(&dir.path, REV1, SRCMD5_1);
+        let mut wc = open(&dir.path).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: baz\n");
+        write_file(&wc.root, "bar.txt", "bar edited\n");
+        git_ok(&wc.root, &["update-index", "--skip-worktree", "bar.txt"]);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            false,
+            false,
+            None,
+            &dry_run,
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line == "[dry-run] unstaged: foo.spec"),
+            "plan: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line == "[dry-run] index flag (skip-worktree): bar.txt"),
+            "plan: {plan:?}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_obs_report_lists_unstaged_and_index_flags() {
+        let dir = TempDirGuard::new("obs-commit-report-unstaged");
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        write_file(&dir.path, "bar.txt", "bar\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(
+            &dir.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("geectl base {REV1} {SRCMD5_1}"),
+            ],
+        );
+        record_obs(&dir.path, REV1, SRCMD5_1);
+        let mut wc = open(&dir.path).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: baz\n");
+        write_file(&wc.root, "bar.txt", "bar edited\n");
+        git_ok(&wc.root, &["update-index", "--skip-worktree", "bar.txt"]);
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1";
+        let http = checkout_http().with_post(
+            validate_url,
+            &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            false,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
+        assert_eq!(report.files, vec!["foo.spec".to_string()]);
+        // The post-staging edit to foo.spec stayed behind; the
+        // skip-worktree edit to bar.txt never shows as unstaged,
+        // only as a flag.
+        assert_eq!(report.unstaged, vec!["foo.spec".to_string()]);
+        assert_eq!(report.index_flags, vec!["bar.txt".to_string()]);
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_require_clean_worktree_refuses_unstaged_and_flagged() {
+        let dir = TempDirGuard::new("commit-require-clean");
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        write_file(&dir.path, "bar.txt", "bar\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(
+            &dir.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("geectl base {REV1} {SRCMD5_1}"),
+            ],
+        );
+        record_obs(&dir.path, REV1, SRCMD5_1);
+        let mut wc = open(&dir.path).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: baz\n");
+        write_file(&wc.root, "bar.txt", "bar edited\n");
+        git_ok(&wc.root, &["update-index", "--skip-worktree", "bar.txt"]);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            true,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("--require-clean-worktree")
+                && message.contains("foo.spec")
+                && message.contains("bar.txt")
+                && message.contains("skip-worktree"),
+            "message: {message}"
+        );
+        assert!(http.post_calls().is_empty());
         let _ = dir;
     }
 
@@ -16864,6 +17324,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -19695,6 +20156,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -19783,6 +20245,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -19901,6 +20364,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20193,6 +20657,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20269,6 +20734,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(true),
             DevelGuardBypass::Enforce,
@@ -20318,6 +20784,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20411,6 +20878,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20476,6 +20944,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20551,6 +21020,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20622,6 +21092,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20672,6 +21143,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20753,6 +21225,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20834,6 +21307,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20889,6 +21363,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20926,6 +21401,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -20977,6 +21453,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -21040,6 +21517,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -21098,6 +21576,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -21142,6 +21621,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             Some(&auth),
             &dry_run,
             DevelGuardBypass::Enforce,
@@ -22453,6 +22933,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -22811,6 +23292,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &dry_run,
             DevelGuardBypass::Enforce,
@@ -22858,6 +23340,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &dry_run,
             DevelGuardBypass::Enforce,
@@ -22895,6 +23378,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             None,
             &dry_run,
             DevelGuardBypass::Enforce,
@@ -23341,6 +23825,7 @@ mod tests {
             "test",
             ServiceSkips::none(),
             true,
+            false,
             None,
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -23852,6 +24337,7 @@ mod tests {
                 message,
                 ServiceSkips::none(),
                 true,
+                false,
                 None,
                 &DryRun::new(false),
                 DevelGuardBypass::Enforce,
@@ -23907,6 +24393,7 @@ mod tests {
                 "test",
                 ServiceSkips::none(),
                 true,
+                false,
                 None,
                 &DryRun::new(dry),
                 DevelGuardBypass::Enforce,
@@ -24104,6 +24591,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24148,6 +24636,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24196,6 +24685,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24260,6 +24750,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24319,6 +24810,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24389,6 +24881,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24468,6 +24961,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24530,6 +25024,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24596,6 +25091,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24651,6 +25147,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24729,6 +25226,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24801,6 +25299,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
@@ -24862,6 +25361,7 @@ mod tests {
             "test",
             ServiceSkips::all(),
             true,
+            false,
             Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
