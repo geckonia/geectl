@@ -1868,6 +1868,7 @@ fn source_link_status_json(status: &SourceLinkStatus) -> Value {
 /// and an array in live mode, empty when nothing was open. The
 /// change-devel remediation is the rendered command in live mode
 /// and null in dry-run, where the remedy rides the plan instead.
+#[allow(clippy::too_many_arguments)]
 fn file_request_json(
     id: Option<&str>,
     filed: Option<&FiledRequest>,

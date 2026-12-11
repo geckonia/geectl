@@ -5084,8 +5084,14 @@ mod tests {
                 let text = String::from_utf8_lossy(&buf);
                 let body = if text.contains("/search/request") {
                     "<collection matches=\"0\"></collection>"
-                } else {
+                } else if text.contains("/_meta") {
                     "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>"
+                } else {
+                    // The `.changes` check reads the source listing:
+                    // a directory with no `.changes` file, so the
+                    // rules are skipped and only the link status is
+                    // reported.
+                    "<directory name=\"home:geectl-live/foo\"><entry name=\"foo.spec\"/></directory>"
                 };
                 let _ = stream.write_all(
                     format!(
