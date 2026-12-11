@@ -6724,6 +6724,7 @@ impl<'a> SrFiling<'a> {
 mod tests {
     use super::*;
     use crate::auth::Credentials;
+    use crate::changelog::validate::validate_filing_changes;
     use crate::debug::Debug;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
@@ -19951,5 +19952,499 @@ mod tests {
         let dry = DryRun::new(false);
         let filing = SrFiling::new(&obs, &dry);
         assert!(filing.refuse_foreign_open_forward(&payload()).is_ok());
+    }
+
+    /// A `.changes` file from `(header, body)` entries, newest
+    /// first, in the shape `changelog validate` reads: 67-dash
+    /// separators, `Day Mon DD HH:MM:SS UTC YYYY - Name <email>`
+    /// headers.
+    fn changes_text(entries: &[(&str, &str)]) -> String {
+        let sep = "-".repeat(67);
+        entries
+            .iter()
+            .map(|(header, body)| format!("{sep}\n{header}\n\n{body}\n"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The target's `.changes`: newest May 27, older May 26.
+    fn target_changes() -> String {
+        changes_text(&[
+            (
+                "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 1.0",
+            ),
+            (
+                "Tue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Initial package",
+            ),
+        ])
+    }
+
+    /// The source's `.changes` descending from the target's: a
+    /// new Jun 2 entry on top of the target's entries.
+    fn descending_source_changes() -> String {
+        changes_text(&[
+            (
+                "Tue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 2.0",
+            ),
+            (
+                "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 1.0",
+            ),
+            (
+                "Tue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Initial package",
+            ),
+        ])
+    }
+
+    /// The canned filing for a dry-run `.changes` check: the
+    /// Factory record names the target as the devel, the source
+    /// listing carries `source_link` (`None` for no `_link`), and
+    /// the source and target `.changes` are canned; `None` as the
+    /// target `.changes` means the target package does not exist
+    /// yet (a first submission).
+    fn changes_filing_http(
+        source_link: Option<(&str, &str)>,
+        source_changes: &str,
+        target_changes: Option<&str>,
+    ) -> FakeHttp {
+        let link = match source_link {
+            Some((project, package)) => {
+                format!("<linkinfo project=\"{project}\" package=\"{package}\"/>")
+            }
+            None => String::new(),
+        };
+        changes_filing_http_with_link(&link, false, source_changes, target_changes)
+    }
+
+    /// The canned filing with the source listing's link section spelled out: `linkinfo_xml`
+    /// is the raw `<linkinfo .../>` element (empty for none), and `with_link_entry` adds a
+    /// `_link` file entry — a broken link carries the entry without a resolvable linkinfo.
+    fn changes_filing_http_with_link(
+        linkinfo_xml: &str,
+        with_link_entry: bool,
+        source_changes: &str,
+        target_changes: Option<&str>,
+    ) -> FakeHttp {
+        let link_entry = if with_link_entry {
+            "<entry name=\"_link\"/>"
+        } else {
+            ""
+        };
+        let mut http = with_factory_meta_recording_target(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            &format!(
+                "<directory name=\"home:scarabeus_iv/foo\">{linkinfo_xml}{link_entry}<entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>"
+            ),
+        )
+        .with_get_bytes(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
+            source_changes.as_bytes(),
+        );
+        http = match target_changes {
+            Some(changes) => http
+                .with_get(
+                    "https://api.opensuse.org/source/devel:languages:python/foo",
+                    "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
+                )
+                .with_get_bytes(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                    changes.as_bytes(),
+                ),
+            None => http.with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                ErrorKind::NotFound,
+            ),
+        };
+        http
+    }
+
+    #[test]
+    fn file_dry_run_refuses_a_source_whose_changes_do_not_descend() {
+        // The issue's case: a branch package with no `_link`
+        // whose newest entry is no newer than the target's
+        // newest (same May 27 date, a different body) does not
+        // descend from the target's, so the filing refuses
+        // naming EntrySequence.
+        let source = changes_text(&[
+            (
+                "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 2.0",
+            ),
+            (
+                "Tue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Initial package",
+            ),
+        ]);
+        let http = changes_filing_http(None, &source, Some(&target_changes()));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("EntrySequence"), "{}", err.context);
+        assert!(
+            err.context
+                .contains("refusing to submit home:scarabeus_iv/foo to devel:languages:python/foo"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_refuses_identical_changes_without_a_new_entry() {
+        // The source's `.changes` is byte-identical to the
+        // target's: the submission carries no new entry, so the
+        // filing refuses naming SubmissionCarriesEntry.
+        let changes = target_changes();
+        let http = changes_filing_http(None, &changes, Some(&changes));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("SubmissionCarriesEntry"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_refuses_altered_older_entries() {
+        // The source descends (a new Jun 2 entry on top) but an
+        // older entry was altered (the May 27 body), so the
+        // filing refuses naming ChangesFileFormat.
+        let source = changes_text(&[
+            (
+                "Tue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 2.0",
+            ),
+            (
+                "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 1.0 (tweaked)",
+            ),
+            (
+                "Tue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Initial package",
+            ),
+        ]);
+        let http = changes_filing_http(None, &source, Some(&target_changes()));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("ChangesFileFormat"), "{}", err.context);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_linking_to_the_target() {
+        // A descending source whose `_link` names the target
+        // files, and the plan records the link status.
+        let http = changes_filing_http(
+            Some(("devel:languages:python", "foo")),
+            &descending_source_changes(),
+            Some(&target_changes()),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinksToTarget)
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source links to the target"),
+            "{:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_linking_elsewhere() {
+        // A descending source whose `_link` names another
+        // package files, and the plan names where it links.
+        let http = changes_filing_http(
+            Some(("home:alice", "foo")),
+            &descending_source_changes(),
+            Some(&target_changes()),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinksElsewhere {
+                project: "home:alice".to_string(),
+                package: "foo".to_string(),
+            })
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source links to home:alice/foo, not the target"),
+            "{:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_with_no_link() {
+        // A descending source with no `_link` files, and the
+        // plan records that it carries none.
+        let http = changes_filing_http(None, &descending_source_changes(), Some(&target_changes()));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(filing.source_link_status(), Some(SourceLinkStatus::NoLink));
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source has no _link"),
+            "{:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_with_a_broken_link() {
+        // A `_link` whose expansion failed: the listing's
+        // `<linkinfo>` carries the error, so the plan surfaces it
+        // instead of reporting "no _link".
+        let http = changes_filing_http_with_link(
+            "<linkinfo project=\"devel:languages:python\" package=\"foo\" error=\"patch bad.patch failed to apply\"/>",
+            true,
+            &descending_source_changes(),
+            Some(&target_changes()),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinkBroken {
+                error: Some("patch bad.patch failed to apply".to_string())
+            })
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line
+                    == "[dry-run] source _link is broken: patch bad.patch failed to apply"),
+            "{:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_with_an_unresolvable_link() {
+        // A `_link` file without a `<linkinfo>` at all: the
+        // listing cannot resolve it, so the status says so instead
+        // of reporting "no _link".
+        let http = changes_filing_http_with_link(
+            "",
+            true,
+            &descending_source_changes(),
+            Some(&target_changes()),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinkBroken { error: None })
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source carries a _link the server cannot resolve"),
+            "{:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_linking_via_a_package_less_linkinfo() {
+        // A `<linkinfo>` without a package points at the same
+        // package name in the parent project: the source links to
+        // the target even though the listing never names `foo`.
+        let http = changes_filing_http_with_link(
+            "<linkinfo project=\"devel:languages:python\"/>",
+            true,
+            &descending_source_changes(),
+            Some(&target_changes()),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinksToTarget)
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source links to the target"),
+            "{:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_refuses_a_source_without_changes_when_the_target_has_one() {
+        // The whole-file deletion: the source carries no `.changes`
+        // file while the target does, so the submission would delete
+        // the changelog history.
+        let mut http =
+            with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo")
+                .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            );
+        http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                target_changes().as_bytes(),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("ChangesFileFormat")
+                && err.context.contains("foo.changes")
+                && err.context.contains("deletes the changelog history"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_refuses_a_source_with_content_above_the_first_separator() {
+        // Garbage prepended above the source's first separator is
+        // no entry's, so the entry rules never examine it — the
+        // filing refuses naming ChangesFileFormat.
+        let sep = "-".repeat(67);
+        let source = format!(
+            "prepended garbage\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let http = changes_filing_http(None, &source, Some(&target_changes()));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("ChangesFileFormat")
+                && err.context.contains("above the first separator"),
+            "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_forward_dry_run_clears_the_link_status_of_a_prior_filing() {
+        // `SrFiling` is reused (file+refile in tests): a forward
+        // never runs the `.changes` check, so the previous filing's
+        // link status must not survive it.
+        let http = changes_filing_http(
+            Some(("devel:languages:python", "foo")),
+            &descending_source_changes(),
+            Some(&target_changes()),
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinksToTarget)
+        );
+        assert_eq!(filing.file_forward(&payload()).unwrap(), None);
+        assert_eq!(filing.source_link_status(), None);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_first_submission_without_a_target_package_files() {
+        // The target package does not exist yet: there is no
+        // target `.changes` to compare against, so the rules
+        // are skipped and the first submission files.
+        let http = changes_filing_http(None, &descending_source_changes(), None);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(filing.source_link_status(), Some(SourceLinkStatus::NoLink));
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_forward_dry_run_skips_the_changes_check() {
+        // A forward carries its own verification, so the
+        // `.changes` check never runs: no source listing read
+        // and no link status recorded.
+        let http = FakeHttp::new();
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file_forward(&payload()).unwrap(), None);
+        assert_eq!(filing.source_link_status(), None);
+        assert_eq!(
+            http.get_calls(),
+            vec![(warnings_search_url("devel:languages:python", "foo"), true)]
+        );
+        assert!(http.post_calls().is_empty());
     }
 }
