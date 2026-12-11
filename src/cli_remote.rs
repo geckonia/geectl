@@ -11075,21 +11075,21 @@ mod tests {
                 "https://api.opensuse.org/public/source/P/K?rev=7",
                 "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"new.txt\" md5=\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"/></directory>",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/P/K/foo.spec?rev=6",
-                "Name: K\nVersion: 1.0\n",
+                b"Name: K\nVersion: 1.0\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/P/K/foo.spec?rev=7",
-                "Name: K\nVersion: 1.1\n",
+                b"Name: K\nVersion: 1.1\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/P/K/new.txt?rev=7",
-                "fresh\n",
+                b"fresh\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/P/K/old.txt?rev=6",
-                "stale\n",
+                b"stale\n",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/old/old-pkg",
@@ -11099,17 +11099,17 @@ mod tests {
                 "https://api.opensuse.org/public/source/new/new-pkg",
                 "<directory><entry name=\"foo.spec\" md5=\"bbb\"/><entry name=\"extra.txt\" md5=\"eee\"/></directory>",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/old/old-pkg/foo.spec",
-                "Version: 1.0\n",
+                b"Version: 1.0\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/new/new-pkg/foo.spec",
-                "Version: 1.1\n",
+                b"Version: 1.1\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/new/new-pkg/extra.txt",
-                "extra\n",
+                b"extra\n",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/old",
