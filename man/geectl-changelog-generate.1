@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-changelog-generate 1  "geectl-changelog-generate 0.3.7" 
 .SH NAME
-geectl\-changelog\-generate \- Generate a skeleton `.changes` entry from the diff against the target (version line, patch and dependency lists, license lines) plus the upstream NEWS section for the new version, extracted from the source tarball. The output is a draft: what the diff cannot supply arrives as explicit `TODO` slots for a human to fill. `\-\-write` prepends the draft into the package\*(Aqs `.changes` file, and refuses an incomplete draft (EntryNeedsDetail needs\-detail)
+geectl\-changelog\-generate \- Generate a skeleton `.changes` entry from the diff against the target (one version header with the patch and dependency lists and license lines nested under it as `* ` sub\-bullets, no tarball rename line) plus the upstream NEWS section for the new version, extracted from the source tarball. The output is a draft: what the diff cannot supply arrives as explicit `TODO` slots for a human to fill. `\-\-write` prepends the draft into the package\*(Aqs `.changes` file, and refuses an incomplete draft (EntryNeedsDetail needs\-detail)
 .SH SYNOPSIS
 \fBgeectl changelog generate\fR [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-author\fR] [\fB\-m\fR|\fB\-\-message\fR] [\fB\-\-write\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIDIR\fR] 
 .SH DESCRIPTION
-Generate a skeleton `.changes` entry from the diff against the target (version line, patch and dependency lists, license lines) plus the upstream NEWS section for the new version, extracted from the source tarball. The output is a draft: what the diff cannot supply arrives as explicit `TODO` slots for a human to fill. `\-\-write` prepends the draft into the package\*(Aqs `.changes` file, and refuses an incomplete draft (EntryNeedsDetail needs\-detail)
+Generate a skeleton `.changes` entry from the diff against the target (one version header with the patch and dependency lists and license lines nested under it as `* ` sub\-bullets, no tarball rename line) plus the upstream NEWS section for the new version, extracted from the source tarball. The output is a draft: what the diff cannot supply arrives as explicit `TODO` slots for a human to fill. `\-\-write` prepends the draft into the package\*(Aqs `.changes` file, and refuses an incomplete draft (EntryNeedsDetail needs\-detail)
 .SH OPTIONS
 .TP
 \fB\-\-target\-project\fR \fI<TARGET_PROJECT>\fR

@@ -15460,7 +15460,7 @@ fn changelog_validate_clean_fixture_exits_zero() {
     let dir = TempDir::new();
     let pkg = changelog_fixture(
         &dir,
-        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        "- Update to 2.0\n  * Fix a crash in the parser (boo#1234567)",
         false,
     );
     let out = geectl_isolated(&dir)
@@ -15512,7 +15512,7 @@ fn changelog_validate_author_mismatch_exits_24() {
     let dir = TempDir::new();
     let pkg = changelog_fixture(
         &dir,
-        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        "- Update to 2.0\n  * Fix a crash in the parser (boo#1234567)",
         false,
     );
     let out = geectl_isolated(&dir)
@@ -15543,7 +15543,7 @@ fn changelog_validate_git_ref_reads_the_committed_tree() {
     let dir = TempDir::new();
     let pkg = changelog_fixture(
         &dir,
-        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        "- Update to 2.0\n  * Fix a crash in the parser (boo#1234567)",
         false,
     );
     git_in(&pkg, &["init", "--quiet"]);
@@ -15696,7 +15696,7 @@ fn changelog_generate_prints_draft_with_news_slots() {
     assert_eq!(value["needs_detail"], true);
     assert_eq!(value["news_found"], true);
     let entry = value["entry"].as_str().unwrap();
-    assert!(entry.contains("- Update to 2.0"));
+    assert!(entry.contains("- Update to version 2.0:"));
     assert!(entry.contains("TODO"));
     assert!(entry.contains("Fix a crash in the parser"));
     // The text rendering is the entry itself, verbatim.
@@ -15934,7 +15934,7 @@ fn changelog_validate_target_read_with_missing_instance_credentials() {
     let dir = TempDir::new();
     let pkg = changelog_fixture(
         &dir,
-        "- Update to 2.0\n- Fix a crash in the parser (boo#1234567)",
+        "- Update to 2.0\n  * Fix a crash in the parser (boo#1234567)",
         false,
     );
     write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));

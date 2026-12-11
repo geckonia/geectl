@@ -1,4 +1,3 @@
-//! `changelog` CLI commands (`geectl changelog ...`).
 //!
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
@@ -109,8 +108,9 @@ pub enum ChangelogCommand {
         submission: bool,
     },
     /// Generate a skeleton `.changes` entry from the diff against
-    /// the target (version line, patch and dependency lists,
-    /// license lines) plus the upstream NEWS section for the new
+    /// the target (one version header with the patch and dependency
+    /// lists and license lines nested under it as `* ` sub-bullets,
+    /// no tarball rename line) plus the upstream NEWS section for the new
     /// version, extracted from the source tarball. The output is a
     /// draft: what the diff cannot supply arrives as explicit
     /// `TODO` slots for a human to fill. `--write` prepends the

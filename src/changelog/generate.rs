@@ -1,6 +1,12 @@
-//! The generator: the diff-derived skeleton entry (G1–G6) plus the
 //! extracted upstream NEWS section (G7, extraction only —
-//! distillation stays human).
+//! distillation stays human). The entry shape is the file's
+//! established one: the version line heads the group as
+//! `- Update to version X:` and every detail nests under it as a
+//! `* ` sub-bullet; a tarball rename between the two versions is
+//! recorded by the version line alone, never listed. A
+//! packaging-only change
+//! has no version line and no header to nest under, so its lines
+//! stay flat first-level bullets.
 //!
 //! The output is a draft for a human to complete, never a
 //! submission: what the diff cannot supply arrives as explicit
@@ -16,7 +22,9 @@ use crate::changelog::changes::{
 };
 use crate::changelog::news::NewsSection;
 use crate::changelog::spec::parse_spec;
-use crate::changelog::validate::{is_mechanical_bullet, PackageSnapshot};
+use crate::changelog::validate::{
+    archive_stem, is_archive_file, is_mechanical_bullet, PackageSnapshot,
+};
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
 use std::collections::BTreeSet;
@@ -105,6 +113,19 @@ fn wrap_bullet(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String>
 /// empty by the strip is skipped, never wrapped into a bare
 /// marker.
 pub fn message_bullets(text: &str) -> Vec<String> {
+    message_bullets_prefixed(text, "- ", "  ")
+}
+
+/// Render one `-m` message as a sub-bullet under the version
+/// header: `  * ` first line, `    ` continuations. The nested
+/// form is what `generate` uses when the version changed and the
+/// header heads the group; the flat form is for packaging-only
+/// entries with no header to nest under.
+pub fn message_bullets_nested(text: &str) -> Vec<String> {
+    message_bullets_prefixed(text, "  * ", "    ")
+}
+
+fn message_bullets_prefixed(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String> {
     let text = strip_terminal_controls(text);
     let mut lines = Vec::new();
     let mut first = true;
@@ -130,10 +151,10 @@ pub fn message_bullets(text: &str) -> Vec<String> {
             continue;
         }
         if first {
-            lines.extend(wrap_bullet(clean, "- ", "  "));
+            lines.extend(wrap_bullet(clean, first_prefix, cont_prefix));
             first = false;
         } else {
-            lines.extend(wrap_bullet(clean, "  ", "  "));
+            lines.extend(wrap_bullet(clean, cont_prefix, cont_prefix));
         }
     }
     // Leading/trailing blank lines carry nothing — the CLI trims
@@ -315,14 +336,35 @@ pub fn generate(
     // highlights, demand a summary, or flag needs-detail for it.
     let news = if version_changed { news } else { None };
 
-    // G1: the version line.
+    // The entry shape is the file's established one: the version
+    // line heads the group (`- Update to version X:`) and every
+    // detail nests under it as a `* ` sub-bullet. A packaging-only
+    // change has no version line and no header to nest under, so
+    // its lines stay flat first-level bullets.
+    let (detail_first, reason_prefix): (&str, &str) = if version_changed {
+        ("  * ", "    ")
+    } else {
+        ("- ", "  * ")
+    };
+
+    // G1: the version line — the header the details nest under.
     if version_changed {
         if let Some(version) = &new_version {
-            bullets.push(format!("- Update to {version}"));
+            bullets.push(format!("- Update to version {version}:"));
         }
     }
 
     if let Some(target) = target {
+        // A tarball rename between the two versions is recorded by
+        // the version line alone: G4 never lists it. The versions
+        // come from the specs; without both, no rename is assumed.
+        let rename_versions = match (&local_spec, &target_spec) {
+            (Some(local), Some(target)) => match (&local.version, &target.version) {
+                (Some(new), Some(old)) if new != old => Some((old.as_str(), new.as_str())),
+                _ => None,
+            },
+            _ => None,
+        };
         // G2: patch add/remove lines, names and direction only.
         let old_patches: BTreeSet<&str> = target
             .files
@@ -337,13 +379,13 @@ pub fn generate(
             .map(String::as_str)
             .collect();
         for patch in new_patches.difference(&old_patches) {
-            bullets.push(format!("- Add {patch}"));
-            bullets.push("  * reason: TODO".to_string());
+            bullets.push(format!("{detail_first}Add {patch}"));
+            bullets.push(format!("{reason_prefix}reason: TODO"));
             slots += 1;
         }
         for patch in old_patches.difference(&new_patches) {
-            bullets.push(format!("- Drop {patch}"));
-            bullets.push("  * reason: TODO".to_string());
+            bullets.push(format!("{detail_first}Drop {patch}"));
+            bullets.push(format!("{reason_prefix}reason: TODO"));
             slots += 1;
         }
         // G4: source file add/remove lines.
@@ -363,13 +405,23 @@ pub fn generate(
             if is_patch_file(file) {
                 continue; // already covered by G2
             }
-            bullets.push(format!("- Add {file}"));
+            if let Some((old, new)) = rename_versions {
+                if is_tarball_rename(file, &old_sources, new, old) {
+                    continue; // the version line records the rename
+                }
+            }
+            bullets.push(format!("{detail_first}Add {file}"));
         }
         for file in old_sources.difference(&new_sources) {
             if is_patch_file(file) {
                 continue;
             }
-            bullets.push(format!("- Drop {file}"));
+            if let Some((old, new)) = rename_versions {
+                if is_tarball_rename(file, &new_sources, old, new) {
+                    continue; // the version line records the rename
+                }
+            }
+            bullets.push(format!("{detail_first}Drop {file}"));
         }
         // G3: Requires/BuildRequires add/remove lines, names only.
         if let (Some(local_spec), Some(target_spec)) = (&local_spec, &target_spec) {
@@ -384,13 +436,13 @@ pub fn generate(
                 let old_set: BTreeSet<&str> = old.iter().map(String::as_str).collect();
                 let new_set: BTreeSet<&str> = new.iter().map(String::as_str).collect();
                 for value in new_set.difference(&old_set) {
-                    bullets.push(format!("- Add {label}: {value}"));
-                    bullets.push("  * reason: TODO".to_string());
+                    bullets.push(format!("{detail_first}Add {label}: {value}"));
+                    bullets.push(format!("{reason_prefix}reason: TODO"));
                     slots += 1;
                 }
                 for value in old_set.difference(&new_set) {
-                    bullets.push(format!("- Drop {label}: {value}"));
-                    bullets.push("  * reason: TODO".to_string());
+                    bullets.push(format!("{detail_first}Drop {label}: {value}"));
+                    bullets.push(format!("{reason_prefix}reason: TODO"));
                     slots += 1;
                 }
             }
@@ -399,7 +451,9 @@ pub fn generate(
             if local_spec.license != target_spec.license {
                 let old_license = target_spec.license.as_deref().unwrap_or("(none)");
                 let new_license = local_spec.license.as_deref().unwrap_or("(none)");
-                bullets.push(format!("- Change License: {old_license} -> {new_license}"));
+                bullets.push(format!(
+                    "{detail_first}Change License: {old_license} -> {new_license}"
+                ));
             }
         }
     }
@@ -419,15 +473,20 @@ pub fn generate(
         // A custom message is the human detail: it replaces the
         // TODO summary slot (the highlights slot below, or the
         // no-news summarize slot), so the extracted NEWS lines go
-        // with it — the message is the distilled summary.
+        // with it — the message is the distilled summary. Messages
+        // nest under the version header when there is one, and
+        // stay flat when the version is unchanged.
         for message in messages {
-            bullets.extend(message_bullets(message));
+            if version_changed {
+                bullets.extend(message_bullets_nested(message));
+            } else {
+                bullets.extend(message_bullets(message));
+            }
         }
     } else if let Some(news) = news {
-        bullets.push(
-            "- Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):"
-                .to_string(),
-        );
+        bullets.push(format!(
+            "{detail_first}Upstream highlights (TODO: distill to the user-facing items; drop CI, test-only and non-Linux noise):"
+        ));
         slots += 1;
         let mut taken = 0;
         for line in news.text.lines() {
@@ -508,6 +567,70 @@ pub fn generate(
 
 fn is_patch_file(name: &str) -> bool {
     name.ends_with(".patch") || name.ends_with(".diff") || name.ends_with(".dif")
+}
+
+/// Whether `file` is one half of a tarball rename between the two
+/// versions: the counterpart is the same stem with the version
+/// swapped (`foo-2.0.tar.zst` against `foo-1.0.tar.zst`) — the
+/// compression may change too (`foo-1.0.tar.gz` against
+/// `foo-2.0.tar.xz`), since the validator flags the add by stem.
+/// The version line is the record of the rename, so G4 never lists
+/// it. Only archives rename this way; a patch or data file carrying
+/// a version in its name is a real add/drop. `from_version` is the
+/// version `file` itself carries, `to_version` the counterpart's.
+fn is_tarball_rename(
+    file: &str,
+    counterparts: &BTreeSet<&str>,
+    from_version: &str,
+    to_version: &str,
+) -> bool {
+    if !is_archive_file(file) {
+        return false;
+    }
+    let stem = archive_stem(file);
+    let swapped_stem = swap_version_component(stem, from_version, to_version);
+    if swapped_stem == stem {
+        return false; // the version is not a component of the name
+    }
+    counterparts
+        .iter()
+        .any(|counterpart| archive_stem(counterpart) == swapped_stem)
+}
+
+/// Swap `from_version` for `to_version` where it sits as the first
+/// whole `-`/`_`-separated component of `stem`: `foo2-2` with
+/// `2`→`3` reads `foo2-3`, not `foo3-3` — a whole-filename
+/// `str::replace` also rewrites the `2` in `foo2`, so the drop half
+/// of a rename for a digit-suffixed package never matches its
+/// counterpart. Only the first component swaps: a stem carrying the
+/// version twice (`foo-2-2`) renames to `foo-3-2`, not `foo-3-3`.
+/// `.` is a boundary too, but only for a dotted version: `2.0` is
+/// the prefix of the longer dotted release `2.0.1`
+/// (`foo-2.0.1` with `2.0`→`3.0` reads `foo-3.0.1`), while a bare
+/// `2` is not the version of a `2.0` component (`foo-2.0` with
+/// `2`→`3` swaps nothing). A version that is not a component of
+/// the name swaps nothing.
+fn swap_version_component(stem: &str, from_version: &str, to_version: &str) -> String {
+    if from_version.is_empty() {
+        return stem.to_string();
+    }
+    let dot_ok = from_version.contains('.');
+    let mut start = 0;
+    while let Some(pos) = stem[start..].find(from_version) {
+        let at = start + pos;
+        let before_ok = at == 0
+            || matches!(stem.as_bytes()[at - 1], b'-' | b'_')
+            || (dot_ok && stem.as_bytes()[at - 1] == b'.');
+        let after = at + from_version.len();
+        let after_ok = after == stem.len()
+            || matches!(stem.as_bytes()[after], b'-' | b'_')
+            || (dot_ok && stem.as_bytes()[after] == b'.');
+        if before_ok && after_ok {
+            return format!("{}{}{}", &stem[..at], to_version, &stem[after..]);
+        }
+        start = after;
+    }
+    stem.to_string()
 }
 
 /// The result of prepending an entry: the new file content, the
@@ -654,13 +777,16 @@ mod tests {
             &[],
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to 2.0"));
-        assert!(gen.entry.contains("- Add new.patch"));
-        assert!(gen.entry.contains("- Drop old.patch"));
-        assert!(gen.entry.contains("- Add BuildRequires: pkgconfig"));
-        assert!(gen.entry.contains("- Change License: MIT -> GPL-3.0-only"));
+        assert!(gen.entry.contains("- Update to version 2.0:"));
+        assert!(gen.entry.contains("  * Add new.patch"));
+        assert!(gen.entry.contains("  * Drop old.patch"));
+        assert!(gen.entry.contains("  * Add BuildRequires: pkgconfig"));
+        assert!(gen
+            .entry
+            .contains("  * Change License: MIT -> GPL-3.0-only"));
         assert!(gen.entry.contains("Upstream highlights (TODO: distill"));
         assert!(gen.entry.contains("Fix a crash"));
+        assert!(!gen.entry.contains("tar.gz"));
         assert!(gen.news_found);
         // Mechanical lines only (patch, dependency, license, source
         // add/drop): none of them is substantive, so the draft still
@@ -677,7 +803,7 @@ mod tests {
         let local = snapshot(&[("foo.spec", SPEC_V2)]);
         let gen = generate(&local, None, "Jane Packager <jane@example.com>", None, &[])
             .expect("generation runs");
-        assert!(gen.entry.contains("- Update to 2.0"));
+        assert!(gen.entry.contains("- Update to version 2.0:"));
         assert!(gen.entry.contains("TODO: summarize the upstream changes"));
         assert!(!gen.news_found);
         assert!(!gen.needs_detail);
@@ -829,7 +955,7 @@ mod tests {
             &messages(&["Fix the parser crash"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Fix the parser crash"));
+        assert!(gen.entry.contains("  * Fix the parser crash"));
         assert!(!gen.entry.contains("TODO"));
         assert_eq!(gen.slots, 0);
         assert!(!gen.needs_detail);
@@ -846,7 +972,7 @@ mod tests {
             &messages(&["First line\nsecond line here"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- First line\n  second line here\n"));
+        assert!(gen.entry.contains("  * First line\n    second line here\n"));
         // One bullet in the parser's model: the continuation joins
         // it, it does not start a second bullet.
         let file = parse_changes(&gen.entry);
@@ -873,7 +999,7 @@ mod tests {
         assert!(gen.entry.lines().all(|line| line.chars().count() <= 67));
         assert!(gen
             .entry
-            .contains("- Fix a very long crash in the parser that runs past"));
+            .contains("  * Fix a very long crash in the parser that runs past"));
     }
 
     #[test]
@@ -887,7 +1013,7 @@ mod tests {
             &messages(&["First bullet", "Second bullet"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- First bullet\n- Second bullet\n"));
+        assert!(gen.entry.contains("  * First bullet\n  * Second bullet\n"));
     }
 
     #[test]
@@ -901,9 +1027,9 @@ mod tests {
             &messages(&["- Fix it", "* Also this", "+ Third"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Fix it\n"));
-        assert!(gen.entry.contains("- Also this\n"));
-        assert!(gen.entry.contains("- Third\n"));
+        assert!(gen.entry.contains("  * Fix it\n"));
+        assert!(gen.entry.contains("  * Also this\n"));
+        assert!(gen.entry.contains("  * Third\n"));
         assert!(!gen.entry.contains("- - "));
         assert!(!gen.entry.contains("\n* "));
         assert!(!gen.entry.contains("\n+ "));
@@ -918,7 +1044,7 @@ mod tests {
             &messages(&["Fix foo\n- Fix bar"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Fix foo\n  Fix bar\n"));
+        assert!(gen.entry.contains("  * Fix foo\n    Fix bar\n"));
     }
 
     #[test]
@@ -960,7 +1086,7 @@ mod tests {
             &messages(&["Para one.\n\nPara two."]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Para one.\n\n  Para two.\n"));
+        assert!(gen.entry.contains("  * Para one.\n\n    Para two.\n"));
         // The parser joins over the blank line: still one bullet.
         let file = parse_changes(&gen.entry);
         assert_eq!(file.entries[0].bullets().len(), 2);
@@ -987,7 +1113,7 @@ mod tests {
         )
         .expect("generation runs");
         assert!(gen.news_found);
-        assert!(gen.entry.contains("- Rework the parser error path"));
+        assert!(gen.entry.contains("  * Rework the parser error path"));
         assert!(!gen.entry.contains("Upstream highlights"));
         assert!(!gen.entry.contains("Fix a crash"));
         assert!(!gen.entry.contains("TODO"));
@@ -1214,7 +1340,7 @@ mod tests {
             &messages(&["fix bug125"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to 2.0"));
+        assert!(gen.entry.contains("- Update to version 2.0:"));
         // A lone generic header word is prose too: it must not
         // record the version as baseline and suppress the Update-to.
         let changes = format!(
@@ -1231,7 +1357,7 @@ mod tests {
             &messages(&["fix bug125"]),
         )
         .expect("generation runs");
-        assert!(gen.entry.contains("- Update to 2.0"));
+        assert!(gen.entry.contains("- Update to version 2.0:"));
     }
 
     #[test]
@@ -1461,10 +1587,190 @@ mod tests {
         )
         .expect("generation runs");
         assert!(gen.news_found);
-        assert!(gen.entry.contains("- Update to 2.0"));
+        assert!(gen.entry.contains("- Update to version 2.0:"));
         assert!(gen.entry.contains("Upstream highlights (TODO: distill"));
         assert!(gen.entry.contains("Fix a crash"));
         assert!(gen.needs_detail);
         assert!(gen.slots >= 1);
+    }
+
+    #[test]
+    fn generate_nests_the_update_group_under_a_version_header() {
+        // The mangled-entry shape, fixed: one version header with nested
+        // sub-bullets, no tarball lines, and the draft passes the
+        // validator's format checks.
+        let target = snapshot(&[
+            ("foo.spec", SPEC_V1),
+            ("foo-1.0.tar.gz", "binary"),
+            ("old.patch", "diff"),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC_V2),
+            ("foo-2.0.tar.gz", "binary"),
+            ("new.patch", "diff"),
+        ]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &messages(&["Fix the parser crash"]),
+        )
+        .expect("generation runs");
+        assert!(gen.entry.contains("- Update to version 2.0:"));
+        assert!(gen.entry.contains("  * Add new.patch"));
+        assert!(gen.entry.contains("  * Drop old.patch"));
+        assert!(gen.entry.contains("  * Add BuildRequires: pkgconfig"));
+        assert!(gen
+            .entry
+            .contains("  * Change License: MIT -> GPL-3.0-only"));
+        assert!(gen.entry.contains("  * Fix the parser crash"));
+        assert!(!gen.entry.contains("tar.gz"));
+        // The draft, written the way `--write` writes it, passes
+        // the format checks — the generator's output is valid input
+        // for its own validator.
+        use crate::changelog::validate::Rule;
+        let written = prepend_entry(changes_at("1.0").as_bytes(), &gen.entry)
+            .expect("prepend runs")
+            .content;
+        let written = snapshot(&[("foo.spec", SPEC_V2), ("foo.changes", &written)]);
+        let report = validate(&written, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn generate_skips_the_tarball_rename() {
+        // A version bump whose only file change is the tarball
+        // rename: the version line is the record of it.
+        const SPEC_V1_TAR: &str = "Name:           foo\nVersion:        1.0\nLicense:        MIT\nSource0:        foo-1.0.tar.zst\n%changelog\n";
+        const SPEC_V2_TAR: &str = "Name:           foo\nVersion:        2.0\nLicense:        MIT\nSource0:        foo-2.0.tar.zst\n%changelog\n";
+        let target = snapshot(&[("foo.spec", SPEC_V1_TAR), ("foo-1.0.tar.zst", "binary")]);
+        let local = snapshot(&[("foo.spec", SPEC_V2_TAR), ("foo-2.0.tar.zst", "binary")]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(gen.entry.contains("- Update to version 2.0:"));
+        assert!(!gen.entry.contains("tar.zst"));
+        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
+        assert_eq!(gen.slots, 1);
+    }
+
+    #[test]
+    fn generate_skips_the_tarball_rename_with_a_digit_suffixed_package() {
+        // A whole-filename replace swaps the `2` in `foo2` too, so
+        // the drop half of this rename never matched its
+        // counterpart and shipped as tarball noise. The swap is
+        // component-bounded now: both halves are skipped.
+        const SPEC_V2_FOO2: &str = "Name:           foo2\nVersion:        2\nLicense:        MIT\nSource0:        foo2-2.tar.gz\n%changelog\n";
+        const SPEC_V3_FOO2: &str = "Name:           foo2\nVersion:        3\nLicense:        MIT\nSource0:        foo2-3.tar.gz\n%changelog\n";
+        let target = snapshot(&[("foo2.spec", SPEC_V2_FOO2), ("foo2-2.tar.gz", "binary")]);
+        let local = snapshot(&[("foo2.spec", SPEC_V3_FOO2), ("foo2-3.tar.gz", "binary")]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(gen.entry.contains("- Update to version 3:"));
+        assert!(!gen.entry.contains("foo2-2.tar.gz"));
+        assert!(!gen.entry.contains("foo2-3.tar.gz"));
+        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
+        assert_eq!(gen.slots, 1);
+    }
+
+    #[test]
+    fn swap_version_component_swaps_only_the_first_component() {
+        assert_eq!(swap_version_component("foo2-2", "2", "3"), "foo2-3");
+        assert_eq!(swap_version_component("foo-2-2", "2", "3"), "foo-3-2");
+        assert_eq!(swap_version_component("foo-2.0", "2.0", "1.0"), "foo-1.0");
+        assert_eq!(swap_version_component("foo-2.0", "2", "3"), "foo-2.0");
+        assert_eq!(swap_version_component("foo2-2", "3", "2"), "foo2-2");
+        // A dotted version is the prefix of a longer dotted release.
+        assert_eq!(
+            swap_version_component("foo-2.0.1", "2.0", "3.0"),
+            "foo-3.0.1"
+        );
+    }
+
+    #[test]
+    fn generate_skips_the_tarball_rename_across_a_suffix_change() {
+        // A rename that also changes the compression is the same
+        // rename: the validator flags the add by stem, so the
+        // generator skips it the same way.
+        const SPEC_V1_GZ: &str = "Name:           foo\nVersion:        1.0\nLicense:        MIT\nSource0:        foo-1.0.tar.gz\n%changelog\n";
+        const SPEC_V2_XZ: &str = "Name:           foo\nVersion:        2.0\nLicense:        MIT\nSource0:        foo-2.0.tar.xz\n%changelog\n";
+        let target = snapshot(&[("foo.spec", SPEC_V1_GZ), ("foo-1.0.tar.gz", "binary")]);
+        let local = snapshot(&[("foo.spec", SPEC_V2_XZ), ("foo-2.0.tar.xz", "binary")]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(gen.entry.contains("- Update to version 2.0:"));
+        assert!(!gen.entry.contains("tar.gz"));
+        assert!(!gen.entry.contains("tar.xz"));
+        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
+        assert_eq!(gen.slots, 1);
+    }
+
+    #[test]
+    fn generate_skips_the_tarball_rename_with_a_dotted_release() {
+        // The tarball carries a longer dotted release than the spec
+        // version (2.0.1 packaged as 2.0): the rename still reads,
+        // because a dotted version swaps as the dot-prefix of the
+        // longer dotted release.
+        const SPEC_V1_DOT: &str = "Name:           foo\nVersion:        2.0\nLicense:        MIT\nSource0:        foo-2.0.1.tar.gz\n%changelog\n";
+        const SPEC_V2_DOT: &str = "Name:           foo\nVersion:        3.0\nLicense:        MIT\nSource0:        foo-3.0.1.tar.gz\n%changelog\n";
+        let target = snapshot(&[("foo.spec", SPEC_V1_DOT), ("foo-2.0.1.tar.gz", "binary")]);
+        let local = snapshot(&[("foo.spec", SPEC_V2_DOT), ("foo-3.0.1.tar.gz", "binary")]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(gen.entry.contains("- Update to version 3.0:"));
+        assert!(!gen.entry.contains("tar.gz"));
+        assert!(gen.entry.contains("TODO: summarize the upstream changes"));
+        assert_eq!(gen.slots, 1);
+    }
+
+    #[test]
+    fn generate_packaging_only_change_stays_flat() {
+        // No version change, no header to nest under: the
+        // mechanical lines stay flat first-level bullets.
+        let target = snapshot(&[("foo.spec", SPEC_V1)]);
+        let local_spec = SPEC_V1.replace("License:        MIT", "License:        GPL-3.0-only");
+        let local = snapshot(&[("foo.spec", &local_spec)]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(gen.entry.contains("- Change License: MIT -> GPL-3.0-only"));
+        assert!(!gen.entry.contains("Update to"));
+        assert!(!gen.entry.contains("\n  * "));
     }
 }

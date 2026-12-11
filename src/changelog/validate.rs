@@ -1,5 +1,3 @@
-//! The validation rules over a package snapshot.
-//!
 //! SpecHasChangesFile, SubmissionCarriesEntry, SpecHasChangelog and
 //! PatchesMentionedInChangelog are the `factory-auto` bot (`check_source.py`,
 //! `detect_mentioned_patches`); EntrySequence, ChangesFileBelongsToPackage,
@@ -1213,6 +1211,46 @@ fn mentions_review_status(text: &str) -> bool {
         || contains_ci(text, "forwarding to factory")
 }
 
+/// Release archive suffixes, longest first: the stem read strips
+/// the longest match, so a `.tar.gz` keeps its `.tar` out of the
+/// stem. One list for both reads — a suffix added to one and not
+/// the other would silently diverge them.
+const ARCHIVE_SUFFIXES: [&str; 11] = [
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+    ".tgz",
+    ".tbz2",
+    ".txz",
+    ".zip",
+    ".tar",
+];
+
+/// A release archive by extension: the tarballs and zips a version
+/// bump renames. The same set `generate` skips in G4.
+pub(crate) fn is_archive_file(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    ARCHIVE_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// The archive filename minus its archive suffix: `foo-2.0` for
+/// `foo-2.0.tar.zst`. The longest suffix wins, so a `.tar.gz`
+/// keeps its `.tar` out of the stem.
+pub(crate) fn archive_stem(archive: &str) -> &str {
+    let lower = archive.to_lowercase();
+    for suffix in ARCHIVE_SUFFIXES {
+        if lower.ends_with(suffix) {
+            return &archive[..archive.len() - suffix.len()];
+        }
+    }
+    archive
+}
+
 /// SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence-target, ChangesFileFormat-old-entries, and the entry count — the
 /// rules that compare the local snapshot against the target.
 #[allow(clippy::too_many_arguments)]
@@ -1983,20 +2021,27 @@ fn check_patch_claims(
 /// extension); a multi-word addition is a real statement.
 pub(crate) fn is_mechanical_bullet(text: &str) -> bool {
     let trimmed = text.trim_start();
-    if let Some(rest) = trimmed
-        .strip_prefix("- Add ")
-        .or_else(|| trimmed.strip_prefix("- Drop "))
+    // The marker is `- ` or `* `: mechanical lines nest under the
+    // version header now, so both read the same.
+    let rest = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed);
+    let lower = rest.to_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("add ")
+        .or_else(|| lower.strip_prefix("drop "))
     {
         let rest = rest.trim();
         if !rest.contains(char::is_whitespace) && rest.contains('.') {
             return true;
         }
     }
-    trimmed.starts_with("- Add Requires:")
-        || trimmed.starts_with("- Drop Requires:")
-        || trimmed.starts_with("- Add BuildRequires:")
-        || trimmed.starts_with("- Drop BuildRequires:")
-        || trimmed.starts_with("- Change License:")
+    lower.starts_with("add requires:")
+        || lower.starts_with("drop requires:")
+        || lower.starts_with("add buildrequires:")
+        || lower.starts_with("drop buildrequires:")
+        || lower.starts_with("change license:")
 }
 
 /// A line carrying an unfilled generation slot, in one of the shapes
