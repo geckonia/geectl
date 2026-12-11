@@ -27,6 +27,7 @@ use crate::pull_request::{
     open_obs_submissions, package_repo_scmsync, OpenPrReader, OpenSubmission,
 };
 use crate::spec::{parse_spec, SpecInfo};
+use crate::validators::{partition_findings, Finding, ValidatorRegistry};
 use crate::version::compare_versions;
 use crate::xml::xml_escape;
 use std::cell::RefCell;
@@ -2575,6 +2576,10 @@ pub struct SrFiling<'a> {
     /// `FiledRequest`, so the CLI reads the outcome here to render
     /// the warnings.
     open_submission_warnings: RefCell<Vec<OpenSubmission>>,
+    /// The source-vs-base validator findings of the last filing
+    /// on this object: the dry-run path returns no `FiledRequest`,
+    /// so the CLI reads the outcome here to render it.
+    validator_findings: RefCell<Vec<Finding>>,
     /// Why the last filing's open-submission warnings are partial:
     /// one line per warnings read skipped or failed — the OBS
     /// search, the scmsync read, the Gitea read, or the missing
@@ -3226,6 +3231,7 @@ impl<'a> SrFiling<'a> {
             no_recorded_devel: RefCell::new(None),
             open_submission_warnings: RefCell::new(Vec::new()),
             open_submission_warnings_skipped: RefCell::new(Vec::new()),
+            validator_findings: RefCell::new(Vec::new()),
             allowed_missing_factory_deps: Vec::new(),
         }
     }
@@ -3317,6 +3323,13 @@ impl<'a> SrFiling<'a> {
     /// and stays silent when there is none.
     pub fn open_submission_warnings_skipped(&self) -> Vec<String> {
         self.open_submission_warnings_skipped.borrow().clone()
+    }
+
+    /// The source-vs-base validator findings of the last filing
+    /// on this object, in either mode: live the filing proceeds
+    /// with them recorded, dry-run only this record has them.
+    pub fn validator_findings(&self) -> Vec<Finding> {
+        self.validator_findings.borrow().clone()
     }
 
     /// The other open submissions on the target package, as
@@ -3962,6 +3975,7 @@ impl<'a> SrFiling<'a> {
         // never the public one.
         if self.dry_run.enabled() {
             self.check_new_factory_dependencies(payload)?;
+            self.check_source_validators(payload, &ValidatorRegistry::new())?;
         }
         // Computed after the checks, before the dry-run branch: a
         // dry-run plan shows the warnings and a refused filing
@@ -4079,6 +4093,9 @@ impl<'a> SrFiling<'a> {
                 self.dry_run
                     .note(&format!("warning: {}", warning.describe()));
             }
+            for finding in self.validator_findings.borrow().iter() {
+                self.dry_run.note(&finding.render());
+            }
             return Ok(None);
         }
         // Live-only, after the dry-run branch: see
@@ -4148,6 +4165,7 @@ impl<'a> SrFiling<'a> {
         // branch, so a dry-run plan refuses instead of printing
         // "would file" - this live call stays the last gate.
         self.check_new_factory_dependencies(payload)?;
+        self.check_source_validators(payload, &ValidatorRegistry::new())?;
         let (id, filer) = self.obs.create_request(payload)?;
         // The post-create sweep, the Submit/Forward row of the dedup
         // policy table ([`dedup_policy_for`]): the pre-create read
@@ -4960,6 +4978,110 @@ impl<'a> SrFiling<'a> {
                 "refusing to submit {source} to {target}: new hard {noun} {names} {verb} not in openSUSE:Factory — file the {noun} first, or allow {pronoun} with {allowed}{conditional_note}"
             ),
         ))
+    }
+
+    /// Run the source-vs-base validators over the filing: the
+    /// source package's `*.spec` files against the target
+    /// package's. A missing source skips the check — there is
+    /// nothing to compare — and a missing target is a first
+    /// submission, so the base is `None` and the validators see
+    /// only the source. An error finding refuses the filing; a
+    /// warning finding is recorded on the filing for the caller
+    /// to render. Any other read failure propagates: a failed
+    /// read must not silently skip the check. A non-Factory
+    /// dry-run without credentials plans without verifying, like
+    /// `check_target`: the check needs a read, and the plan
+    /// records the skip.
+    fn check_source_validators(
+        &self,
+        payload: &SrPayload,
+        registry: &ValidatorRegistry,
+    ) -> Result<(), GeectlError> {
+        let source = format!("{}/{}", payload.source_project, payload.source_package);
+        let target = format!("{}/{}", payload.target_project, payload.target_package);
+        if payload.target_project != FACTORY_PROJECT
+            && !self.obs.has_auth()
+            && self.dry_run.enabled()
+        {
+            self.debug.emit(
+                "decision: no OBS credentials in dry-run; skipping the source-vs-base validator check",
+            );
+            return Ok(());
+        }
+        let source_listing =
+            match self.spec_listing(&payload.source_project, &payload.source_package) {
+                Ok(listing) => listing,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    self.debug.emit(&format!(
+                        "decision: no package {source}; skipping the source-vs-base validator check"
+                    ));
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+        let source_files = self.spec_files(
+            &payload.source_project,
+            &payload.source_package,
+            &source_listing,
+        )?;
+        if source_files.is_empty() {
+            self.debug.emit(&format!(
+                "decision: no .spec file in {source}; skipping the source-vs-base validator check"
+            ));
+            return Ok(());
+        }
+        let target_files = match self.spec_listing(&payload.target_project, &payload.target_package)
+        {
+            Ok(listing) => {
+                Some(self.spec_files(&payload.target_project, &payload.target_package, &listing)?)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        let (errors, warnings) =
+            partition_findings(registry.run(&source_files, target_files.as_deref()));
+        if !errors.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to submit {source} to {target}: {}",
+                    errors
+                        .iter()
+                        .map(|finding| finding.render())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            ));
+        }
+        *self.validator_findings.borrow_mut() = warnings;
+        Ok(())
+    }
+
+    /// The `.spec` files of a package as `(name, raw content)`
+    /// pairs: every `*.spec` entry in the listing, read on the
+    /// route the credentials allow, sorted by name. A listed file
+    /// that cannot be read fails the check — a file that
+    /// disappears between listing and read must not silently skip
+    /// it.
+    fn spec_files(
+        &self,
+        project: &str,
+        package: &str,
+        listing: &DirectoryListing,
+    ) -> Result<Vec<(String, String)>, GeectlError> {
+        let mut names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| name.ends_with(".spec"))
+            .collect();
+        names.sort_unstable();
+        let mut files = Vec::new();
+        for name in names {
+            let text = self.spec_text(project, package, name)?;
+            files.push((name.to_string(), text));
+        }
+        Ok(files)
     }
 
     /// The hard deps (`Requires:`, any qualifier) of a package's
@@ -10222,6 +10344,136 @@ mod tests {
         assert_eq!(info.name.as_deref(), Some("bar"));
         assert_eq!(info.requires, ["one", "two"]);
         assert_eq!(info.other_names, ["baz"]);
+    }
+
+    /// The source and target specs for the validator tests: the
+    /// source drops the holder, the target carries it.
+    fn validator_http(source_spec: &str, target_spec: &str) -> FakeHttp {
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                source_spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                target_spec,
+            )
+    }
+
+    #[test]
+    fn check_source_validators_warns_when_the_source_drops_a_holder() {
+        // The target carries the Ioda-Net holder and the source
+        // drops it: the filing proceeds — a warning, never a
+        // refusal — and the finding is recorded on the filing.
+        let http = validator_http(
+            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        filing
+            .check_source_validators(&factory_payload(), &ValidatorRegistry::new())
+            .unwrap();
+        let findings = filing.validator_findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity.as_str(), "warning");
+        assert_eq!(findings[0].rule, "copyright-holder-removed");
+        assert!(
+            findings[0].message.contains("Ioda-Net"),
+            "finding names the dropped holder: {}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn check_source_validators_is_quiet_when_holders_match() {
+        let http = validator_http(
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        filing
+            .check_source_validators(&factory_payload(), &ValidatorRegistry::new())
+            .unwrap();
+        assert!(filing.validator_findings().is_empty());
+    }
+
+    #[test]
+    fn check_source_validators_skips_a_first_submission() {
+        // The target package does not exist yet, so there is no
+        // base to compare against.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        filing
+            .check_source_validators(&factory_payload(), &ValidatorRegistry::new())
+            .unwrap();
+        assert!(filing.validator_findings().is_empty());
+    }
+
+    #[test]
+    fn check_source_validators_refuses_on_an_error_finding() {
+        // An error finding refuses the filing: a fake validator
+        // that always errors, run through the same seam the
+        // filing uses.
+        use crate::validators::SourceValidator;
+        struct ErrorValidator;
+        impl SourceValidator for ErrorValidator {
+            fn name(&self) -> &'static str {
+                "fake-error"
+            }
+
+            fn validate(
+                &self,
+                _new_files: &[(String, String)],
+                _base_files: Option<&[(String, String)]>,
+            ) -> Vec<Finding> {
+                vec![Finding::error("fake-rule", "fake problem".to_string())]
+            }
+        }
+        static ERROR_VALIDATOR: ErrorValidator = ErrorValidator;
+        let http = validator_http(
+            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let mut registry = ValidatorRegistry::new();
+        registry.register(&ERROR_VALIDATOR);
+        let err = filing
+            .check_source_validators(&factory_payload(), &registry)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("fake-rule"),
+            "refusal names the error finding: {err}"
+        );
+        assert!(filing.validator_findings().is_empty());
     }
 
     #[test]

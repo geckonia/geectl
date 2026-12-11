@@ -10201,11 +10201,18 @@ impl<'a> LocalBuild<'a> {
                 ErrorKind::InvalidInput,
                 format!(
                     "refusing the precommit gate for {project}/{package}: {}",
-                    errors.join("; ")
+                    errors
+                        .iter()
+                        .map(|finding| finding.render())
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ),
             ));
         }
-        Ok(warnings)
+        Ok(warnings
+            .into_iter()
+            .map(|finding| finding.render())
+            .collect())
     }
 
     /// The base revision's `*.spec` files of an OBS package, as
