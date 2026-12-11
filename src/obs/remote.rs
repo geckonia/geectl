@@ -1770,6 +1770,120 @@ pub(crate) fn unified_diff(old_path: &str, old: &str, new_path: &str, new: &str)
     out
 }
 
+/// Whether `file` is a `.changes` file: its legacy-encoded bytes
+/// transcode instead of failing the UTF-8 check (see
+/// [`ObsClient::cat`]).
+fn is_changes_file(file: &str) -> bool {
+    file.get(file.len().saturating_sub(".changes".len())..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".changes"))
+}
+
+/// Read a file's contents for a diff: `Some(text)` when the bytes
+/// are text, `None` when they are binary (not valid UTF-8). A
+/// `.changes` file transcodes legacy bytes instead of reading
+/// binary, as `cat` does; any other non-UTF-8 file is binary, never
+/// an error.
+fn diff_text(filename: &str, bytes: &[u8]) -> Option<String> {
+    if is_changes_file(filename) {
+        return Some(decode_legacy_text(bytes));
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_string)
+}
+
+/// One file's patch from the raw bytes each side read: `old` and
+/// `new` are the listing entry plus the bytes read for it, `None`
+/// when the side does not carry the file. A text file diffs as a
+/// unified diff; a file whose bytes are not text on either side is
+/// listed binary with the md5 and size the listing carries (the new
+/// side's for an added or modified file, the old side's for a
+/// deleted one) and an empty diff. A modified file whose bytes are
+/// identical on both sides is no change at all, even when the
+/// listing md5s differ (a missing md5 reads as a difference) — the
+/// byte twin of the empty-diff guard for text.
+fn file_patch_from_bytes(
+    name: &str,
+    old: Option<(&SourceFile, &[u8])>,
+    new: Option<(&SourceFile, &[u8])>,
+) -> Option<FilePatch> {
+    match (old, new) {
+        (None, Some((entry, bytes))) => Some(match diff_text(name, bytes) {
+            Some(content) => FilePatch {
+                filename: name.to_string(),
+                status: FilePatchStatus::Added,
+                diff: unified_diff("/dev/null", "", &format!("b/{name}"), &content),
+                binary: false,
+                md5: None,
+                size: None,
+            },
+            None => FilePatch {
+                filename: name.to_string(),
+                status: FilePatchStatus::Added,
+                diff: String::new(),
+                binary: true,
+                md5: entry.md5.clone(),
+                size: entry.size,
+            },
+        }),
+        (Some((_, old_bytes)), Some((new_entry, new_bytes))) => {
+            match (diff_text(name, old_bytes), diff_text(name, new_bytes)) {
+                (Some(old_content), Some(new_content)) => {
+                    let diff = unified_diff(
+                        &format!("a/{name}"),
+                        &old_content,
+                        &format!("b/{name}"),
+                        &new_content,
+                    );
+                    if diff.is_empty() {
+                        None
+                    } else {
+                        Some(FilePatch {
+                            filename: name.to_string(),
+                            status: FilePatchStatus::Modified,
+                            diff,
+                            binary: false,
+                            md5: None,
+                            size: None,
+                        })
+                    }
+                }
+                _ => {
+                    if old_bytes == new_bytes {
+                        None
+                    } else {
+                        Some(FilePatch {
+                            filename: name.to_string(),
+                            status: FilePatchStatus::Modified,
+                            diff: String::new(),
+                            binary: true,
+                            md5: new_entry.md5.clone(),
+                            size: new_entry.size,
+                        })
+                    }
+                }
+            }
+        }
+        (Some((entry, bytes)), None) => Some(match diff_text(name, bytes) {
+            Some(content) => FilePatch {
+                filename: name.to_string(),
+                status: FilePatchStatus::Deleted,
+                diff: unified_diff(&format!("a/{name}"), &content, "/dev/null", ""),
+                binary: false,
+                md5: None,
+                size: None,
+            },
+            None => FilePatch {
+                filename: name.to_string(),
+                status: FilePatchStatus::Deleted,
+                diff: String::new(),
+                binary: true,
+                md5: entry.md5.clone(),
+                size: entry.size,
+            },
+        }),
+        (None, None) => None,
+    }
+}
+
 /// Parse a project meta (`<project>` with `title`, `description`,
 /// `url?`, `scmsync?`, `devel?`, persons, groups, and repositories
 /// carrying name, architectures, paths, rebuild/block/linkedbuild
@@ -3989,10 +4103,7 @@ impl<'a> ObsClient<'a> {
             &["public", "source", project, package, file],
             &query,
         );
-        if file
-            .get(file.len().saturating_sub(".changes".len())..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".changes"))
-        {
+        if is_changes_file(file) {
             let bytes = self.http.get_bytes(&url, &Credentials::None)?;
             Ok(decode_legacy_text(&bytes))
         } else {
@@ -4547,10 +4658,15 @@ impl<'a> ObsClient<'a> {
     /// Revision 1 of an existing package has no previous revision, so
     /// its patch is empty; revision 1 of a package that does not
     /// exist is an error, not an empty patch.
-    /// File contents are read as text; a binary file that differs
-    /// fails the call (its contents cannot be rendered as a text
-    /// diff). Added and deleted files always appear; a modified file
-    /// appears only when its contents actually differ.
+    /// File contents are read as bytes: a text file diffs as a
+    /// unified diff, and a file whose bytes are not valid UTF-8 is
+    /// listed binary (`binary: true`) with the md5 and size the
+    /// listing carries (the new side's for an added or modified file,
+    /// the old side's for a deleted one) and no diff — a version bump
+    /// that swaps a tarball no longer fails the call. A `.changes`
+    /// file transcodes legacy bytes instead of reading binary, as
+    /// `cat` does. Added and deleted files always appear; a modified
+    /// file appears only when its contents actually differ.
     ///
     /// Cost: the patch is one sequential fan-out — two file listings,
     /// then one file read per added or deleted file and two per
@@ -4599,38 +4715,28 @@ impl<'a> ObsClient<'a> {
             match old_files.iter().find(|old| old.name == new.name) {
                 None => {
                     // Added: the whole file is new.
-                    let content =
-                        self.cat(project, package, &new.name, Some(RevisionSpec::Rev(rev)))?;
-                    patches.push(FilePatch {
-                        filename: new.name.clone(),
-                        status: FilePatchStatus::Added,
-                        diff: unified_diff("/dev/null", "", &format!("b/{}", new.name), &content),
-                    });
+                    let bytes =
+                        self.cat_bytes(project, package, &new.name, Some(RevisionSpec::Rev(rev)))?;
+                    if let Some(patch) = file_patch_from_bytes(&new.name, None, Some((new, &bytes)))
+                    {
+                        patches.push(patch);
+                    }
                 }
                 Some(old) if old.md5 != new.md5 => {
-                    let old_content = self.cat(
+                    let old_bytes = self.cat_bytes(
                         project,
                         package,
                         &new.name,
                         Some(RevisionSpec::Rev(rev - 1)),
                     )?;
-                    let new_content =
-                        self.cat(project, package, &new.name, Some(RevisionSpec::Rev(rev)))?;
-                    let diff = unified_diff(
-                        &format!("a/{}", new.name),
-                        &old_content,
-                        &format!("b/{}", new.name),
-                        &new_content,
-                    );
-                    // The md5s differ but the contents may not (a
-                    // missing md5 reads as a difference): only a
-                    // non-empty diff is a modification.
-                    if !diff.is_empty() {
-                        patches.push(FilePatch {
-                            filename: new.name.clone(),
-                            status: FilePatchStatus::Modified,
-                            diff,
-                        });
+                    let new_bytes =
+                        self.cat_bytes(project, package, &new.name, Some(RevisionSpec::Rev(rev)))?;
+                    if let Some(patch) = file_patch_from_bytes(
+                        &new.name,
+                        Some((old, &old_bytes)),
+                        Some((new, &new_bytes)),
+                    ) {
+                        patches.push(patch);
                     }
                 }
                 Some(_) => {}
@@ -4638,17 +4744,15 @@ impl<'a> ObsClient<'a> {
         }
         for old in &old_files {
             if !new_files.iter().any(|new| new.name == old.name) {
-                let content = self.cat(
+                let bytes = self.cat_bytes(
                     project,
                     package,
                     &old.name,
                     Some(RevisionSpec::Rev(rev - 1)),
                 )?;
-                patches.push(FilePatch {
-                    filename: old.name.clone(),
-                    status: FilePatchStatus::Deleted,
-                    diff: unified_diff(&format!("a/{}", old.name), &content, "/dev/null", ""),
-                });
+                if let Some(patch) = file_patch_from_bytes(&old.name, Some((old, &bytes)), None) {
+                    patches.push(patch);
+                }
             }
         }
         patches.sort_by(|a, b| a.filename.cmp(&b.filename));
@@ -6284,8 +6388,11 @@ impl<'a> ObsClient<'a> {
 
     /// The per-file diff between two listings, one per package:
     /// files added, modified (contents differ), or deleted, each
-    /// with a unified diff. Unchanged files do not appear. The
-    /// internal scmsync files (`_scmsync.obsinfo`,
+    /// with a unified diff. Unchanged files do not appear. A file
+    /// whose bytes are not valid UTF-8 is listed binary instead of
+    /// failing the diff (see [`ObsClient::revision_patch`]): `binary:
+    /// true` with the md5 and size the listing carries and no diff.
+    /// The internal scmsync files (`_scmsync.obsinfo`,
     /// `build.specials.obscpio`) are skipped on both sides: they are
     /// server bookkeeping for a git-backed package, not package
     /// content, so their churn is not a diff. The skip is by filename
@@ -6307,31 +6414,21 @@ impl<'a> ObsClient<'a> {
             match old_files.iter().find(|old| old.name == new.name) {
                 None => {
                     // Added: the whole file is new.
-                    let content = self.cat(new_project, new_package, &new.name, None)?;
-                    patches.push(FilePatch {
-                        filename: new.name.clone(),
-                        status: FilePatchStatus::Added,
-                        diff: unified_diff("/dev/null", "", &format!("b/{}", new.name), &content),
-                    });
+                    let bytes = self.cat_bytes(new_project, new_package, &new.name, None)?;
+                    if let Some(patch) = file_patch_from_bytes(&new.name, None, Some((new, &bytes)))
+                    {
+                        patches.push(patch);
+                    }
                 }
                 Some(old) if old.md5 != new.md5 => {
-                    let old_content = self.cat(old_project, old_package, &new.name, None)?;
-                    let new_content = self.cat(new_project, new_package, &new.name, None)?;
-                    let diff = unified_diff(
-                        &format!("a/{}", new.name),
-                        &old_content,
-                        &format!("b/{}", new.name),
-                        &new_content,
-                    );
-                    // The md5s differ but the contents may not (a
-                    // missing md5 reads as a difference): only a
-                    // non-empty diff is a modification.
-                    if !diff.is_empty() {
-                        patches.push(FilePatch {
-                            filename: new.name.clone(),
-                            status: FilePatchStatus::Modified,
-                            diff,
-                        });
+                    let old_bytes = self.cat_bytes(old_project, old_package, &new.name, None)?;
+                    let new_bytes = self.cat_bytes(new_project, new_package, &new.name, None)?;
+                    if let Some(patch) = file_patch_from_bytes(
+                        &new.name,
+                        Some((old, &old_bytes)),
+                        Some((new, &new_bytes)),
+                    ) {
+                        patches.push(patch);
                     }
                 }
                 Some(_) => {}
@@ -6342,12 +6439,10 @@ impl<'a> ObsClient<'a> {
                 continue;
             }
             if !new_files.iter().any(|new| new.name == old.name) {
-                let content = self.cat(old_project, old_package, &old.name, None)?;
-                patches.push(FilePatch {
-                    filename: old.name.clone(),
-                    status: FilePatchStatus::Deleted,
-                    diff: unified_diff(&format!("a/{}", old.name), &content, "/dev/null", ""),
-                });
+                let bytes = self.cat_bytes(old_project, old_package, &old.name, None)?;
+                if let Some(patch) = file_patch_from_bytes(&old.name, Some((old, &bytes)), None) {
+                    patches.push(patch);
+                }
             }
         }
         patches.sort_by(|a, b| a.filename.cmp(&b.filename));
@@ -6358,8 +6453,10 @@ impl<'a> ObsClient<'a> {
     /// `old_project` and package `new_package` in project
     /// `new_project`: the files added, modified (contents differ),
     /// or deleted, each with a unified diff. Unchanged files do not
-    /// appear. The two sides may be differently-named packages; the
-    /// same-name case is the per-package half of
+    /// appear. A file whose bytes are not valid UTF-8 is listed
+    /// binary with its md5 and size instead of failing the call (see
+    /// `diff_files`). The two sides may be differently-named packages;
+    /// the same-name case is the per-package half of
     /// [`ObsClient::project_diff`].
     ///
     /// Two public reads (`GET /public/source/<project>/<package>`,
@@ -16554,21 +16651,21 @@ mod tests {
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
                 rev2,
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=1",
-                "Name: foo\nVersion: 1.0\n",
+                b"Name: foo\nVersion: 1.0\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=2",
-                "Name: foo\nVersion: 1.1\n",
+                b"Name: foo\nVersion: 1.1\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/new.txt?rev=2",
-                "fresh\n",
+                b"fresh\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/old.txt?rev=1",
-                "stale\n",
+                b"stale\n",
             )
     }
 
@@ -16645,6 +16742,158 @@ mod tests {
         let client = ObsClient::new(&http);
         assert!(client.revision_patch("openSUSE:Factory", "foo", 0).is_err());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn revision_patch_lists_binary_files_and_diffs_the_rest() {
+        // A version bump swaps the tarball: the revision lists both
+        // tarballs binary with md5 and size, and still diffs the
+        // spec — the call succeeds instead of failing on the first
+        // non-UTF-8 byte.
+        let rev1 = "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"foo-1.0.tar.gz\" md5=\"11111111111111111111111111111111\" size=\"1234\"/></directory>";
+        let rev2 = "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"foo-1.1.tar.gz\" md5=\"22222222222222222222222222222222\" size=\"2345\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+                rev1,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
+                rev2,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=1",
+                b"Name: foo\nVersion: 1.0\n",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=2",
+                b"Name: foo\nVersion: 1.1\n",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz?rev=1",
+                &[0x00, 0xFF, 0xFE, 0x89, b'P', b'N', b'G'],
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.1.tar.gz?rev=2",
+                &[0x1F, 0x8B, 0x08, 0xFF, 0x00, 0x01],
+            );
+        let client = ObsClient::new(&http);
+        let patch = client.revision_patch("openSUSE:Factory", "foo", 2).unwrap();
+        assert_eq!(patch.rev, 2);
+        assert_eq!(
+            patch
+                .files
+                .iter()
+                .map(|file| (file.filename.as_str(), file.status, file.binary))
+                .collect::<Vec<_>>(),
+            vec![
+                ("foo-1.0.tar.gz", FilePatchStatus::Deleted, true),
+                ("foo-1.1.tar.gz", FilePatchStatus::Added, true),
+                ("foo.spec", FilePatchStatus::Modified, false),
+            ]
+        );
+        let deleted = &patch.files[0];
+        assert!(deleted.diff.is_empty());
+        assert_eq!(
+            deleted.md5.as_deref(),
+            Some("11111111111111111111111111111111")
+        );
+        assert_eq!(deleted.size, Some(1234));
+        let added = &patch.files[1];
+        assert!(added.diff.is_empty());
+        assert_eq!(
+            added.md5.as_deref(),
+            Some("22222222222222222222222222222222")
+        );
+        assert_eq!(added.size, Some(2345));
+        let modified = &patch.files[2];
+        assert!(!modified.binary);
+        assert_eq!(modified.md5, None);
+        assert_eq!(modified.size, None);
+        assert!(modified.diff.contains("-Version: 1.0\n+Version: 1.1\n"));
+    }
+
+    #[test]
+    fn revision_patch_modified_binary_file_lists_new_md5_and_size() {
+        // Same tarball name, different contents: the revision lists
+        // it binary with the new side's md5 and size. A second file
+        // whose listing md5s differ only because the old side
+        // carries none, but whose bytes are identical, is no change
+        // at all.
+        let rev1 = "<directory><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"10\"/><entry name=\"same.bin\"/></directory>";
+        let rev2 = "<directory><entry name=\"foo.tar.gz\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"20\"/><entry name=\"same.bin\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"4\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+                rev1,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
+                rev2,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.tar.gz?rev=1",
+                &[0x00, 0xFF, 0x01],
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.tar.gz?rev=2",
+                &[0x00, 0xFF, 0x02],
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/same.bin?rev=1",
+                &[0xDE, 0xAD, 0xBE, 0xEF],
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/same.bin?rev=2",
+                &[0xDE, 0xAD, 0xBE, 0xEF],
+            );
+        let client = ObsClient::new(&http);
+        let patch = client.revision_patch("openSUSE:Factory", "foo", 2).unwrap();
+        assert_eq!(patch.files.len(), 1);
+        let modified = &patch.files[0];
+        assert_eq!(modified.filename, "foo.tar.gz");
+        assert_eq!(modified.status, FilePatchStatus::Modified);
+        assert!(modified.binary);
+        assert!(modified.diff.is_empty());
+        assert_eq!(
+            modified.md5.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(modified.size, Some(20));
+    }
+
+    #[test]
+    fn revision_patch_transcodes_legacy_changes_instead_of_listing_binary() {
+        // A `.changes` file with legacy-encoded bytes transcodes, as
+        // `cat` does, instead of reading binary.
+        let rev1 = "<directory><entry name=\"foo.changes\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>";
+        let rev2 = "<directory><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+                rev1,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
+                rev2,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=1",
+                b"first line\ncaf\xE9 na\xEFve r\xE9sum\xE9\n",
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=2",
+                b"first line\ncaf\xE9 na\xEFve r\xE9sum\xE9\nsecond\n",
+            );
+        let client = ObsClient::new(&http);
+        let patch = client.revision_patch("openSUSE:Factory", "foo", 2).unwrap();
+        assert_eq!(patch.files.len(), 1);
+        let modified = &patch.files[0];
+        assert_eq!(modified.filename, "foo.changes");
+        assert_eq!(modified.status, FilePatchStatus::Modified);
+        assert!(!modified.binary);
+        assert!(modified.diff.contains("+second\n"));
+        assert!(modified.diff.contains("caf\u{00E9} na\u{00EF}ve"));
     }
 
     const PROJECT_META_FIXTURE: &str = "<project name=\"openSUSE:Factory\">\
@@ -20197,13 +20446,13 @@ mod tests {
                 "https://api.opensuse.org/public/source/new/common-three",
                 "<directory><entry name=\"c.spec\" md5=\"222\"/></directory>",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/old/common-two/foo.spec",
-                "Version: 1.0\n",
+                b"Version: 1.0\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/new/common-two/foo.spec",
-                "Version: 1.1\n",
+                b"Version: 1.1\n",
             )
     }
 
@@ -20235,6 +20484,9 @@ mod tests {
                 status: FilePatchStatus::Modified,
                 diff: "--- a/foo.spec\n+++ b/foo.spec\n@@ -1 +1 @@\n-Version: 1.0\n+Version: 1.1\n"
                     .to_string(),
+                binary: false,
+                md5: None,
+                size: None,
             }]
         );
     }
@@ -20322,17 +20574,17 @@ mod tests {
                 "https://api.opensuse.org/public/source/new/new-pkg",
                 "<directory><entry name=\"foo.spec\" md5=\"bbb\"/><entry name=\"extra.txt\" md5=\"eee\"/></directory>",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/old/old-pkg/foo.spec",
-                "Version: 1.0\n",
+                b"Version: 1.0\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/new/new-pkg/foo.spec",
-                "Version: 1.1\n",
+                b"Version: 1.1\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/new/new-pkg/extra.txt",
-                "extra\n",
+                b"extra\n",
             );
         let client = ObsClient::new(&http);
         let patches = client
@@ -20374,13 +20626,13 @@ mod tests {
                 "https://api.opensuse.org/public/source/new/pkg",
                 "<directory><entry name=\"_scmsync.obsinfo\" md5=\"bbb\"/><entry name=\"build.specials.obscpio\" md5=\"ccc\"/><entry name=\"foo.spec\" md5=\"bbb\"/></directory>",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/old/pkg/foo.spec",
-                "Version: 1.0\n",
+                b"Version: 1.0\n",
             )
-            .with_get(
+            .with_get_bytes(
                 "https://api.opensuse.org/public/source/new/pkg/foo.spec",
-                "Version: 1.1\n",
+                b"Version: 1.1\n",
             );
         let client = ObsClient::new(&http);
         let patches = client.diff_packages("old", "pkg", "new", "pkg").unwrap();

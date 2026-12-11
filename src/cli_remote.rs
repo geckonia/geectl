@@ -27,7 +27,8 @@
 //! `rdiff` is a server-side diff; geectl's `revision-patch` and
 //! `project-diff` are computed client-side from per-file reads (the
 //! library lists and cats the files itself), so a large `project-diff`
-//! issues many requests and a differing binary file fails the call.
+//! issues many requests, and a differing binary file is listed
+//! (`binary: true`, with its md5 and size) instead of a diff.
 //! And osc `rdiff`'s two-package form has no counterpart here at all:
 //! the library has no public two-package diff op (see issue #74).
 //!
@@ -240,8 +241,9 @@ pub enum RemoteCommand {
     },
     /// Show the per-file diff of one revision against the previous one.
     /// Computed client-side from per-file reads (the library lists both
-    /// revisions and cats each changed file); a differing binary file
-    /// fails the call.
+    /// revisions and cats each changed file); a file whose bytes are
+    /// not valid UTF-8 is listed binary (`binary: true`, with its md5
+    /// and size) instead of a diff.
     RevisionPatch {
         /// The project the package lives in.
         project: String,
@@ -697,8 +699,9 @@ pub enum RemoteCommand {
     },
     /// Diff two projects, package by package. Computed client-side:
     /// the library lists both projects and reads every file of every
-    /// differing package, so a large diff issues many requests and a
-    /// differing binary file fails the call.
+    /// differing package, so a large diff issues many requests; a
+    /// differing binary file is listed (`binary: true`, with its md5
+    /// and size) instead of a diff.
     ProjectDiff {
         /// The old project.
         old: String,
@@ -716,7 +719,8 @@ pub enum RemoteCommand {
     },
     /// Diff two packages, file by file. Computed client-side: the
     /// library diffs the two file lists and cats each changed file,
-    /// so a differing binary file fails the call.
+    /// so a differing binary file is listed (`binary: true`, with its
+    /// md5 and size) instead of a diff.
     DiffPackages {
         /// The old project.
         old_project: String,
@@ -5971,6 +5975,9 @@ fn file_patch_json(patch: &FilePatch) -> Value {
         "filename": patch.filename,
         "status": file_patch_status(patch.status),
         "diff": patch.diff,
+        "binary": patch.binary,
+        "md5": patch.md5,
+        "size": patch.size,
     })
 }
 
@@ -6310,7 +6317,8 @@ fn render_revision_patch(patch: &RevisionPatch) -> String {
 
 /// The per-file diff sections of a two-package diff, verbatim: one
 /// `file: <name> (<status>)` header per file, then the unified diff
-/// itself. A content rendering — the diffs are the server text, not
+/// itself (a binary file carries a note with its md5 and size
+/// instead). A content rendering — the diffs are the server text, not
 /// re-rendered.
 fn render_diff_packages(files: &[FilePatch]) -> String {
     if files.is_empty() {
@@ -6320,18 +6328,41 @@ fn render_diff_packages(files: &[FilePatch]) -> String {
 }
 
 /// One `file: <name> (<status>)` section per file patch, the diff
-/// text verbatim underneath.
+/// text verbatim underneath — or, for a binary file, a note with
+/// the md5 and size the listing carried.
 fn render_file_patch_sections(files: &[FilePatch]) -> String {
     let mut sections = Vec::new();
     for file in files {
-        sections.push(format!(
-            "file: {} ({})\n{}",
-            file.filename,
-            file_patch_status(file.status),
-            file.diff
-        ));
+        if file.binary {
+            sections.push(format!(
+                "file: {} ({})\n{}",
+                file.filename,
+                file_patch_status(file.status),
+                binary_file_note(file)
+            ));
+        } else {
+            sections.push(format!(
+                "file: {} ({})\n{}",
+                file.filename,
+                file_patch_status(file.status),
+                file.diff
+            ));
+        }
     }
     sections.join("\n")
+}
+
+/// The note under a binary file's section: the file is binary, with
+/// the md5 and size the listing carried when it has them.
+fn binary_file_note(file: &FilePatch) -> String {
+    let mut note = "binary file".to_string();
+    if let Some(md5) = &file.md5 {
+        note.push_str(&format!(", md5: {md5}"));
+    }
+    if let Some(size) = file.size {
+        note.push_str(&format!(", size: {size} bytes"));
+    }
+    note
 }
 
 fn render_named_roles(label: &str, roles: &[NamedRole]) -> Vec<String> {
@@ -13643,6 +13674,9 @@ mod tests {
             filename: "vim.spec".to_string(),
             status: FilePatchStatus::Modified,
             diff: "--- a/vim.spec\n+++ b/vim.spec\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
+            binary: false,
+            md5: None,
+            size: None,
         }];
         let text = render_diff_packages(&files);
         assert!(text.contains("file: vim.spec (modified)"));
@@ -14018,11 +14052,17 @@ mod tests {
                     filename: "a.spec".to_string(),
                     status: FilePatchStatus::Modified,
                     diff: "--- a/a.spec\n+++ b/a.spec\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
+                    binary: false,
+                    md5: None,
+                    size: None,
                 },
                 FilePatch {
                     filename: "b.txt".to_string(),
                     status: FilePatchStatus::Added,
                     diff: "--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+hello\n".to_string(),
+                    binary: false,
+                    md5: None,
+                    size: None,
                 },
             ],
         };
@@ -14043,6 +14083,49 @@ mod tests {
             }),
             "no changes in revision 5"
         );
+    }
+
+    #[test]
+    fn revision_patch_renders_binary_file_with_md5_and_size() {
+        let patch = RevisionPatch {
+            rev: 5,
+            files: vec![
+                FilePatch {
+                    filename: "foo-1.1.tar.gz".to_string(),
+                    status: FilePatchStatus::Added,
+                    diff: String::new(),
+                    binary: true,
+                    md5: Some("22222222222222222222222222222222".to_string()),
+                    size: Some(2345),
+                },
+                FilePatch {
+                    filename: "a.spec".to_string(),
+                    status: FilePatchStatus::Modified,
+                    diff: "--- a/a.spec\n+++ b/a.spec\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
+                    binary: false,
+                    md5: None,
+                    size: None,
+                },
+            ],
+        };
+        let text = render_revision_patch(&patch);
+        assert!(text.contains("file: foo-1.1.tar.gz (added)"));
+        assert!(
+            text.contains("binary file, md5: 22222222222222222222222222222222, size: 2345 bytes")
+        );
+        assert!(text.contains("file: a.spec (modified)"));
+        let payload = json!({
+            "files": patch.files.iter().map(file_patch_json).collect::<Vec<_>>(),
+        });
+        assert_eq!(payload["files"][0]["binary"], true);
+        assert_eq!(
+            payload["files"][0]["md5"],
+            "22222222222222222222222222222222"
+        );
+        assert_eq!(payload["files"][0]["size"].as_u64(), Some(2345));
+        assert_eq!(payload["files"][1]["binary"], false);
+        assert_eq!(payload["files"][1]["md5"], Value::Null);
+        assert_eq!(payload["files"][1]["size"], Value::Null);
     }
 
     fn sample_project_meta() -> ProjectMeta {
@@ -14628,6 +14711,9 @@ mod tests {
                     filename: "vim.spec".to_string(),
                     status: FilePatchStatus::Modified,
                     diff: "--- a/vim.spec\n+++ b/vim.spec\n@@ -1 +1 @@\n-old\n+new\n".to_string(),
+                    binary: false,
+                    md5: None,
+                    size: None,
                 }],
                 requests: vec!["123".to_string()],
             },
