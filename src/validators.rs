@@ -159,7 +159,10 @@ pub fn partition_findings(findings: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>
 /// reported it — a dropped holder is a warning, never a refusal:
 /// the header template regenerates SUSE/Novell lines, so those
 /// are excluded, and the comparison is by name only, so a year
-/// bump or an added e-mail stays quiet.
+/// bump or an added e-mail stays quiet. The detection follows
+/// spec-cleaner's `RpmCopyright`: the notice forms it recognizes,
+/// the year-led continuation lines, and its boilerplate rule for
+/// SUSE holder lines.
 pub struct CopyrightHolderValidator;
 
 impl SourceValidator for CopyrightHolderValidator {
@@ -205,51 +208,213 @@ struct Holder {
 
 /// The third-party `# Copyright` holders of the `.spec` files:
 /// one per holder line, deduplicated by comparable name, in file
-/// order. SUSE/Novell lines are excluded — the header template
-/// regenerates them — and lines with no comparable name (a bare
-/// year, an empty holder) are skipped.
+/// order. The detection follows spec-cleaner's `RpmCopyright`:
+/// only the leading comment block counts, a notice is any of the
+/// forms spec-cleaner recognizes, a year-led line right after a
+/// copyright line is a continuation holder when its first word
+/// looks like a name, and a SUSE/Novell line is one whose words
+/// are all boilerplate — a line naming another holder alongside
+/// SUSE stays a third-party holder. Lines with no comparable name
+/// (a bare year, an empty holder) are skipped.
 fn holders_in(files: &[(String, String)]) -> Vec<Holder> {
     let mut holders: Vec<Holder> = Vec::new();
     for (name, content) in files {
         if !name.ends_with(".spec") {
             continue;
         }
+        // Whether the previous header line was a copyright line:
+        // a year-led line only counts as a continuation holder
+        // right after one, like spec-cleaner's `_prev_was_copyright`.
+        let mut prev_was_copyright = false;
         for line in content.lines() {
-            let Some(holder_text) = copyright_holder_text(line) else {
-                continue;
-            };
-            let comparable = comparable_holder(holder_text);
-            if comparable.is_empty() || is_suse_holder(&comparable) {
+            // The header is the leading comment block: the first
+            // line that is neither blank nor a `#` comment ends it,
+            // like spec-cleaner's copyright section.
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                // A blank line ends the copyright block but not the
+                // header: a year-led line after it is no
+                // continuation of a holder above the blank.
+                prev_was_copyright = false;
                 continue;
             }
-            if holders.iter().any(|kept| kept.comparable == comparable) {
-                continue;
+            if !trimmed.starts_with('#') {
+                break;
             }
-            holders.push(Holder {
-                comparable,
-                line: line.trim().to_string(),
-                file: name.clone(),
-            });
+            if let Some(holder_text) = copyright_notice_text(line) {
+                prev_was_copyright = true;
+                push_holder(&mut holders, &holder_text, line, name);
+            } else if let Some(holder_text) = copyright_continuation_text(line) {
+                if prev_was_copyright && looks_like_holder(&holder_text) {
+                    prev_was_copyright = true;
+                    push_holder(&mut holders, &holder_text, line, name);
+                }
+                // A year-led line that failed the holder test is
+                // dropped but leaves the block open, so a following
+                // holder line still counts as a continuation.
+            } else if !is_year_led(line) {
+                prev_was_copyright = false;
+            }
         }
     }
     holders
 }
 
-/// The holder text of a `# Copyright` line: the text after
-/// `# Copyright`, or `None` when the line is not one. The match
-/// is case-insensitive, and the text after `Copyright` must be
-/// blank or whitespace — `Copyrighted` is not a holder line.
-fn copyright_holder_text(line: &str) -> Option<&str> {
-    let stripped = line.trim_start().strip_prefix('#')?.trim_start();
-    let head = stripped.get(..9)?;
-    if !head.eq_ignore_ascii_case("Copyright") {
+/// Record one holder line, unless it is a SUSE/Novell line or has
+/// no comparable name: the header template regenerates the distro
+/// lines, and a bare year names no holder.
+fn push_holder(holders: &mut Vec<Holder>, holder_text: &str, line: &str, file: &str) {
+    let comparable = comparable_holder(holder_text);
+    if comparable.is_empty() || is_suse_copyright_line(line) || is_novell_copyright_line(line) {
+        return;
+    }
+    if holders.iter().any(|kept| kept.comparable == comparable) {
+        return;
+    }
+    holders.push(Holder {
+        comparable,
+        line: line.trim().to_string(),
+        file: file.to_string(),
+    });
+}
+
+/// The holder text of a `# Copyright` notice line, following
+/// spec-cleaner's `re_copyright_string` and
+/// `re_copyright_notice`: `# Copyright (c) ...`, `# Copyright
+/// ...` with no `(c)`, `# Copyright (C) ...`, `# Copyright ©
+/// ...`, `# Copyright: ...`, and a commented-out `# # Copyright
+/// ...`. `Copyrights` and `Copyrighted` are not notices: the
+/// word boundary after `Copyright` keeps them out. Returns `None`
+/// when the line is not a notice or the remainder is empty — a
+/// notice must never be silently dropped, so an empty remainder
+/// is not a holder at all.
+fn copyright_notice_text(line: &str) -> Option<String> {
+    let after_hash = line.trim_start().strip_prefix('#')?.trim_start();
+    // A commented-out notice: `# # Copyright (c) 2023 Foo`.
+    let after_hash = after_hash
+        .strip_prefix('#')
+        .map(str::trim_start)
+        .unwrap_or(after_hash);
+    let head = after_hash.get(..9)?;
+    if !head.eq_ignore_ascii_case("copyright") {
         return None;
     }
-    let rest = &stripped[9..];
-    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_whitespace()) {
+    let rest = &after_hash[9..];
+    // The word boundary: a word character right after `Copyright`
+    // means `Copyrights` or `Copyrighted`, not a notice.
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
         return None;
     }
-    Some(rest.trim())
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(':').map(str::trim_start).unwrap_or(rest);
+    // The optional `(c)` marker, either case, or the `©` symbol.
+    let rest = rest
+        .strip_prefix("(c)")
+        .or_else(|| rest.strip_prefix("(C)"))
+        .map(str::trim_start)
+        .unwrap_or(rest);
+    let rest = rest.strip_prefix('©').map(str::trim_start).unwrap_or(rest);
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// The holder text of a year-led continuation line, following
+/// spec-cleaner's `re_copyright_continuation`: `# 2022 Jane Doe`,
+/// `# 2022 - 2024 Jane Doe`, `# 2018, 2020 Jane Doe`,
+/// `# 2018-2020, 2022 Jane Doe`, `# 2022, Jane Doe`. The years
+/// are the list or range before the holder; the holder is the
+/// text after them. Returns `None` when the line is not shaped
+/// like a continuation — the caller checks it follows a copyright
+/// line and that the holder looks like a name.
+fn copyright_continuation_text(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    let rest = consume_year(rest)?;
+    let rest = consume_year_range(rest).unwrap_or(rest);
+    let mut rest = rest;
+    loop {
+        let peek = rest.trim_start();
+        let Some(after_comma) = peek.strip_prefix(',') else {
+            break;
+        };
+        let after_comma = after_comma.trim_start();
+        let Some(after_year) = consume_year(after_comma) else {
+            break;
+        };
+        rest = consume_year_range(after_year).unwrap_or(after_year);
+    }
+    // A trailing comma, then whitespace and the holder.
+    let rest = rest.strip_prefix(',').unwrap_or(rest);
+    let rest = rest.strip_prefix(|c: char| c.is_whitespace())?;
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// Consume four digits: the year at the head of `text`, or `None`
+/// when it does not start with one.
+fn consume_year(text: &str) -> Option<&str> {
+    let year = text.get(..4)?;
+    if year.bytes().all(|b| b.is_ascii_digit()) {
+        Some(&text[4..])
+    } else {
+        None
+    }
+}
+
+/// Consume an optional ` - YYYY` year range after a year: the
+/// dash may touch the years or stand spaced.
+fn consume_year_range(text: &str) -> Option<&str> {
+    let after_dash = text.trim_start().strip_prefix('-')?;
+    let after_dash = after_dash.trim_start();
+    consume_year(after_dash)
+}
+
+/// Whether a line is year-led, following spec-cleaner's
+/// `re_copyright_year_led`: `#` then four digits with a word
+/// boundary after them. A year-led line that is not a holder
+/// leaves the copyright block open instead of ending it.
+fn is_year_led(line: &str) -> bool {
+    let Some(after_hash) = line.trim_start().strip_prefix('#') else {
+        return false;
+    };
+    let after_hash = after_hash.trim_start();
+    let Some(year) = after_hash.get(..4) else {
+        return false;
+    };
+    if !year.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // The word boundary: a fifth digit or letter means the digits
+    // are part of a longer token, not a year.
+    after_hash[4..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+}
+
+/// Whether holder text looks like a holder name, following
+/// spec-cleaner's `_looks_like_holder`: the first word counts
+/// when it contains a letter that is not lowercase — an uppercase
+/// initial (`Jane`), a numeric-initial holder (`3M`), a camelCase
+/// name (`openSUSE`), or an uncased script (`王小明`). An
+/// all-lowercase first word (`was a good year`) is prose and does
+/// not count.
+fn looks_like_holder(text: &str) -> bool {
+    let Some(first) = text.split_whitespace().next() else {
+        return false;
+    };
+    first
+        .chars()
+        .any(|c| c.is_alphabetic() && !c.is_lowercase())
 }
 
 /// Fold the accented Latin letters of a holder name to their
@@ -294,7 +459,8 @@ fn fold_diacritics(text: &str) -> String {
 /// contributors`, and punctuation removed, lowercased, with
 /// whitespace collapsed. Two lines name the same holder when
 /// their comparable names match, so a year bump or an added
-/// e-mail stays quiet.
+/// e-mail stays quiet. A year range may use an en dash or em dash
+/// as well as a hyphen, like spec-cleaner's `© 2008–2013` form.
 fn comparable_holder(text: &str) -> String {
     let folded = fold_diacritics(&text.to_lowercase());
     let mut tokens: Vec<String> = Vec::new();
@@ -334,15 +500,17 @@ fn comparable_holder(text: &str) -> String {
 }
 
 /// Whether a token is a year or a year range: `2024`, `2024/25`,
-/// `2024-2025`. A year is four digits; a range joins two with a
-/// slash or a dash, the second either a full year or two digits.
+/// `2024-2025`, `2008–2013`. A year is four digits; a range joins
+/// two with a slash or a dash — an ASCII hyphen, en dash, or em
+/// dash, like spec-cleaner's `© 2008–2013` form — the second
+/// either a full year or two digits.
 fn is_year_token(token: &str) -> bool {
     let is_year = |part: &str| part.len() == 4 && part.bytes().all(|b| b.is_ascii_digit());
     let is_short_year = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
     if is_year(token) {
         return true;
     }
-    for sep in ['/', '-'] {
+    for sep in ['/', '-', '–', '—'] {
         if let Some((first, second)) = token.split_once(sep) {
             if is_year(first) && (is_year(second) || is_short_year(second)) {
                 return true;
@@ -352,14 +520,87 @@ fn is_year_token(token: &str) -> bool {
     false
 }
 
-/// Whether a comparable holder name is a SUSE/Novell line: any
-/// token containing `suse` or `novell`. The header template
-/// regenerates those lines, so dropping one is not a dropped
-/// third-party holder.
-fn is_suse_holder(comparable: &str) -> bool {
-    comparable
-        .split_whitespace()
-        .any(|token| token.contains("suse") || token.contains("novell"))
+/// The words a SUSE copyright holder line consists of, after
+/// spec-cleaner's `re_suse_copyright_boilerplate`: the copyright
+/// boilerplate plus the holder wordings, current (`SUSE LLC and
+/// contributors`) and legacy (`SUSE LINUX Products GmbH`, `SUSE
+/// Linux AG`, the Nuremberg spellings). The Nuremberg pattern
+/// below covers `Nuernberg` and `Nürnberg`; `Nuremberg` is a
+/// word here.
+const SUSE_COPYRIGHT_WORDS: &[&str] = &[
+    "copyright",
+    "copyrights",
+    "suse",
+    "llc",
+    "and",
+    "ag",
+    "contributors",
+    "linux",
+    "products",
+    "gmbh",
+    "nuremberg",
+    "germany",
+];
+
+/// Whether a copyright line is a SUSE holder line, following
+/// spec-cleaner's `_is_suse_copyright`: removing the copyright
+/// boilerplate and the SUSE holder words leaves nothing behind.
+/// Legacy holder forms therefore count as SUSE, while a line
+/// naming another holder alongside SUSE stays a third-party
+/// copyright.
+fn is_suse_copyright_line(line: &str) -> bool {
+    boilerplate_only(line, &[])
+}
+
+/// Whether a copyright line is a Novell holder line: the same
+/// boilerplate rule as SUSE, with the Novell wording added. The
+/// header template regenerates Novell lines, so a pure Novell
+/// line is excluded — but a line naming another holder alongside
+/// Novell stays a third-party copyright, like the SUSE rule.
+fn is_novell_copyright_line(line: &str) -> bool {
+    boilerplate_only(line, &["novell", "inc"])
+}
+
+/// Whether stripping the copyright boilerplate (plus `extra`
+/// holder words) from a line leaves nothing behind: every word
+/// is a number, a boilerplate word, or a Nuremberg spelling, and
+/// the rest is punctuation and whitespace. `(c)` is one
+/// boilerplate unit, stripped before tokenizing so a bare `c`
+/// word cannot survive and veto the line.
+fn boilerplate_only(line: &str, extra: &[&str]) -> bool {
+    let lower = line.to_lowercase();
+    let without_c = lower.replace("(c)", "");
+    let mut any_word = false;
+    let mut word = String::new();
+    for c in without_c.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            if !word.is_empty() {
+                any_word = true;
+                if !is_boilerplate_word(&word, extra) {
+                    return false;
+                }
+                word.clear();
+            }
+        }
+    }
+    any_word
+}
+
+/// Whether one lowercased word is copyright boilerplate: all
+/// digits, a boilerplate or extra holder word, or a Nuremberg
+/// spelling (`n` plus one or two letters plus `rnberg`).
+fn is_boilerplate_word(word: &str, extra: &[&str]) -> bool {
+    if word.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if SUSE_COPYRIGHT_WORDS.contains(&word) || extra.contains(&word) {
+        return true;
+    }
+    // `Nuernberg` / `Nürnberg`: `n`, one or two letters, `rnberg`.
+    let len = word.chars().count();
+    (8..=9).contains(&len) && word.starts_with('n') && word.ends_with("rnberg")
 }
 
 #[cfg(test)]
@@ -598,5 +839,292 @@ mod tests {
         let findings = CopyrightHolderValidator.validate(&new, Some(&base));
         assert_eq!(findings.len(), 1);
         assert!(findings[0].message.contains("John Smith"));
+    }
+
+    #[test]
+    fn copyright_holder_notice_without_c_is_detected() {
+        // spec-cleaner keeps `Copyright YEAR` with no `(c)` marker.
+        let (base, new) = pair(
+            "# Copyright 2015 John Doe <john@example.com>",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("John Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_notice_capital_c_is_detected() {
+        let (base, new) = pair(
+            "# Copyright (C) 2016 Jane Roe",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Jane Roe"));
+    }
+
+    #[test]
+    fn copyright_holder_notice_copyright_symbol_is_detected() {
+        // spec-cleaner's `Copyright © 2008–2013` form, en-dash range.
+        let (base, new) = pair(
+            "# Copyright © 2008–2013 Foo Bar",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Foo Bar"));
+    }
+
+    #[test]
+    fn copyright_holder_en_dash_year_range_bump_is_quiet() {
+        let (base, new) = pair(
+            "# Copyright © 2008–2013 Foo Bar",
+            "# Copyright © 2014–2019 Foo Bar",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_notice_colon_is_detected() {
+        let (base, new) = pair("# Copyright: 2020 Foo Bar", "# Copyright (c) 2024 Jane Doe");
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Foo Bar"));
+    }
+
+    #[test]
+    fn copyright_holder_commented_out_notice_is_detected() {
+        // spec-cleaner keeps `# # Copyright (c) 2023 Foo`.
+        let (base, new) = pair(
+            "# # Copyright (c) 2023 Foo Bar",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Foo Bar"));
+    }
+
+    #[test]
+    fn copyright_holder_copyrights_plural_is_not_a_notice() {
+        let (base, new) = pair("# Copyrights 2020 Foo Bar", "# Copyright (c) 2024 Jane Doe");
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_continuation_drop_warns() {
+        // A year-led continuation holder dropped with the main
+        // line kept: spec-cleaner keeps it as its own copyright.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Jane Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_continuation_kept_is_quiet() {
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 Jane Doe",
+        ])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_continuation_year_list_and_range() {
+        // `2018, 2020` and `2022 - 2024` continuations, from
+        // spec-cleaner's continuation fixture.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2018, 2020 Jane Doe",
+            "# 2022 - 2024 John Smith",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 2);
+        assert!(findings[0].message.contains("Jane Doe"));
+        assert!(findings[1].message.contains("John Smith"));
+    }
+
+    #[test]
+    fn copyright_holder_continuation_after_suse_line_counts() {
+        // A SUSE line still counts as a copyright for continuation
+        // purposes, like spec-cleaner's `_prev_was_copyright`.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 SUSE LLC",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 SUSE LLC"])];
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Jane Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_prose_continuation_is_not_a_holder() {
+        // `was a good year` is prose: dropped, and it leaves the
+        // block open so the following holder still counts.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 was a good year for this package",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Jane Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_year_led_before_any_copyright_is_not_a_holder() {
+        // A year-led line as the very first line is dropped, not
+        // counted as the first line of a notice.
+        let base = vec![spec_with(&["# 2022 Jane Doe"])];
+        let new = vec![spec_with(&["# Copyright (c) 2024 SUSE LLC"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_blank_line_ends_continuation_block() {
+        // A blank line ends the copyright block: a year-led line
+        // after it is no continuation.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_continuation_holder_shapes() {
+        // Numeric-initial, camelCase, uncased-script and accented
+        // holders all count, from spec-cleaner's fixture.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 3M",
+            "# 2022 openSUSE contributors",
+            "# 2022 王小明",
+            "# 2022 Čech",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 4);
+    }
+
+    #[test]
+    fn copyright_holder_suse_continuation_is_not_a_holder() {
+        // A SUSE continuation is a SUSE line, not a holder.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 SUSE LLC",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_suse_mention_with_other_holder_warns() {
+        // spec-cleaner keeps a line naming SUSE alongside another
+        // holder as a third-party copyright; dropping it warns.
+        let (base, new) = pair(
+            "# Copyright (c) 2022 Bernhard M. Wiedemann / SUSE LLC",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Wiedemann"));
+    }
+
+    #[test]
+    fn copyright_holder_suse_llc_with_other_holder_warns() {
+        let (base, new) = pair(
+            "# Copyright (c) 2020 SUSE LLC, IBM",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("IBM"));
+    }
+
+    #[test]
+    fn copyright_holder_suse_software_solutions_warns() {
+        let (base, new) = pair(
+            "# Copyright (c) 2021 SUSE Software Solutions GmbH",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Software Solutions"));
+    }
+
+    #[test]
+    fn copyright_holder_legacy_suse_line_is_excluded() {
+        // Legacy SUSE holder forms still count as SUSE.
+        let (base, new) = pair(
+            "# Copyright (c) 2013 SUSE LINUX Products GmbH, Nuernberg, Germany.",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_legacy_suse_range_is_excluded() {
+        let (base, new) = pair(
+            "# Copyright (c) 2019-2024 SUSE LINUX GmbH, Nuernberg, Germany.",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_novell_with_other_holder_warns() {
+        // A line naming Novell alongside another holder is a
+        // third-party copyright, like the SUSE rule.
+        let (base, new) = pair(
+            "# Copyright (c) 2010 Novell, Inc. and Jane Doe",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings = CopyrightHolderValidator.validate(&new, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Novell"));
+    }
+
+    #[test]
+    fn copyright_holder_outside_header_is_not_a_holder() {
+        // A `# Copyright` line past the header (in `%description`)
+        // is not a holder: spec-cleaner only reads the header.
+        let mut base_spec = spec_with(&["# Copyright (c) 2024 Jane Doe"]).1;
+        base_spec.push_str("%description\n# Copyright (c) 2024 John Smith\n");
+        let base = vec![("foo.spec".to_string(), base_spec)];
+        let new = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base))
+            .is_empty());
     }
 }
