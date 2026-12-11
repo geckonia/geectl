@@ -2718,6 +2718,19 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- The package to check:_default' \
 && ret=0
 ;;
+(source-urls)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':target -- The source directory to check, or the project the package is in (with PACKAGE):_default' \
+'::package -- The package to check, when TARGET is a project:_default' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_geectl__subcmd__check__subcmd__help_commands" \
@@ -2735,6 +2748,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (source-files)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(source-urls)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5224,6 +5241,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(source-urls)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
         esac
     ;;
 esac
@@ -5726,7 +5747,7 @@ _geectl_commands() {
 'request:Read and act on OBS submit requests, and file new ones' \
 'branch:OBS only. Branch, copy, and link packages' \
 'build:OBS only. Build-status commands\: results, logs, histories, binaries, buildconfig' \
-'check:OBS only. Pre-submit checks\: the install-conflict file-list diff over built packages, and the Source\:/Patch\: cross-check against committed files' \
+'check:OBS only. Pre-submit checks\: the install-conflict file-list diff over built packages, the Source\:/Patch\: cross-check against committed files, and the URL Source\: download-and-compare check' \
 'local-build:Local builds in the podman build vertical\: build a package, run its \`_service\` services, the precommit gate, \`spec-cleaner\`, wipe a build root, prune the cache, manage the daily periodic cleanup, enter the preserved build root, and read the log of the last local build' \
 'maintenance:Maintenance operations\: maintained-instances listing and maintenance branching (OBS only), and maintenance submission (one operation for both forges\: an OBS maintenance incident or a Gitea pull request against a maintained branch)' \
 'service:OBS only. Service reads and trigger\: list a package'\''s services, their run state, and trigger a server-side run' \
@@ -6286,6 +6307,7 @@ _geectl__subcmd__check_commands() {
     local commands; commands=(
 'install-conflicts:Compare the built file lists of two packages in a project, the way Factory installcheck does\: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Directory/file overlaps, usrmerge merging, and Conflicts/Obsoletes/\`-32bit\` suppression are not covered; comparing a package with itself is rejected' \
 'source-files:Cross-check a package'\''s spec \`Source\:\`/\`Patch\:\` entries against the files actually committed\: every entry must resolve to a committed file, and every committed source file must be referenced by an entry. A mismatch fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Links are expanded, so a linked package is checked against the files the build sees' \
+'source-urls:Download every URL \`Source\:\` in the package'\''s specs inside the local-build service container and compare each download with the committed file\: a download whose md5 differs from the committed file fails the run (exit 24), as does a URL that cannot be downloaded at all. A tarball a buildtime service generates from a committed \`.obscpio\` is \`skipped (service-generated)\`. With one argument the target is a source directory on disk; with two it is a project and a package on the server' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl check commands' commands "$@"
@@ -6295,6 +6317,7 @@ _geectl__subcmd__check__subcmd__help_commands() {
     local commands; commands=(
 'install-conflicts:Compare the built file lists of two packages in a project, the way Factory installcheck does\: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Directory/file overlaps, usrmerge merging, and Conflicts/Obsoletes/\`-32bit\` suppression are not covered; comparing a package with itself is rejected' \
 'source-files:Cross-check a package'\''s spec \`Source\:\`/\`Patch\:\` entries against the files actually committed\: every entry must resolve to a committed file, and every committed source file must be referenced by an entry. A mismatch fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Links are expanded, so a linked package is checked against the files the build sees' \
+'source-urls:Download every URL \`Source\:\` in the package'\''s specs inside the local-build service container and compare each download with the committed file\: a download whose md5 differs from the committed file fails the run (exit 24), as does a URL that cannot be downloaded at all. A tarball a buildtime service generates from a committed \`.obscpio\` is \`skipped (service-generated)\`. With one argument the target is a source directory on disk; with two it is a project and a package on the server' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl check help commands' commands "$@"
@@ -6314,6 +6337,11 @@ _geectl__subcmd__check__subcmd__help__subcmd__source-files_commands() {
     local commands; commands=()
     _describe -t commands 'geectl check help source-files commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__check__subcmd__help__subcmd__source-urls_commands] )) ||
+_geectl__subcmd__check__subcmd__help__subcmd__source-urls_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl check help source-urls commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__check__subcmd__install-conflicts_commands] )) ||
 _geectl__subcmd__check__subcmd__install-conflicts_commands() {
     local commands; commands=()
@@ -6323,6 +6351,11 @@ _geectl__subcmd__check__subcmd__install-conflicts_commands() {
 _geectl__subcmd__check__subcmd__source-files_commands() {
     local commands; commands=()
     _describe -t commands 'geectl check source-files commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__check__subcmd__source-urls_commands] )) ||
+_geectl__subcmd__check__subcmd__source-urls_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl check source-urls commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__checkout_commands] )) ||
 _geectl__subcmd__checkout_commands() {
@@ -6692,7 +6725,7 @@ _geectl__subcmd__help_commands() {
 'request:Read and act on OBS submit requests, and file new ones' \
 'branch:OBS only. Branch, copy, and link packages' \
 'build:OBS only. Build-status commands\: results, logs, histories, binaries, buildconfig' \
-'check:OBS only. Pre-submit checks\: the install-conflict file-list diff over built packages, and the Source\:/Patch\: cross-check against committed files' \
+'check:OBS only. Pre-submit checks\: the install-conflict file-list diff over built packages, the Source\:/Patch\: cross-check against committed files, and the URL Source\: download-and-compare check' \
 'local-build:Local builds in the podman build vertical\: build a package, run its \`_service\` services, the precommit gate, \`spec-cleaner\`, wipe a build root, prune the cache, manage the daily periodic cleanup, enter the preserved build root, and read the log of the last local build' \
 'maintenance:Maintenance operations\: maintained-instances listing and maintenance branching (OBS only), and maintenance submission (one operation for both forges\: an OBS maintenance incident or a Gitea pull request against a maintained branch)' \
 'service:OBS only. Service reads and trigger\: list a package'\''s services, their run state, and trigger a server-side run' \
@@ -6985,6 +7018,7 @@ _geectl__subcmd__help__subcmd__check_commands() {
     local commands; commands=(
 'install-conflicts:Compare the built file lists of two packages in a project, the way Factory installcheck does\: a shared path conflicts unless both sides ship it as the same directory, symlink, or ghost. A conflict fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Directory/file overlaps, usrmerge merging, and Conflicts/Obsoletes/\`-32bit\` suppression are not covered; comparing a package with itself is rejected' \
 'source-files:Cross-check a package'\''s spec \`Source\:\`/\`Patch\:\` entries against the files actually committed\: every entry must resolve to a committed file, and every committed source file must be referenced by an entry. A mismatch fails the run (exit 24); clean exits 0 with \`verdict\: "pass"\`. Links are expanded, so a linked package is checked against the files the build sees' \
+'source-urls:Download every URL \`Source\:\` in the package'\''s specs inside the local-build service container and compare each download with the committed file\: a download whose md5 differs from the committed file fails the run (exit 24), as does a URL that cannot be downloaded at all. A tarball a buildtime service generates from a committed \`.obscpio\` is \`skipped (service-generated)\`. With one argument the target is a source directory on disk; with two it is a project and a package on the server' \
     )
     _describe -t commands 'geectl help check commands' commands "$@"
 }
@@ -6997,6 +7031,11 @@ _geectl__subcmd__help__subcmd__check__subcmd__install-conflicts_commands() {
 _geectl__subcmd__help__subcmd__check__subcmd__source-files_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help check source-files commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__check__subcmd__source-urls_commands] )) ||
+_geectl__subcmd__help__subcmd__check__subcmd__source-urls_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help check source-urls commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__checkout_commands] )) ||
 _geectl__subcmd__help__subcmd__checkout_commands() {

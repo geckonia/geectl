@@ -48,15 +48,16 @@
 //! the build and never committed, so the entry's stem is matched
 //! against the archive's stem instead of a committed file.
 
-use crate::auth::EnvObsAuth;
+use crate::auth::{Credentials, EnvObsAuth};
 use crate::changelog::files::needs_no_source_line;
-use crate::changelog::spec::{parse_spec, source_value_matches_expanded};
+use crate::changelog::spec::{expand_source_value, parse_spec, source_value_matches_expanded};
 use crate::cli_remote::obs_endpoint;
+use crate::config;
 use crate::debug::Debug;
 use crate::download::contained_dest;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
-use crate::local_build::TARBALL_SUFFIXES;
+use crate::local_build::{LocalBuild, ServiceUrlOutcome, UrlDownloader, TARBALL_SUFFIXES};
 use crate::obs::ObsClient;
 use crate::obs::RevisionSpec;
 use crate::rpm::{
@@ -64,6 +65,9 @@ use crate::rpm::{
 };
 use clap::Subcommand;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 
 /// The `check` subcommands.
 #[derive(Debug, Subcommand)]
@@ -99,6 +103,22 @@ pub enum CheckCommand {
         /// The package to check.
         package: String,
     },
+    /// Download every URL `Source:` in the package's specs inside
+    /// the local-build service container and compare each download
+    /// with the committed file: a download whose md5 differs from
+    /// the committed file fails the run (exit 24), as does a URL
+    /// that cannot be downloaded at all. A tarball a buildtime
+    /// service generates from a committed `.obscpio` is `skipped
+    /// (service-generated)`. With one argument the target is a
+    /// source directory on disk; with two it is a project and a
+    /// package on the server.
+    SourceUrls {
+        /// The source directory to check, or the project the package
+        /// is in (with PACKAGE).
+        target: String,
+        /// The package to check, when TARGET is a project.
+        package: Option<String>,
+    },
 }
 
 /// Run a `check` command, returning the JSON payload and its text
@@ -116,9 +136,6 @@ pub fn run_check(
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let (base, instances) = obs_endpoint(instance)?;
-    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
-    let client =
-        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     match command {
         CheckCommand::InstallConflicts {
             project,
@@ -126,16 +143,59 @@ pub fn run_check(
             other_package,
             repository,
             arch,
-        } => install_conflicts(
-            &client,
-            &project,
-            &package,
-            &other_package,
-            &repository,
-            &arch,
-        ),
-        CheckCommand::SourceFiles { project, package } => source_files(&client, &project, &package),
+        } => {
+            let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+            let client = ObsClient::with_base_and_credentials(&http, &base, credentials)?
+                .with_debug(debug.clone());
+            install_conflicts(
+                &client,
+                &project,
+                &package,
+                &other_package,
+                &repository,
+                &arch,
+            )
+        }
+        CheckCommand::SourceFiles { project, package } => {
+            let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+            let client = ObsClient::with_base_and_credentials(&http, &base, credentials)?
+                .with_debug(debug.clone());
+            source_files(&client, &project, &package)
+        }
+        CheckCommand::SourceUrls { target, package } => match package {
+            Some(package) => {
+                let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+                let client = ObsClient::with_base_and_credentials(&http, &base, credentials)?
+                    .with_debug(debug.clone());
+                let vertical = local_build_for_check(debug, &client)?;
+                source_urls_remote(&client, &vertical, &target, &package)
+            }
+            None => {
+                // No server call: the directory check reads local
+                // files and downloads in the container, so it needs
+                // no credentials — only a client to build the
+                // vertical from, as the service leaves do.
+                let client = ObsClient::with_base_and_credentials(&http, &base, Credentials::None)?
+                    .with_debug(debug.clone());
+                let vertical = local_build_for_check(debug, &client)?;
+                source_urls_dir(&vertical, Path::new(&target))
+            }
+        },
     }
+}
+
+/// The local-build vertical for `check source-urls`, built the way
+/// the `local-build` leaves build it: the config file when present,
+/// the defaults when absent.
+fn local_build_for_check<'a>(
+    debug: &Debug,
+    client: &'a ObsClient<'a>,
+) -> Result<LocalBuild<'a>, GeectlError> {
+    let path = config::config_path()?;
+    let file_config = config::load_config_at(&path)?;
+    let effective = config::effective_config(&file_config)?;
+    LocalBuild::from_config(client, &effective.config)
+        .map(|vertical| vertical.with_debug(debug.clone()))
 }
 
 /// One header line echoing the query coordinates (design rule 1):
@@ -503,6 +563,387 @@ fn source_files(
             source_mismatch_message(project, package, &missing, &unreferenced),
         ))
     }
+}
+
+/// One URL `Source:` and its check outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UrlSourceReport {
+    /// The `Source:` value as the spec wrote it.
+    source: String,
+    /// The expanded download URL (macros pinned, `#/` rename split
+    /// off).
+    url: String,
+    /// The committed file the download is compared with.
+    file: String,
+    /// The outcome for this source.
+    status: UrlSourceStatus,
+    /// Why a source is `skipped`, when it is.
+    reason: Option<String>,
+    /// The mismatch detail for a `differs` source (both md5s).
+    detail: Option<String>,
+}
+
+/// The outcome for one URL `Source:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlSourceStatus {
+    /// The download's md5 matches the committed file.
+    Match,
+    /// The download's md5 differs from the committed file.
+    Differs,
+    /// The download failed: DNS, connect, HTTP error, or timeout.
+    Unreachable,
+    /// Not compared: service-generated, no committed file,
+    /// unresolved macro, or past the size cap.
+    Skipped,
+}
+
+impl UrlSourceStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            UrlSourceStatus::Match => "match",
+            UrlSourceStatus::Differs => "differs",
+            UrlSourceStatus::Unreachable => "unreachable",
+            UrlSourceStatus::Skipped => "skipped",
+        }
+    }
+}
+
+/// Split a `Source:` URL value at the `#/` rename: the download URL
+/// and the committed file name it lands as. Without a rename the
+/// file name is the URL path's last segment, without any query
+/// string.
+fn split_url_rename(value: &str) -> (&str, &str) {
+    if let Some((url, local)) = value.split_once("#/") {
+        return (url, local);
+    }
+    let path = value.split('?').next().unwrap_or(value);
+    let local = path.rsplit('/').next().unwrap_or(path);
+    (value, local)
+}
+
+/// Whether a `Source:` value names a tarball a buildtime service
+/// generates from a committed `.obscpio`: the tarball is generated
+/// during the build and never committed, so there is no committed
+/// file to compare — the same stem rule `resolves_via_obscpio`
+/// applies to a `Source:` entry.
+fn resolves_via_obscpio_for_name(local: &str, committed: &HashMap<String, String>) -> bool {
+    let Some(suffix) = TARBALL_SUFFIXES
+        .iter()
+        .find(|suffix| local.ends_with(*suffix))
+    else {
+        return false;
+    };
+    let stem = &local[..local.len() - suffix.len()];
+    committed.contains_key(&format!("{stem}.obscpio"))
+}
+
+/// Check every URL `Source:` in `entries` against `committed`
+/// (committed file name → md5): expand `%{name}`/`%{version}`,
+/// apply the `#/` rename, download the downloadable ones in one
+/// container run, and compare hashes. Non-URL sources are not
+/// reported: only URL sources are checked. Returns the per-source
+/// report, in spec order.
+fn check_url_sources(
+    downloader: &dyn UrlDownloader,
+    entries: &[SourceEntry],
+    committed: &HashMap<String, String>,
+) -> Result<Vec<UrlSourceReport>, GeectlError> {
+    let mut reports: Vec<UrlSourceReport> = Vec::new();
+    let mut pending: Vec<(usize, String, String)> = Vec::new();
+    for entry in entries {
+        let expanded = expand_source_value(
+            &entry.value,
+            entry.name.as_deref(),
+            entry.version.as_deref(),
+        );
+        if !(expanded.starts_with("http://") || expanded.starts_with("https://")) {
+            continue;
+        }
+        let (url, local) = split_url_rename(&expanded);
+        let mut report = UrlSourceReport {
+            source: entry.value.clone(),
+            url: url.to_string(),
+            file: local.to_string(),
+            status: UrlSourceStatus::Skipped,
+            reason: None,
+            detail: None,
+        };
+        if expanded.contains("%{") || expanded.contains('*') {
+            report.reason = Some("unresolved macro".to_string());
+        } else if let Some(expected) = committed.get(local) {
+            pending.push((reports.len(), url.to_string(), expected.clone()));
+        } else if resolves_via_obscpio_for_name(local, committed) {
+            report.reason = Some("service-generated".to_string());
+        } else {
+            report.reason = Some("no committed file".to_string());
+        }
+        reports.push(report);
+    }
+    if !pending.is_empty() {
+        let urls: Vec<String> = pending.iter().map(|(_, url, _)| url.clone()).collect();
+        let temp = tempfile::tempdir().map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create the source-urls download directory: {e}"),
+            )
+        })?;
+        let outcomes = downloader.download_urls(temp.path(), &urls)?;
+        assert_eq!(
+            outcomes.len(),
+            pending.len(),
+            "the downloader returns one outcome per URL, in order"
+        );
+        for ((index, _, expected), outcome) in pending.into_iter().zip(outcomes) {
+            let (status, detail, reason) = match outcome {
+                ServiceUrlOutcome::Downloaded { md5, .. } if md5 == expected => {
+                    (UrlSourceStatus::Match, None, None)
+                }
+                ServiceUrlOutcome::Downloaded { md5, .. } => (
+                    UrlSourceStatus::Differs,
+                    Some(format!("downloaded md5 {md5}, committed md5 {expected}")),
+                    None,
+                ),
+                ServiceUrlOutcome::Unreachable => (UrlSourceStatus::Unreachable, None, None),
+                ServiceUrlOutcome::TooLarge => (
+                    UrlSourceStatus::Skipped,
+                    None,
+                    Some("exceeds size cap".to_string()),
+                ),
+            };
+            reports[index].status = status;
+            reports[index].detail = detail;
+            reports[index].reason = reason;
+        }
+    }
+    Ok(reports)
+}
+
+/// One URL source's JSON object: the coordinates, the outcome, and
+/// the reason or detail when the outcome carries one.
+fn url_source_json(report: &UrlSourceReport) -> Value {
+    let mut object = json!({
+        "source": report.source,
+        "url": report.url,
+        "file": report.file,
+        "status": report.status.as_str(),
+    });
+    if let Some(reason) = &report.reason {
+        object["reason"] = json!(reason);
+    }
+    if let Some(detail) = &report.detail {
+        object["detail"] = json!(detail);
+    }
+    object
+}
+
+/// The mismatch message: one summary line, then one line per source
+/// that differs or could not be downloaded.
+fn url_mismatch_message(target: &str, reports: &[UrlSourceReport]) -> String {
+    let mut text = format!("URL Source(s) do not match the committed files of {target}");
+    for report in reports {
+        match report.status {
+            UrlSourceStatus::Differs => {
+                text.push('\n');
+                text.push_str(&format!(
+                    "{}: differs — {}",
+                    report.source,
+                    report.detail.as_deref().unwrap_or("")
+                ));
+            }
+            UrlSourceStatus::Unreachable => {
+                text.push('\n');
+                text.push_str(&format!("{}: unreachable", report.source));
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+/// The clean-run text: the coordinate header, one line per URL
+/// source, then the verdict.
+fn url_sources_text(header: &str, reports: &[UrlSourceReport]) -> String {
+    let matched = reports
+        .iter()
+        .filter(|r| r.status == UrlSourceStatus::Match)
+        .count();
+    let skipped = reports
+        .iter()
+        .filter(|r| r.status == UrlSourceStatus::Skipped)
+        .count();
+    let mut text = header.to_string();
+    for report in reports {
+        text.push('\n');
+        text.push_str(&format!("{}: {}", report.source, report.status.as_str()));
+        if let Some(reason) = &report.reason {
+            text.push_str(&format!(" ({reason})"));
+        }
+    }
+    text.push('\n');
+    text.push_str(&format!(
+        "OK: clean — {matched} URL Source(s) match their committed files, {skipped} skipped"
+    ));
+    text
+}
+
+/// Finish a URL-source check: the verdict is `pass` unless a source
+/// differs or is unreachable — a dead URL is declined like a
+/// mismatch, as factory-auto declines it; skipped sources never
+/// fail the run.
+fn finish_url_sources(
+    header: &str,
+    target: &str,
+    coords: Value,
+    specs: &[String],
+    reports: Vec<UrlSourceReport>,
+) -> Result<(Value, String), GeectlError> {
+    let failed = reports
+        .iter()
+        .any(|r| r.status == UrlSourceStatus::Differs || r.status == UrlSourceStatus::Unreachable);
+    if failed {
+        return Err(GeectlError::new(
+            ErrorKind::ValidationFailed,
+            url_mismatch_message(target, &reports),
+        ));
+    }
+    let mut payload = coords;
+    payload["specs"] = json!(specs);
+    payload["sources"] = json!(reports.iter().map(url_source_json).collect::<Vec<_>>());
+    payload["verdict"] = json!("pass");
+    Ok((payload, url_sources_text(header, &reports)))
+}
+
+/// Check a remote package's URL `Source:`s: the expanded listing
+/// and the spec reads, the committed md5s from the listing.
+fn source_urls_remote(
+    client: &ObsClient,
+    downloader: &dyn UrlDownloader,
+    project: &str,
+    package: &str,
+) -> Result<(Value, String), GeectlError> {
+    let header = format!("project: {project} package: {package}");
+    let (listing, expanded_rev) = client.directory_listing_expanded(project, package)?;
+    let pin = expanded_rev_pin(expanded_rev.0.as_deref());
+    let committed: HashMap<String, String> = listing
+        .entries
+        .iter()
+        .filter_map(|entry| entry.md5.clone().map(|md5| (entry.name.clone(), md5)))
+        .collect();
+    let spec_names: Vec<String> = listing
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .filter(|name| name.ends_with(".spec"))
+        .collect();
+    if spec_names.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("no .spec file in {project}/{package}"),
+        ));
+    }
+    let mut entries: Vec<SourceEntry> = Vec::new();
+    for spec_name in &spec_names {
+        let text = cat_spec(client, project, package, spec_name, pin.clone())?;
+        let parsed = parse_spec(&text);
+        for value in parsed.sources {
+            entries.push(SourceEntry {
+                spec: spec_name.clone(),
+                kind: "Source",
+                value,
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+            });
+        }
+    }
+    let reports = check_url_sources(downloader, &entries, &committed)?;
+    finish_url_sources(
+        &header,
+        &format!("{package} in {project}"),
+        json!({"project": project, "package": package}),
+        &spec_names,
+        reports,
+    )
+}
+
+/// Check a source directory's URL `Source:`s: the spec files and
+/// committed files on disk, the committed md5s read from the files.
+fn source_urls_dir(
+    downloader: &dyn UrlDownloader,
+    dir: &Path,
+) -> Result<(Value, String), GeectlError> {
+    let header = format!("directory: {}", dir.display());
+    let read = fs::read_dir(dir).map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("cannot read source directory {}: {e}", dir.display()),
+        )
+    })?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot read source directory {}: {e}", dir.display()),
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot stat {}: {e}", entry.path().display()),
+            )
+        })?;
+        if file_type.is_file() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let spec_names: Vec<String> = names
+        .iter()
+        .filter(|name| name.ends_with(".spec"))
+        .cloned()
+        .collect();
+    if spec_names.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("no .spec file in {}", dir.display()),
+        ));
+    }
+    let mut committed: HashMap<String, String> = HashMap::new();
+    for name in &names {
+        let bytes = fs::read(dir.join(name)).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot read {}: {e}", dir.join(name).display()),
+            )
+        })?;
+        committed.insert(name.clone(), format!("{:x}", md5::compute(&bytes)));
+    }
+    let mut entries: Vec<SourceEntry> = Vec::new();
+    for spec_name in &spec_names {
+        let text = fs::read_to_string(dir.join(spec_name)).map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot read {}: {e}", dir.join(spec_name).display()),
+            )
+        })?;
+        let parsed = parse_spec(&text);
+        for value in parsed.sources {
+            entries.push(SourceEntry {
+                spec: spec_name.clone(),
+                kind: "Source",
+                value,
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+            });
+        }
+    }
+    let reports = check_url_sources(downloader, &entries, &committed)?;
+    finish_url_sources(
+        &header,
+        &dir.display().to_string(),
+        json!({"directory": dir.display().to_string()}),
+        &spec_names,
+        reports,
+    )
 }
 
 /// The built RPMs of one package and their combined file list.
@@ -1226,6 +1667,344 @@ mod tests {
         assert!(check_command()
             .try_get_matches_from(["check", "source-files", "openSUSE:Factory"])
             .is_err());
+    }
+
+    #[test]
+    fn source_urls_parses_the_forms() {
+        match parse_check(&["source-urls", "/tmp/pkg"]) {
+            CheckCommand::SourceUrls { target, package } => {
+                assert_eq!(target, "/tmp/pkg");
+                assert_eq!(package, None);
+            }
+            _ => panic!("parsed as another leaf"),
+        }
+        match parse_check(&["source-urls", "home:alice", "foo"]) {
+            CheckCommand::SourceUrls { target, package } => {
+                assert_eq!(target, "home:alice");
+                assert_eq!(package.as_deref(), Some("foo"));
+            }
+            _ => panic!("parsed as another leaf"),
+        }
+        assert!(check_command()
+            .try_get_matches_from(["check", "source-urls"])
+            .is_err());
+    }
+
+    /// A `UrlDownloader` returning canned outcomes and recording
+    /// the URLs it was asked for.
+    struct FakeDownloader {
+        outcomes: Vec<ServiceUrlOutcome>,
+        seen: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl FakeDownloader {
+        fn with(outcomes: Vec<ServiceUrlOutcome>) -> Self {
+            FakeDownloader {
+                outcomes,
+                seen: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl UrlDownloader for FakeDownloader {
+        fn download_urls(
+            &self,
+            _workdir: &Path,
+            urls: &[String],
+        ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+            self.seen.borrow_mut().extend(urls.iter().cloned());
+            Ok(self.outcomes.clone())
+        }
+    }
+
+    const URL_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nPatch0: fix-crash.patch\n";
+    const URL_RENAME_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/extra-1.0.tar.gz#/renamed-1.0.tar.gz\n";
+    const URL_MACRO_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{name}-%{version}.tar.gz\n";
+    const URL_UNRESOLVED_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{upstream}.tar.gz\n";
+    const URL_MISSING_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/missing-1.0.tar.gz\n";
+    const NON_URL_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nPatch0: fix-crash.patch\n";
+
+    /// The listing md5 every `directory_xml` entry carries.
+    const LISTING_MD5: &str = "0d62ceea6020d75154078a20d8c9f9ba";
+
+    #[test]
+    fn source_urls_remote_matches_a_downloaded_url() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz", "fix-crash.patch"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: LISTING_MD5.to_string(),
+            size: 23,
+        }]);
+        let (payload, rendered) =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["project"], "home:alice");
+        assert_eq!(payload["package"], "foo");
+        assert_eq!(payload["specs"], json!(["foo.spec"]));
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(
+            payload["sources"][0]["url"],
+            "https://example.com/foo-2.0.tar.gz"
+        );
+        assert_eq!(payload["sources"][0]["file"], "foo-2.0.tar.gz");
+        assert_eq!(
+            rendered,
+            "project: home:alice package: foo\nhttps://example.com/foo-2.0.tar.gz: match\nOK: clean — 1 URL Source(s) match their committed files, 0 skipped"
+        );
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["https://example.com/foo-2.0.tar.gz".to_string()]
+        );
+    }
+
+    #[test]
+    fn source_urls_remote_applies_the_rename_before_downloading() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "renamed-1.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_RENAME_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: LISTING_MD5.to_string(),
+            size: 23,
+        }]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(payload["sources"][0]["file"], "renamed-1.0.tar.gz");
+        // The download URL is the pre-rename URL; the rename names
+        // the committed file only.
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["https://example.com/extra-1.0.tar.gz".to_string()]
+        );
+    }
+
+    #[test]
+    fn source_urls_remote_expands_name_and_version_before_downloading() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_MACRO_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: LISTING_MD5.to_string(),
+            size: 23,
+        }]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["https://example.com/foo-2.0.tar.gz".to_string()]
+        );
+    }
+
+    #[test]
+    fn source_urls_remote_flags_a_differing_download() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            size: 23,
+        }]);
+        let err = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(err.exit_code(), 24);
+        assert_eq!(
+            err.context,
+            format!(
+                "URL Source(s) do not match the committed files of foo in home:alice\nhttps://example.com/foo-2.0.tar.gz: differs — downloaded md5 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, committed md5 {LISTING_MD5}"
+            )
+        );
+    }
+
+    #[test]
+    fn source_urls_remote_flags_an_unreachable_url() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Unreachable]);
+        let err = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        assert_eq!(err.exit_code(), 24);
+        assert_eq!(
+            err.context,
+            "URL Source(s) do not match the committed files of foo in home:alice\nhttps://example.com/foo-2.0.tar.gz: unreachable"
+        );
+    }
+
+    #[test]
+    fn source_urls_remote_skips_a_service_generated_tarball() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.obscpio"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![]);
+        let (payload, rendered) =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "skipped");
+        assert_eq!(payload["sources"][0]["reason"], "service-generated");
+        assert!(downloader.seen.borrow().is_empty());
+        assert!(rendered.contains(" (service-generated)"));
+    }
+
+    #[test]
+    fn source_urls_remote_skips_an_unresolved_macro() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_UNRESOLVED_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "skipped");
+        assert_eq!(payload["sources"][0]["reason"], "unresolved macro");
+        assert!(downloader.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn source_urls_remote_skips_a_source_with_no_committed_file() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_MISSING_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "skipped");
+        assert_eq!(payload["sources"][0]["reason"], "no committed file");
+        assert!(downloader.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn source_urls_remote_skips_a_download_past_the_size_cap() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::TooLarge]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "skipped");
+        assert_eq!(payload["sources"][0]["reason"], "exceeds size cap");
+    }
+
+    #[test]
+    fn source_urls_remote_ignores_non_url_sources() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz", "fix-crash.patch"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                NON_URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![]);
+        let (payload, rendered) =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"], json!([]));
+        assert!(downloader.seen.borrow().is_empty());
+        assert!(rendered.contains("0 URL Source(s) match"));
+    }
+
+    #[test]
+    fn source_urls_dir_matches_a_downloaded_url() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("foo.spec"), URL_SPEC).unwrap();
+        std::fs::write(temp.path().join("foo-2.0.tar.gz"), b"tarball-bytes").unwrap();
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: format!("{:x}", md5::compute(b"tarball-bytes")),
+            size: 13,
+        }]);
+        let (payload, rendered) = source_urls_dir(&downloader, temp.path()).unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(
+            payload["directory"],
+            json!(temp.path().display().to_string())
+        );
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert!(rendered.starts_with(&format!("directory: {}", temp.path().display())));
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["https://example.com/foo-2.0.tar.gz".to_string()]
+        );
+    }
+
+    #[test]
+    fn source_urls_dir_refuses_a_directory_with_no_spec() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("foo-2.0.tar.gz"), b"tarball-bytes").unwrap();
+        let downloader = FakeDownloader::with(vec![]);
+        let err = source_urls_dir(&downloader, temp.path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("no .spec file"), "{}", err.context);
+        assert!(downloader.seen.borrow().is_empty());
     }
 
     /// Every entry resolves and every file is referenced: the URL
