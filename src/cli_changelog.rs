@@ -1,3 +1,4 @@
+//! `changelog` CLI commands (`geectl changelog ...`).
 //!
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared

@@ -1,3 +1,5 @@
+//! The validation rules over a package snapshot.
+//!
 //! SpecHasChangesFile, SubmissionCarriesEntry, SpecHasChangelog and
 //! PatchesMentionedInChangelog are the `factory-auto` bot (`check_source.py`,
 //! `detect_mentioned_patches`); EntrySequence, ChangesFileBelongsToPackage,
@@ -1097,11 +1099,21 @@ fn check_entry_format(
         // branch/scratch-project names in the entry: those go in
         // the SR message, not in the shipped file. Signal handling
         // is fixed, never documented: a denylisted phrasing is a
-        // finding too. One finding per line: a signal phrasing
-        // takes precedence, so a line naming both a signal
-        // phrasing and a request reports the signal.
+        // finding too. The signal check reads a bullet joined over
+        // its continuation lines: a 67-col wrap splits a phrasing
+        // across physical lines, and neither line alone contains
+        // it. One finding per line: a signal phrasing takes
+        // precedence, so a line naming both a signal phrasing and
+        // a request reports the signal.
+        let signal_by_line: HashMap<usize, &'static str> = entry
+            .bullets()
+            .iter()
+            .filter_map(|(line_no, text, _)| {
+                mentions_signal_handling(text).map(|term| (*line_no, term))
+            })
+            .collect();
         for (line_no, text) in entry.body_nonblank() {
-            let signal = mentions_signal_handling(text);
+            let signal = signal_by_line.get(&line_no).copied();
             if let Some(term) = signal {
                 report.findings.push(Finding {
                     rule: Rule::ChangesFileFormat,
@@ -1258,8 +1270,11 @@ fn mentions_review_status(text: &str) -> bool {
 /// The denylisted signal-termination phrasings: the wording from
 /// the incident (`a SIGTERM cuts the run off the same way`)
 /// and its closest documenting variants — a SIGTERM ending the run.
-/// Plain case-insensitive substring match on the text: no stemming,
-/// no verb or clause analysis, no fuzzy matching.
+/// Plain case-insensitive substring match on the text, at word
+/// boundaries: no stemming, no verb or clause analysis, no fuzzy
+/// matching. The phrasing must start and end on a word boundary —
+/// `SIGTERM ends the running job` does not contain `sigterm ends
+/// the run`, and neither does `sigterm ends the runs`.
 ///
 /// Accepted limitation: the denylist catches repeats of the
 /// known-bad phrasing, not rewordings — a differently worded
@@ -1280,7 +1295,22 @@ pub(crate) fn mentions_signal_handling(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
     DENYLIST
         .iter()
-        .find(|entry| lower.contains(*entry))
+        .find(|entry| {
+            lower.match_indices(*entry).any(|(start, _)| {
+                let before_ok = start == 0
+                    || !lower[..start]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_alphanumeric());
+                let end = start + entry.len();
+                let after_ok = end == lower.len()
+                    || !lower[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric());
+                before_ok && after_ok
+            })
+        })
         .copied()
 }
 
@@ -1345,61 +1375,70 @@ fn archive_names_version(archive: &str, claimed: &str) -> bool {
     })
 }
 
-/// The add/drop direction and archive a bullet records, when the
-/// bullet is an add/drop of a release archive: `- Add
-/// foo-2.0.tar.zst`, `* Drop foo-1.0.tar.zst`. The verb reads in
-/// either tense and case-insensitively (`added`, `dropped`), with
-/// an optional `also` before it and an optional determiner after
-/// it (`Add the foo-2.0.tar.zst`, `Also add foo-2.0.tar.zst`), and
-/// the archive is the first token after those, with surrounding
-/// punctuation stripped — so a trailing period
-/// (`foo-2.0.tar.zst.`), a trailing parenthetical (`foo-2.0.tar.zst
-/// (boo#1234567)`), and a lowercase verb (`add foo-2.0.tar.zst`)
-/// still read as bookkeeping. Everything after the archive must be
-/// a parenthetical, another archive, or a joiner word (`and`, a
-/// second `add`/`drop`, `also`, a determiner) — anything else is
-/// prose, not a bookkeeping line.
-fn archive_bookkeeping_line(text: &str) -> Option<(&'static str, String)> {
+/// The add/drop records a bullet carries, when the bullet is an
+/// add/drop of release archives: `- Add foo-2.0.tar.zst`, `* Drop
+/// foo-1.0.tar.zst` — one record per archive on the line. The verb
+/// reads in either tense and case-insensitively (`added`,
+/// `dropped`), with an optional `also` before it and an optional
+/// determiner after it (`Add the foo-2.0.tar.zst`, `Also add
+/// foo-2.0.tar.zst`), and the archive is the first token after
+/// those, with surrounding punctuation stripped — so a trailing
+/// period (`foo-2.0.tar.zst.`), a trailing parenthetical
+/// (`foo-2.0.tar.zst (boo#1234567)`), and a lowercase verb (`add
+/// foo-2.0.tar.zst`) still read as bookkeeping. Everything after
+/// the archive must be a parenthetical, another archive, or a
+/// joiner word (`and`, a second `add`/`drop`, `also`, a
+/// determiner) — anything else is prose, not a bookkeeping line.
+/// A second verb in the remainder switches the direction for the
+/// archives after it, so one line carrying both halves of a rename
+/// (`Add foo-2.0.tar.zst and drop foo-1.0.tar.zst`) reads as an add
+/// and a drop, not just the add: the drop half is the counterpart
+/// the add needs to count as noise.
+fn archive_bookkeeping_line(text: &str) -> Vec<(&'static str, String)> {
     let trimmed = text.trim_start();
     let rest = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
         .unwrap_or(trimmed);
     let mut words = rest.split_whitespace();
-    let first = words.next()?;
-    let direction = match first.to_lowercase().as_str() {
-        "also" => match words.next()?.to_lowercase().as_str() {
-            "add" | "added" => "added",
-            "drop" | "dropped" => "dropped",
-            _ => return None,
+    let Some(first) = words.next() else {
+        return Vec::new();
+    };
+    let mut direction = match first.to_lowercase().as_str() {
+        "also" => match words.next().map(|w| w.to_lowercase()) {
+            Some(second) if second == "add" || second == "added" => "added",
+            Some(second) if second == "drop" || second == "dropped" => "dropped",
+            _ => return Vec::new(),
         },
         "add" | "added" => "added",
         "drop" | "dropped" => "dropped",
-        _ => return None,
+        _ => return Vec::new(),
     };
-    let mut token = words.next()?;
+    let Some(mut token) = words.next() else {
+        return Vec::new();
+    };
     if token.eq_ignore_ascii_case("the")
         || token.eq_ignore_ascii_case("a")
         || token.eq_ignore_ascii_case("an")
     {
-        token = words.next()?;
+        let Some(next) = words.next() else {
+            return Vec::new();
+        };
+        token = next;
     }
     let archive = token
         .trim_start_matches(['(', '['])
         .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
     if archive.is_empty() || !is_archive_file(archive) {
-        return None;
+        return Vec::new();
     }
+    let mut records = vec![(direction, archive.to_string())];
     let remainder: String = words.collect::<Vec<_>>().join(" ");
     let remainder = strip_parenthesized(&remainder);
     for token in remainder.split_whitespace() {
         let token = token.trim_end_matches(['.', ',', ';', ':', '!', '?']);
         if token.is_empty()
             || token.eq_ignore_ascii_case("and")
-            || token.eq_ignore_ascii_case("add")
-            || token.eq_ignore_ascii_case("added")
-            || token.eq_ignore_ascii_case("drop")
-            || token.eq_ignore_ascii_case("dropped")
             || token.eq_ignore_ascii_case("also")
             || token.eq_ignore_ascii_case("the")
             || token.eq_ignore_ascii_case("a")
@@ -1407,12 +1446,21 @@ fn archive_bookkeeping_line(text: &str) -> Option<(&'static str, String)> {
         {
             continue;
         }
-        if is_archive_file(token) {
+        if token.eq_ignore_ascii_case("add") || token.eq_ignore_ascii_case("added") {
+            direction = "added";
             continue;
         }
-        return None;
+        if token.eq_ignore_ascii_case("drop") || token.eq_ignore_ascii_case("dropped") {
+            direction = "dropped";
+            continue;
+        }
+        if is_archive_file(token) {
+            records.push((direction, token.to_string()));
+            continue;
+        }
+        return Vec::new();
     }
-    Some((direction, archive.to_string()))
+    records
 }
 
 /// `text` with its parenthesized groups removed: `(boo#1234567)`
@@ -1432,17 +1480,32 @@ fn strip_parenthesized(text: &str) -> String {
     out
 }
 
+/// Whether two archives are the two halves of one rename: the
+/// same stem modulo the version component, with different stems —
+/// `foo-2.0.tar.zst` and `foo-1.0.tar.zst` rename; the same file
+/// twice, or two different families, do not.
+fn same_rename_pair(a: &str, b: &str) -> bool {
+    let a_stem = archive_stem(a);
+    let b_stem = archive_stem(b);
+    strip_version_components(a_stem) == strip_version_components(b_stem) && a_stem != b_stem
+}
+
 /// Tarball bookkeeping lines in an entry: (line, archive) for every
 /// add/drop line recording a release archive the version line
 /// already implies. An added archive is noise when it names any
 /// version the entry claims — the main update line or a second one
 /// (`- Update to 3.0` after `- Update to 2.0`), or a component
-/// update (`Update bar to 3.0`); a dropped one is noise when it
-/// pairs with such an added archive of the same stem modulo the
-/// version component. Without a claimed version there is no version
-/// line to imply anything: an add/drop pair is the only record of
-/// a real tarball change (a re-roll), not noise — and a drop paired
-/// with a non-noise add is a real removal, not bookkeeping.
+/// update (`Update bar to 3.0`) — AND pairs with a dropped archive
+/// of the same stem modulo the version component: the rename the
+/// version line records. A lone add naming a claimed version is a
+/// real source addition, not bookkeeping — the version line implies
+/// a rename, not a new archive — and generate only skips renames,
+/// so the validator must not flag what generate lists. A dropped
+/// one is noise when it pairs with such an added archive. Without
+/// a claimed version there is no version line to imply anything:
+/// an add/drop pair is the only record of a real tarball change (a
+/// re-roll), not noise — and a drop paired with a non-noise add is
+/// a real removal, not bookkeeping.
 fn tarball_noise_lines(entry: &Entry) -> Vec<(usize, String)> {
     let bullets = entry.bullets();
     let claimed: Vec<String> = bullets
@@ -1454,32 +1517,32 @@ fn tarball_noise_lines(entry: &Entry) -> Vec<(usize, String)> {
     let mut adds: Vec<(usize, String)> = Vec::new();
     let mut drops: Vec<(usize, String)> = Vec::new();
     for (line_no, text, _) in &bullets {
-        let Some((direction, archive)) = archive_bookkeeping_line(text) else {
-            continue;
-        };
-        match direction {
-            "added" => adds.push((*line_no, archive)),
-            _ => drops.push((*line_no, archive)),
+        for (direction, archive) in archive_bookkeeping_line(text) {
+            match direction {
+                "added" => adds.push((*line_no, archive)),
+                _ => drops.push((*line_no, archive)),
+            }
         }
     }
     let mut lines: Vec<(usize, String)> = Vec::new();
     let mut noise_adds: Vec<(usize, String)> = Vec::new();
     for (line_no, archive) in &adds {
-        if claimed
+        let paired = drops
             .iter()
-            .any(|version| archive_names_version(archive, version))
+            .any(|(_, dropped)| same_rename_pair(archive, dropped));
+        if paired
+            && claimed
+                .iter()
+                .any(|version| archive_names_version(archive, version))
         {
             noise_adds.push((*line_no, archive.clone()));
         }
     }
     lines.extend(noise_adds.iter().cloned());
     for (line_no, archive) in &drops {
-        let drop_stem = archive_stem(archive);
-        let paired = noise_adds.iter().any(|(_, added)| {
-            let added_stem = archive_stem(added);
-            strip_version_components(added_stem) == strip_version_components(drop_stem)
-                && added_stem != drop_stem
-        });
+        let paired = noise_adds
+            .iter()
+            .any(|(_, added)| same_rename_pair(added, archive));
         if paired {
             lines.push((*line_no, archive.clone()));
         }
@@ -8879,6 +8942,12 @@ mod tests {
             "  * SIGTERM kills the run",
             "  * SIGTERM ends the run",
             "  * SIGTERM stops the run",
+            // A word boundary after the phrasing is enough: a
+            // trailing period, comma, or closing paren still
+            // flags, and a leading paren does too.
+            "  * SIGTERM ends the run.",
+            "  * SIGTERM ends the run, and restarts",
+            "  * (SIGTERM ends the run)",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -8898,12 +8967,39 @@ mod tests {
                 report.findings
             );
         }
+        // A phrasing wrapped across a bullet and its continuation
+        // still flags: the check reads the bullet joined over its
+        // continuation lines, not each physical line alone — a
+        // 67-col wrap splits the phrasing, and neither line alone
+        // contains it.
+        for body in [
+            "- Update to 2.0\n  * The run ends when a SIGTERM cuts the run\n    off the same way.",
+            "- Update to 2.0\n  * A SIGTERM ends the\n    run on shutdown.",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("signal handling")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
         // The denylist must not flag entries that say the behaviour
         // was FIXED: a fix wording uses the gerund, the infinitive,
         // or the passive, none of which contains the documenting
         // phrasing — and a bare SIGTERM mention is not a finding.
         // Other signal mentions pass too: the denylist catches the
-        // known-bad phrasing, not rewordings.
+        // known-bad phrasing, not rewordings. A phrasing that is a
+        // prefix of a longer word is not the phrasing: the match
+        // needs a word boundary after it, so `the running job`,
+        // `the runway`, `the runner`, and `the runs` all pass.
         for body in [
             "- Update to 2.0\n  * Fix SIGTERM cutting the run off",
             "- Update to 2.0\n  * Stop SIGTERM from cutting the run off",
@@ -8922,6 +9018,13 @@ mod tests {
             "- Update to 2.0\n  * Handle signals from the worker thread",
             "- Update to 2.0\n  * Fix signal strength reporting in the wifi driver",
             "- Update to 2.0\n- Add signal-handler.patch",
+            "- Update to 2.0\n  * SIGTERM ends the running job",
+            "- Update to 2.0\n  * SIGTERM ends the runway",
+            "- Update to 2.0\n  * SIGTERM ends the runner",
+            "- Update to 2.0\n  * SIGTERM terminates the runs",
+            "- Update to 2.0\n  * SIGTERM kills the runner",
+            "- Update to 2.0\n  * SIGTERM stops the running process",
+            "- Update to 2.0\n  * a SIGTERM ends the runaway process",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -9015,13 +9118,18 @@ mod tests {
                 report.findings
             );
         }
-        // Punctuation, a parenthetical, and a lowercase verb do not
-        // hide a bookkeeping line: the archive is the first token
-        // after the verb, with surrounding punctuation stripped.
+        // Punctuation, a parenthetical, a lowercase verb, a
+        // determiner, and an `also` do not hide a bookkeeping line:
+        // the archive is the first token after the verb, with
+        // surrounding punctuation stripped — and the drop half of
+        // the rename is its counterpart, so the pair is two
+        // findings.
         for body in [
-            "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst.",
-            "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst (boo#1234567)",
-            "- Update to 2.0\n  * Fix a crash\n  * add foo-2.0.tar.zst",
+            "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst.\n  * Drop foo-1.0.tar.zst",
+            "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst (boo#1234567)\n  * Drop foo-1.0.tar.zst",
+            "- Update to 2.0\n  * Fix a crash\n  * add foo-2.0.tar.zst\n  * Drop foo-1.0.tar.zst",
+            "- Update to 2.0\n  * Fix a crash\n  * Add the foo-2.0.tar.zst\n  * Drop foo-1.0.tar.zst",
+            "- Update to 2.0\n  * Fix a crash\n  * Also add foo-2.0.tar.zst\n  * Drop foo-1.0.tar.zst",
         ] {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
@@ -9034,41 +9142,55 @@ mod tests {
                     .iter()
                     .filter(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball"))
                     .count(),
-                1,
+                2,
                 "body {body:?} findings: {:?}",
                 report.findings
             );
         }
-        // Either verb tense, an optional `also`, an optional
-        // determiner: the tense does not change the meaning of the
-        // line. Prose after the verb is not bookkeeping.
+        // A lone add naming a claimed version is a real source
+        // addition, not bookkeeping: it has no rename counterpart,
+        // and the version line records a rename, not a new archive
+        // — generate lists it, so the validator must not flag it.
+        // Two adds on one line are two new archives, not a rename
+        // either.
+        for body in [
+            "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst",
+            "- Update to 2.0\n  * Fix a crash\n  * Add the foo-2.0.tar.zst",
+            "- Update to 2.0\n  * Fix a crash\n  * Also add foo-2.0.tar.zst",
+            "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst and foo-1.0.tar.zst",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // Either verb tense: the tense does not change the meaning
+        // of the line. Prose after the verb is not bookkeeping.
         for (body, expected) in [
             (
                 "- Update to 2.0\n  * Fix a crash\n  * Added foo-2.0.tar.zst\n  * Dropped foo-1.0.tar.zst",
                 2,
             ),
-            (
-                "- Update to 2.0\n  * Fix a crash\n  * Add the foo-2.0.tar.zst",
-                1,
-            ),
-            (
-                "- Update to 2.0\n  * Fix a crash\n  * Also add foo-2.0.tar.zst",
-                1,
-            ),
-            (
-                "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst and foo-1.0.tar.zst",
-                1,
-            ),
             // A second verb in the remainder is still bookkeeping:
-            // the add and the drop of one rename on one line — one
-            // line, so one finding, naming the add.
+            // the add and the drop of one rename on one line — two
+            // records on that line, so two findings, one naming the
+            // add and one the drop.
             (
                 "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst, drop foo-1.0.tar.zst",
-                1,
+                2,
             ),
             (
                 "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst and drop foo-1.0.tar.zst",
-                1,
+                2,
             ),
         ] {
             let local = snapshot(&[

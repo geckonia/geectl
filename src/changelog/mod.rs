@@ -1,3 +1,5 @@
+//! The `changelog` validation/generation layer for `.changes` entries.
+//!
 //! Validation is deterministic, with no LLM: all rules except EntryNeedsDetail are
 //! exact checks, EntryNeedsDetail a `needs-detail` heuristic. Generation emits the
 //! diff-derived skeleton entry in the file's established shape — one
@@ -7,10 +9,12 @@
 //! extracted from the source tarball — extraction only, never
 //! distillation. Validation enforces the same shape on the newest
 //! entries: a flat detail bullet after the update line and before
-//! its first sub-bullet, a tarball add naming any claimed version or
-//! a drop pairing with one, and any denylisted signal-termination
-//! phrasing (a SIGTERM ending the run, in the incident wording or
-//! its closest variants) are findings, not just format. The output
+//! its first sub-bullet, a tarball add naming any claimed version
+//! that pairs with a drop of the same stem, or a drop pairing with
+//! such an add, and any denylisted signal-termination phrasing (a
+//! SIGTERM ending the run, in the incident wording or its closest
+//! variants, read at word boundaries over a bullet joined with its
+//! continuations) are findings, not just format. The output
 //! is a draft for
 //! a human to complete: the layer never files anything, and never
 //! silently emits a bare version-only entry (see

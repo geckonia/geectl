@@ -1,9 +1,12 @@
+//! The generator: the diff-derived skeleton entry (G1–G6) plus the
 //! extracted upstream NEWS section (G7, extraction only —
 //! distillation stays human). The entry shape is the file's
 //! established one: the version line heads the group as
 //! `- Update to version X:` and every detail nests under it as a
 //! `* ` sub-bullet; a tarball rename between the two versions is
-//! recorded by the version line alone, never listed; a `-m`
+//! recorded by the version line alone, never listed — the rename
+//! compares by the one RPM ordering, so RPM-equal versions are the
+//! same release and the tarball change is listed instead; a `-m`
 //! message carrying a denylisted signal phrasing is refused
 //! outright (signal handling is fixed, never documented). A
 //! packaging-only change
@@ -377,9 +380,17 @@ pub fn generate(
         // A tarball rename between the two versions is recorded by
         // the version line alone: G4 never lists it. The versions
         // come from the specs; without both, no rename is assumed.
+        // The versions compare by the one RPM ordering, as
+        // `version_is_new` does: RPM-equal versions (`v2.0` and
+        // `2.0`) are the same release, so there is no version line
+        // to record a rename and G4 lists the tarball change
+        // instead — a raw string comparison still skipped both
+        // halves, and the change vanished from the entry entirely.
         let rename_versions = match (&local_spec, &target_spec) {
             (Some(local), Some(target)) => match (&local.version, &target.version) {
-                (Some(new), Some(old)) if new != old => Some((old.as_str(), new.as_str())),
+                (Some(new), Some(old)) if VersionKey::new(old) != VersionKey::new(new) => {
+                    Some((old.as_str(), new.as_str()))
+                }
                 _ => None,
             },
             _ => None,
@@ -1684,6 +1695,31 @@ mod tests {
         assert!(!gen.entry.contains("tar.zst"));
         assert!(gen.entry.contains("TODO: summarize the upstream changes"));
         assert_eq!(gen.slots, 1);
+    }
+
+    #[test]
+    fn generate_lists_the_tarball_change_when_the_versions_are_rpm_equal() {
+        // `v2.0` and `2.0` are the same release under the one RPM
+        // ordering, so there is no version line to record the
+        // rename — and `rename_versions` must agree with
+        // `version_is_new`: a raw string comparison (`v2.0` !=
+        // `2.0`) still skipped both halves, and the tarball change
+        // vanished from the entry entirely.
+        const SPEC_V2_TAR: &str = "Name:           foo\nVersion:        2.0\nLicense:        MIT\nSource0:        foo-2.0.tar.zst\n%changelog\n";
+        const SPEC_VV2_TAR: &str = "Name:           foo\nVersion:        v2.0\nLicense:        MIT\nSource0:        foo-v2.0.tar.zst\n%changelog\n";
+        let target = snapshot(&[("foo.spec", SPEC_VV2_TAR), ("foo-v2.0.tar.zst", "binary")]);
+        let local = snapshot(&[("foo.spec", SPEC_V2_TAR), ("foo-2.0.tar.zst", "binary")]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(!gen.entry.contains("- Update to version"));
+        assert!(gen.entry.contains("- Add foo-2.0.tar.zst"));
+        assert!(gen.entry.contains("- Drop foo-v2.0.tar.zst"));
     }
 
     #[test]
