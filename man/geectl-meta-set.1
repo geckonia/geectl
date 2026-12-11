@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-meta-set 1  "geectl-meta-set 0.3.7" 
+.TH geectl-meta-set 1  "geectl-meta-set 0.3.8" 
 .SH NAME
 geectl\-meta\-set \- Set the meta of an OBS project, an OBS package, or a Gitea repository: the description and/or URL, or the whole meta from a file on the OBS arm. The target selects the backend: `\-\-project` (with `\-\-package` for a package) writes OBS meta, `\-\-repo` writes Gitea repo settings. A mutation: dry\-run is the default (only the plan is printed); `\-\-live` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. `\-\-clear description` / `\-\-clear url` clears a field instead of setting it. `\-\-from\-file` instead replaces the whole meta: fields the file omits are cleared
 .SH SYNOPSIS
@@ -46,4 +46,4 @@ Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): w
 \fB\-h\fR, \fB\-\-help\fR
 Print help
 .SH VERSION
-v0.3.7
+v0.3.8

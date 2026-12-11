@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH geectl-changelog-validate 1  "geectl-changelog-validate 0.3.7" 
+.TH geectl-changelog-validate 1  "geectl-changelog-validate 0.3.8" 
 .SH NAME
 geectl\-changelog\-validate \- Validate the `.changes` entries in a package directory against the sixteen rules. Local\-only by default; with `\-\-target\-project`/`\-\-target\-package` the target\-relative rules (SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence newest\-vs\-target, ChangesFileFormat older entries, UpstreamReleases release coverage) run against the target\*(Aqs current files. `\-\-target\-git\-ref` compares against a git ref instead, and `\-\-target\-dir` against a directory holding the target\*(Aqs files; exactly one target source. UpstreamReleases fetches the upstream release list for the local spec\*(Aqs forge or registry, only when a spec\*(Aqs Version moved up to a non\-snapshot release; a failed fetch skips the rule with a reason instead of failing the validate. EntryAuthorMatchesSubmitter compares the newest entry\*(Aqs author with the resolved submitter identity (the `changelog identity` chain); with no identity resolved the rule is skipped with a reason. SpecChangeCoverage checks spec\-only changes are covered by the new entries (target only); EntryClaimsMatchDiff checks the new entries\*(Aq claims against the diff (target only). Exits non\-zero naming the failing rule
 .SH SYNOPSIS
@@ -36,4 +36,4 @@ Print help
 [\fIDIR\fR] [default: .]
 The package directory (default: the current directory)
 .SH VERSION
-v0.3.7
+v0.3.8
