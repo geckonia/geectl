@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-commit \- Commit the staged changes
 .SH SYNOPSIS
-\fBgeectl commit\fR [\fB\-\-no\-service\fR] [\fB\-\-no\-local\-services\fR] [\fB\-\-no\-server\-services\fR] [\fB\-\-no\-meta\-sync\fR] [\fB\-\-force\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-m\fR|\fB\-\-message\fR> 
+\fBgeectl commit\fR [\fB\-\-no\-service\fR] [\fB\-\-no\-local\-services\fR] [\fB\-\-no\-server\-services\fR] [\fB\-\-no\-meta\-sync\fR] [\fB\-\-force\fR] [\fB\-\-require\-clean\-worktree\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-m\fR|\fB\-\-message\fR> 
 .SH DESCRIPTION
 Commit the staged changes
 .SH OPTIONS
@@ -26,6 +26,9 @@ Skip the package\-meta sync after the commit lands (Summary to title, Url to URL
 .TP
 \fB\-\-force\fR
 Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): write into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the commit
+.TP
+\fB\-\-require\-clean\-worktree\fR
+Refuse the commit when the worktree holds unstaged changes or index\-flagged files (assume\-unchanged / skip\-worktree): without it, the commit sends the index and leaves those edits behind. The plan and the report list them either way
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

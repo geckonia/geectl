@@ -2440,6 +2440,7 @@ fn e2e_flow_git_checkout_submit_to_factory() {
         "Update to version 2",
         ServiceSkips::none(),
         true,
+        false,
         None,
         &DryRun::new(false),
         DevelGuardBypass::Enforce,
