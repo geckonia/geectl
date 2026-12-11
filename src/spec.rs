@@ -509,6 +509,15 @@ pub(crate) fn expand_source_value(
     expand_known_macros(value, name, version).replace(ESCAPED_PERCENT, "%")
 }
 
+/// Whether a `Source:`/`Patch:` value still carries a macro the spec
+/// cannot resolve after expansion: an escaped `%%{...}` is a literal
+/// `%{...}`, not an unresolved macro, so the check runs on the
+/// expansion before the escaped percent is restored.
+pub(crate) fn has_unresolved_macro(value: &str, name: Option<&str>, version: Option<&str>) -> bool {
+    let expanded = expand_known_macros(value, name, version);
+    expanded.contains("%{") || expanded.contains('*')
+}
+
 /// A `Source:`/`Patch:` value matched against a committed file with
 /// the spec's own `Name:`/`Version:` pinned: `%{name}` and
 /// `%{version}` (braced or bare) expand to the spec's values when the
@@ -867,6 +876,22 @@ mod tests {
             ),
             "https://example.com/foo-%{upstream}.tar.gz"
         );
+    }
+
+    #[test]
+    fn has_unresolved_macro_ignores_an_escaped_macro() {
+        // An escaped `%%{version}` is a literal `%{version}` in the
+        // file name, not a macro the spec failed to resolve.
+        assert!(!has_unresolved_macro(
+            "https://example.com/foo-%%{version}.tar.gz",
+            Some("foo"),
+            Some("2.0")
+        ));
+        assert!(has_unresolved_macro(
+            "https://example.com/%{upstream}.tar.gz",
+            Some("foo"),
+            Some("2.0")
+        ));
     }
 
     #[test]

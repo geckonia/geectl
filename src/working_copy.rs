@@ -1101,7 +1101,7 @@ fn git_literal(
 
 /// The md5 of a file, streamed in 64 KiB chunks: a large file
 /// never sits in memory whole.
-fn md5_of_file(path: &Path) -> Result<String, GeectlError> {
+pub(crate) fn md5_of_file(path: &Path) -> Result<String, GeectlError> {
     let file = std::fs::File::open(path).map_err(|e| {
         GeectlError::new(
             ErrorKind::InternalError,
