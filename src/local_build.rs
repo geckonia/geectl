@@ -80,6 +80,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::auth::{split_api_url, Credentials};
+use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
 use crate::config::Config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
@@ -9750,42 +9751,6 @@ pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
 /// `refuse_obscpio_and_tarball`, sorted by name so the validators
 /// see a stable order. Contents are read lossy — a Latin-1 byte
 /// must not fail the gate.
-fn local_spec_files(source_dir: &Path) -> Result<Vec<(String, String)>, GeectlError> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(source_dir).map_err(|e| {
-        GeectlError::new(
-            ErrorKind::InternalError,
-            format!("cannot list source directory {}: {e}", source_dir.display()),
-        )
-    })? {
-        let entry = entry.map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot list source directory {}: {e}", source_dir.display()),
-            )
-        })?;
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".spec") {
-            names.push(name);
-        }
-    }
-    names.sort_unstable();
-    let mut files = Vec::new();
-    for name in names {
-        let bytes = fs::read(source_dir.join(&name)).map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot read {}: {e}", source_dir.join(&name).display()),
-            )
-        })?;
-        files.push((name, String::from_utf8_lossy(&bytes).into_owned()));
-    }
-    Ok(files)
-}
-
 /// Whether an `.obsinfo` stem identifies an `.obscpio` archive:
 /// obs_scm writes `<name>.obsinfo` beside `<name>-<version>.obscpio`
 /// (live: `gamescope.obsinfo` beside `gamescope-3.17.0.obscpio`),
@@ -10183,7 +10148,7 @@ impl<'a> LocalBuild<'a> {
     }
 
     /// Run the source-vs-base validators over the source
-    /// directory: the local `*.spec` files against the base
+    /// directory: the local package files against the base
     /// revision's, from the OBS package the checkout names. A
     /// checkout-less source directory carries no base to compare
     /// against, and a package with no spec on either side has
@@ -10205,15 +10170,30 @@ impl<'a> LocalBuild<'a> {
             );
             return Ok(Vec::new());
         };
-        let new_files = local_spec_files(source_dir)?;
-        if new_files.is_empty() {
+        // The full package file set, not just the specs: the
+        // validators compare specs, `.changes` files, and the file
+        // names alike, so the registry sees the directory as the
+        // package stands. Content rides only for `.spec` and
+        // `.changes` files; every other file is present by name
+        // only, and a source tarball is never read into memory.
+        let new_files: Vec<(String, String)> = PackageSnapshot::from_dir(source_dir)
+            .map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot read source directory {}: {e}", source_dir.display()),
+                )
+            })?
+            .files
+            .into_iter()
+            .collect();
+        if !new_files.iter().any(|(name, _)| name.ends_with(".spec")) {
             self.debug.emit(&format!(
                 "decision: no .spec file in {}; skipping the source-vs-base validators",
                 source_dir.display()
             ));
             return Ok(Vec::new());
         }
-        let Some(base_files) = self.base_spec_files(&project, &package)? else {
+        let Some(base_files) = self.base_package_files(&project, &package)? else {
             self.debug.emit(&format!(
                 "decision: no package {project}/{package} on the server; skipping the source-vs-base validators (first submission)"
             ));
@@ -10239,13 +10219,16 @@ impl<'a> LocalBuild<'a> {
             .collect())
     }
 
-    /// The base revision's `*.spec` files of an OBS package, as
-    /// `(name, content)` pairs, or `None` when the package does
-    /// not exist on the server yet. Reads ride the route the
-    /// credentials allow. A listed spec that cannot be read fails
-    /// the check — a file that disappears between listing and
-    /// read must not silently skip it.
-    fn base_spec_files(
+    /// The base revision's files of an OBS package, as `(name,
+    /// content)` pairs, or `None` when the package does not exist
+    /// on the server yet. Content rides only for `.spec` and
+    /// `.changes` files; every other file maps to `""` — present
+    /// by name only, which is all the file-reference checks need,
+    /// and a source tarball is never read over the API. Reads ride
+    /// the route the credentials allow. A listed file that cannot
+    /// be read fails the check — a file that disappears between
+    /// listing and read must not silently skip it.
+    fn base_package_files(
         &self,
         project: &str,
         package: &str,
@@ -10259,21 +10242,23 @@ impl<'a> LocalBuild<'a> {
             .entries
             .iter()
             .map(|entry| entry.name.as_str())
-            .filter(|name| name.ends_with(".spec"))
             .collect();
         names.sort_unstable();
         let mut files = Vec::new();
         for name in names {
-            let text = self.obs_spec_text(project, package, name)?;
+            let text = if name.ends_with(".spec") || name.ends_with(".changes") {
+                self.obs_file_text(project, package, name)?
+            } else {
+                String::new()
+            };
             files.push((name.to_string(), text));
         }
         Ok(Some(files))
     }
 
-    /// Read one spec file of a package, on the route the
-    /// credentials allow. A missing file is `NotFound`, never an
-    /// empty read.
-    fn obs_spec_text(
+    /// Read one file of a package, on the route the credentials
+    /// allow. A missing file is `NotFound`, never an empty read.
+    fn obs_file_text(
         &self,
         project: &str,
         package: &str,
@@ -27656,6 +27641,115 @@ exit 0
                 err.to_string().contains("fake-rule"),
                 "refusal names the error finding: {err}"
             );
+        }
+
+        #[test]
+        fn precommit_passes_the_full_package_file_set_to_the_registry() {
+            // The registry sees the package as it stands: the spec
+            // and `.changes` contents, and every other file by name
+            // only — a tarball is present as a name with empty
+            // content, never read into memory. A base read that
+            // fetched a tarball would fail the fake, so the test
+            // also pins that no tarball is ever read.
+            use crate::validators::{Finding, SourceValidator};
+            struct RecordingValidator;
+            static SEEN: std::sync::Mutex<Vec<(String, String, String)>> =
+                std::sync::Mutex::new(Vec::new());
+            impl SourceValidator for RecordingValidator {
+                fn name(&self) -> &'static str {
+                    "recorder"
+                }
+
+                fn validate(
+                    &self,
+                    new_files: &[(String, String)],
+                    base_files: Option<&[(String, String)]>,
+                ) -> Vec<Finding> {
+                    let mut seen = SEEN.lock().unwrap();
+                    seen.extend(
+                        new_files.iter().map(|(name, content)| {
+                            ("new".to_string(), name.clone(), content.clone())
+                        }),
+                    );
+                    if let Some(base_files) = base_files {
+                        seen.extend(base_files.iter().map(|(name, content)| {
+                            ("base".to_string(), name.clone(), content.clone())
+                        }));
+                    }
+                    Vec::new()
+                }
+            }
+            static RECORDER: RecordingValidator = RecordingValidator;
+            SEEN.lock().unwrap().clear();
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.changes"),
+                "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "tarball-bytes").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0\n",
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let mut registry = ValidatorRegistry::new();
+            registry.register(&RECORDER);
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
+            vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap();
+            let seen = SEEN.lock().unwrap();
+            for (side, name, content) in [
+                (
+                    "new",
+                    "foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                ),
+                ("new", "foo-1.0.tar.gz", ""),
+                (
+                    "base",
+                    "foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                ),
+                ("base", "foo-1.0.tar.gz", ""),
+            ] {
+                assert!(
+                    seen.iter()
+                        .any(|(s, n, c)| s == side && n == name && c == content),
+                    "registry saw ({side}, {name}): {seen:?}"
+                );
+            }
+            for (side, name) in [("new", "foo.changes"), ("base", "foo.changes")] {
+                assert!(
+                    seen.iter()
+                        .any(|(s, n, c)| s == side && n == name && c.contains("- Update to 1.0")),
+                    "registry saw ({side}, {name}) with the entry: {seen:?}"
+                );
+            }
         }
 
         #[test]

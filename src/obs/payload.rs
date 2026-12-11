@@ -4998,8 +4998,8 @@ impl<'a> SrFiling<'a> {
     }
 
     /// Run the source-vs-base validators over the filing: the
-    /// source package's `*.spec` files against the target
-    /// package's. The registry is wired by
+    /// source package's files against the target package's. The
+    /// registry is wired by
     /// [`SrFiling::with_validators`]: without one the check skips
     /// entirely, so a filing without a registry proceeds exactly as
     /// before. A missing source skips the check — there is nothing
@@ -5044,12 +5044,12 @@ impl<'a> SrFiling<'a> {
                 }
                 Err(err) => return Err(err),
             };
-        let source_files = self.spec_files(
+        let source_files = self.package_files(
             &payload.source_project,
             &payload.source_package,
             &source_listing,
         )?;
-        if source_files.is_empty() {
+        if !source_files.iter().any(|(name, _)| name.ends_with(".spec")) {
             self.debug.emit(&format!(
                 "decision: no .spec file in {source}; skipping the source-vs-base validator check"
             ));
@@ -5057,9 +5057,11 @@ impl<'a> SrFiling<'a> {
         }
         let target_files = match self.spec_listing(&payload.target_project, &payload.target_package)
         {
-            Ok(listing) => {
-                Some(self.spec_files(&payload.target_project, &payload.target_package, &listing)?)
-            }
+            Ok(listing) => Some(self.package_files(
+                &payload.target_project,
+                &payload.target_package,
+                &listing,
+            )?),
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
@@ -5082,13 +5084,16 @@ impl<'a> SrFiling<'a> {
         Ok(())
     }
 
-    /// The `.spec` files of a package as `(name, raw content)`
-    /// pairs: every `*.spec` entry in the listing, read on the
-    /// route the credentials allow, sorted by name. A listed file
-    /// that cannot be read fails the check — a file that
+    /// The files of a package as `(name, content)` pairs: every
+    /// entry in the listing, sorted by name. Content rides only
+    /// for `.spec` and `.changes` files, read on the route the
+    /// credentials allow; every other file maps to `""` — present
+    /// by name only, which is all the file-reference checks need,
+    /// and a source tarball is never read over the API. A listed
+    /// file that cannot be read fails the check — a file that
     /// disappears between listing and read must not silently skip
     /// it.
-    fn spec_files(
+    fn package_files(
         &self,
         project: &str,
         package: &str,
@@ -5098,12 +5103,15 @@ impl<'a> SrFiling<'a> {
             .entries
             .iter()
             .map(|entry| entry.name.as_str())
-            .filter(|name| name.ends_with(".spec"))
             .collect();
         names.sort_unstable();
         let mut files = Vec::new();
         for name in names {
-            let text = self.spec_text(project, package, name)?;
+            let text = if name.ends_with(".spec") || name.ends_with(".changes") {
+                self.spec_text(project, package, name)?
+            } else {
+                String::new()
+            };
             files.push((name.to_string(), text));
         }
         Ok(files)
@@ -10430,6 +10438,105 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
         filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
+    }
+
+    #[test]
+    fn check_source_validators_passes_the_full_file_set_to_the_registry() {
+        // The registry sees the filing's files as they stand: the
+        // spec and `.changes` contents, and every other file by
+        // name only — a tarball is present as a name with empty
+        // content, never read over the API. The fake has no tarball
+        // read registered, so a read would fail the check.
+        use crate::validators::SourceValidator;
+        use std::sync::Mutex;
+        struct RecordingValidator;
+        static SEEN: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+        impl SourceValidator for RecordingValidator {
+            fn name(&self) -> &'static str {
+                "recorder"
+            }
+
+            fn validate(
+                &self,
+                new_files: &[(String, String)],
+                base_files: Option<&[(String, String)]>,
+            ) -> Vec<Finding> {
+                let mut seen = SEEN.lock().unwrap();
+                seen.extend(
+                    new_files
+                        .iter()
+                        .map(|(name, content)| ("new".to_string(), name.clone(), content.clone())),
+                );
+                if let Some(base_files) = base_files {
+                    seen.extend(base_files.iter().map(|(name, content)| {
+                        ("base".to_string(), name.clone(), content.clone())
+                    }));
+                }
+                Vec::new()
+            }
+        }
+        static RECORDER: RecordingValidator = RecordingValidator;
+        SEEN.lock().unwrap().clear();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 2.0\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let mut registry = ValidatorRegistry::new();
+        registry.register(&RECORDER);
+        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert!(filing.validator_findings().is_empty());
+        let seen = SEEN.lock().unwrap();
+        for (side, name, content) in [
+            (
+                "new",
+                "foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            ),
+            ("new", "foo-1.0.tar.gz", ""),
+            (
+                "base",
+                "foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            ),
+            ("base", "foo-1.0.tar.gz", ""),
+        ] {
+            assert!(
+                seen.iter()
+                    .any(|(s, n, c)| s == side && n == name && c == content),
+                "registry saw ({side}, {name}): {seen:?}"
+            );
+        }
+        for (side, name) in [("new", "foo.changes"), ("base", "foo.changes")] {
+            assert!(
+                seen.iter()
+                    .any(|(s, n, c)| s == side && n == name && c.contains("- Update to 2.0")),
+                "registry saw ({side}, {name}) with the entry: {seen:?}"
+            );
+        }
     }
 
     #[test]
