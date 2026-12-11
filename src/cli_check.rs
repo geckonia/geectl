@@ -30,24 +30,26 @@
 //! own tags, so a Source: naming one version while another is
 //! committed fails instead of passing on the glob. Other macros stay
 //! wildcards, as in changelog validation's FilesReferencedInSpec rule, which this leaf
-//! mirrors for the committed package. The package itself (`.spec`, `.changes`), OBS state
-//! (`_`-prefixed files), hidden files, and the build-side files no
-//! spec ever names (`baselibs.conf`, `pre_checkin.sh`, `*.keyring`,
-//! `*-rpmlintrc`) need no entry. Links are expanded, so a linked
-//! package is checked against the files the build sees. Service and
-//! backend outputs (`.obscpio` archives — the `obs_scm` intermediate
-//! and the backend's `build.specials` dotfile pack — and the `.obsinfo`
-//! metadata `obs_scm` writes beside the archive) and spec templates
-//! (`.spec.in`, consumed by check-in-time generation) are exempt too:
-//! the archives are regenerated on every run, no spec can name the
-//! metadata file, and a spec cannot meaningfully name the template it
-//! was generated from. A `Source:` naming the tarball the buildtime
+//! mirrors for the committed package. Which files need no entry is the
+//! shared exemption set in `crate::changelog::files`: the package
+//! itself (`.spec`, `.changes`), OBS state (`_`-prefixed files),
+//! hidden files, and the build-side files no spec ever names. Links
+//! are expanded, so a linked package is checked against the files the
+//! build sees. Service and backend outputs (`.obscpio` archives — the
+//! `obs_scm` intermediate and the backend's `build.specials` dotfile
+//! pack — and the `.obsinfo` metadata `obs_scm` writes beside the
+//! archive) and spec templates (`.spec.in`, consumed by check-in-time
+//! generation) are exempt too: the archives are regenerated on every
+//! run, no spec can name the metadata file, and a spec cannot
+//! meaningfully name the template it was generated from. A `Source:`
+//! naming the tarball the buildtime
 //! `tar`/`recompress` services generate from a committed `.obscpio`
 //! resolves against that archive: the tarball is generated during
 //! the build and never committed, so the entry's stem is matched
 //! against the archive's stem instead of a committed file.
 
 use crate::auth::EnvObsAuth;
+use crate::changelog::files::needs_no_source_line;
 use crate::changelog::spec::{parse_spec, source_value_matches_expanded};
 use crate::cli_remote::obs_endpoint;
 use crate::debug::Debug;
@@ -273,23 +275,6 @@ struct MissingSource {
     spec: String,
     kind: &'static str,
     value: String,
-}
-
-/// Whether a committed file needs no `Source:`/`Patch:` line:
-/// the exempt set the module doc lists. Everything else
-/// unreferenced is a stray file.
-fn needs_no_source_line(file: &str) -> bool {
-    file.ends_with(".spec")
-        || file.ends_with(".changes")
-        || file.starts_with('_')
-        || file.starts_with('.')
-        || file == "baselibs.conf"
-        || file == "pre_checkin.sh"
-        || file.ends_with(".keyring")
-        || file.ends_with("-rpmlintrc")
-        || file.ends_with(".obscpio")
-        || file.ends_with(".obsinfo")
-        || file.ends_with(".spec.in")
 }
 
 /// The revision pin for a spec read off an expanded listing: the
@@ -1574,34 +1559,6 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    #[test]
-    fn needs_no_source_line_exempts_infrastructure_only() {
-        for exempt in [
-            "foo.spec",
-            "foo.changes",
-            "_link",
-            "_service",
-            "_service:download_files:foo.tar.gz",
-            "_constraints",
-            "_multibuild",
-            ".gitignore",
-            "baselibs.conf",
-            "pre_checkin.sh",
-            "foo.keyring",
-            "foo-rpmlintrc",
-            "build.specials.obscpio",
-            "foo-1.0.obscpio",
-            "foo.obsinfo",
-            "openmoji.obsinfo",
-            "gcc.spec.in",
-        ] {
-            assert!(needs_no_source_line(exempt), "{exempt}");
-        }
-        for needed in ["foo-2.0.tar.gz", "fix-crash.patch", "stray.txt", "README"] {
-            assert!(!needs_no_source_line(needed), "{needed}");
-        }
     }
 
     #[test]
