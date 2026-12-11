@@ -313,6 +313,13 @@ pub enum Command {
         /// opted-in guard refuses the commit.
         #[arg(long)]
         force: bool,
+        /// Refuse the commit when the worktree holds unstaged
+        /// changes or index-flagged files (assume-unchanged /
+        /// skip-worktree): without it, the commit sends the index
+        /// and leaves those edits behind. The plan and the report
+        /// list them either way.
+        #[arg(long)]
+        require_clean_worktree: bool,
     },
     /// Pull a linked package to the link target's latest revision.
     Pull,
@@ -410,6 +417,32 @@ mod tests {
             cli.command,
             Some(Command::Commit {
                 noservice: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn commit_accepts_require_clean_worktree() {
+        let cli = Cli::parse_from(["geectl", "commit", "--message", "x"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Commit {
+                require_clean_worktree: false,
+                ..
+            })
+        ));
+        let cli = Cli::parse_from([
+            "geectl",
+            "commit",
+            "--message",
+            "x",
+            "--require-clean-worktree",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Commit {
+                require_clean_worktree: true,
                 ..
             })
         ));

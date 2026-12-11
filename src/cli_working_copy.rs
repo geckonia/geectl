@@ -1288,6 +1288,7 @@ pub fn commit(
     no_local_services: bool,
     no_server_services: bool,
     no_meta_sync: bool,
+    require_clean_worktree: bool,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
@@ -1324,6 +1325,7 @@ pub fn commit(
         message,
         skips,
         !no_meta_sync,
+        require_clean_worktree,
         auth.as_ref(),
         &dry_run,
         bypass,
@@ -1355,6 +1357,8 @@ fn commit_result(
                 "open_requests": report.open_requests,
                 "files": report.files,
                 "meta_sync": report.meta_sync.to_json(),
+                "unstaged": report.unstaged,
+                "index_flags": report.index_flags,
             });
             let mut result_line = match &report.landed {
                 Base::Obs { rev, .. } => {
@@ -1370,6 +1374,15 @@ fn commit_result(
                     "; open requests: {}",
                     report.open_requests.join(", ")
                 ));
+            }
+            if !report.unstaged.is_empty() {
+                result_line.push_str(&format!(
+                    "; unstaged (not committed): {}",
+                    report.unstaged.join(", ")
+                ));
+            }
+            if !report.index_flags.is_empty() {
+                result_line.push_str(&format!("; index flags: {}", report.index_flags.join(", ")));
             }
             match &report.meta_sync {
                 MetaSync::Synced => {
@@ -1999,6 +2012,8 @@ mod tests {
             },
             open_requests: vec!["42".to_string()],
             files: vec!["foo.spec".to_string()],
+            unstaged: Vec::new(),
+            index_flags: Vec::new(),
             meta_sync: MetaSync::Synced,
         };
         let (payload, text) = commit_result(&wc(), Some(&report), false, None);
@@ -2013,6 +2028,8 @@ mod tests {
             },
             open_requests: Vec::new(),
             files: vec!["foo.spec".to_string()],
+            unstaged: Vec::new(),
+            index_flags: Vec::new(),
             meta_sync: MetaSync::Skipped("disabled with --no-meta-sync".to_string()),
         };
         let (payload, text) = commit_result(&wc(), Some(&pushed), false, None);
@@ -2034,6 +2051,8 @@ mod tests {
             },
             open_requests: Vec::new(),
             files: vec!["foo.spec".to_string()],
+            unstaged: Vec::new(),
+            index_flags: Vec::new(),
             meta_sync: MetaSync::Synced,
         };
         let (payload, text) = commit_result(&wc(), Some(&synced), false, None);
@@ -2046,6 +2065,8 @@ mod tests {
             },
             open_requests: Vec::new(),
             files: vec!["foo.spec".to_string()],
+            unstaged: Vec::new(),
+            index_flags: Vec::new(),
             meta_sync: MetaSync::Skipped("no spec file in home:alice/foo; name one".to_string()),
         };
         let (payload, text) = commit_result(&wc(), Some(&skipped), false, None);
@@ -2063,6 +2084,8 @@ mod tests {
             },
             open_requests: Vec::new(),
             files: vec!["foo.spec".to_string()],
+            unstaged: Vec::new(),
+            index_flags: Vec::new(),
             meta_sync: MetaSync::Failed("no canned GET response".to_string()),
         };
         let (payload, text) = commit_result(&wc(), Some(&failed), false, None);
@@ -2392,9 +2415,30 @@ mod tests {
     }
 
     #[test]
+    fn commit_result_names_unstaged_and_index_flags() {
+        let report = CommitReport {
+            landed: Base::Obs {
+                rev: "2".to_string(),
+                srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            },
+            open_requests: Vec::new(),
+            files: vec!["foo.spec".to_string()],
+            meta_sync: MetaSync::Synced,
+            unstaged: vec!["bar.txt".to_string()],
+            index_flags: vec!["baz.txt".to_string()],
+        };
+        let (payload, text) = commit_result(&wc(), Some(&report), false, None);
+        assert_eq!(payload["unstaged"], json!(["bar.txt"]));
+        assert_eq!(payload["index_flags"], json!(["baz.txt"]));
+        assert!(text.contains("; unstaged (not committed): bar.txt"));
+        assert!(text.contains("; index flags: baz.txt"));
+    }
+
+    #[test]
     fn commit_rejects_an_empty_message_before_any_resolution() {
         let err = commit(
             "",
+            false,
             false,
             false,
             false,
@@ -2408,6 +2452,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let err = commit(
             "   ",
+            false,
             false,
             false,
             false,
