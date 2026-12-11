@@ -2580,6 +2580,13 @@ pub struct SrFiling<'a> {
     /// on this object: the dry-run path returns no `FiledRequest`,
     /// so the CLI reads the outcome here to render it.
     validator_findings: RefCell<Vec<Finding>>,
+    /// The source-vs-base validator registry the filing check runs:
+    /// `None` (the default) skips the check entirely — no reads, no
+    /// findings — so a filing without a registry proceeds exactly as
+    /// before. The CLI wires the built-in registry; a validator is
+    /// added by registering it there, never by touching the filing
+    /// path.
+    validators: Option<&'a ValidatorRegistry>,
     /// Why the last filing's open-submission warnings are partial:
     /// one line per warnings read skipped or failed — the OBS
     /// search, the scmsync read, the Gitea read, or the missing
@@ -3232,6 +3239,7 @@ impl<'a> SrFiling<'a> {
             open_submission_warnings: RefCell::new(Vec::new()),
             open_submission_warnings_skipped: RefCell::new(Vec::new()),
             validator_findings: RefCell::new(Vec::new()),
+            validators: None,
             allowed_missing_factory_deps: Vec::new(),
         }
     }
@@ -3241,6 +3249,15 @@ impl<'a> SrFiling<'a> {
     /// caller that owns the debug channel passes its sink here.
     pub fn with_debug(mut self, debug: Debug) -> Self {
         self.debug = debug;
+        self
+    }
+
+    /// Wire the source-vs-base validator registry the filing check
+    /// runs. `None` (the default) skips the check: a filing without
+    /// a registry proceeds exactly as before — see
+    /// [`SrFiling::check_source_validators`].
+    pub fn with_validators(mut self, validators: Option<&'a ValidatorRegistry>) -> Self {
+        self.validators = validators;
         self
     }
 
@@ -3975,7 +3992,7 @@ impl<'a> SrFiling<'a> {
         // never the public one.
         if self.dry_run.enabled() {
             self.check_new_factory_dependencies(payload)?;
-            self.check_source_validators(payload, &ValidatorRegistry::new())?;
+            self.check_source_validators(payload)?;
         }
         // Computed after the checks, before the dry-run branch: a
         // dry-run plan shows the warnings and a refused filing
@@ -4165,7 +4182,7 @@ impl<'a> SrFiling<'a> {
         // branch, so a dry-run plan refuses instead of printing
         // "would file" - this live call stays the last gate.
         self.check_new_factory_dependencies(payload)?;
-        self.check_source_validators(payload, &ValidatorRegistry::new())?;
+        self.check_source_validators(payload)?;
         let (id, filer) = self.obs.create_request(payload)?;
         // The post-create sweep, the Submit/Forward row of the dedup
         // policy table ([`dedup_policy_for`]): the pre-create read
@@ -4982,21 +4999,24 @@ impl<'a> SrFiling<'a> {
 
     /// Run the source-vs-base validators over the filing: the
     /// source package's `*.spec` files against the target
-    /// package's. A missing source skips the check — there is
-    /// nothing to compare — and a missing target is a first
-    /// submission, so the base is `None` and the validators see
-    /// only the source. An error finding refuses the filing; a
-    /// warning finding is recorded on the filing for the caller
-    /// to render. Any other read failure propagates: a failed
-    /// read must not silently skip the check. A non-Factory
-    /// dry-run without credentials plans without verifying, like
-    /// `check_target`: the check needs a read, and the plan
-    /// records the skip.
-    fn check_source_validators(
-        &self,
-        payload: &SrPayload,
-        registry: &ValidatorRegistry,
-    ) -> Result<(), GeectlError> {
+    /// package's. The registry is wired by
+    /// [`SrFiling::with_validators`]: without one the check skips
+    /// entirely, so a filing without a registry proceeds exactly as
+    /// before. A missing source skips the check — there is nothing
+    /// to compare — and a missing target is a first submission, so
+    /// the base is `None` and the validators see only the source.
+    /// An error finding refuses the filing; a warning finding is
+    /// recorded on the filing for the caller to render. Any other
+    /// read failure propagates: a failed read must not silently
+    /// skip the check. A non-Factory dry-run without credentials
+    /// plans without verifying, like `check_target`: the check needs
+    /// a read, and the plan records the skip.
+    fn check_source_validators(&self, payload: &SrPayload) -> Result<(), GeectlError> {
+        let Some(registry) = self.validators else {
+            self.debug
+                .emit("decision: no source-vs-base validator registry wired; skipping the check");
+            return Ok(());
+        };
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
         if payload.target_project != FACTORY_PROJECT
@@ -5008,6 +5028,11 @@ impl<'a> SrFiling<'a> {
             );
             return Ok(());
         }
+        // A missing package is no source to compare, and a missing
+        // target is a first submission with no base: both skip. Any
+        // other read failure propagates — the filing's own reads
+        // would fail on a real outage too, and a comparison that
+        // cannot run must not silently pass.
         let source_listing =
             match self.spec_listing(&payload.source_project, &payload.source_package) {
                 Ok(listing) => listing,
@@ -10379,10 +10404,9 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry);
-        filing
-            .check_source_validators(&factory_payload(), &ValidatorRegistry::new())
-            .unwrap();
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        filing.check_source_validators(&factory_payload()).unwrap();
         let findings = filing.validator_findings();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity.as_str(), "warning");
@@ -10402,10 +10426,9 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry);
-        filing
-            .check_source_validators(&factory_payload(), &ValidatorRegistry::new())
-            .unwrap();
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
     }
 
@@ -10428,11 +10451,24 @@ mod tests {
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry);
-        filing
-            .check_source_validators(&factory_payload(), &ValidatorRegistry::new())
-            .unwrap();
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
+    }
+
+    #[test]
+    fn check_source_validators_skips_without_a_registry() {
+        // No registry wired: the check skips entirely — no reads,
+        // no findings — so a filing without one proceeds exactly as
+        // before.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert!(filing.validator_findings().is_empty());
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -10462,11 +10498,11 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry);
         let mut registry = ValidatorRegistry::new();
         registry.register(&ERROR_VALIDATOR);
+        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
         let err = filing
-            .check_source_validators(&factory_payload(), &registry)
+            .check_source_validators(&factory_payload())
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -19296,6 +19332,8 @@ mod tests {
                     .to_string(),
                 "decision: no open submit request targets foo; filing".to_string(),
                 "decision: skipping the new-dependency check: devel:languages:python is not openSUSE:Factory"
+                    .to_string(),
+                "decision: no source-vs-base validator registry wired; skipping the check"
                     .to_string()
             ]
         );
@@ -19356,6 +19394,8 @@ mod tests {
                 "decision: filing for foo; superseding open submit request(s) 1398492 with the new request"
                     .to_string(),
                 "decision: skipping the new-dependency check: devel:languages:python is not openSUSE:Factory"
+                    .to_string(),
+                "decision: no source-vs-base validator registry wired; skipping the check"
                     .to_string()
             ]
         );

@@ -50,6 +50,7 @@ use crate::local_build::{
 };
 use crate::obs::{DryRun, ObsClient};
 use crate::periodic::{self, PeriodicOs, PeriodicOutcome, PeriodicStatus};
+use crate::validators::ValidatorRegistry;
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -393,7 +394,12 @@ pub fn run_local_build(
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = ObsClient::with_base_and_credentials(&http, &obs_url, credentials)?
         .with_debug(debug.clone());
-    let vertical = LocalBuild::from_config(&client, &effective.config)?.with_debug(debug.clone());
+    // The source-vs-base validator registry: the built-ins run
+    // on every local-build precommit gate.
+    let validators = ValidatorRegistry::new();
+    let vertical = LocalBuild::from_config(&client, &effective.config)?
+        .with_debug(debug.clone())
+        .with_validators(Some(&validators));
     match command {
         LocalBuildCommand::ServiceRun {
             directory,

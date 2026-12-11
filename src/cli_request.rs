@@ -90,7 +90,7 @@ use crate::plan::{add_plan, add_plan_lines};
 use crate::pull_request::{
     OpenPrReader, OpenSubmission, OpenSubmissions, PullRequestClient, PullRequestEndpoint,
 };
-use crate::validators::Finding;
+use crate::validators::{Finding, ValidatorRegistry};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::sync::{
@@ -1691,11 +1691,15 @@ fn file_request(
             if file.without_cleanup {
                 payload = payload.without_cleanup();
             }
+            // The source-vs-base validator registry: the built-ins
+            // run on every filing, live and dry-run alike.
+            let validators = ValidatorRegistry::new();
             let filing = SrFiling::new(client, &dry_run)
                 .with_debug(debug.clone())
                 .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
                 .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
                 .with_gitea_client_error(gitea_error)
+                .with_validators(Some(&validators))
                 .with_allowed_missing_factory_deps(&file.allow_missing_factory_dep);
             let filed_request = match supersede {
                 Some(old_id) => filing.refile(&payload, old_id)?,
@@ -1848,6 +1852,7 @@ fn resolve_file_target(
 /// and an array in live mode, empty when nothing was open. The
 /// change-devel remediation is the rendered command in live mode
 /// and null in dry-run, where the remedy rides the plan instead.
+#[allow(clippy::too_many_arguments)]
 fn file_request_json(
     id: Option<&str>,
     filed: Option<&FiledRequest>,

@@ -981,6 +981,13 @@ pub struct LocalBuild<'a> {
     selinux_relabel: bool,
     podman: PathBuf,
     debug: Debug,
+    /// The source-vs-base validator registry the precommit gate
+    /// runs: `None` (the default) skips the check entirely — no
+    /// reads, no findings — so a gate without a registry proceeds
+    /// exactly as before. The CLI wires the built-in registry; a
+    /// validator is added by registering it there, never by
+    /// touching the gate.
+    validators: Option<&'a ValidatorRegistry>,
     /// Pause between warm retries (fixed). Tests set it to
     /// milliseconds so a retry test does not sleep real seconds.
     warm_retry_delay: Duration,
@@ -1018,6 +1025,7 @@ impl<'a> LocalBuild<'a> {
             selinux_relabel: false,
             podman: PathBuf::from("podman"),
             debug: Debug::disabled(),
+            validators: None,
             warm_retry_delay: WARM_RETRY_DELAY,
             warm_retry_budget: WARM_RETRY_BUDGET,
             warm_retries_used: AtomicU32::new(0),
@@ -1102,6 +1110,15 @@ impl<'a> LocalBuild<'a> {
     /// Report decision lines to `debug` instead of dropping them.
     pub fn with_debug(mut self, debug: Debug) -> Self {
         self.debug = debug;
+        self
+    }
+
+    /// Wire the source-vs-base validator registry the precommit
+    /// gate runs. `None` (the default) skips the check: a gate
+    /// without a registry proceeds exactly as before — see
+    /// [`LocalBuild::precommit_with_deadline`].
+    pub fn with_validators(mut self, validators: Option<&'a ValidatorRegistry>) -> Self {
+        self.validators = validators;
         self
     }
 
@@ -10146,8 +10163,15 @@ impl<'a> LocalBuild<'a> {
         };
         let source_dir = require_source_dir(source_dir)?;
         refuse_obscpio_and_tarball(&source_dir)?;
-        let warnings =
-            self.run_source_validators(&source_dir, project, &ValidatorRegistry::new())?;
+        let warnings = match self.validators {
+            Some(registry) => self.run_source_validators(&source_dir, project, registry)?,
+            None => {
+                self.debug.emit(
+                    "decision: no source-vs-base validator registry wired; skipping the check",
+                );
+                Vec::new()
+            }
+        };
         let pre_checkin = self.run_precheckin(&source_dir, deadline, dry_run)?;
         Ok(PrecommitRecord {
             services,
@@ -27468,7 +27492,8 @@ exit 0
                 );
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let client = client_with(&http);
-            let vertical = vertical(&client, dir.path(), podman);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
             let record = vertical
                 .precommit(&src, Some("home:alice"), 3600, false)
                 .unwrap();
@@ -27512,7 +27537,8 @@ exit 0
                 );
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let client = client_with(&http);
-            let vertical = vertical(&client, dir.path(), podman);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
             let record = vertical
                 .precommit(&src, Some("home:alice"), 3600, false)
                 .unwrap();
@@ -27540,7 +27566,8 @@ exit 0
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let http = FakeHttp::new();
             let client = client_with(&http);
-            let vertical = vertical(&client, dir.path(), podman);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
             let record = vertical.precommit(&src, None, 3600, false).unwrap();
             assert!(record.warnings.is_empty());
         }
@@ -27569,7 +27596,8 @@ exit 0
             );
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let client = client_with(&http);
-            let vertical = vertical(&client, dir.path(), podman);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
             let record = vertical
                 .precommit(&src, Some("home:alice"), 3600, false)
                 .unwrap();
