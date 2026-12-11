@@ -1,13 +1,14 @@
-//! The `changelog` validation/generation layer for `.changes` entries.
-//!
 //! Validation is deterministic, with no LLM: all rules except EntryNeedsDetail are
 //! exact checks, EntryNeedsDetail a `needs-detail` heuristic. Generation emits the
-//! diff-derived skeleton entry (version line, patch and dependency
-//! lists, license lines) plus the upstream NEWS section extracted
-//! from the source tarball — extraction only, never distillation.
-//! The output is a draft for a human to complete: the layer never
-//! files anything, and never silently emits a bare version-only
-//! entry (see [`generate::Generation::needs_detail`]).
+//! diff-derived skeleton entry in the file's established shape — one
+//! version header (`- Update to version X:`) with the details nested
+//! under it as `* ` sub-bullets, never a tarball rename line — plus the upstream NEWS section
+//! extracted from the source tarball — extraction only, never
+//! distillation. The output
+//! is a draft for
+//! a human to complete: the layer never files anything, and never
+//! silently emits a bare version-only entry (see
+//! [`generate::Generation::needs_detail`]).
 //!
 //! The rules are owned by the packaging skill where they already
 //! exist — format and content in

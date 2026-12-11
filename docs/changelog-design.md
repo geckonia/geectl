@@ -1,5 +1,3 @@
-# `changelog` — `.changes` validation and generation
-
 `changelog validate`, `changelog generate` and `changelog identity` work on a package directory on disk,
 before filing, and file nothing. `commit` runs the changelog gate on the
 staged `.changes` entries, before anything is filed.
@@ -166,11 +164,15 @@ Rules skipped for lack of a target are listed in the report with the reason, as 
 
 ## Generation
 
-`generate` emits the diff-derived skeleton entry: the version line,
-patch add/drop lines, source add/remove lines, `Requires:` /
-`BuildRequires:` add/drop lines, and the license line, each with an
-explicit `TODO` reason slot for a gap the diff leaves. The
-upstream NEWS section for the new version, extracted from the source
+`generate` emits the diff-derived skeleton entry in the file's established
+shape: one version header (`- Update to version X:`) with the details
+nested under it as `* ` sub-bullets — patch add/drop lines, source
+add/remove lines, `Requires:` / `BuildRequires:` add/drop lines, and the
+license line, each with an explicit `TODO` reason slot for a gap the diff
+leaves. A tarball rename between the two versions is recorded by the
+version line alone and never listed. A packaging-only change has no version
+line and no header to nest under, so its lines stay flat first-level
+bullets. The upstream NEWS section for the new version, extracted from the source
 tarball on disk, arrives as a `TODO` highlights slot (up to 15 lines,
 wrapped at 67 columns) — the human distills it; the slot counts as
 non-substantive.
