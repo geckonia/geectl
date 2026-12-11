@@ -131,17 +131,18 @@ impl Default for ValidatorRegistry {
     }
 }
 
-/// Split findings by severity: the rendered error findings, and
-/// the rendered warning findings. The call site refuses on the
-/// errors and records the warnings — the split is shared so a
-/// new call site cannot silently drop one side.
-pub fn partition_findings(findings: Vec<Finding>) -> (Vec<String>, Vec<String>) {
+/// Split findings by severity: the error findings, and the
+/// warning findings. The call site refuses on the errors and
+/// records the warnings — the split is shared so a new call site
+/// cannot silently drop one side. Each side renders with
+/// [`Finding::render`].
+pub fn partition_findings(findings: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>) {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     for finding in findings {
         match finding.severity {
-            Severity::Error => errors.push(finding.render()),
-            Severity::Warning => warnings.push(finding.render()),
+            Severity::Error => errors.push(finding),
+            Severity::Warning => warnings.push(finding),
         }
     }
     (errors, warnings)

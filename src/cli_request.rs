@@ -91,6 +91,7 @@ use crate::pull_request::{
     OpenPrReader, OpenSubmission, OpenSubmissions, PullRequestClient, PullRequestEndpoint,
 };
 use crate::table::render_table;
+use crate::validators::Finding;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::sync::{
@@ -1715,6 +1716,10 @@ fn file_request(
             // read skipped or failed: live the JSON and the text
             // name it, dry-run the plan already does.
             let warnings_skipped = filing.open_submission_warnings_skipped();
+            // The source-vs-base validator findings, from the filing
+            // in either mode: live they ride the filing, dry-run
+            // only this record has them.
+            let findings = filing.validator_findings();
             // The no-recorded-devel outcome, from the filing in either
             // mode: live it rides `FiledRequest`, dry-run the filing
             // object records it, since the dry-run path returns none.
@@ -1740,6 +1745,7 @@ fn file_request(
                     json_remediation.as_deref(),
                     &warnings,
                     &warnings_skipped,
+                    &findings,
                 )
             });
             let text = append_no_devel_remediation(
@@ -1754,6 +1760,7 @@ fn file_request(
                     filed_request.as_ref().map(|filed| filed.freshness),
                     &warnings,
                     &warnings_skipped,
+                    &findings,
                 ),
                 remediation.as_deref(),
             );
@@ -1850,6 +1857,7 @@ fn file_request_json(
     remediation: Option<&str>,
     warnings: &[OpenSubmission],
     warnings_skipped: &[String],
+    findings: &[Finding],
 ) -> Value {
     let cve_strings: Vec<&str> = cves.iter().map(CveId::as_str).collect();
     let superseded = filed.map_or(Value::Null, |filed| {
@@ -1883,6 +1891,19 @@ fn file_request_json(
                 .collect(),
         ),
         "warnings_skipped": warnings_skipped,
+        "validator_findings": Value::Array(
+            findings.iter().map(validator_finding_json).collect(),
+        ),
+    })
+}
+
+/// The JSON for one source-vs-base validator finding: its
+/// severity, the rule that fired, and the message.
+fn validator_finding_json(finding: &Finding) -> Value {
+    json!({
+        "severity": finding.severity.as_str(),
+        "rule": finding.rule,
+        "message": finding.message,
     })
 }
 
@@ -2001,6 +2022,7 @@ fn file_request_text(
     freshness: Option<FreshnessOutcome>,
     warnings: &[OpenSubmission],
     warnings_skipped: &[String],
+    findings: &[Finding],
 ) -> String {
     let cves = if cves.is_empty() {
         String::new()
@@ -2062,6 +2084,9 @@ fn file_request_text(
         }
         for skipped in warnings_skipped {
             text.push_str(&format!("\nwarning: {skipped}"));
+        }
+        for finding in findings {
+            text.push_str(&format!("\n{}", finding.render()));
         }
     }
     text
@@ -5633,7 +5658,7 @@ mod tests {
         let file = sample_file_args();
         let cves = parse_cves(&file);
         assert_eq!(
-            file_request_text(Some("123"), None, None, &file, &cves, None, &[], &[]),
+            file_request_text(Some("123"), None, None, &file, &cves, None, &[], &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         assert_eq!(
@@ -5644,7 +5669,7 @@ mod tests {
                 &file,
                 &cves,
                 None
-            , &[], &[]),
+            , &[], &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122"
         );
         // A filing that supersedes several requests names them all,
@@ -5658,15 +5683,15 @@ mod tests {
                 &file,
                 &cves,
                 None
-            , &[], &[]),
+            , &[], &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234), superseded 122, 121"
         );
         assert_eq!(
-            file_request_text(None, None, None, &file, &cves, None, &[], &[]),
+            file_request_text(None, None, None, &file, &cves, None, &[], &[], &[]),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         assert_eq!(
-            file_request_text(None, Some("122"), None, &file, &cves, None, &[], &[]),
+            file_request_text(None, Some("122"), None, &file, &cves, None, &[], &[], &[]),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) and supersede 122"
         );
         // The CVE ids belong to the new request: the parenthetical
@@ -5679,6 +5704,7 @@ mod tests {
             &file,
             &cves,
             None,
+            &[],
             &[],
             &[],
         );
@@ -5697,8 +5723,18 @@ mod tests {
         };
         let lower_cves = parse_cves(&lower);
         assert!(
-            file_request_text(Some("123"), None, None, &lower, &lower_cves, None, &[], &[])
-                .contains("(CVE-2026-1234)"),
+            file_request_text(
+                Some("123"),
+                None,
+                None,
+                &lower,
+                &lower_cves,
+                None,
+                &[],
+                &[],
+                &[]
+            )
+            .contains("(CVE-2026-1234)"),
             "lowercase CVE must render normalized"
         );
         // No CVE claimed: no suffix — the description and the
@@ -5708,7 +5744,7 @@ mod tests {
             ..sample_file_args()
         };
         assert_eq!(
-            file_request_text(Some("123"), None, None, &plain, &[], None, &[], &[]),
+            file_request_text(Some("123"), None, None, &plain, &[], None, &[], &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo"
         );
         let two = FileArgs {
@@ -5717,10 +5753,30 @@ mod tests {
         };
         let two_cves = parse_cves(&two);
         assert!(
-            file_request_text(Some("123"), None, None, &two, &two_cves, None, &[], &[])
-                .ends_with("(CVE-2026-1234, CVE-2026-5678)"),
+            file_request_text(
+                Some("123"),
+                None,
+                None,
+                &two,
+                &two_cves,
+                None,
+                &[],
+                &[],
+                &[]
+            )
+            .ends_with("(CVE-2026-1234, CVE-2026-5678)"),
             "{}",
-            file_request_text(Some("123"), None, None, &two, &two_cves, None, &[], &[])
+            file_request_text(
+                Some("123"),
+                None,
+                None,
+                &two,
+                &two_cves,
+                None,
+                &[],
+                &[],
+                &[]
+            )
         );
     }
 
@@ -5740,7 +5796,7 @@ mod tests {
                 &file,
                 &cves,
                 Some(FreshnessOutcome::SkippedNoToken)
-            , &[], &[]),
+            , &[], &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) (freshness check skipped: no Gitea token configured)"
         );
         assert_eq!(
@@ -5751,11 +5807,11 @@ mod tests {
                 &file,
                 &cves,
                 Some(FreshnessOutcome::SkippedNoClient)
-            , &[], &[]),
+            , &[], &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234) (freshness check skipped: no Gitea client configured)"
         );
         assert_eq!(
-            file_request_text(Some("123"), None, None, &file, &cves, None, &[], &[]),
+            file_request_text(Some("123"), None, None, &file, &cves, None, &[], &[], &[]),
             "filed request 123 for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
     }
@@ -6272,7 +6328,7 @@ mod tests {
             no_recorded_devel: None,
             freshness: FreshnessOutcome::SkippedNoClient,
         };
-        let value = file_request_json(Some("123"), Some(&filed), &file, &cves, None, &[], &[]);
+        let value = file_request_json(Some("123"), Some(&filed), &file, &cves, None, &[], &[], &[]);
         assert_eq!(value["id"], json!(123));
         assert_eq!(value["superseded"], json!([122]));
         assert_eq!(value["freshness"], "skipped_no_client");
@@ -6285,18 +6341,19 @@ mod tests {
             freshness: FreshnessOutcome::SkippedNoClient,
         };
         assert_eq!(
-            file_request_json(Some("123"), Some(&empty), &file, &cves, None, &[], &[])
+            file_request_json(Some("123"), Some(&empty), &file, &cves, None, &[], &[], &[])
                 ["superseded"],
             json!([])
         );
         assert_eq!(
-            file_request_json(Some("123"), Some(&empty), &file, &cves, None, &[], &[])["freshness"],
+            file_request_json(Some("123"), Some(&empty), &file, &cves, None, &[], &[], &[])
+                ["freshness"],
             "skipped_no_client"
         );
         // A dry-run id of None reads as null, and so do the
         // superseded ids — the open requests are unknown there.
         assert_eq!(
-            file_request_json(None, None, &file, &cves, None, &[], &[])["superseded"],
+            file_request_json(None, None, &file, &cves, None, &[], &[], &[])["superseded"],
             serde_json::Value::Null
         );
         assert_eq!(value["source_project"], "home:alice:branches:test");
@@ -6321,11 +6378,11 @@ mod tests {
                 &file,
                 &cves,
                 Some(&value)
-            , &[], &[])["no_recorded_devel_remediation"],
+            , &[], &[], &[])["no_recorded_devel_remediation"],
             "record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
         );
         assert_eq!(
-            file_request_json(Some("123"), Some(&filed), &file, &cves, None, &[], &[])
+            file_request_json(Some("123"), Some(&filed), &file, &cves, None, &[], &[], &[])
                 ["no_recorded_devel_remediation"],
             serde_json::Value::Null
         );
@@ -6344,6 +6401,7 @@ mod tests {
                 &lower_cves,
                 None,
                 &[],
+                &[],
                 &[]
             )["cve"],
             json!(["CVE-2026-1234"])
@@ -6354,13 +6412,69 @@ mod tests {
             ..sample_file_args()
         };
         assert_eq!(
-            file_request_json(Some("123"), Some(&filed), &plain, &[], None, &[], &[])["cve"],
+            file_request_json(Some("123"), Some(&filed), &plain, &[], None, &[], &[], &[])["cve"],
             json!([])
         );
         // A dry-run id of None reads as null.
         assert_eq!(
-            file_request_json(None, None, &file, &cves, None, &[], &[])["id"],
+            file_request_json(None, None, &file, &cves, None, &[], &[], &[])["id"],
             serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn file_request_json_carries_validator_findings() {
+        let file = sample_file_args();
+        let cves = parse_cves(&file);
+        let findings = vec![Finding::warning(
+            "copyright-holder-removed",
+            "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec".to_string(),
+        )];
+        let value = file_request_json(Some("123"), None, &file, &cves, None, &[], &[], &findings);
+        assert_eq!(value["validator_findings"][0]["severity"], "warning");
+        assert_eq!(
+            value["validator_findings"][0]["rule"],
+            "copyright-holder-removed"
+        );
+        assert!(
+            value["validator_findings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Ioda-Net"),
+            "finding message carries the dropped holder: {value}"
+        );
+    }
+
+    #[test]
+    fn file_request_text_renders_validator_findings_live_only() {
+        let file = sample_file_args();
+        let cves = parse_cves(&file);
+        let findings = vec![Finding::warning(
+            "copyright-holder-removed",
+            "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec".to_string(),
+        )];
+        // Live: the finding rides the filed line.
+        let text = file_request_text(
+            Some("123"),
+            None,
+            None,
+            &file,
+            &cves,
+            None,
+            &[],
+            &[],
+            &findings,
+        );
+        assert!(
+            text.contains("warning: copyright-holder-removed: dropped copyright holder"),
+            "live text carries the finding: {text}"
+        );
+        // Dry-run: the would-file line stays bare — the finding
+        // rides the dry-run plan, not the text.
+        let dry = file_request_text(None, None, None, &file, &cves, None, &[], &[], &findings);
+        assert!(
+            !dry.contains("copyright-holder-removed"),
+            "dry-run text stays bare: {dry}"
         );
     }
 
@@ -6410,13 +6524,14 @@ mod tests {
             None,
             &warnings,
             &[],
+            &[],
         );
         assert_eq!(value["warnings"][0]["reference"], "obs:1398493");
         assert_eq!(value["warnings"][0]["ownership"], "theirs");
         assert_eq!(value["warnings"][0]["direction"], "to_package");
         // Dry-run: the warnings ride the payload too.
         assert_eq!(
-            file_request_json(None, None, &file, &cves, None, &warnings, &[])["warnings"][0]
+            file_request_json(None, None, &file, &cves, None, &warnings, &[], &[])["warnings"][0]
                 ["reference"],
             "obs:1398493"
         );
@@ -6429,6 +6544,7 @@ mod tests {
             None,
             &warnings,
             &[],
+            &[],
         );
         assert_eq!(
             text,
@@ -6436,7 +6552,7 @@ mod tests {
         );
         // Dry-run text stays the would-file line.
         assert_eq!(
-            file_request_text(None, None, None, &file, &cves, None, &warnings, &[]),
+            file_request_text(None, None, None, &file, &cves, None, &warnings, &[], &[]),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
         // A warnings read the filing could not complete is named
@@ -6453,6 +6569,7 @@ mod tests {
             None,
             &warnings,
             &skipped,
+            &[],
         );
         assert_eq!(value["warnings_skipped"][0], skipped[0]);
         assert_eq!(value["warnings"][0]["reference"], "obs:1398493");
@@ -6465,6 +6582,7 @@ mod tests {
             None,
             &warnings,
             &skipped,
+            &[],
         );
         assert_eq!(
             text,
@@ -6473,7 +6591,7 @@ mod tests {
         // Dry-run text stays the would-file line even with a
         // skipped read: the skip rides the plan, not the text.
         assert_eq!(
-            file_request_text(None, None, None, &file, &cves, None, &warnings, &skipped),
+            file_request_text(None, None, None, &file, &cves, None, &warnings, &skipped, &[]),
             "dry-run: would file request for home:alice:branches:test/foo to devel:languages:python/foo (CVE-2026-1234)"
         );
     }
