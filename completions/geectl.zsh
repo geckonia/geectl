@@ -7489,7 +7489,7 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \
 'package-log:Show the commit history of a package' \
-'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a differing binary file fails the call' \
+'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
 'set-project-meta:Set a project'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'package-meta:Show a package'\''s meta (title, description, persons, devel project). Reads the authenticated route when credentials are configured, the public route otherwise' \
@@ -7514,8 +7514,8 @@ _geectl__subcmd__help__subcmd__remote_commands() {
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
-'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
-'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
+'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests; a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
+'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
@@ -8682,7 +8682,7 @@ _geectl__subcmd__remote_commands() {
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \
 'package-log:Show the commit history of a package' \
-'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a differing binary file fails the call' \
+'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
 'set-project-meta:Set a project'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'package-meta:Show a package'\''s meta (title, description, persons, devel project). Reads the authenticated route when credentials are configured, the public route otherwise' \
@@ -8708,8 +8708,8 @@ _geectl__subcmd__remote_commands() {
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
-'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
-'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
+'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests; a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
+'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
@@ -8850,7 +8850,7 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'list-staging-projects:List the staging projects of a workflow project' \
 'staging-project:Show one staging project of a workflow project' \
 'package-log:Show the commit history of a package' \
-'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a differing binary file fails the call' \
+'revision-patch:Show the per-file diff of one revision against the previous one. Computed client-side from per-file reads (the library lists both revisions and cats each changed file); a file whose bytes are not valid UTF-8 is listed binary (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'project-meta:Show a project'\''s meta (title, description, persons, repositories)' \
 'set-project-meta:Set a project'\''s meta, field by field or whole from a file. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the write. Field flags change only the given fields; the rest of the meta is kept as it is. Clear a field with \`--from-file\`\: fields the file omits are cleared' \
 'package-meta:Show a package'\''s meta (title, description, persons, devel project). Reads the authenticated route when credentials are configured, the public route otherwise' \
@@ -8875,8 +8875,8 @@ _geectl__subcmd__remote__subcmd__help_commands() {
 'group-members:List the members of a group\: the logins of its members, in server order. The membership read a consumer uses to prove the acting identity holds a group-asked review' \
 'link-target:Show the link target of a package, when it is a link' \
 'expand-link:Expand a link three ways against its baserev\: the merged file listing OBS holds for the package. A branch link (a \`<branch/>\` patch and a baserev) merges as OBS does\: a file the branch changed, added or removed against the target at baserev is the branch'\''s; any other is the target'\''s as it is now, or at the link'\''s rev. A plain link overlays the package'\''s own files on the target'\''s. A package that is not a link lists its own files' \
-'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests and a differing binary file fails the call' \
-'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file fails the call' \
+'project-diff:Diff two projects, package by package. Computed client-side\: the library lists both projects and reads every file of every differing package, so a large diff issues many requests; a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
+'diff-packages:Diff two packages, file by file. Computed client-side\: the library diffs the two file lists and cats each changed file, so a differing binary file is listed (\`binary\: true\`, with its md5 and size) instead of a diff' \
 'devel-project:Show the devel project and devel package of a package, when it has one' \
 'versions:Show the package'\''s version in every still-supported product (Factory, Leap, SLE Backports, SLFO)\: the version matrix a CVE triage or an update decision reads before judging whether a fix has landed everywhere. A product that does not carry the package reports no version' \
 'repo-add:Add a repository to a project. A mutation\: dry-run is the default (only the plan is printed); \`--live\` performs the addition' \
