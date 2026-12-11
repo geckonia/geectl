@@ -211,9 +211,10 @@ pub enum RequestCommand {
     /// list empty, so `complete` is the authority. The payload
     /// also carries `cut_off` naming why the run stopped
     /// (`"deadline"` or `"interrupted"`, `null` when complete).
-    /// A SIGTERM cuts the run off the same way. The exit code is 0
-    /// when every
-    /// package was looked up and nothing needs action, 48 when any
+    /// A SIGTERM cuts the run off the same way; a second SIGTERM
+    /// kills the run at once, even mid-lookup. The exit code is 0
+    /// when every package was looked up and nothing needs action,
+    /// 48 when any
     /// result is UNKNOWN or the run was cut off, else 49 when
     /// something needs action (DUE, MINE-DECLINED, a stale forward,
     /// FOREIGN-DECLINED).
@@ -3825,6 +3826,15 @@ fn render_request_list(header: &str, requests: &[Request]) -> String {
 /// new lookup. A run that never arms it never reads it.
 static FORWARD_CHECK_INTERRUPTED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
+/// Whether the SIGTERM handler pair is installed: the shutdown
+/// and the flag setter register exactly once — see
+/// `arm_forward_check_interrupt`.
+static FORWARD_CHECK_INTERRUPT_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Exit code when a second SIGTERM kills a forward-check run
+/// mid-lookup: the shell convention for death by SIGTERM, 128 + 15.
+const FORWARD_CHECK_SECOND_SIGTERM_EXIT: i32 = 143;
+
 /// The SIGTERM cut-off flag, created on first use.
 fn forward_check_interrupted_flag() -> &'static Arc<AtomicBool> {
     FORWARD_CHECK_INTERRUPTED.get_or_init(|| Arc::new(AtomicBool::new(false)))
@@ -3832,21 +3842,28 @@ fn forward_check_interrupted_flag() -> &'static Arc<AtomicBool> {
 
 /// Clear and arm the SIGTERM cut-off for a forward-check run: a
 /// SIGTERM during the run stops new lookups, and the run reports
-/// the unreached packages as UNKNOWN with the partial payload.
-/// The handler stays installed for the run: it only sets the
-/// flag, so a second SIGTERM sets it again instead of killing
-/// the process. The run ends after the in-flight lookup
-/// finishes — the flag is checked between the decision steps as
-/// well as between lookups — so a slow lookup can delay it up
-/// to the read-timeout chain; that is bounded, not a hang, and
-/// SIGINT is the immediate stop. (Restoring the default
-/// disposition would need an unsafe signal call, which this
-/// crate forbids, and the registry's safe unregister leaves the
-/// handler installed.)
+/// the unreached packages as UNKNOWN with the partial payload. A
+/// second SIGTERM kills the run at once, even in the middle of a
+/// lookup: the conditional shutdown is registered before the flag
+/// setter, so the first signal only arms it — the flag is still
+/// false when it runs — and the second finds the flag set and
+/// exits with 143. The pair is installed once per process:
+/// registering it twice would run the second shutdown after the
+/// first setter, so a first signal would kill the run.
 /// Registration failure degrades to the deadline only: the run
 /// still cuts off on time, just not on the signal.
 fn arm_forward_check_interrupt(debug: &Debug) {
     forward_check_interrupted_flag().store(false, Ordering::Relaxed);
+    if FORWARD_CHECK_INTERRUPT_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Err(err) = signal_hook::flag::register_conditional_shutdown(
+        signal_hook::consts::SIGTERM,
+        FORWARD_CHECK_SECOND_SIGTERM_EXIT,
+        Arc::clone(forward_check_interrupted_flag()),
+    ) {
+        debug.emit(&format!("forward-check: SIGTERM shutdown not armed: {err}"));
+    }
     if let Err(err) = signal_hook::flag::register(
         signal_hook::consts::SIGTERM,
         Arc::clone(forward_check_interrupted_flag()),
