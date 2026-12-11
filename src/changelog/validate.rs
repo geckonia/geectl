@@ -22,6 +22,7 @@
 //! reason, never passed silently. A failed lookup (the target cannot
 //! be read at all) is the caller's error, not a skip — see the CLI.
 
+use super::files::needs_no_source_line;
 use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
     added_entry_spans, normalize_changes_content, parse_changes, ChangesFile, Entry,
@@ -464,8 +465,10 @@ pub fn validate(
     }
 
     // FilesReferencedInSpec: every file in the directory is referenced in the spec as a
-    // source or a patch. The spec and `.changes` files are the
-    // package itself; `_`-prefixed files are service/link state.
+    // source or a patch. The exemption set is the shared one in
+    // `super::files`: the server source validator's skip list plus
+    // geectl's established exemptions, so the rule cannot drift from
+    // `check source-files` again.
     let referenced: BTreeSet<&str> = parsed
         .specs
         .values()
@@ -477,11 +480,7 @@ pub fn validate(
         })
         .collect();
     for file in local.files.keys() {
-        if file.ends_with(".spec")
-            || file.ends_with(".changes")
-            || file.starts_with('_')
-            || file.starts_with('.')
-        {
+        if needs_no_source_line(file) {
             continue;
         }
         let named = referenced
@@ -4348,6 +4347,42 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == Rule::FilesReferencedInSpec && f.file == "stray.txt"));
+    }
+
+    #[test]
+    fn files_referenced_in_spec_exempts_the_service_archives() {
+        // The npm `node_modules` service layout (devel:tools/codenomad):
+        // the `.obscpio` archive and its `.obsinfo` metadata sit next
+        // to the tarball the spec names, and the server source validator
+        // skips both — so does this rule, along with the rest of the
+        // validator's skip list.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+            ("node_modules.obscpio", "archive"),
+            ("node_modules.obsinfo", "metadata"),
+            ("foo.dsc", "debian"),
+            ("foo.orig", "orig"),
+            ("backup~", "backup"),
+            ("PKGBUILD", "arch"),
+            ("appimage.yml", "appimage"),
+            ("debian.series", "series"),
+            ("debian.foo.install", "install"),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::FilesReferencedInSpec),
+            "findings: {:?}",
+            report.findings
+        );
     }
 
     #[test]
