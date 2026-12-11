@@ -4,7 +4,10 @@
 //! version header (`- Update to version X:`) with the details nested
 //! under it as `* ` sub-bullets, never a tarball rename line — plus the upstream NEWS section
 //! extracted from the source tarball — extraction only, never
-//! distillation. The output
+//! distillation. Validation enforces the same shape on the newest
+//! entries: a flat detail bullet after the update line and before
+//! its first sub-bullet, a tarball add naming any claimed version or
+//! a drop pairing with one are findings, not just format. The output
 //! is a draft for
 //! a human to complete: the layer never files anything, and never
 //! silently emits a bare version-only entry (see

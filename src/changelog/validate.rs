@@ -1127,6 +1127,32 @@ fn check_entry_format(
                 });
             }
         }
+        // Tarball bookkeeping lines and flat detail bullets after
+        // the update line: the mangled-entry shape. Both read the entry's
+        // bullets, so they run here, on the same newest entries the
+        // rest of the format lint covers.
+        for (line_no, archive) in tarball_noise_lines(entry) {
+            report.findings.push(Finding {
+                rule: Rule::ChangesFileFormat,
+                file: changes_name.to_string(),
+                line: line_no,
+                upper_line: None,
+                message: format!(
+                    "bullet records a tarball add/drop ({archive}) the version line already implies — drop the packaging-noise line"
+                ),
+            });
+        }
+        for (line_no, update) in unnested_detail_lines(entry) {
+            report.findings.push(Finding {
+                rule: Rule::ChangesFileFormat,
+                file: changes_name.to_string(),
+                line: line_no,
+                upper_line: None,
+                message: format!(
+                    "detail bullet after `{update}` is not nested under it — group the update's changes as `* ` sub-bullets under the update line"
+                ),
+            });
+        }
     }
 }
 
@@ -1167,6 +1193,9 @@ fn names_request(text: &str) -> bool {
         return true;
     }
     // `sr#123456` / `SR 123456` / `rq 123456` / `request #123456`.
+    // Byte offsets, but a whole character at a time: stepping one
+    // byte would slice inside a multi-byte character (`Tomáš`) and
+    // panic, so a non-ASCII bullet must not crash the validator.
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1196,7 +1225,7 @@ fn names_request(text: &str) -> bool {
                 return true;
             }
         }
-        i += 1;
+        i += rest.chars().next().map_or(1, |c| c.len_utf8());
     }
     false
 }
@@ -1249,6 +1278,240 @@ pub(crate) fn archive_stem(archive: &str) -> &str {
         }
     }
     archive
+}
+
+/// The stem with its version-like components stripped:
+/// `foo-2.0` reads as `foo`, `geectl-2.0` as `geectl`. Two
+/// archives with the same stripped stem and different stems are a
+/// rename pair — the version line is the record of it.
+fn strip_version_components(stem: &str) -> String {
+    stem.split(['-', '_'])
+        .filter(|component| !is_version_token(&normalize_version_token(component)))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Whether the archive names the claimed version: some
+/// `-`/`_`-separated component of its stem reads as that version
+/// under the one RPM ordering.
+fn archive_names_version(archive: &str, claimed: &str) -> bool {
+    archive_stem(archive).split(['-', '_']).any(|component| {
+        let token = normalize_version_token(component);
+        is_version_token(&token) && VersionKey::new(&token) == VersionKey::new(claimed)
+    })
+}
+
+/// The add/drop direction and archive a bullet records, when the
+/// bullet is an add/drop of a release archive: `- Add
+/// foo-2.0.tar.zst`, `* Drop foo-1.0.tar.zst`. The verb reads in
+/// either tense and case-insensitively (`added`, `dropped`), with
+/// an optional `also` before it and an optional determiner after
+/// it (`Add the foo-2.0.tar.zst`, `Also add foo-2.0.tar.zst`), and
+/// the archive is the first token after those, with surrounding
+/// punctuation stripped — so a trailing period
+/// (`foo-2.0.tar.zst.`), a trailing parenthetical (`foo-2.0.tar.zst
+/// (boo#1234567)`), and a lowercase verb (`add foo-2.0.tar.zst`)
+/// still read as bookkeeping. Everything after the archive must be
+/// a parenthetical, another archive, or a joiner word (`and`, a
+/// second `add`/`drop`, `also`, a determiner) — anything else is
+/// prose, not a bookkeeping line.
+fn archive_bookkeeping_line(text: &str) -> Option<(&'static str, String)> {
+    let trimmed = text.trim_start();
+    let rest = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .unwrap_or(trimmed);
+    let mut words = rest.split_whitespace();
+    let first = words.next()?;
+    let direction = match first.to_lowercase().as_str() {
+        "also" => match words.next()?.to_lowercase().as_str() {
+            "add" | "added" => "added",
+            "drop" | "dropped" => "dropped",
+            _ => return None,
+        },
+        "add" | "added" => "added",
+        "drop" | "dropped" => "dropped",
+        _ => return None,
+    };
+    let mut token = words.next()?;
+    if token.eq_ignore_ascii_case("the")
+        || token.eq_ignore_ascii_case("a")
+        || token.eq_ignore_ascii_case("an")
+    {
+        token = words.next()?;
+    }
+    let archive = token
+        .trim_start_matches(['(', '['])
+        .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+    if archive.is_empty() || !is_archive_file(archive) {
+        return None;
+    }
+    let remainder: String = words.collect::<Vec<_>>().join(" ");
+    let remainder = strip_parenthesized(&remainder);
+    for token in remainder.split_whitespace() {
+        let token = token.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if token.is_empty()
+            || token.eq_ignore_ascii_case("and")
+            || token.eq_ignore_ascii_case("add")
+            || token.eq_ignore_ascii_case("added")
+            || token.eq_ignore_ascii_case("drop")
+            || token.eq_ignore_ascii_case("dropped")
+            || token.eq_ignore_ascii_case("also")
+            || token.eq_ignore_ascii_case("the")
+            || token.eq_ignore_ascii_case("a")
+            || token.eq_ignore_ascii_case("an")
+        {
+            continue;
+        }
+        if is_archive_file(token) {
+            continue;
+        }
+        return None;
+    }
+    Some((direction, archive.to_string()))
+}
+
+/// `text` with its parenthesized groups removed: `(boo#1234567)`
+/// and `(see boo#1234567)` both read as nothing, so the remainder
+/// of a bookkeeping line is only archives and joiners.
+fn strip_parenthesized(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0;
+    for c in text.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Tarball bookkeeping lines in an entry: (line, archive) for every
+/// add/drop line recording a release archive the version line
+/// already implies. An added archive is noise when it names any
+/// version the entry claims — the main update line or a second one
+/// (`- Update to 3.0` after `- Update to 2.0`), or a component
+/// update (`Update bar to 3.0`); a dropped one is noise when it
+/// pairs with such an added archive of the same stem modulo the
+/// version component. Without a claimed version there is no version
+/// line to imply anything: an add/drop pair is the only record of
+/// a real tarball change (a re-roll), not noise — and a drop paired
+/// with a non-noise add is a real removal, not bookkeeping.
+fn tarball_noise_lines(entry: &Entry) -> Vec<(usize, String)> {
+    let bullets = entry.bullets();
+    let claimed: Vec<String> = bullets
+        .iter()
+        .filter_map(|(_, text, _)| {
+            claimed_update_version(text).or_else(|| component_update_version(text))
+        })
+        .collect();
+    let mut adds: Vec<(usize, String)> = Vec::new();
+    let mut drops: Vec<(usize, String)> = Vec::new();
+    for (line_no, text, _) in &bullets {
+        let Some((direction, archive)) = archive_bookkeeping_line(text) else {
+            continue;
+        };
+        match direction {
+            "added" => adds.push((*line_no, archive)),
+            _ => drops.push((*line_no, archive)),
+        }
+    }
+    let mut lines: Vec<(usize, String)> = Vec::new();
+    let mut noise_adds: Vec<(usize, String)> = Vec::new();
+    for (line_no, archive) in &adds {
+        if claimed
+            .iter()
+            .any(|version| archive_names_version(archive, version))
+        {
+            noise_adds.push((*line_no, archive.clone()));
+        }
+    }
+    lines.extend(noise_adds.iter().cloned());
+    for (line_no, archive) in &drops {
+        let drop_stem = archive_stem(archive);
+        let paired = noise_adds.iter().any(|(_, added)| {
+            let added_stem = archive_stem(added);
+            strip_version_components(added_stem) == strip_version_components(drop_stem)
+                && added_stem != drop_stem
+        });
+        if paired {
+            lines.push((*line_no, archive.clone()));
+        }
+    }
+    lines
+}
+
+/// Flat detail bullets after the entry's version-update line:
+/// (line, update line) for every first-level `- ` bullet that is
+/// substantive detail of the update but is not nested under it as
+/// a `* ` sub-bullet. Only the flat bullets before the update
+/// group's first sub-bullet count: once the group has a sub-bullet,
+/// a flat bullet starts a new group — a separate packaging change,
+/// or a second component update, has a legitimate flat form there.
+/// A second update line starts a new group of its own, so its flat
+/// details count again, against its own line. A flat bullet before
+/// that was not nested: the mangled-entry shape. Mechanical lines stay flat
+/// — the generator's mechanical record — as do URL-only lines,
+/// degenerate bullets, and a flat bullet that heads its own
+/// sub-bullet group (a `:`-terminated header, or any flat bullet
+/// with `* ` bullets under it before the next flat bullet). The
+/// anchor is the update line at any indent: a nested update line
+/// still heads its group.
+fn unnested_detail_lines(entry: &Entry) -> Vec<(usize, String)> {
+    let bullets = entry.bullets();
+    let Some(update_at) = bullets
+        .iter()
+        .position(|(_, text, _)| update_line(text).is_some())
+    else {
+        return Vec::new();
+    };
+    let update_line_text = bullets[update_at].1.clone();
+    let mut lines = Vec::new();
+    let mut group_started = false;
+    let mut current_update = update_line_text;
+    for i in update_at + 1..bullets.len() {
+        let (line_no, text, indent) = &bullets[i];
+        if *indent > 0 {
+            // The update group has a sub-bullet: later flat bullets
+            // are new groups, not unnested details of the update.
+            group_started = true;
+            continue;
+        }
+        if !text.starts_with("- ") {
+            continue;
+        }
+        if update_line(text).is_some() || component_update_version(text).is_some() {
+            // A second update line starts a new update group: its
+            // own flat details count again, against its own line.
+            // A component update (`Update bar to 3.0`) is an update
+            // line in its own right, not a detail of the main bump.
+            current_update = text.clone();
+            group_started = false;
+            continue;
+        }
+        if group_started {
+            continue;
+        }
+        // A flat bullet that heads its own group is a header, not
+        // a stray detail: it ends with a colon, or sub-bullets sit
+        // under it before the next flat bullet.
+        let heads_group = text.trim_end().ends_with(':')
+            || bullets[i + 1..]
+                .iter()
+                .take_while(|(_, _, indent)| *indent != 0)
+                .any(|(_, _, indent)| *indent == 2);
+        if heads_group
+            || is_mechanical_bullet(text)
+            || is_url_only_line(text)
+            || is_degenerate_bullet(text)
+        {
+            continue;
+        }
+        lines.push((*line_no, current_update.clone()));
+    }
+    lines
 }
 
 /// SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence-target, ChangesFileFormat-old-entries, and the entry count — the
@@ -1821,12 +2084,83 @@ fn check_entry_claims(
 }
 
 /// The version an update line claims, when it names one: the first
-/// token after the update prefix, normalised for comparison.
+/// token after the update prefix, normalised for comparison. The
+/// house header names the version after the word `version`
+/// (`- Update to version 2.0:`) — the same read the generator's
+/// bullet reader makes, so the claim check applies to it too.
 fn claimed_update_version(text: &str) -> Option<String> {
     let rest = update_line(text)?;
+    // Skip the `version` word itself, in any case: `version 2.0:`
+    // and `Version 2.0:` both claim `2.0`, while a bare `version`
+    // with nothing after it claims nothing. `get(..7)` is None
+    // when byte 7 is not a char boundary, so the slice below is
+    // safe.
+    let rest = if rest
+        .get(.."version".len())
+        .is_some_and(|word| word.eq_ignore_ascii_case("version"))
+    {
+        let after = &rest["version".len()..];
+        if after.starts_with([' ', ':']) {
+            after.trim_start_matches([' ', ':'])
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
     let first = rest.split_whitespace().next()?;
     let claimed = normalize_version_token(first);
     if is_version_token(&claimed) {
+        Some(claimed)
+    } else {
+        None
+    }
+}
+
+/// The version a component update claims: `Update bar to 3.0`
+/// claims `3.0`, with an optional `version` word after `to`, and
+/// the component name may be several words with a determiner
+/// (`Update the bar to 3.0`, `Update foo bar to 3.0`). The claimed
+/// version must be dotted: `Update the timeout to 30 seconds` is
+/// prose, not a component update — a bare number after `to` is a
+/// count or a limit, not a release. A component at a bare-integer
+/// version (`Update bar to 3`) claims nothing, so its tarballs pass;
+/// that is the price of not flagging every timeout change as a
+/// version claim. Tarball-only — `check_version_claim` must not
+/// read it, because a component update is not a claim about the
+/// spec's `Version:`; the main update line (`- Update to 30`) is an
+/// explicit version statement and keeps reading a bare number.
+/// Only the `Update <name> to <version>` shape reads this way:
+/// `Update the docs` has no `to <version>` tail, and `Update to
+/// 2.0` is the main update line, already read above.
+fn component_update_version(text: &str) -> Option<String> {
+    let stripped = text.trim_start();
+    let stripped = stripped
+        .strip_prefix("- ")
+        .or_else(|| stripped.strip_prefix("* "))
+        .or_else(|| stripped.strip_prefix("+ "))
+        .unwrap_or(stripped);
+    let tokens: Vec<&str> = stripped.split_whitespace().collect();
+    if tokens.len() < 4 || !tokens[0].eq_ignore_ascii_case("update") {
+        return None;
+    }
+    // The component name is one or more tokens, then `to`, then the
+    // version. `Update to 2.0` has `to` at index 1 and is the main
+    // update line, not a component.
+    let to_at = tokens.iter().position(|t| t.eq_ignore_ascii_case("to"))?;
+    if to_at < 2 {
+        return None;
+    }
+    let mut idx = to_at + 1;
+    if idx < tokens.len()
+        && (tokens[idx].eq_ignore_ascii_case("version")
+            || tokens[idx].eq_ignore_ascii_case("version:"))
+    {
+        idx += 1;
+    }
+    let token = tokens.get(idx)?;
+    let claimed = normalize_version_token(token);
+    if claimed.contains('.') && is_version_token(&claimed) {
         Some(claimed)
     } else {
         None
@@ -2168,15 +2502,11 @@ fn check_bare_update(
         // without one the entry still needs its own summary. A
         // version-named update line keeps the version message; a
         // bare `Update ...` line without one gets the generic one.
-        let names_version = update_lines.iter().any(|(_, text, _)| {
-            update_line(text).is_some_and(|rest| {
-                let first = rest.split_whitespace().next().unwrap_or("");
-                // The same strict read the claim check uses: a
-                // token the claim check rejects must not message
-                // as version-named here.
-                is_version_token(&normalize_version_token(first))
-            })
-        });
+        // The read is `claimed_update_version`, so the house header
+        // (`- Update to version 2.0:`) names its version here too.
+        let names_version = update_lines
+            .iter()
+            .any(|(_, text, _)| claimed_update_version(text).is_some());
         let message = if names_version {
             match options.news_section {
                 Some(section) if !section.trim().is_empty() => {
@@ -2797,6 +3127,9 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
 }
 
 /// Full `CVE-YYYY-NNNN` ids in a text (4+ digits in the second group).
+/// Byte offsets, but a whole character at a time: stepping one byte
+/// would slice inside a multi-byte character and panic, so a
+/// non-ASCII bullet must not crash the validator.
 fn full_cve_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let upper = text.to_uppercase();
@@ -2818,12 +3151,14 @@ fn full_cve_ids(text: &str) -> Vec<String> {
                 }
             }
         }
-        i += 1;
+        i += upper[i..].chars().next().map_or(1, |c| c.len_utf8());
     }
     ids
 }
 
-/// `CVE-` occurrences that are not full ids.
+/// `CVE-` occurrences that are not full ids. Byte offsets, but a
+/// whole character at a time (see `full_cve_ids`): a non-ASCII
+/// bullet must not crash the validator.
 fn partial_cve_ids(text: &str) -> Vec<String> {
     let full = full_cve_ids(text);
     let mut partials = Vec::new();
@@ -2841,7 +3176,7 @@ fn partial_cve_ids(text: &str) -> Vec<String> {
             }
             i += 4 + token.len();
         } else {
-            i += 1;
+            i += upper[i..].chars().next().map_or(1, |c| c.len_utf8());
         }
     }
     partials
@@ -8408,5 +8743,530 @@ mod tests {
             .filter(|f| f.rule == Rule::EntrySequence)
             .collect();
         assert!(entry_sequence.is_empty(), "findings: {entry_sequence:?}");
+    }
+
+    /// The entry as filed in SR 1405177, with the package
+    /// renamed to foo 2.0: a bare version line, tarball bookkeeping,
+    /// flat detail bullets, and a SIGTERM clause. `validate`
+    /// passed it with zero findings — the hole this fix closes.
+    const MANGLED_037_BODY: &str = "- Update to 2.0\n- Add foo-2.0.tar.zst\n- Drop foo-1.0.tar.zst\n- Build verdict: never-built is judged from the origin job history;\n  a failed cell with no recorded job waits when the origin matches\n- Changelog: server-side changelog target resolution for the\n  worktree-less daemon; the changelog gate V5 refusal is scoped to\n  added entries.\n- Request forward-check: --deadline-secs deadline, partial output,\n  and exit codes 48/49; a SIGTERM cuts the run off the same way.";
+
+    /// The same entry in the file's established shape: one version
+    /// header with nested sub-bullets, no tarball lines, no signal
+    /// clause — the corrected entry as it stands in devel:tools.
+    const CORRECTED_037_BODY: &str = "- Update to version 2.0:\n  * Build verdict: never-built is judged from the origin job\n    history; a failed cell with no recorded job waits when the\n    origin matches; --require-all gates an all-green verdict; reds\n    are compared against the submit target when there is no link\n    origin; an all-pre-existing verdict is GREEN without\n    --require-all.\n  * Changelog: server-side target resolution for the\n    worktree-less daemon; the changelog gate V5 refusal is scoped\n    to added entries.\n  * Request forward-check: --deadline-secs deadline, partial\n    output, and exit codes 48/49.";
+
+    #[test]
+    fn changes_file_format_flags_the_mangled_037_entry_shape() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(MANGLED_037_BODY, "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        let format: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::ChangesFileFormat)
+            .collect();
+        // Three flat detail bullets after the version line and two
+        // tarball bookkeeping lines.
+        assert_eq!(
+            format
+                .iter()
+                .filter(|f| f.message.contains("not nested under it"))
+                .count(),
+            3,
+            "findings: {:?}",
+            report.findings
+        );
+        assert_eq!(
+            format
+                .iter()
+                .filter(|f| f.message.contains("tarball"))
+                .count(),
+            2,
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changes_file_format_accepts_the_corrected_037_entry_shape() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(CORRECTED_037_BODY, "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changes_file_format_survives_non_ascii_bullets() {
+        // The request/CVE scans step through the line: stepping one
+        // byte would slice inside a multi-byte character (`café`)
+        // and panic, so a non-ASCII bullet must validate, not crash.
+        // A request after the non-ASCII word still reads.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix the café crash\n  * See sr#123456",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("submit request")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changes_file_format_flags_tarball_rename_lines() {
+        // The rename pair: the added tarball names the claimed
+        // version, the dropped one is its same-stem counterpart.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash\n- Add foo-2.0.tar.zst\n- Drop foo-1.0.tar.zst",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball"))
+                .count(),
+            2,
+            "findings: {:?}",
+            report.findings
+        );
+        // An archive that names no claimed version and pairs with
+        // nothing is a real source change, not bookkeeping.
+        for body in [
+            "- Update to 2.0\n  * Fix a crash\n- Add other-9.9.tar.gz",
+            "- Add other-9.9.tar.gz",
+            // A prose timeout claims no version: `bar-30` is not the
+            // tarball of a claimed 30, so the add passes.
+            "- Update to 2.0\n  * Fix a crash\n- Update the timeout to 30 seconds\n- Add bar-30.tar.gz",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // Punctuation, a parenthetical, and a lowercase verb do not
+        // hide a bookkeeping line: the archive is the first token
+        // after the verb, with surrounding punctuation stripped.
+        for body in [
+            "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst.",
+            "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst (boo#1234567)",
+            "- Update to 2.0\n  * Fix a crash\n  * add foo-2.0.tar.zst",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .filter(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball"))
+                    .count(),
+                1,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // Either verb tense, an optional `also`, an optional
+        // determiner: the tense does not change the meaning of the
+        // line. Prose after the verb is not bookkeeping.
+        for (body, expected) in [
+            (
+                "- Update to 2.0\n  * Fix a crash\n  * Added foo-2.0.tar.zst\n  * Dropped foo-1.0.tar.zst",
+                2,
+            ),
+            (
+                "- Update to 2.0\n  * Fix a crash\n  * Add the foo-2.0.tar.zst",
+                1,
+            ),
+            (
+                "- Update to 2.0\n  * Fix a crash\n  * Also add foo-2.0.tar.zst",
+                1,
+            ),
+            (
+                "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst and foo-1.0.tar.zst",
+                1,
+            ),
+            // A second verb in the remainder is still bookkeeping:
+            // the add and the drop of one rename on one line — one
+            // line, so one finding, naming the add.
+            (
+                "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst, drop foo-1.0.tar.zst",
+                1,
+            ),
+            (
+                "- Update to 2.0\n  * Fix a crash\n  * Add foo-2.0.tar.zst and drop foo-1.0.tar.zst",
+                1,
+            ),
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .filter(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball"))
+                    .count(),
+                expected,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // Prose naming an archive is not a bookkeeping line: the
+        // first token after the verb is not the archive.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash\n  * Add support for foo-2.0.tar.zst extraction",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball")),
+            "findings: {:?}",
+            report.findings
+        );
+        // A second claimed version counts too: the bar-3.0 add
+        // names 3.0, claimed by the second update line, and the
+        // drop pairs with it.
+        for body in [
+            "- Update to 2.0\n  * Fix a crash\n- Update to 3.0\n- Add bar-3.0.tar.gz\n- Drop bar-2.0.tar.gz",
+            "- Update to 2.0\n  * Fix a crash\n- Update bar to 3.0\n- Add bar-3.0.tar.gz\n- Drop bar-2.0.tar.gz",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .filter(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball"))
+                    .count(),
+                2,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // No version line, no noise: an add/drop pair with no update
+        // line is the only record of a real tarball change (a
+        // re-roll), not bookkeeping the version line implies.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Add foo-2.0.tar.zst\n- Drop foo-1.0.tar.zst",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball")),
+            "findings: {:?}",
+            report.findings
+        );
+        // A drop paired with a non-noise add is a real removal: the
+        // add names no claimed version, so the version line implies
+        // neither half of the pair.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash\n- Add other-9.9.tar.gz\n- Drop other-1.0.tar.gz",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("tarball")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn changes_file_format_flags_flat_details_after_the_update_line() {
+        // A flat detail bullet after the version line must nest.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0\n- Fix a crash", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("not nested under it")),
+            "findings: {:?}",
+            report.findings
+        );
+        // Nested, mechanical, URL-only, and own-group headers pass.
+        for body in [
+            "- Update to 2.0\n  * Fix a crash",
+            "- Update to 2.0\n- Add fix-crash.patch",
+            // Mechanical reads case-insensitively: a lowercase verb
+            // is the same file operation, not an unnested detail.
+            "- Update to 2.0\n- add fix-crash.patch",
+            "- Update to 2.0\n- https://example.com/foo-2.0-notes",
+            "- Update to 2.0\n  * Fix a crash\n- Spec cleanup\n  * Modernize macros",
+            // Once the update group has a sub-bullet, a flat bullet
+            // starts a new group: a separate packaging change, or a
+            // second component update, has a legitimate flat form.
+            "- Update to 2.0\n  * Fix a crash\n- Drop the obsolete %check section",
+            "- Update to 2.0\n  * Fix a crash\n- Update bar to 3.0",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &changes_file(body, "- Initial package")),
+            ]);
+            let report = validate(&local, None, &ValidateOptions::default());
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::ChangesFileFormat
+                        && f.message.contains("not nested under it")),
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+        // A nested update line still anchors the check: a flat
+        // detail after it, before any sub-bullet of its own, is
+        // unnested.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Something\n  * Update to version 2.0:\n- Fix a crash",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("not nested under it")),
+            "findings: {:?}",
+            report.findings
+        );
+        // A second update line starts a new group of its own: its
+        // flat details count again, against its own line — the
+        // finding names `- Update to 3.0`, not the first update.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash\n- Update to 3.0\n- Fix a bar crash",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("not nested under it")
+                    && f.message.contains("after `- Update to 3.0`")),
+            "findings: {:?}",
+            report.findings
+        );
+        // A component update line is an update line in its own
+        // right: it restarts the group too, so its flat detail is
+        // unnested against it, not passed as a new group of the
+        // first update.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash\n- Update bar to 3.0\n- Fix a bar crash",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("not nested under it")
+                    && f.message.contains("after `- Update bar to 3.0`")),
+            "findings: {:?}",
+            report.findings
+        );
+        // A prose timeout is not a component update: it does not
+        // restart the group, so the flat detail after it counts
+        // against the main update line, not against the timeout.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n- Update the timeout to 30 seconds\n- Fix a crash",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("not nested under it")
+                    && f.message.contains("after `- Update to 2.0`")),
+            "findings: {:?}",
+            report.findings
+        );
+        // No update line, no grouping requirement: a packaging-only
+        // entry keeps its flat bullets.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Fix a crash\n- Modernize macros", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("not nested under it")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn component_update_version_reads_a_component_update() {
+        assert_eq!(
+            component_update_version("- Update bar to 3.0").as_deref(),
+            Some("3.0")
+        );
+        assert_eq!(
+            component_update_version("- Update bar to version 3.0").as_deref(),
+            Some("3.0")
+        );
+        // The component name may be several words with a determiner.
+        assert_eq!(
+            component_update_version("- Update the bar to 3.0").as_deref(),
+            Some("3.0")
+        );
+        assert_eq!(
+            component_update_version("- Update foo bar to 3.0").as_deref(),
+            Some("3.0")
+        );
+        assert_eq!(component_update_version("- Update the docs"), None);
+        assert_eq!(component_update_version("- Update to 2.0"), None);
+        assert_eq!(component_update_version("- Update version 2.0"), None);
+        assert_eq!(
+            component_update_version("- Update the bar to the new release"),
+            None
+        );
+        // A bare number after `to` is prose, not a version: a
+        // timeout of 30 seconds and a component at version 3 claim
+        // nothing, so their tarballs pass.
+        assert_eq!(
+            component_update_version("- Update the timeout to 30 seconds"),
+            None
+        );
+        assert_eq!(component_update_version("- Update bar to 3"), None);
+    }
+
+    #[test]
+    fn claimed_update_version_reads_the_version_word_form() {
+        assert_eq!(
+            claimed_update_version("- Update to version 2.0:").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            claimed_update_version("- Update to version 2.0 (through 1.0):").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(
+            claimed_update_version("- Update to Version 2.0:").as_deref(),
+            Some("2.0")
+        );
+        assert_eq!(claimed_update_version("- Update version 2.0"), None);
     }
 }
