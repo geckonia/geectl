@@ -1251,6 +1251,27 @@ mod tests {
     }
 
     #[test]
+    fn server_variant_returns_the_suse_maintenance_link_origin() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:bob/foo",
+            "<directory><linkinfo project=\"SUSE:Maintenance:123\" package=\"foo\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            resolve_changelog_target_server(
+                &client,
+                "home:bob",
+                "foo",
+                Some(("devel:languages:python".to_string(), "foo".to_string())),
+            )
+            .unwrap(),
+            Some(("SUSE:Maintenance:123".to_string(), "foo".to_string()))
+        );
+        // The SUSE: arm of the maintenance predicate wins, same as openSUSE:.
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
     fn server_variant_returns_the_supplied_devel() {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/public/source/home:bob/foo",
