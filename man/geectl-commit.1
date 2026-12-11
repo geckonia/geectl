@@ -28,7 +28,7 @@ Skip the package\-meta sync after the commit lands (Summary to title, Url to URL
 Bypass the opt\-in devel\-project write guard (`GEECTL_GUARD_DEVEL_WRITES=1`): write into the package\*(Aqs devel project directly. Without it, an opted\-in guard refuses the commit
 .TP
 \fB\-\-require\-clean\-worktree\fR
-Refuse the commit when the worktree holds unstaged changes or index\-flagged files (assume\-unchanged / skip\-worktree): without it, the commit sends the index and leaves those edits behind. The plan and the report list them either way
+Refuse the commit when the worktree holds unstaged changes or index\-flagged files (assume\-unchanged / skip\-worktree): without it, the commit sends the index and leaves those edits behind. Untracked files are not covered: the flag checks tracked worktree state only. The plan and the report list them either way
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
