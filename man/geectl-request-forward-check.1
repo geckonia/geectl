@@ -8,7 +8,7 @@ geectl\-request\-forward\-check \- Check whether a devel package\*(Aqs current s
 .SH DESCRIPTION
 Check whether a devel package\*(Aqs current sources are already on their way to openSUSE:Factory, and who may forward them: one verdict per package, from the open forwards, the Factory copy and the maintainer roles. A forward is filed only on DUE, or on MINE\-DECLINED once the decline is fixed.
 .PP
-With `\-\-deadline\-secs N` the run stops starting new lookups after N seconds; the packages not looked up report UNKNOWN and the payload carries `complete: false` with their names in `not_looked_up` — except a cut\-off during setup with an empty todo, or during the last lookup, which leaves the list empty, so `complete` is the authority. The payload also carries `cut_off` naming why the run stopped (`"deadline"` or `"interrupted"`, `null` when complete). A SIGTERM cuts the run off the same way; a second SIGTERM kills the run at once, even mid\-lookup. The exit code is 0 when every package was looked up and nothing needs action, 48 when any result is UNKNOWN or the run was cut off, else 49 when something needs action (DUE, MINE\-DECLINED, a stale forward, FOREIGN\-DECLINED).
+With `\-\-deadline\-secs N` the run stops starting new lookups after N seconds, and a run still going past the deadline reports cut off even when every package was looked up: the payload carries `complete: false` with `cut_off: "deadline"`. The packages not looked up report UNKNOWN with their names in `not_looked_up` — except a cut\-off during setup with an empty todo, or during the last lookup, which leaves the list empty, so `complete` is the authority. The payload carries `cut_off` naming why the run stopped (`"deadline"` or `"interrupted"`, `null` when complete). A SIGTERM cuts the run off the same way; a second SIGTERM kills the run at once, even mid\-lookup. The exit code is 0 when every package was looked up, nothing needs action, and the run was not cut off; 48 when any result is UNKNOWN or the run was cut off, else 49 when something needs action (DUE, MINE\-DECLINED, a stale forward, FOREIGN\-DECLINED).
 .SH OPTIONS
 .TP
 \fB\-\-mine\fR
@@ -24,7 +24,7 @@ Only with `\-\-mine`: the cut\-off date, `YYYY\-MM\-DD`
 The OBS account the verdicts are judged for. Defaults to the authenticated username
 .TP
 \fB\-\-deadline\-secs\fR \fI<DEADLINE_SECS>\fR
-Deadline in seconds: start no new lookups after it, and report the packages not looked up as UNKNOWN. Without it the run has no time limit
+Deadline in seconds: start no new lookups after it, and report the packages not looked up as UNKNOWN. A run still going past the deadline reports cut off even when every package was looked up. Without it the run has no time limit
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)
