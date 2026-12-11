@@ -16879,11 +16879,11 @@ mod tests {
             )
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=1",
-                b"first line\ncaf\xE9 na\xEFve r\xE9sum\xE9\n",
+                b"first line\nth\xE9 na\xEFve r\xE9sum\xE9\n",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=2",
-                b"first line\ncaf\xE9 na\xEFve r\xE9sum\xE9\nsecond\n",
+                b"first line\nth\xE9 na\xEFve r\xE9sum\xE9\nsecond\n",
             );
         let client = ObsClient::new(&http);
         let patch = client.revision_patch("openSUSE:Factory", "foo", 2).unwrap();
@@ -16893,7 +16893,7 @@ mod tests {
         assert_eq!(modified.status, FilePatchStatus::Modified);
         assert!(!modified.binary);
         assert!(modified.diff.contains("+second\n"));
-        assert!(modified.diff.contains("caf\u{00E9} na\u{00EF}ve"));
+        assert!(modified.diff.contains("th\u{00E9} na\u{00EF}ve"));
     }
 
     const PROJECT_META_FIXTURE: &str = "<project name=\"openSUSE:Factory\">\
