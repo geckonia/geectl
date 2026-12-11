@@ -577,6 +577,155 @@ fn request_forward_check_zero_deadline_exits_48() {
     );
 }
 
+/// A stub OBS that answers the forward-check setup reads at once
+/// but holds the first request search for 60s: the binary blocks
+/// in the lookup read, so a second SIGTERM must kill it there
+/// instead of waiting out the read timeout. The slow answer is
+/// served on its own thread, so the setup reads are not held
+/// behind it.
+fn serve_forward_check_slow_search() -> (
+    std::net::SocketAddr,
+    std::sync::mpsc::Receiver<(String, String, String)>,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let request = read_request(&mut stream);
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let mut lines = text.lines();
+            let first = lines.next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("").to_string();
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            let _ = tx.send((method, target.clone(), body));
+            let path = target.split('?').next().unwrap_or("").to_string();
+            // Each connection on its own thread: the slow search
+            // must not hold the setup reads behind it.
+            std::thread::spawn(move || {
+                let slow = path == "/search/request";
+                if slow {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+                let (status, resp_body) = if slow {
+                    (200, "<collection matches=\"0\"></collection>".to_string())
+                } else if path == "/public/source/devel:languages:python/_meta" {
+                    (
+                        200,
+                        "<project name=\"devel:languages:python\"></project>".to_string(),
+                    )
+                } else {
+                    (404, String::new())
+                };
+                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    (addr, rx)
+}
+
+#[test]
+#[cfg(unix)]
+fn request_forward_check_second_sigterm_kills_mid_lookup() {
+    // The stub holds the first lookup read for 60s. The first
+    // SIGTERM only arms the cut-off, so the run stays in the read;
+    // the second must kill it at once, with exit 143 — not after
+    // the 30s read timeout.
+    let (addr, rx) = serve_forward_check_slow_search();
+    let dir = TempDir::new();
+    write_instances_config(&dir, &format!("[instances]\nother = \"http://{addr}\"\n"));
+    write_dotenv(
+        &dir,
+        "GEECTL_OBS_USERNAME=alice\nGEECTL_OBS_APIKEY_OTHER=test-token\n",
+    );
+    let mut child = geectl_isolated(&dir)
+        .env("GEECTL_DOTENV", "1")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
+        .args([
+            "request",
+            "forward-check",
+            "--user",
+            "alice",
+            "devel:languages:python",
+            "python-foo",
+        ])
+        .current_dir(&dir.0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let term = |pid: u32| {
+        let status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -TERM {pid} failed");
+    };
+    // Wait until the stub records the search request: the binary
+    // is blocked in the lookup read from here on. If it exits
+    // first, the run never reached the lookup — report stderr.
+    let start = std::time::Instant::now();
+    loop {
+        if rx
+            .try_iter()
+            .any(|(_, target, _)| target.starts_with("/search/request"))
+        {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                use std::io::Read;
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("binary exited before the lookup: {status} stderr: {stderr}");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(30),
+            "binary never started the lookup"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    term(pid);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "first SIGTERM killed the run instead of arming the cut-off"
+    );
+    term(pid);
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "second SIGTERM did not kill the run mid-lookup"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(
+        status.code(),
+        Some(143),
+        "second SIGTERM exit code is 143 (128 + SIGTERM)"
+    );
+}
+
 #[test]
 fn real_environment_overrides_dotenv() {
     let dir = TempDir::new();
