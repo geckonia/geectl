@@ -10495,6 +10495,110 @@ impl<'a> LocalBuild<'a> {
         result
     }
 
+    /// Download URL sources inside one service container run, for
+    /// `check source-urls`. The container is the local-build service
+    /// container; `workdir` is a caller-owned scratch dir it mounts
+    /// (never the package directory), so the bytes land there and the
+    /// host hashes them. `curl` is probed first and installed via
+    /// the service install path when the image lacks it; a failed
+    /// install fails the run, while a failed download reports per
+    /// URL (`Unreachable`, or `TooLarge` past the size cap) instead
+    /// of failing the run. No URLs means no container: a package
+    /// with no URL source never needs podman.
+    pub fn download_urls_in_service_container(
+        &self,
+        workdir: &Path,
+        urls: &[String],
+    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let container_secs = SOURCE_URL_INSTALL_BUDGET_SECS
+            + urls.len() as u64 * (SOURCE_URL_DOWNLOAD_TIMEOUT_SECS + SOURCE_URL_EXEC_SLACK_SECS);
+        let deadline = std::time::Instant::now() + Duration::from_secs(container_secs);
+        let _image = self.resolve_image(false, container_secs, deadline)?;
+        let container =
+            ServiceContainer::start(self, workdir, DEFAULT_IMAGE, container_secs, None)?;
+        let install_deadline =
+            std::time::Instant::now() + Duration::from_secs(SOURCE_URL_INSTALL_BUDGET_SECS);
+        self.ensure_curl_in_service_container(&container, install_deadline)?;
+        let mut outcomes = Vec::with_capacity(urls.len());
+        for (index, url) in urls.iter().enumerate() {
+            let dest = format!("download-{index}");
+            let deadline = std::time::Instant::now()
+                + Duration::from_secs(
+                    SOURCE_URL_DOWNLOAD_TIMEOUT_SECS + SOURCE_URL_EXEC_SLACK_SECS,
+                );
+            let argv = vec![
+                "curl".to_string(),
+                "-fsSL".to_string(),
+                "--max-time".to_string(),
+                SOURCE_URL_DOWNLOAD_TIMEOUT_SECS.to_string(),
+                "--max-filesize".to_string(),
+                SOURCE_URL_MAX_BYTES.to_string(),
+                "-o".to_string(),
+                dest.clone(),
+                url.clone(),
+            ];
+            let output = container.exec(&argv, deadline)?;
+            outcomes.push(match output.status.code() {
+                Some(0) => {
+                    let path = workdir.join(&dest);
+                    let bytes = fs::read(&path).map_err(|e| {
+                        GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!("cannot read the downloaded {url}: {e}"),
+                        )
+                    })?;
+                    if bytes.len() as u64 > SOURCE_URL_MAX_BYTES {
+                        ServiceUrlOutcome::TooLarge
+                    } else {
+                        ServiceUrlOutcome::Downloaded {
+                            md5: format!("{:x}", md5::compute(&bytes)),
+                            size: bytes.len() as u64,
+                        }
+                    }
+                }
+                Some(63) => ServiceUrlOutcome::TooLarge,
+                _ => ServiceUrlOutcome::Unreachable,
+            });
+        }
+        Ok(outcomes)
+    }
+
+    /// `curl` in the service container, probed first and installed
+    /// when the image lacks it: the probe is one cheap exec, the
+    /// install is the service install path with its repo fallback.
+    /// A failed install fails the run — without `curl` the container
+    /// cannot download at all.
+    fn ensure_curl_in_service_container(
+        &self,
+        container: &ServiceContainer,
+        deadline: std::time::Instant,
+    ) -> Result<(), GeectlError> {
+        let probe = container.exec(&["curl".to_string(), "--version".to_string()], deadline)?;
+        if probe.status.success() {
+            return Ok(());
+        }
+        let install = install_with_repo_fallback(
+            &|argv, d| container.exec(argv, d),
+            &service_install_argv(&["curl".to_string()]),
+            &service_swap_repo_oss_to_fallback_argv(),
+            deadline,
+            &self.debug,
+        )?;
+        if install.status.success() {
+            return Ok(());
+        }
+        Err(GeectlError::new(
+            ErrorKind::ServiceFailed,
+            format!(
+                "cannot install curl in the service container: {}",
+                last_lines(&String::from_utf8_lossy(&install.stderr), 20).join("\n")
+            ),
+        ))
+    }
+
     /// The service run body: the container, the package install,
     /// and one binary run per selected service, in file order.
     /// The stash cleanup lives in the caller, so it runs whatever
@@ -10918,6 +11022,64 @@ const SERVICE_CONTAINER_MEMORY: &str = "4g";
 
 /// Process cap for the service container.
 const SERVICE_CONTAINER_PIDS_LIMIT: &str = "1024";
+
+/// Per-URL download timeout inside the service container, in
+/// seconds: `curl --max-time` for one URL. The `exec` deadline
+/// carries a slack over it, so a slow URL reports `Unreachable`
+/// from curl instead of failing the run on the exec timeout.
+const SOURCE_URL_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+
+/// Slack over the per-URL download timeout for the container
+/// `exec` deadline: curl must be the one to time out, not the
+/// exec around it.
+const SOURCE_URL_EXEC_SLACK_SECS: u64 = 30;
+
+/// Per-URL download size cap inside the service container, in
+/// bytes: `curl --max-filesize` for one URL, with a host-side
+/// check on the downloaded file behind it.
+const SOURCE_URL_MAX_BYTES: u64 = 1 << 30;
+
+/// Install budget for `curl` in the service container, in seconds:
+/// the image may lack it, and the zypper install (with its repo
+/// metadata refresh) gets this long before the run fails.
+const SOURCE_URL_INSTALL_BUDGET_SECS: u64 = 600;
+
+/// One URL download inside the service container, for `check
+/// source-urls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceUrlOutcome {
+    /// The download completed: the bytes' md5 hex digest and byte
+    /// count.
+    Downloaded { md5: String, size: u64 },
+    /// The download failed: DNS, connect, HTTP error, or timeout.
+    Unreachable,
+    /// The download passed the size cap.
+    TooLarge,
+}
+
+/// Downloads URL sources inside the local-build service container.
+/// The trait is the seam `check source-urls` tests through: the
+/// real download needs podman, the tests fake it.
+pub trait UrlDownloader {
+    /// Download each URL, in order, into the scratch `workdir`
+    /// (a caller-owned temp dir the container mounts, never the
+    /// package directory): one outcome per URL, in the same order.
+    fn download_urls(
+        &self,
+        workdir: &Path,
+        urls: &[String],
+    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError>;
+}
+
+impl UrlDownloader for LocalBuild<'_> {
+    fn download_urls(
+        &self,
+        workdir: &Path,
+        urls: &[String],
+    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+        self.download_urls_in_service_container(workdir, urls)
+    }
+}
 
 /// One ephemeral container for a service run, a precommit, or a
 /// `spec-cleaner` invocation: started detached on `sleep` so the
@@ -26126,6 +26288,7 @@ if [ "$1" = "exec" ]; then
     esac
     if [ "$3" = "install" ] && [ -f "{DIR}/fail-install-metadata-once" ] && [ ! -f "{DIR}/install-metadata-failed" ]; then echo "Repository 'openSUSE-Tumbleweed-Oss' is invalid." >&2; echo "[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository metadata." >&2; touch "{DIR}/install-metadata-failed"; exit 1; fi
     if [ -f "{DIR}/fail-spec-cleaner-install" ]; then echo "cannot install spec-cleaner" >&2; exit 1; fi
+    if [ -f "{DIR}/fail-curl-install" ]; then echo "cannot install curl" >&2; exit 1; fi
     exit 0
   fi
   if [ "$1" = "bash" ]; then cd "{SRC}" && bash ./pre_checkin.sh; exit $?; fi
@@ -26133,6 +26296,22 @@ if [ "$1" = "exec" ]; then
     if [ -f "{DIR}/fail-spec-cleaner-binary" ]; then echo "spec-cleaner failed" >&2; exit 3; fi
     for last; do true; done
     echo "# spec-cleaner ran" >> "{SRC}/$last"
+    exit 0
+  fi
+  if [ "$1" = "curl" ]; then
+    if [ "$2" = "--version" ]; then
+      if [ -f "{DIR}/fail-curl-probe" ]; then echo "curl: executable file not found in \$PATH" >&2; exit 127; fi
+      echo "curl 8.0.0 (x86_64-suse-linux-gnu)"; exit 0
+    fi
+    dest=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-o" ]; then dest="$arg"; fi
+      prev="$arg"
+    done
+    if [ -f "{DIR}/fail-curl-download" ]; then echo "curl: (6) Could not resolve host" >&2; exit 6; fi
+    if [ -f "{DIR}/curl-too-large" ]; then echo "curl: (63) Maximum file size exceeded" >&2; exit 63; fi
+    printf 'downloaded-bytes' > "{SRC}/$(basename "$dest")"
     exit 0
   fi
   case "$1" in
@@ -26813,6 +26992,144 @@ exit 0
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(calls.contains("setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive install --no-recommends obs-service-alpha obs-service-beta"));
             assert!(calls.contains("--rm --name geectl-service-"));
+        }
+
+        #[test]
+        fn download_urls_in_service_container_downloads_and_hashes() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap();
+            assert_eq!(
+                outcomes,
+                [ServiceUrlOutcome::Downloaded {
+                    md5: format!("{:x}", md5::compute(b"downloaded-bytes")),
+                    size: 16,
+                }]
+            );
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert!(calls.contains("curl --version"));
+            assert!(calls.contains(
+                "curl -fsSL --max-time 300 --max-filesize 1073741824 -o download-0 https://example.com/foo-2.0.tar.gz"
+            ));
+            assert!(!calls.contains("zypper --non-interactive install --no-recommends curl"));
+        }
+
+        #[test]
+        fn download_urls_installs_curl_when_the_image_lacks_it() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            fs::write(dir.path().join("fail-curl-probe"), "").unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap();
+            assert_eq!(
+                outcomes,
+                [ServiceUrlOutcome::Downloaded {
+                    md5: format!("{:x}", md5::compute(b"downloaded-bytes")),
+                    size: 16,
+                }]
+            );
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert!(calls.contains(
+                "setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive install --no-recommends curl"
+            ));
+        }
+
+        #[test]
+        fn download_urls_fails_when_the_curl_install_fails() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            fs::write(dir.path().join("fail-curl-probe"), "").unwrap();
+            fs::write(dir.path().join("fail-curl-install"), "").unwrap();
+            let (podman, _call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServiceFailed);
+            assert!(
+                err.context.contains("cannot install curl"),
+                "{}",
+                err.context
+            );
+        }
+
+        #[test]
+        fn download_urls_reports_an_unreachable_url() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            fs::write(dir.path().join("fail-curl-download"), "").unwrap();
+            let (podman, _call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap();
+            assert_eq!(outcomes, [ServiceUrlOutcome::Unreachable]);
+        }
+
+        #[test]
+        fn download_urls_reports_a_download_past_the_size_cap() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            fs::write(dir.path().join("curl-too-large"), "").unwrap();
+            let (podman, _call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap();
+            assert_eq!(outcomes, [ServiceUrlOutcome::TooLarge]);
+        }
+
+        #[test]
+        fn download_urls_with_no_urls_starts_no_container() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(&work, &[])
+                .unwrap();
+            assert!(outcomes.is_empty());
+            assert!(!call_log.exists());
         }
 
         #[test]

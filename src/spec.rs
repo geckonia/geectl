@@ -615,6 +615,19 @@ fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -
     out
 }
 
+/// Expand `%{name}`/`%{version}` (braced or bare) in a `Source:`/
+/// `Patch:` value to the spec's own tags: the expanded value, for
+/// download or display. A literal `%%` comes back as `%`. Unknown
+/// macros stay as `%{...}` (braced) or `*` (bare), so a value that
+/// still carries either after expansion cannot be downloaded as-is.
+pub(crate) fn expand_source_value(
+    value: &str,
+    name: Option<&str>,
+    version: Option<&str>,
+) -> String {
+    expand_known_macros(value, name, version).replace(ESCAPED_PERCENT, "%")
+}
+
 /// A `Source:`/`Patch:` value matched against a committed file with
 /// the spec's own `Name:`/`Version:` pinned: `%{name}` and
 /// `%{version}` (braced or bare) expand to the spec's values when the
@@ -983,6 +996,36 @@ mod tests {
             Some("foo"),
             Some("2.0"),
         ));
+    }
+
+    #[test]
+    fn expand_source_value_pins_name_and_version_and_restores_escaped_percent() {
+        assert_eq!(
+            expand_source_value(
+                "https://example.com/%{name}-%{version}.tar.gz",
+                Some("foo"),
+                Some("2.0")
+            ),
+            "https://example.com/foo-2.0.tar.gz"
+        );
+        assert_eq!(
+            expand_source_value(
+                "https://example.com/foo-%%{version}.tar.gz",
+                Some("foo"),
+                Some("2.0")
+            ),
+            "https://example.com/foo-%{version}.tar.gz"
+        );
+        // An unknown macro stays, so the caller can tell the value
+        // cannot be downloaded as-is.
+        assert_eq!(
+            expand_source_value(
+                "https://example.com/%{name}-%{upstream}.tar.gz",
+                Some("foo"),
+                Some("2.0")
+            ),
+            "https://example.com/foo-%{upstream}.tar.gz"
+        );
     }
 
     #[test]
