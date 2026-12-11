@@ -127,6 +127,29 @@ pub struct PackageSnapshot {
 }
 
 impl PackageSnapshot {
+    /// Build a snapshot from `(name, content)` pairs, as the
+    /// validator registry passes them: the content rules mirror
+    /// [`PackageSnapshot::from_dir`] — a `.changes` file is
+    /// normalized, a `.spec` file keeps its text, every other file
+    /// is present by name only with empty content.
+    pub fn from_pairs(files: &[(String, String)]) -> Self {
+        PackageSnapshot {
+            files: files
+                .iter()
+                .map(|(name, content)| {
+                    let content = if name.ends_with(".changes") {
+                        normalize_changes_content(content.as_bytes())
+                    } else if name.ends_with(".spec") {
+                        content.clone()
+                    } else {
+                        String::new()
+                    };
+                    (name.clone(), content)
+                })
+                .collect(),
+        }
+    }
+
     /// Read a directory into a snapshot.
     pub fn from_dir(dir: &std::path::Path) -> std::io::Result<Self> {
         let mut files = BTreeMap::new();

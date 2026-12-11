@@ -10379,25 +10379,40 @@ mod tests {
         assert_eq!(info.other_names, ["baz"]);
     }
 
+    /// A `.changes` file carrying one new entry over the base, for
+    /// the filing validator fixtures: the newest entry is a plain
+    /// fix, the older entries are the ones the target carries.
+    const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+    /// The target `.changes` file: the two older entries, no new one.
+    const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+
     /// The source and target specs for the validator tests: the
     /// source drops the holder, the target carries it.
     fn validator_http(source_spec: &str, target_spec: &str) -> FakeHttp {
         FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
                 source_spec,
             )
             .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 target_spec,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
             )
     }
 
@@ -10407,8 +10422,8 @@ mod tests {
         // drops it: the filing proceeds — a warning, never a
         // refusal — and the finding is recorded on the filing.
         let http = validator_http(
-            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
-            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -10429,8 +10444,8 @@ mod tests {
     #[test]
     fn check_source_validators_is_quiet_when_holders_match() {
         let http = validator_http(
-            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
-            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -10484,11 +10499,11 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
-                "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 2.0\n",
+                CHANGES_NEW,
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
@@ -10496,11 +10511,11 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
-                "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 2.0\n",
+                CHANGES_BASE,
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -10514,13 +10529,13 @@ mod tests {
             (
                 "new",
                 "foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
             ),
             ("new", "foo-1.0.tar.gz", ""),
             (
                 "base",
                 "foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
             ),
             ("base", "foo-1.0.tar.gz", ""),
         ] {
@@ -10550,7 +10565,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
@@ -10600,8 +10615,8 @@ mod tests {
         }
         static ERROR_VALIDATOR: ErrorValidator = ErrorValidator;
         let http = validator_http(
-            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
-            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n",
+            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);

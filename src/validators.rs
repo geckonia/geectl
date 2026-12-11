@@ -6,11 +6,14 @@
 //!
 //! A new validator is one implementation of [`SourceValidator`]
 //! plus one registration line in [`ValidatorRegistry::new`]: no
-//! new plumbing, no new call sites. The changelog target-relative
-//! validation is the next adopter: it fits the trait as a
-//! validator over the new and base `.changes` files, returning
-//! one error finding per rule breach.
+//! new plumbing, no new call sites. The changelog validation is
+//! the second: it runs the whole changelog validation over the new
+//! and base `.changes` files, returning one error finding per rule
+//! breach.
 
+use crate::changelog::validate::{
+    scope_to_submission, validate as changelog_validate, PackageSnapshot, Rule, ValidateOptions,
+};
 use serde::Serialize;
 
 /// The severity of one validator finding: a warning is reported
@@ -107,7 +110,7 @@ impl ValidatorRegistry {
     /// The registry with the built-in validators.
     pub fn new() -> Self {
         ValidatorRegistry {
-            validators: vec![&CopyrightHolderValidator],
+            validators: vec![&CopyrightHolderValidator, &ChangelogValidator],
         }
     }
 
@@ -192,6 +195,52 @@ impl SourceValidator for CopyrightHolderValidator {
                         "{}: base copyright holder {:?} has no line in the new spec",
                         holder.file, holder.line
                     ),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Validate the `.changes` files against the base: the whole
+/// changelog validation as one registry validator — the entry
+/// shape, the target-relative rules, the file references — run
+/// with the default options and scoped to the submission, so a
+/// legacy quirk in the target's history never refuses a filing.
+/// The rules that need a lookup the registry does not do —
+/// upstream releases, the submitter identity, NEWS — are skipped
+/// inside the validation, like `changelog validate` without them;
+/// the `changelog validate` leaf is where they run.
+/// `FilesReferencedInSpec` is excluded here: the source-files
+/// validator owns the file-reference check, so a stray file is
+/// reported once, not twice. Every finding is an error: a
+/// changelog finding refuses the gate and the filing alike.
+pub struct ChangelogValidator;
+
+impl SourceValidator for ChangelogValidator {
+    fn name(&self) -> &'static str {
+        "changelog"
+    }
+
+    fn validate(
+        &self,
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+    ) -> Vec<Finding> {
+        let local = PackageSnapshot::from_pairs(new_files);
+        let target = base_files.map(PackageSnapshot::from_pairs);
+        let report = scope_to_submission(
+            changelog_validate(&local, target.as_ref(), &ValidateOptions::default()),
+            &local,
+            target.as_ref(),
+        );
+        report
+            .findings
+            .into_iter()
+            .filter(|finding| finding.rule != Rule::FilesReferencedInSpec)
+            .map(|finding| {
+                Finding::error(
+                    finding.rule.id(),
+                    format!("{}:{}: {}", finding.file, finding.line, finding.message),
                 )
             })
             .collect()
@@ -654,11 +703,91 @@ mod tests {
         let mut registry = ValidatorRegistry::new();
         registry.register(&ERROR_VALIDATOR);
         let findings = registry.run(&new, Some(&base));
-        assert_eq!(findings.len(), 2);
+        // Copyright first, changelog second, the registered fake
+        // last: the pair carries no `.changes` file, so the
+        // changelog validator adds the one submission-level error
+        // — the spec-file findings are scoped away when no
+        // `.changes` file is touched, and the missing entry is the
+        // refusal that remains.
+        assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].rule, "copyright-holder-removed");
         assert_eq!(findings[0].severity, Severity::Warning);
-        assert_eq!(findings[1].rule, "fake-rule");
+        assert_eq!(findings[1].rule, "SubmissionCarriesEntry");
         assert_eq!(findings[1].severity, Severity::Error);
+        assert_eq!(findings[2].rule, "fake-rule");
+        assert_eq!(findings[2].severity, Severity::Error);
+    }
+
+    /// A `.changes` file with one new entry over the base: the
+    /// newest entry is a plain fix, the older entries are the ones
+    /// the base carries.
+    const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+    /// The base `.changes` file: the two older entries, no new one.
+    const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+    const CHANGELOG_SPEC: &str =
+        "Name: foo\nVersion: 1.0\nLicense: GPL-3.0-only\nSource0: foo-1.0.tar.gz\n%changelog\n";
+
+    /// The new and base file sets for a clean changelog submission.
+    fn changelog_pair() -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let new = vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            ("foo.changes".to_string(), CHANGES_NEW.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ];
+        let base = vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            ("foo.changes".to_string(), CHANGES_BASE.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ];
+        (new, base)
+    }
+
+    #[test]
+    fn changelog_validator_passes_a_clean_submission() {
+        let (new, base) = changelog_pair();
+        let findings = ChangelogValidator.validate(&new, Some(&base));
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn changelog_validator_refuses_a_submission_with_no_new_entry() {
+        // The `.changes` file is identical to the base: the
+        // submission carries no new entry, and the finding renders
+        // with the rule, the file and the line.
+        let (_, base) = changelog_pair();
+        let findings = ChangelogValidator.validate(&base, Some(&base));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(
+            findings[0].render(),
+            "error: SubmissionCarriesEntry: foo.changes:0: no .changes file differs from the target — every submit request carries an entry"
+        );
+    }
+
+    #[test]
+    fn changelog_validator_is_quiet_without_a_base() {
+        // A first submission has no target: the target-relative
+        // rules skip, and the clean local file passes.
+        let (new, _) = changelog_pair();
+        let findings = ChangelogValidator.validate(&new, None);
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn changelog_validator_leaves_file_references_to_the_source_files_validator() {
+        // A stray file is the source-files validator's finding, not
+        // this one's: the changelog validator reports nothing for
+        // it, so the gate never names the same file twice.
+        let (mut new, base) = changelog_pair();
+        new.push(("stray.txt".to_string(), String::new()));
+        let findings = ChangelogValidator.validate(&new, Some(&base));
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule != "FilesReferencedInSpec"),
+            "findings: {findings:?}"
+        );
+        assert!(findings.is_empty(), "findings: {findings:?}");
     }
 
     #[test]

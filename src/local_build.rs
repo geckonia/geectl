@@ -14243,6 +14243,15 @@ mod tests {
     /// that plays the build container — no real build runs in CI.
     #[cfg(unix)]
     mod unix_tests {
+
+        /// A `.changes` file carrying one new entry over the base: the
+        /// newest entry is a plain fix, the older entries are the ones
+        /// the base carries. The gate's changelog validator needs the
+        /// submission to carry an entry, so the validator fixtures
+        /// write this locally and serve the base below.
+        const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+        /// The base `.changes` file: the two older entries, no new one.
+        const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
         use super::*;
         use std::os::unix::fs::PermissionsExt;
 
@@ -27786,18 +27795,23 @@ exit 0
             .unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
             )
             .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");
             let http = FakeHttp::new()
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo",
-                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.spec",
-                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
                 );
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let client = client_with(&http);
@@ -27831,18 +27845,23 @@ exit 0
             .unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
             )
             .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");
             let http = FakeHttp::new()
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo",
-                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.spec",
-                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
                 );
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let client = client_with(&http);
@@ -28015,14 +28034,10 @@ exit 0
             .unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
             )
             .unwrap();
-            fs::write(
-                src.join("foo.changes"),
-                "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0\n",
-            )
-            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
             fs::write(src.join("foo-1.0.tar.gz"), "tarball-bytes").unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");
             let http = FakeHttp::new()
@@ -28032,11 +28047,11 @@ exit 0
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.spec",
-                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.changes",
-                    "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0\n",
+                    CHANGES_BASE,
                 );
             let (podman, _) = stub_service_podman(dir.path(), &src);
             let client = client_with(&http);
@@ -28051,13 +28066,13 @@ exit 0
                 (
                     "new",
                     "foo.spec",
-                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
                 ),
                 ("new", "foo-1.0.tar.gz", ""),
                 (
                     "base",
                     "foo.spec",
-                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
                 ),
                 ("base", "foo-1.0.tar.gz", ""),
             ] {
