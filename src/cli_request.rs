@@ -67,6 +67,7 @@
 //! to echo the full payload.
 
 use crate::auth::{obs_alias_vars, snapshot_env, OBS_USERNAME_VAR};
+use crate::changelog::validate::validate_filing_changes;
 use crate::cli::CommandOutput;
 use crate::cli_gitea::gitea_client;
 use crate::debug::{strip_terminal_controls_marked, Debug};
@@ -1694,6 +1695,7 @@ fn file_request(
             let filing = SrFiling::new(client, &dry_run)
                 .with_debug(debug.clone())
                 .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
+                .with_changes_validator(Some(&validate_filing_changes))
                 .with_gitea_client(gitea.as_ref().map(|gitea| gitea as &dyn OpenPrReader))
                 .with_gitea_client_error(gitea_error)
                 .with_allowed_missing_factory_deps(&file.allow_missing_factory_dep);

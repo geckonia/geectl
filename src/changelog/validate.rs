@@ -607,6 +607,113 @@ pub fn validate(
     report
 }
 
+/// The target-relative changelog findings for a filing: run the
+/// target-relative rules — SubmissionCarriesEntry (the submission
+/// carries a new entry), EntrySequence (the newest source entry is
+/// newer than the target's newest), and ChangesFileFormat
+/// older-entries (the older entries are unchanged) — on the
+/// source's `.changes` files against the target's, and return each
+/// finding as `"Rule: message"`. The file lists are `(name, raw
+/// content)` pairs as read from the OBS side; each `.changes`
+/// content is normalized the way `PackageSnapshot::from_dir`
+/// normalizes, so a Latin-1 entry and its UTF-8 twin compare
+/// equal. A source with no `.changes` files carries nothing to
+/// compare, so no findings — unless the target carries one, which
+/// is a deletion (see below); a missing target (`None`) is a first
+/// submission, so the target-relative rules are skipped with their
+/// no-target reasons. A `.changes` file the target carries and the
+/// source lacks is a deletion the pair-based rules never visit, so
+/// it is refused here as `ChangesFileFormat`. Content above the
+/// first separator is no entry's, so a non-empty preamble in a
+/// source file the submission changes is flagged here as
+/// `ChangesFileFormat` too; a file identical to the target's copy
+/// is never flagged. This is
+/// the validator the request-filing check runs through — see
+/// `SrFiling::with_changes_validator`:
+/// `obs` does not depend on `changelog`, so the filing path hands
+/// the file contents here instead of calling `validate` itself.
+pub fn validate_filing_changes(
+    source: &[(String, String)],
+    target: Option<&[(String, String)]>,
+) -> Vec<String> {
+    let snapshot = |files: &[(String, String)]| PackageSnapshot {
+        files: files
+            .iter()
+            .map(|(name, content)| (name.clone(), normalize_changes_content(content.as_bytes())))
+            .collect(),
+    };
+    // No `.changes` on either side: nothing to compare.
+    if source.is_empty() && target.is_none_or(|target| target.is_empty()) {
+        return Vec::new();
+    }
+    let source_snapshot = snapshot(source);
+    let target_snapshot = target.map(snapshot);
+    let report = validate(
+        &source_snapshot,
+        target_snapshot.as_ref(),
+        &ValidateOptions::default(),
+    );
+    let mut findings: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|finding| {
+            matches!(
+                finding.rule,
+                Rule::SubmissionCarriesEntry | Rule::ChangesFileFormat | Rule::EntrySequence
+            )
+        })
+        .map(|finding| format!("{}: {}", finding.rule.id(), finding.message))
+        .collect();
+    // A `.changes` file the target carries and the source lacks was deleted by the
+    // submission: the pair-based rules iterate the source's files only, so a target-only
+    // file is never visited, and SubmissionCarriesEntry sees a diff and stays silent —
+    // the deletion needs its own finding, or a submission deleting history files.
+    if let Some(target_files) = target {
+        for (name, _) in target_files {
+            if !source.iter().any(|(source_name, _)| source_name == name) {
+                findings.push(format!(
+                    "{}: target .changes file {name} is missing from the source — the submission deletes the changelog history; never delete a .changes file",
+                    Rule::ChangesFileFormat.id()
+                ));
+            }
+        }
+    }
+    // Content above the first separator is no entry's: the entry rules never examine it,
+    // so garbage prepended to a `.changes` file files silently. A non-empty preamble in
+    // a file the submission changes is the submission's own content — a target preamble
+    // migrates into the new entry's body when the source adds an entry on top, so it is
+    // never flagged here. A file identical to the target's copy is never flagged: its
+    // preamble is the target's legacy quirk, not the submission's.
+    for (name, content) in &source_snapshot.files {
+        if target_snapshot
+            .as_ref()
+            .and_then(|target| target.files.get(name))
+            .is_some_and(|target_content| target_content == content)
+        {
+            continue;
+        }
+        let file = parse_changes(content);
+        let first_separator = file
+            .entries
+            .first()
+            .map(|entry| entry.separator_line - 1)
+            .unwrap_or(file.lines.len());
+        let preamble: Vec<&str> = file.lines[..first_separator]
+            .iter()
+            .map(String::as_str)
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if let Some(first_line) = preamble.first() {
+            let preview: String = first_line.trim().chars().take(80).collect();
+            findings.push(format!(
+                "{}: {name} has content above the first separator ({preview}) — a .changes file starts with a separator; move the text into an entry or remove it",
+                Rule::ChangesFileFormat.id()
+            ));
+        }
+    }
+    findings
+}
+
 /// EntrySequence: headers parse as `Day Mon DD HH:MM:SS UTC YYYY` and are
 /// strictly descending; the duplicated-header pair (a full-timestamp
 /// header followed by a short `* Day Mon DD YYYY Name` header for the
@@ -4137,6 +4244,141 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == Rule::SpecHasChangesFile));
+    }
+
+    #[test]
+    fn validate_filing_changes_refuses_a_target_changes_file_the_source_lacks() {
+        // The whole-file deletion: the source carries no `.changes`
+        // at all while the target does, so the submission would
+        // delete the changelog history.
+        let target = changes_file("- Update to 1.0", "- Initial package");
+        let findings = validate_filing_changes(&[], Some(&[("foo.changes".to_string(), target)]));
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.starts_with("ChangesFileFormat:")
+                    && finding.contains("foo.changes")
+                    && finding.contains("deletes the changelog history")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn validate_filing_changes_refuses_a_deleted_target_changes_file() {
+        // The per-file deletion: the source keeps foo.changes but
+        // drops the target's bar.changes.
+        let source = changes_file_with_newest("- Update to 2.0");
+        let target_foo = changes_file("- Update to 1.0", "- Initial package");
+        let target_bar = changes_file("- Update to 1.0", "- Initial package");
+        let findings = validate_filing_changes(
+            &[("foo.changes".to_string(), source)],
+            Some(&[
+                ("foo.changes".to_string(), target_foo),
+                ("bar.changes".to_string(), target_bar),
+            ]),
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.starts_with("ChangesFileFormat:")
+                    && finding.contains("bar.changes")),
+            "{findings:?}"
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.contains("foo.changes")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn validate_filing_changes_flags_content_above_the_first_separator() {
+        // Garbage prepended above the source's first separator is no
+        // entry's, so no entry rule examines it — flag it here.
+        let sep = "-".repeat(67);
+        let source = format!(
+            "prepended garbage\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target = changes_file("- Update to 1.0", "- Initial package");
+        let findings = validate_filing_changes(
+            &[("foo.changes".to_string(), source)],
+            Some(&[("foo.changes".to_string(), target)]),
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.starts_with("ChangesFileFormat:")
+                    && finding.contains("above the first separator")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn validate_filing_changes_does_not_blame_a_target_preamble_on_the_preamble_rule() {
+        // The target's own preamble is frozen history: when the
+        // source adds an entry on top, the preamble migrates into
+        // the new entry's body, where the existing body rules
+        // refuse it — but the source's own preamble (above its
+        // first separator) stays empty, so the preamble rule here
+        // must not fire on top of them.
+        let sep = "-".repeat(67);
+        let target = format!(
+            "legacy note\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let source = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{target}"
+        );
+        let findings = validate_filing_changes(
+            &[("foo.changes".to_string(), source)],
+            Some(&[("foo.changes".to_string(), target)]),
+        );
+        assert!(
+            !findings.is_empty()
+                && findings
+                    .iter()
+                    .all(|finding| !finding.contains("above the first separator")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn validate_filing_changes_does_not_flag_a_preamble_in_an_untouched_file() {
+        // A `.changes` file the submission never touches — identical to the
+        // target's copy — carries a legacy preamble that is the target's quirk,
+        // not the submission's: the preamble rule must not refuse the filing
+        // for it, the way the scoped entry rules do not blame frozen history.
+        // The submission changes only bar.changes, with a clean new entry.
+        let sep = "-".repeat(67);
+        let foo = format!(
+            "legacy note\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let findings = validate_filing_changes(
+            &[
+                ("foo.changes".to_string(), foo.clone()),
+                (
+                    "bar.changes".to_string(),
+                    changes_file_with_newest("- Update to 2.0"),
+                ),
+            ],
+            Some(&[
+                ("foo.changes".to_string(), foo),
+                (
+                    "bar.changes".to_string(),
+                    changes_file("- Update to 1.0", "- Initial package"),
+                ),
+            ]),
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn validate_filing_changes_skips_when_neither_side_has_a_changes_file() {
+        // No `.changes` on either side: nothing to compare.
+        let findings = validate_filing_changes(&[], Some(&[]));
+        assert!(findings.is_empty(), "{findings:?}");
+        let findings = validate_filing_changes(&[], None);
+        assert!(findings.is_empty(), "{findings:?}");
     }
 
     #[test]

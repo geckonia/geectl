@@ -218,6 +218,7 @@ pub(crate) use self::meta::validate_repository_entry;
 pub use self::meta::validate_role;
 pub use self::payload::AddRolePayload;
 pub use self::payload::ChangeDevelPayload;
+pub use self::payload::ChangesValidator;
 pub use self::payload::DeletePayload;
 pub use self::payload::DeleteTarget;
 pub use self::payload::FiledMaintenanceIncident;

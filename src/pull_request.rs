@@ -7,6 +7,7 @@
 //! carries the handle, the shapes, and the status mappings.
 
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
+use crate::changelog::validate::validate_filing_changes;
 use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
@@ -3129,6 +3130,7 @@ impl<'a> PullRequestClient<'a> {
                     .with_debug(self.debug.clone())
                     .with_scm_head(self.gitea.map(|gitea| gitea as &dyn ScmHead))
                     .with_scm_head_resolver(self.scm_head_resolver)
+                    .with_changes_validator(Some(&validate_filing_changes))
                     .with_gitea_client(
                         self.open_pr_reader
                             .or_else(|| self.gitea.map(|gitea| gitea as &dyn OpenPrReader)),
@@ -9512,7 +9514,15 @@ please fix this</comment></comments>"#,
     #[test]
     fn submit_obs_dry_run_files_nothing() {
         let http = FakeHttp::new().with_get("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>")
-        .with_get(&warnings_search_url("devel:languages:python", "foo"), "<collection matches=\"1\"><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>");
+        .with_get(&warnings_search_url("devel:languages:python", "foo"), "<collection matches=\"1\"><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>")
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo",
+            "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+        );
         let obs = obs_client(&http);
         let dry_run = DryRun::new(true);
         let (submitted, warnings, _) = act_client(Some(&obs), None)
@@ -9528,6 +9538,14 @@ please fix this</comment></comments>"#,
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:languages:python", "foo"), true),
@@ -10204,7 +10222,15 @@ please fix this</comment></comments>"#,
                     "https://src.opensuse.org/adamm/squid#factory",
                 ),
             )
-            .with_get_error(&open_prs_url("adamm", "squid"), ErrorKind::ServerError);
+            .with_get_error(&open_prs_url("adamm", "squid"), ErrorKind::ServerError)
+        .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo",
+            "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+        );
         let obs = obs_client(&http);
         let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
         let dry_run = DryRun::new(true);
@@ -11931,6 +11957,14 @@ please fix this</comment></comments>"#,
             .with_get(
                 &warnings_search_url("home:devel", "foo"),
                 "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                OBS_LISTING_REV1,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:devel/foo",
+                "<directory name=\"home:devel/foo\"><entry name=\"foo.spec\"/></directory>",
             );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
@@ -11947,8 +11981,9 @@ please fix this</comment></comments>"#,
         assert!(http.post_calls().is_empty());
         // The checkout listing read ran, then the filing warnings
         // search read the open requests; the Factory-record arm is
-        // skipped for a home target.
-        assert_eq!(http.get_calls().len(), 2);
+        // skipped for a home target. The `.changes` check read the
+        // target listing too: neither side carries a `.changes` file.
+        assert_eq!(http.get_calls().len(), 4);
     }
 
     #[test]
@@ -12007,7 +12042,7 @@ please fix this</comment></comments>"#,
             panic!("an OBS checkout must resolve an OBS target");
         };
         assert_eq!(payload.target_project(), "home:devel");
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
         assert!(outcome.warnings.is_empty());
     }

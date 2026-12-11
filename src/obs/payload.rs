@@ -18,8 +18,6 @@ use super::RequestSearch;
 use super::RequestState;
 use super::FACTORY_PROJECT;
 use crate::auth::OBS_CREDENTIALS_HINT;
-use crate::changelog::changes::normalize_changes_content;
-use crate::changelog::validate::{validate, PackageSnapshot, Rule, ValidateOptions};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -33,7 +31,7 @@ use crate::version::compare_versions;
 use crate::xml::xml_escape;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// What OBS does with the source branch when a submit request is
@@ -85,8 +83,9 @@ impl SourceUpdate {
 /// filing path runs the target-relative changelog rules
 /// (SubmissionCarriesEntry, ChangesFileFormat older-entries,
 /// EntrySequence) on the source's `.changes` against the target's
-/// before anything is filed, and reports the source's link status
-/// — see `SrFiling::check_changes_against_target`.
+/// before anything is filed, through the validator wired by
+/// `SrFiling::with_changes_validator`, and reports the source's
+/// link status — see `SrFiling::check_changes_against_target`.
 ///
 /// The description follows the guide's SR message format
 /// (`references/request-text.md` "SR and PR messages"): one headline
@@ -2547,6 +2546,18 @@ pub trait MaintainershipReader {
 /// takes the scmsync URL and returns the head it names.
 pub type ScmHeadResolver<'a> = dyn Fn(&str) -> Result<Option<String>, GeectlError> + 'a;
 
+/// The target-relative `.changes` validator: the changelog rules
+/// run on the source's `.changes` files against the target's, as
+/// `(name, raw content)` pairs, and return each finding as
+/// `"Rule: message"`. `obs` does not depend on `changelog` — the
+/// dependency runs the other way — so the validator is wired in
+/// by the caller that owns the changelog side; `None` (the
+/// default) skips the rules and only reports the link status.
+/// The target is `None` for a first submission: no target
+/// `.changes` to compare against.
+pub type ChangesValidator<'a> =
+    dyn Fn(&[(String, String)], Option<&[(String, String)]>) -> Vec<String> + 'a;
+
 /// Files a submit request through the OBS API, and refiles one over
 /// an existing request.
 ///
@@ -2563,6 +2574,11 @@ pub struct SrFiling<'a> {
     obs: &'a ObsClient<'a>,
     scm_head: Option<&'a dyn ScmHead>,
     scm_head_resolver: Option<&'a ScmHeadResolver<'a>>,
+    /// The target-relative `.changes` validator, wired by the
+    /// caller that owns the changelog side — see
+    /// [`ChangesValidator`]. `None` (the default) skips the
+    /// rules and only reports the link status.
+    changes_validator: Option<&'a ChangesValidator<'a>>,
     gitea: Option<&'a dyn OpenPrReader>,
     /// The error from building the Gitea client, when the caller
     /// tried and it failed: the skipped Gitea part of the warnings
@@ -3298,6 +3314,7 @@ impl<'a> SrFiling<'a> {
             obs,
             scm_head: None,
             scm_head_resolver: None,
+            changes_validator: None,
             gitea: None,
             gitea_client_error: None,
             dry_run,
@@ -3338,6 +3355,17 @@ impl<'a> SrFiling<'a> {
     /// [`SrFiling::check_source_freshness`].
     pub fn with_scm_head_resolver(mut self, resolver: Option<&'a ScmHeadResolver<'a>>) -> Self {
         self.scm_head_resolver = resolver;
+        self
+    }
+
+    /// Wire the target-relative `.changes` validator the filing
+    /// check runs the changelog rules through. `None` (the
+    /// default) skips the rules and only reports the link status:
+    /// a filing without a validator proceeds exactly as before,
+    /// and the skip is recorded on the debug channel — see
+    /// [`SrFiling::check_changes_against_target`].
+    pub fn with_changes_validator(mut self, validator: Option<&'a ChangesValidator<'a>>) -> Self {
+        self.changes_validator = validator;
         self
     }
 
@@ -4514,20 +4542,27 @@ impl<'a> SrFiling<'a> {
     /// a new entry), EntrySequence (the newest source entry is
     /// newer than the target's newest), and ChangesFileFormat
     /// older-entries (the older entries are unchanged) — and any
-    /// finding refuses the filing with the rule named. A target
-    /// with no package yet is a first submission: there is no
-    /// target `.changes` to compare against, so the rules are
-    /// skipped with their no-target reasons. A source with no
-    /// `.changes` file carries nothing to compare, so the rules
-    /// are skipped too. A source package that does not exist for
-    /// this caller skips the whole check, like the version guard
-    /// skips a missing source: there is nothing to compare, and
-    /// the server still decides the filing. A non-Factory dry-run
-    /// without credentials plans without verifying, like
-    /// `check_target`: the check needs a read, and the plan
-    /// records the skip. The link status comes from the source
-    /// listing's `<linkinfo>`: the source links to the target,
-    /// links elsewhere, carries a broken `_link`,
+    /// finding refuses the filing with the rule named. The rules
+    /// run through the validator wired by
+    /// [`SrFiling::with_changes_validator`]: `obs` does not
+    /// depend on `changelog`, so the validator lives on the
+    /// changelog side and this check only hands it the file
+    /// contents. A target with no package yet is a first
+    /// submission: there is no target `.changes` to compare
+    /// against, so the rules are skipped with their no-target
+    /// reasons. A source with no `.changes` file while the target
+    /// carries one is refused instead: the submission would delete
+    /// the changelog history. With no `.changes` on either side
+    /// there is nothing to compare, so the rules are skipped. A
+    /// source package
+    /// that does not exist for this caller skips the whole check,
+    /// like the version guard skips a missing source: there is
+    /// nothing to compare, and the server still decides the
+    /// filing. A non-Factory dry-run without credentials plans
+    /// without verifying, like `check_target`: the check needs a
+    /// read, and the plan records the skip. The link status comes
+    /// from the source listing's `<linkinfo>`: the source links
+    /// to the target, links elsewhere, carries a broken `_link`,
     /// or carries no `_link` — only a listing with no `_link`
     /// entry at all reads as no link.
     fn check_changes_against_target(
@@ -4588,49 +4623,50 @@ impl<'a> SrFiling<'a> {
             (None, None) => SourceLinkStatus::NoLink,
         };
         *self.link_status.borrow_mut() = Some(link_status.clone());
-        let source_snapshot = self.changes_snapshot(
+        let source_files = self.changes_files(
             &payload.source_project,
             &payload.source_package,
             &source_listing,
         )?;
-        if source_snapshot.files.is_empty() {
+        // A source with no `.changes` file and no validator wired
+        // carries nothing to compare and no rules to run, so only
+        // the link status is reported. With a validator wired the
+        // check continues: the target may carry a `.changes` file
+        // the source lacks, which the validator refuses as a deletion.
+        if source_files.is_empty() && self.changes_validator.is_none() {
             self.debug.emit(&format!(
                 "decision: no .changes file in {source}; skipping the target-relative changelog check"
             ));
             return Ok(ChangesCheck::Checked(link_status));
         }
+        // No validator wired: the rules cannot run, so only the
+        // link status is reported — the filing proceeds exactly
+        // as before, and the skip is recorded on the debug
+        // channel. The validator lives on the changelog side;
+        // see [`ChangesValidator`].
+        let Some(validator) = self.changes_validator else {
+            self.debug.emit(
+                "decision: no .changes validator wired; skipping the target-relative changelog check",
+            );
+            return Ok(ChangesCheck::Checked(link_status));
+        };
         // The target listing: a 404 means the package does not
-        // exist yet — a first submission — so the target snapshot
-        // is None and the target-relative rules are skipped with
+        // exist yet — a first submission — so the target files
+        // are None and the target-relative rules are skipped with
         // their no-target reasons, like `changelog validate`
         // without a target. Any other read failure propagates: a
         // failed read must not silently skip the check.
-        let target_snapshot =
-            match self.spec_listing(&payload.target_project, &payload.target_package) {
-                Ok(listing) => Some(self.changes_snapshot(
-                    &payload.target_project,
-                    &payload.target_package,
-                    &listing,
-                )?),
-                Err(err) if err.kind() == ErrorKind::NotFound => None,
-                Err(err) => return Err(err),
-            };
-        let report = validate(
-            &source_snapshot,
-            target_snapshot.as_ref(),
-            &ValidateOptions::default(),
-        );
-        let findings: Vec<String> = report
-            .findings
-            .iter()
-            .filter(|finding| {
-                matches!(
-                    finding.rule,
-                    Rule::SubmissionCarriesEntry | Rule::ChangesFileFormat | Rule::EntrySequence
-                )
-            })
-            .map(|finding| format!("{}: {}", finding.rule.id(), finding.message))
-            .collect();
+        let target_files = match self.spec_listing(&payload.target_project, &payload.target_package)
+        {
+            Ok(listing) => Some(self.changes_files(
+                &payload.target_project,
+                &payload.target_package,
+                &listing,
+            )?),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        let findings = validator(&source_files, target_files.as_deref());
         if !findings.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4643,20 +4679,21 @@ impl<'a> SrFiling<'a> {
         Ok(ChangesCheck::Checked(link_status))
     }
 
-    /// The `.changes` files of a package as a snapshot: every
-    /// `*.changes` entry in the listing, read on the route the
-    /// credentials allow and normalized the way a directory load
-    /// normalizes them, so the target comparison sees the same
+    /// The `.changes` files of a package as `(name, raw
+    /// content)` pairs: every `*.changes` entry in the listing,
+    /// read on the route the credentials allow. The contents are
+    /// raw — the validator normalizes them the way a directory
+    /// load normalizes, so the target comparison sees the same
     /// content `changelog validate` sees. A listed file that
     /// cannot be read fails the check — a file that disappears
     /// between listing and read must not silently skip it.
-    fn changes_snapshot(
+    fn changes_files(
         &self,
         project: &str,
         package: &str,
         listing: &DirectoryListing,
-    ) -> Result<PackageSnapshot, GeectlError> {
-        let mut files = BTreeMap::new();
+    ) -> Result<Vec<(String, String)>, GeectlError> {
+        let mut files = Vec::new();
         let mut names: Vec<&str> = listing
             .entries
             .iter()
@@ -4666,9 +4703,9 @@ impl<'a> SrFiling<'a> {
         names.sort_unstable();
         for name in names {
             let text = self.spec_text(project, package, name)?;
-            files.insert(name.to_string(), normalize_changes_content(text.as_bytes()));
+            files.push((name.to_string(), text));
         }
-        Ok(PackageSnapshot { files })
+        Ok(files)
     }
 
     /// Verify the target: the source must be the recorded
