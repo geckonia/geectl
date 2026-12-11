@@ -3,7 +3,9 @@
 //! established one: the version line heads the group as
 //! `- Update to version X:` and every detail nests under it as a
 //! `* ` sub-bullet; a tarball rename between the two versions is
-//! recorded by the version line alone, never listed. A
+//! recorded by the version line alone, never listed; a `-m`
+//! message carrying a denylisted signal phrasing is refused
+//! outright (signal handling is fixed, never documented). A
 //! packaging-only change
 //! has no version line and no header to nest under, so its lines
 //! stay flat first-level bullets.
@@ -23,7 +25,7 @@ use crate::changelog::changes::{
 use crate::changelog::news::NewsSection;
 use crate::changelog::spec::parse_spec;
 use crate::changelog::validate::{
-    archive_stem, is_archive_file, is_mechanical_bullet, PackageSnapshot,
+    archive_stem, is_archive_file, is_mechanical_bullet, mentions_signal_handling, PackageSnapshot,
 };
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
@@ -330,6 +332,23 @@ pub fn generate(
     });
     let new_version = local_spec.as_ref().and_then(|spec| spec.version.clone());
     let version_changed = version_is_new(local, target);
+    // Signal handling is fixed, never documented in `.changes`:
+    // a `-m` message carrying a denylisted phrasing is refused
+    // here, at generation time, instead of landing in the entry
+    // for the validator to catch. Upstream NEWS text is
+    // extraction only and is not filtered — the human distills it,
+    // and the validator is the backstop for whatever survives into
+    // the entry.
+    for message in messages {
+        if let Some(term) = mentions_signal_handling(message) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "message mentions signal handling ({term}) — signal handling is fixed, never documented in .changes; reword the message without it"
+                ),
+            ));
+        }
+    }
     // NEWS is only for a new version: when the version is
     // unchanged, the upstream section for it was already distilled
     // when the version landed — a hotfix must not re-present it as
@@ -1665,6 +1684,73 @@ mod tests {
         assert!(!gen.entry.contains("tar.zst"));
         assert!(gen.entry.contains("TODO: summarize the upstream changes"));
         assert_eq!(gen.slots, 1);
+    }
+
+    #[test]
+    fn generate_refuses_a_message_with_a_denylisted_signal_phrasing() {
+        // Signal handling is fixed, never documented: a `-m`
+        // message carrying a denylisted phrasing is refused at
+        // generation time.
+        let local = snapshot(&[("foo.spec", SPEC_V2)]);
+        let err = generate(
+            &local,
+            None,
+            "Jane Packager <jane@example.com>",
+            None,
+            &messages(&[
+                "Fix the parser crash",
+                "a SIGTERM cuts the run off the same way",
+            ]),
+        )
+        .expect_err("a message with a denylisted phrasing is refused");
+        assert!(
+            err.context.contains("sigterm cuts the run off"),
+            "error: {err:?}"
+        );
+        assert!(err.context.contains("never documented"));
+        // The closest documenting variants, not just the incident
+        // wording.
+        for bad in [
+            "SIGTERM terminates the run",
+            "SIGTERM kills the run",
+            "SIGTERM ends the run",
+            "SIGTERM stops the run",
+        ] {
+            let err = generate(
+                &local,
+                None,
+                "Jane Packager <jane@example.com>",
+                None,
+                &messages(&["Fix the parser crash", bad]),
+            )
+            .expect_err("a message with a denylisted phrasing is refused");
+            assert!(err.context.contains("never documented"), "error: {err:?}");
+        }
+    }
+
+    #[test]
+    fn generate_accepts_messages_without_a_denylisted_signal_phrasing() {
+        // A fix wording, domain vocabulary, and a patch filename
+        // carry no denylisted phrasing — none is refused.
+        let local = snapshot(&[("foo.spec", SPEC_V2)]);
+        for message in [
+            "Fix SIGTERM cutting the run off",
+            "Fix SIGTERM handling so the run completes",
+            "Fix signal strength reporting in the wifi driver",
+            "Add signal-handler.patch",
+            "Handle signals from the worker thread",
+            "Refresh signal-handler.patch for the new release",
+        ] {
+            let gen = generate(
+                &local,
+                None,
+                "Jane Packager <jane@example.com>",
+                None,
+                &messages(&[message]),
+            )
+            .expect("generation runs");
+            assert!(gen.entry.contains(message));
+        }
     }
 
     #[test]
