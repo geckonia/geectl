@@ -20153,6 +20153,108 @@ mod tests {
     }
 
     #[test]
+    fn file_dry_run_files_despite_an_unparsable_header_in_target_history() {
+        // The target's oldest entry carries a CET header the
+        // validator cannot parse; the source adds a clean new
+        // entry on top without touching history, so the filing
+        // files — the frozen-history finding never refuses.
+        let target = changes_text(&[
+            (
+                "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 1.0",
+            ),
+            (
+                "Thu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz",
+                "- Initial package",
+            ),
+        ]);
+        let source = changes_text(&[
+            (
+                "Tue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 2.0",
+            ),
+            (
+                "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 1.0",
+            ),
+            (
+                "Thu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz",
+                "- Initial package",
+            ),
+        ]);
+        let http = changes_filing_http(None, &source, Some(&target));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_files_despite_a_non_descending_pair_in_target_history() {
+        // The target's own history is not strictly descending
+        // (its second entry is newer than its first); the source
+        // adds a clean new entry on top without touching history,
+        // so the filing files.
+        let target = changes_text(&[
+            (
+                "Tue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 1.0",
+            ),
+            (
+                "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Initial package",
+            ),
+        ]);
+        let source = changes_text(&[
+            (
+                "Tue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 2.0",
+            ),
+            (
+                "Tue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 1.0",
+            ),
+            (
+                "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Initial package",
+            ),
+        ]);
+        let http = changes_filing_http(None, &source, Some(&target));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_files_despite_a_missing_trailing_newline_in_target_history() {
+        // The target file has no newline at end of file; the
+        // source adds a clean new entry on top and leaves the
+        // ending as it found it, so the filing files — the ending
+        // is determined by the oldest entry.
+        let target = target_changes().trim_end_matches('\n').to_string();
+        let source = format!(
+            "{}\n{}",
+            changes_text(&[(
+                "Tue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+                "- Update to 2.0",
+            )]),
+            target
+        );
+        let http = changes_filing_http(None, &source, Some(&target));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(true);
+        let filing =
+            SrFiling::new(&obs, &dry).with_changes_validator(Some(&validate_filing_changes));
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn file_dry_run_reports_a_source_linking_to_the_target() {
         // A descending source whose `_link` names the target
         // files, and the plan records the link status.

@@ -613,7 +613,13 @@ pub fn validate(
 /// newer than the target's newest), and ChangesFileFormat
 /// older-entries (the older entries are unchanged) — on the
 /// source's `.changes` files against the target's, and return each
-/// finding as `"Rule: message"`. The file lists are `(name, raw
+/// finding as `"Rule: message"`. The report is scoped to the
+/// submission first: a finding on a frozen-history line never
+/// refuses — an unparsable header in an old entry, a
+/// non-descending pair among old entries, the file ending — only
+/// submission-attributable findings refuse, so a target with a
+/// legacy quirk in its history does not block every filing
+/// against it. The file lists are `(name, raw
 /// content)` pairs as read from the OBS side; each `.changes`
 /// content is normalized the way `PackageSnapshot::from_dir`
 /// normalizes, so a Latin-1 entry and its UTF-8 twin compare
@@ -648,10 +654,14 @@ pub fn validate_filing_changes(
     }
     let source_snapshot = snapshot(source);
     let target_snapshot = target.map(snapshot);
-    let report = validate(
+    let report = scope_to_submission(
+        validate(
+            &source_snapshot,
+            target_snapshot.as_ref(),
+            &ValidateOptions::default(),
+        ),
         &source_snapshot,
         target_snapshot.as_ref(),
-        &ValidateOptions::default(),
     );
     let mut findings: Vec<String> = report
         .findings
