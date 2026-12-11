@@ -579,11 +579,20 @@ pub struct CommitReport {
     /// the report was built: edits the commit did not send. Empty
     /// when the worktree matches the index.
     pub unstaged: Vec<String>,
-    /// Files hidden from the worktree diff by an index flag:
+    /// Files hidden from the worktree diff by an index flag,
+    /// each named with the flag it carries (`path (label)`):
     /// assume-unchanged or skip-worktree. Their worktree content
     /// is never compared, so an edit to one never appears in
-    /// `unstaged` — the flag is the only trace of it.
+    /// `unstaged` — the flag is the only trace of it, and the
+    /// label names the clear command (`--no-assume-unchanged`
+    /// vs `--no-skip-worktree`).
     pub index_flags: Vec<String>,
+    /// The post-landing worktree-state read failed: the commit
+    /// landed, so `unstaged` and `index_flags` are empty here —
+    /// not because nothing stayed behind, but because the read
+    /// failed — and this names the failure instead of failing
+    /// the commit. `None` when the read succeeded.
+    pub worktree_state_error: Option<String>,
     /// The outcome of the package-meta sync the commit ran after
     /// landing: the spec's Summary/Url/%description written into
     /// the package `_meta`. Never fails the commit — the commit
@@ -1966,6 +1975,8 @@ impl IndexFlag {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct WorktreeState {
     /// Tracked files whose worktree differs from the index.
+    /// Unmerged paths are excluded: they keep the dedicated
+    /// conflict error instead of reading as dirt.
     unstaged: Vec<String>,
     /// Files carrying an index flag, with the flag each carries.
     index_flags: Vec<(String, IndexFlag)>,
@@ -1976,13 +1987,20 @@ struct WorktreeState {
 /// this list, and neither are files hidden by an index flag
 /// (`assume-unchanged` / `skip-worktree`): git trusts the index
 /// for those and never compares content — see
-/// [`index_flagged_files`].
+/// [`index_flagged_files`]. Unmerged paths are not in this list
+/// either: a rebase or merge left them conflicted, and they keep
+/// the dedicated conflict error instead of reading as dirt under
+/// `--require-clean-worktree`. `--no-renames`: a rename lists both
+/// paths (the old path deleted, the new path added) — without it,
+/// only the new path is listed and the deleted side is omitted
+/// from the leave-behind list.
 fn unstaged_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
     let out = git(
         &wc.root,
         "diff",
         &[
             "--name-only",
+            "--no-renames",
             "--no-ext-diff",
             "--no-color",
             "--no-textconv",
@@ -1991,6 +2009,11 @@ fn unstaged_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
         &[],
     )?;
     let mut files = split_nul(&out);
+    // Unmerged paths are not unstaged edits: `git diff` lists a
+    // both-modified conflict twice (U and M), so no diff-filter
+    // excludes it — subtract the unmerged list instead.
+    let unmerged = unmerged_files(wc)?;
+    files.retain(|path| !unmerged.contains(path));
     files.sort();
     Ok(files)
 }
@@ -2009,14 +2032,29 @@ fn index_flagged_files(wc: &WorkingCopy) -> Result<Vec<(String, IndexFlag)>, Gee
     for entry in split_nul(&out) {
         let mut chars = entry.chars();
         let Some(flag) = chars.next() else {
-            continue;
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                "git ls-files output is malformed: an entry has no flag",
+            ));
         };
         if entry.as_bytes().get(1) != Some(&b' ') {
-            continue;
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                "git ls-files output is malformed: an entry has no separator",
+            ));
         }
         let Some(path) = entry.get(2..) else {
-            continue;
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                "git ls-files output is malformed: an entry has no name",
+            ));
         };
+        if path.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                "git ls-files output is malformed: an entry has no name",
+            ));
+        }
         let kind = if flag == 'S' || flag == 's' {
             IndexFlag::SkipWorktree
         } else if flag.is_ascii_lowercase() {
@@ -2039,6 +2077,30 @@ fn worktree_state(wc: &WorkingCopy) -> Result<WorktreeState, GeectlError> {
     })
 }
 
+/// The post-landing worktree state, best-effort: the commit
+/// already landed, so a failed read must not fail the commit —
+/// the base was already refreshed (OBS) or the push already
+/// landed (git), so an error here would turn a landed commit
+/// into a non-zero exit with no structured landed payload, and a
+/// retry is nothing-to-commit, not a second revision. A failed
+/// read keeps the report and names the failure in it instead:
+/// the left-behind lists are empty because the read failed, not
+/// because nothing stayed behind. The report's `landed` field
+/// still names the landed state; the message names the next step.
+fn post_landing_worktree_state(
+    read: Result<WorktreeState, GeectlError>,
+) -> (WorktreeState, Option<String>) {
+    match read {
+        Ok(state) => (state, None),
+        Err(e) => (
+            WorktreeState::default(),
+            Some(format!(
+                "the worktree state could not be read: {e}; run update, then check status"
+            )),
+        ),
+    }
+}
+
 /// Name files for a refusal: the list itself up to ten, then a
 /// count — the shape `refuse_when_commit_inputs_moved` uses.
 fn named_files(files: &[String]) -> String {
@@ -2054,14 +2116,32 @@ fn named_files(files: &[String]) -> String {
 /// index-flagged file refuses, naming the files. Off by default:
 /// without the flag the commit sends the index and leaves the
 /// edits behind, and the plan and the report list them instead.
+/// The state read is skipped when the flag is off, so a default
+/// commit pays nothing for the guard. Untracked files are not
+/// covered: the check reads tracked worktree state only.
 fn refuse_when_worktree_not_clean(
     wc: &WorkingCopy,
+    require_clean_worktree: bool,
+) -> Result<(), GeectlError> {
+    // The read is skipped when the flag is off: a default commit
+    // pays no extra subprocess and gains no new failure mode.
+    if !require_clean_worktree {
+        return Ok(());
+    }
+    refuse_when_worktree_not_clean_with(&worktree_state(wc)?, require_clean_worktree)
+}
+
+/// The same refusal against a worktree state read once already:
+/// the dry-run plan reads the state once and reuses it for the
+/// refusal and the notes, so the two never disagree about the
+/// same instant.
+fn refuse_when_worktree_not_clean_with(
+    state: &WorktreeState,
     require_clean_worktree: bool,
 ) -> Result<(), GeectlError> {
     if !require_clean_worktree {
         return Ok(());
     }
-    let state = worktree_state(wc)?;
     if state.unstaged.is_empty() && state.index_flags.is_empty() {
         return Ok(());
     }
@@ -2084,6 +2164,48 @@ fn refuse_when_worktree_not_clean(
             parts.join("; ")
         ),
     ))
+}
+
+/// Refuse a commit whose `--require-clean-worktree` flag the
+/// service gate defeated: the check before the gate passed, but
+/// `stage_gate_changes` stages a gate-touched file whole,
+/// including any unstaged edit to the same file. `pre_gate` is
+/// the worktree state read before the gate ran; `staged` is the
+/// files the commit would now send. A pre-gate unstaged file
+/// that is no longer unstaged after staging, and is in the
+/// staged set, is refused as swept in: the check is
+/// conservative — it cannot tell a swept edit from one restored
+/// mid-gate on a file whose staged change predates the gate.
+/// Refuse before the snapshot, so nothing is sent. A file that
+/// left the unstaged list without being staged (restored
+/// mid-gate) is not refused: the commit sends nothing of it.
+/// The plain re-check then
+/// refuses an edit that landed during the gate on a file the
+/// gate did not touch. A plain re-check alone would miss the
+/// swept files: staging made their worktree match the index,
+/// so they read clean after the gate.
+fn refuse_when_worktree_not_clean_after_gate(
+    wc: &WorkingCopy,
+    pre_gate: &WorktreeState,
+    staged: &[String],
+) -> Result<(), GeectlError> {
+    let post = worktree_state(wc)?;
+    let swept: Vec<String> = pre_gate
+        .unstaged
+        .iter()
+        .filter(|path| !post.unstaged.contains(path) && staged.iter().any(|name| name == *path))
+        .cloned()
+        .collect();
+    if !swept.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "refusing to commit with --require-clean-worktree: the service gate staged {} whole, including an unstaged edit; unstage the file or drop the flag",
+                named_files(&swept)
+            ),
+        ));
+    }
+    refuse_when_worktree_not_clean_with(&post, true)
 }
 
 /// Record the worktree state in the dry-run plan: the unstaged
@@ -7280,16 +7402,40 @@ pub fn commit(
         wc.package,
         truncate_plan_text(message)
     )) {
-        record_commit_plan(wc, client, sync_meta, dry_run, bypass)?;
+        record_commit_plan(
+            wc,
+            client,
+            sync_meta,
+            require_clean_worktree,
+            dry_run,
+            bypass,
+        )?;
         return Ok(None);
     }
     match wc.backend {
         Backend::Obs => commit_obs(
-            wc, client, config, message, skips, sync_meta, dry_run, bypass,
+            wc,
+            client,
+            config,
+            message,
+            skips,
+            sync_meta,
+            require_clean_worktree,
+            dry_run,
+            bypass,
         )
         .map(Some),
         Backend::Git => commit_git(
-            wc, client, config, message, skips, sync_meta, gitea_auth, dry_run, bypass,
+            wc,
+            client,
+            config,
+            message,
+            skips,
+            sync_meta,
+            require_clean_worktree,
+            gitea_auth,
+            dry_run,
+            bypass,
         )
         .map(Some),
     }
@@ -7377,9 +7523,16 @@ fn record_commit_plan(
     wc: &WorkingCopy,
     client: &ObsClient,
     sync_meta: bool,
+    require_clean_worktree: bool,
     dry_run: &DryRun,
     bypass: DevelGuardBypass,
 ) -> Result<(), GeectlError> {
+    // The worktree state, read once: the opt-in clean-worktree
+    // refusal live commit runs first, and the plan notes reuse
+    // the same read — the refusal decision and the notes never
+    // disagree about the same instant.
+    let plan_state = worktree_state(wc)?;
+    refuse_when_worktree_not_clean_with(&plan_state, require_clean_worktree)?;
     match wc.backend {
         Backend::Obs => {
             // The outdated check live commit_obs runs first: the
@@ -7397,7 +7550,7 @@ fn record_commit_plan(
                     dry_run.note(&format!("would delete {name}"));
                 }
             }
-            note_worktree_state(dry_run, &worktree_state(wc)?);
+            note_worktree_state(dry_run, &plan_state);
             Ok(())
         }
         Backend::Git => {
@@ -7437,7 +7590,7 @@ fn record_commit_plan(
             for name in split_nul(&staged) {
                 dry_run.note(&format!("would commit {name}"));
             }
-            note_worktree_state(dry_run, &worktree_state(wc)?);
+            note_worktree_state(dry_run, &plan_state);
             let Base::Git { head: base_head } = &wc.base else {
                 return Err(GeectlError::new(
                     ErrorKind::WorkingCopyInconsistent,
@@ -7496,8 +7649,11 @@ fn attach_sha256(entries: &mut [CommitFileEntry], name: &str, content: &[u8]) {
 /// before the service gate, in order: outdated base, conflicts,
 /// nothing to commit. The gate runs last of the checks, and its
 /// outputs are staged into the index, so the commit sends them.
-/// The changelog gate runs after the service gate's outputs are
-/// staged, on the final staged state, before anything is filed.
+/// Under `--require-clean-worktree` the worktree is re-checked
+/// after staging: an unstaged edit the gate swept in refuses
+/// before the snapshot instead of being sent. The changelog gate
+/// runs after the service gate's outputs are staged, on the final
+/// staged state, before anything is filed.
 #[allow(clippy::too_many_arguments)]
 fn commit_obs(
     wc: &mut WorkingCopy,
@@ -7506,6 +7662,7 @@ fn commit_obs(
     message: &str,
     skips: ServiceSkips,
     sync_meta: bool,
+    require_clean_worktree: bool,
     dry_run: &DryRun,
     bypass: DevelGuardBypass,
 ) -> Result<CommitReport, GeectlError> {
@@ -7525,6 +7682,15 @@ fn commit_obs(
             "there is nothing to commit: the index matches the base",
         ));
     }
+    // The worktree state before the service gate runs, when the
+    // opt-in flag is set: the post-gate check compares the staged
+    // set against it, so a gate-staged unstaged edit refuses
+    // before the snapshot instead of being sent.
+    let pre_gate_state = if require_clean_worktree {
+        Some(worktree_state(wc)?)
+    } else {
+        None
+    };
     let snapshot = snapshot_gate_inputs(wc)?;
     if !skips.local {
         run_service_gate(client, config, &wc.root)?;
@@ -7536,6 +7702,12 @@ fn commit_obs(
             ErrorKind::NothingToCommit,
             "there is nothing to commit: the index matches the base",
         ));
+    }
+    // The gate may have staged an unstaged edit whole: refuse
+    // before the changelog gate and the snapshot, so nothing is
+    // sent.
+    if let Some(pre_gate) = &pre_gate_state {
+        refuse_when_worktree_not_clean_after_gate(wc, pre_gate, &committed_files)?;
     }
     // The changelog gate runs on the final staged state — after
     // the service gate staged its outputs — and before anything
@@ -7768,7 +7940,7 @@ fn commit_obs(
     // Measured after the commit landed: the gate may have staged
     // a file the plan listed as unstaged, so only now does the
     // list name what actually stayed behind.
-    let state = worktree_state(wc)?;
+    let (state, worktree_state_error) = post_landing_worktree_state(worktree_state(wc));
     Ok(CommitReport {
         landed: Base::Obs {
             rev: new_rev.to_string(),
@@ -7781,8 +7953,9 @@ fn commit_obs(
         index_flags: state
             .index_flags
             .into_iter()
-            .map(|(path, _)| path)
+            .map(|(path, flag)| format!("{path} ({})", flag.label()))
             .collect(),
+        worktree_state_error,
     })
 }
 
@@ -7809,7 +7982,10 @@ fn refuse_pinned(wc: &WorkingCopy, verb: &str, then: &str) -> Result<(), GeectlE
 /// refusals run before the service gate, in order: the remote has
 /// commits the checkout lacks, conflicts, nothing to commit. The
 /// gate runs last of the checks, and its outputs are staged into
-/// the index, so the commit sends them. The changelog gate runs
+/// the index, so the commit sends them. Under
+/// `--require-clean-worktree` the worktree is re-checked after
+/// staging: an unstaged edit the gate swept in refuses before
+/// the snapshot instead of being sent. The changelog gate runs
 /// after the service gate's outputs are staged, on the final
 /// staged state, before the staged changes become a commit. The
 /// The Gitea credential a git network operation against the
@@ -8252,6 +8428,7 @@ fn commit_git(
     message: &str,
     skips: ServiceSkips,
     sync_meta: bool,
+    require_clean_worktree: bool,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
     bypass: DevelGuardBypass,
@@ -8344,6 +8521,15 @@ fn commit_git(
             "there is nothing to commit: no local commits ahead of the base",
         ));
     }
+    // The worktree state before the service gate runs, when the
+    // opt-in flag is set: the post-gate check compares the staged
+    // set against it, so a gate-staged unstaged edit refuses
+    // before the snapshot instead of being sent.
+    let pre_gate_state = if require_clean_worktree {
+        Some(worktree_state(wc)?)
+    } else {
+        None
+    };
     let snapshot = snapshot_gate_inputs(wc)?;
     if !skips.local {
         run_service_gate(client, config, &wc.root)?;
@@ -8371,6 +8557,12 @@ fn commit_git(
         ],
         &[],
     )?;
+    // The gate may have staged an unstaged edit whole: refuse
+    // before the snapshot, so the synthesized commit never
+    // contains it.
+    if let Some(pre_gate) = &pre_gate_state {
+        refuse_when_worktree_not_clean_after_gate(wc, pre_gate, &split_nul(&staged))?;
+    }
     // The commit's inputs are snapshotted after staging, on the
     // final staged state: any edit past this point refuses before
     // the synthesized commit instead of landing in it.
@@ -8501,7 +8693,7 @@ fn commit_git(
     // Measured after the push landed: the gate may have staged a
     // file the plan listed as unstaged, so only now does the
     // list name what actually stayed behind.
-    let state = worktree_state(wc)?;
+    let (state, worktree_state_error) = post_landing_worktree_state(worktree_state(wc));
     Ok(CommitReport {
         landed: Base::Git { head },
         open_requests,
@@ -8511,8 +8703,9 @@ fn commit_git(
         index_flags: state
             .index_flags
             .into_iter()
-            .map(|(path, _)| path)
+            .map(|(path, flag)| format!("{path} ({})", flag.label()))
             .collect(),
+        worktree_state_error,
     })
 }
 
@@ -16466,6 +16659,63 @@ mod tests {
     }
 
     #[test]
+    fn commit_require_clean_worktree_keeps_the_conflict_error() {
+        // The same conflicted checkout, with the flag on: the
+        // unmerged path is not an unstaged edit, so the clean
+        // refusal must not fire first — the dedicated conflict
+        // error is the refusal, not the not-clean one.
+        let http = checkout_http()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                &listing_rev2(),
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                b"Name: server\n",
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                b"",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
+        update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            true,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileConflict);
+        assert!(
+            err.to_string().contains("unresolved conflicts"),
+            "message: {err}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
     fn commit_obs_noservice_skips_server_services() {
         let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
         let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&noservice=1";
@@ -17138,6 +17388,88 @@ mod tests {
     }
 
     #[test]
+    fn commit_git_report_lists_unstaged_and_index_flags() {
+        // The live twin of the plan test above: the plan lists what
+        // the commit would leave behind, but only a live commit
+        // proves the report assembles unstaged/index_flags from
+        // the landed state. A pull-request checkout skips the OBS
+        // poll (there is no OBS side to sync), so the commit
+        // returns once the push lands.
+        let dir = TempDirGuard::new("git-commit-report-unstaged");
+        let origin = git_pr_origin(&dir.path);
+        let pr_url = format!("{}/api/v1/repos/alice/foo/pulls/7", origin.base);
+        let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
+        let (client, gitea) = pr_clients(&http, &origin.base);
+        let auth = GiteaAuth {
+            token: Some("SECRET"),
+            url: origin.base.as_str(),
+            ssh_key: None,
+        };
+        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
+            .unwrap();
+        // The consumer reopens the checkout before committing, so
+        // the report proves the fields for a reopened record.
+        let mut wc = open(&wc.root).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        // An edit past the staged state: the report lists it as
+        // unstaged even though the staged half is committed.
+        write_file(&wc.root, "foo.spec", "Name: local edited\n");
+        // A staged file hidden by skip-worktree, and one hidden
+        // by assume-unchanged: both stay in the committed list,
+        // and each gains its flag note.
+        write_file(&wc.root, "baz.txt", "baz\n");
+        git_ok(&wc.root, &["add", "baz.txt"]);
+        git_ok(&wc.root, &["update-index", "--skip-worktree", "baz.txt"]);
+        write_file(&wc.root, "qux.txt", "qux\n");
+        git_ok(&wc.root, &["add", "qux.txt"]);
+        git_ok(&wc.root, &["update-index", "--assume-unchanged", "qux.txt"]);
+        let report = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            false,
+            Some(&auth),
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap()
+        .unwrap();
+        // The synthesized commit landed on the head branch: the
+        // report names it, and the files it sent.
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(report.landed.as_git(), Some(head.as_str()));
+        assert_eq!(
+            report.files,
+            vec![
+                "baz.txt".to_string(),
+                "foo.spec".to_string(),
+                "qux.txt".to_string(),
+            ]
+        );
+        // The post-staging edit to foo.spec stayed behind; the
+        // flagged files never show as unstaged, only as flags.
+        assert_eq!(report.unstaged, vec!["foo.spec".to_string()]);
+        assert_eq!(
+            report.index_flags,
+            vec![
+                "baz.txt (skip-worktree)".to_string(),
+                "qux.txt (assume-unchanged)".to_string()
+            ]
+        );
+        assert!(report.worktree_state_error.is_none());
+        let _ = origin;
+    }
+
+    #[test]
     fn commit_obs_plan_lists_unstaged_and_index_flags() {
         let dir = TempDirGuard::new("obs-commit-plan-unstaged");
         init_repo(&dir.path);
@@ -17244,7 +17576,11 @@ mod tests {
         // skip-worktree edit to bar.txt never shows as unstaged,
         // only as a flag.
         assert_eq!(report.unstaged, vec!["foo.spec".to_string()]);
-        assert_eq!(report.index_flags, vec!["bar.txt".to_string()]);
+        assert_eq!(
+            report.index_flags,
+            vec!["bar.txt (skip-worktree)".to_string()]
+        );
+        assert!(report.worktree_state_error.is_none());
         let _ = dir;
     }
 
@@ -17299,6 +17635,155 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
         let _ = dir;
+    }
+
+    #[test]
+    fn commit_dry_run_require_clean_worktree_refuses_unstaged_and_flagged() {
+        // The dry-run plan refuses what the live path refuses: an
+        // unstaged edit and a skip-worktree flag refuse the commit
+        // under --require-clean-worktree before any server read.
+        let dir = TempDirGuard::new("commit-require-clean-dry-run");
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        write_file(&dir.path, "bar.txt", "bar\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(
+            &dir.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("geectl base {REV1} {SRCMD5_1}"),
+            ],
+        );
+        record_obs(&dir.path, REV1, SRCMD5_1);
+        let mut wc = open(&dir.path).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: baz\n");
+        write_file(&wc.root, "bar.txt", "bar edited\n");
+        git_ok(&wc.root, &["update-index", "--skip-worktree", "bar.txt"]);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = commit(
+            &mut wc,
+            &client,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            true,
+            None,
+            &DryRun::new(true),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("--require-clean-worktree")
+                && message.contains("foo.spec")
+                && message.contains("bar.txt")
+                && message.contains("skip-worktree"),
+            "message: {message}"
+        );
+        assert!(http.post_calls().is_empty());
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_plan_require_clean_worktree_refuses_unstaged_and_flagged() {
+        // The dry-run plan carries the clean-worktree refusal
+        // itself: a plan must never promise a commit the live
+        // path would refuse.
+        let dir = TempDirGuard::new("commit-plan-require-clean");
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        write_file(&dir.path, "bar.txt", "bar\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(
+            &dir.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("geectl base {REV1} {SRCMD5_1}"),
+            ],
+        );
+        record_obs(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: baz\n");
+        write_file(&wc.root, "bar.txt", "bar edited\n");
+        git_ok(&wc.root, &["update-index", "--skip-worktree", "bar.txt"]);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = record_commit_plan(
+            &wc,
+            &client,
+            true,
+            true,
+            &DryRun::new(true),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("--require-clean-worktree")
+                && message.contains("foo.spec")
+                && message.contains("bar.txt")
+                && message.contains("skip-worktree"),
+            "message: {message}"
+        );
+        // A clean worktree plans: the refusal is the flag plus
+        // the state, not the flag alone.
+        git_ok(&wc.root, &["update-index", "--no-skip-worktree", "bar.txt"]);
+        git_ok(&wc.root, &["checkout", "--", "foo.spec", "bar.txt"]);
+        record_commit_plan(
+            &wc,
+            &client,
+            true,
+            true,
+            &DryRun::new(true),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap();
+        let _ = dir;
+    }
+
+    #[test]
+    fn post_landing_worktree_state_keeps_the_report_on_a_read_failure() {
+        // The post-landing read failed: the report keeps its
+        // landed payload with empty left-behind lists, and the
+        // failure is named in the report instead of failing the
+        // commit — a retry after landing is nothing-to-commit,
+        // not a second revision.
+        let (state, error) = post_landing_worktree_state(Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "git diff: fatal: bad object",
+        )));
+        assert!(state.unstaged.is_empty());
+        assert!(state.index_flags.is_empty());
+        let error = error.expect("a failed read names the failure");
+        assert!(
+            error.contains("worktree state could not be read")
+                && error.contains("git diff: fatal: bad object")
+                && error.contains("run update, then check status"),
+            "error: {error}"
+        );
+        // A successful read carries no error.
+        let (state, error) = post_landing_worktree_state(Ok(WorktreeState {
+            unstaged: vec!["foo.spec".to_string()],
+            index_flags: vec![("bar.txt".to_string(), IndexFlag::SkipWorktree)],
+        }));
+        assert_eq!(state.unstaged, vec!["foo.spec".to_string()]);
+        assert!(error.is_none());
     }
 
     #[test]
@@ -17381,6 +17866,98 @@ mod tests {
         // Nothing unstaged remains.
         let worktree = git(&wc.root, "diff", &["--name-only", "-z"], &[]).unwrap();
         assert!(split_nul(&worktree).is_empty());
+    }
+
+    #[test]
+    fn post_gate_clean_worktree_check_refuses_a_gate_staged_unstaged_edit() {
+        // The TOCTOU the pre-gate check cannot see: an unstaged
+        // edit present before the gate, on a file the gate then
+        // rewrites, is staged whole — after staging the worktree
+        // reads clean, so a plain re-run of the refusal would
+        // pass it. The post-gate check compares against the
+        // pre-gate state, so it refuses before anything is sent.
+        // The gate rewrite is simulated by writing the file
+        // between the snapshot and the stage, exactly what a
+        // service rewrite does; the service gate itself runs in
+        // a container and cannot be faked in-process.
+        let dir = TempDirGuard::new("gate-clean-check-swept");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "foo.spec", "Name: preexisting\n");
+        let pre_gate = worktree_state(&wc).unwrap();
+        assert_eq!(pre_gate.unstaged, vec!["foo.spec".to_string()]);
+        let snapshot = snapshot_gate_inputs(&wc).unwrap();
+        // The gate rewrites foo.spec on top of the unstaged edit.
+        write_file(&dir.path, "foo.spec", "Name: gated\n");
+        let staged = stage_gate_changes(&wc, &snapshot).unwrap();
+        assert_eq!(staged, vec!["foo.spec".to_string()]);
+        // Staging made the worktree match the index: the plain
+        // refusal now passes, which is exactly the hole.
+        assert!(worktree_state(&wc).unwrap().unstaged.is_empty());
+        let sent = index_file_list(&wc).unwrap();
+        let err = refuse_when_worktree_not_clean_after_gate(&wc, &pre_gate, &sent).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("--require-clean-worktree") && message.contains("foo.spec"),
+            "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn post_gate_clean_worktree_check_passes_a_gate_rewrite_of_a_clean_file() {
+        // The control: a gate rewrite of a file with no
+        // pre-existing unstaged edit stages cleanly and the
+        // post-gate check passes — the refusal fires only on a
+        // swept-in edit or a still-unstaged one.
+        let dir = TempDirGuard::new("gate-clean-check-pass");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        let pre_gate = worktree_state(&wc).unwrap();
+        assert!(pre_gate.unstaged.is_empty());
+        let snapshot = snapshot_gate_inputs(&wc).unwrap();
+        write_file(&dir.path, "foo.spec", "Name: gated\n");
+        let staged = stage_gate_changes(&wc, &snapshot).unwrap();
+        assert_eq!(staged, vec!["foo.spec".to_string()]);
+        let sent = index_file_list(&wc).unwrap();
+        refuse_when_worktree_not_clean_after_gate(&wc, &pre_gate, &sent).unwrap();
+        let _ = dir;
+    }
+
+    #[test]
+    fn post_gate_clean_worktree_check_refuses_an_edit_the_gate_did_not_touch() {
+        // An edit that lands during the gate on a file the gate
+        // did not touch is still unstaged after staging: the
+        // plain re-check half of the post-gate check refuses it.
+        // bar.txt is staged first, then edited past the staged
+        // state, so it is unstaged and staged at once — and not
+        // swept, because the commit sends its staged content and
+        // leaves the edit behind.
+        let dir = TempDirGuard::new("gate-clean-check-untouched");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "bar.txt", "bar\n");
+        git_ok(&dir.path, &["add", "bar.txt"]);
+        write_file(&dir.path, "bar.txt", "bar edited\n");
+        let pre_gate = worktree_state(&wc).unwrap();
+        assert_eq!(pre_gate.unstaged, vec!["bar.txt".to_string()]);
+        let snapshot = snapshot_gate_inputs(&wc).unwrap();
+        write_file(&dir.path, "foo.spec", "Name: gated\n");
+        let staged = stage_gate_changes(&wc, &snapshot).unwrap();
+        assert_eq!(staged, vec!["foo.spec".to_string()]);
+        let sent = index_file_list(&wc).unwrap();
+        let err = refuse_when_worktree_not_clean_after_gate(&wc, &pre_gate, &sent).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("--require-clean-worktree") && message.contains("bar.txt"),
+            "message: {message}"
+        );
+        let _ = dir;
     }
 
     #[test]

@@ -1359,6 +1359,7 @@ fn commit_result(
                 "meta_sync": report.meta_sync.to_json(),
                 "unstaged": report.unstaged,
                 "index_flags": report.index_flags,
+                "worktree_state_error": report.worktree_state_error,
             });
             let mut result_line = match &report.landed {
                 Base::Obs { rev, .. } => {
@@ -1383,6 +1384,9 @@ fn commit_result(
             }
             if !report.index_flags.is_empty() {
                 result_line.push_str(&format!("; index flags: {}", report.index_flags.join(", ")));
+            }
+            if let Some(error) = &report.worktree_state_error {
+                result_line.push_str(&format!("; {error}"));
             }
             match &report.meta_sync {
                 MetaSync::Synced => {
@@ -2014,6 +2018,7 @@ mod tests {
             files: vec!["foo.spec".to_string()],
             unstaged: Vec::new(),
             index_flags: Vec::new(),
+            worktree_state_error: None,
             meta_sync: MetaSync::Synced,
         };
         let (payload, text) = commit_result(&wc(), Some(&report), false, None);
@@ -2030,6 +2035,7 @@ mod tests {
             files: vec!["foo.spec".to_string()],
             unstaged: Vec::new(),
             index_flags: Vec::new(),
+            worktree_state_error: None,
             meta_sync: MetaSync::Skipped("disabled with --no-meta-sync".to_string()),
         };
         let (payload, text) = commit_result(&wc(), Some(&pushed), false, None);
@@ -2053,6 +2059,7 @@ mod tests {
             files: vec!["foo.spec".to_string()],
             unstaged: Vec::new(),
             index_flags: Vec::new(),
+            worktree_state_error: None,
             meta_sync: MetaSync::Synced,
         };
         let (payload, text) = commit_result(&wc(), Some(&synced), false, None);
@@ -2067,6 +2074,7 @@ mod tests {
             files: vec!["foo.spec".to_string()],
             unstaged: Vec::new(),
             index_flags: Vec::new(),
+            worktree_state_error: None,
             meta_sync: MetaSync::Skipped("no spec file in home:alice/foo; name one".to_string()),
         };
         let (payload, text) = commit_result(&wc(), Some(&skipped), false, None);
@@ -2086,6 +2094,7 @@ mod tests {
             files: vec!["foo.spec".to_string()],
             unstaged: Vec::new(),
             index_flags: Vec::new(),
+            worktree_state_error: None,
             meta_sync: MetaSync::Failed("no canned GET response".to_string()),
         };
         let (payload, text) = commit_result(&wc(), Some(&failed), false, None);
@@ -2425,13 +2434,38 @@ mod tests {
             files: vec!["foo.spec".to_string()],
             meta_sync: MetaSync::Synced,
             unstaged: vec!["bar.txt".to_string()],
-            index_flags: vec!["baz.txt".to_string()],
+            index_flags: vec!["baz.txt (skip-worktree)".to_string()],
+            worktree_state_error: None,
         };
         let (payload, text) = commit_result(&wc(), Some(&report), false, None);
         assert_eq!(payload["unstaged"], json!(["bar.txt"]));
-        assert_eq!(payload["index_flags"], json!(["baz.txt"]));
+        assert_eq!(payload["index_flags"], json!(["baz.txt (skip-worktree)"]));
+        assert_eq!(payload["worktree_state_error"], json!(null));
         assert!(text.contains("; unstaged (not committed): bar.txt"));
-        assert!(text.contains("; index flags: baz.txt"));
+        assert!(text.contains("; index flags: baz.txt (skip-worktree)"));
+        // A failed post-landing read keeps the report and names
+        // the failure in it, instead of failing the commit.
+        let failed_read = CommitReport {
+            landed: Base::Obs {
+                rev: "2".to_string(),
+                srcmd5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            },
+            open_requests: Vec::new(),
+            files: vec!["foo.spec".to_string()],
+            meta_sync: MetaSync::Synced,
+            unstaged: Vec::new(),
+            index_flags: Vec::new(),
+            worktree_state_error: Some(
+                "the worktree state could not be read: git diff: fatal: bad object; run update, then check status"
+                    .to_string(),
+            ),
+        };
+        let (payload, text) = commit_result(&wc(), Some(&failed_read), false, None);
+        assert_eq!(
+            payload["worktree_state_error"],
+            json!("the worktree state could not be read: git diff: fatal: bad object; run update, then check status")
+        );
+        assert!(text.contains("the worktree state could not be read"));
     }
 
     #[test]

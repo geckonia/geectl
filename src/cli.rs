@@ -316,8 +316,9 @@ pub enum Command {
         /// Refuse the commit when the worktree holds unstaged
         /// changes or index-flagged files (assume-unchanged /
         /// skip-worktree): without it, the commit sends the index
-        /// and leaves those edits behind. The plan and the report
-        /// list them either way.
+        /// and leaves those edits behind. Untracked files are not
+        /// covered: the flag checks tracked worktree state only.
+        /// The plan and the report list them either way.
         #[arg(long)]
         require_clean_worktree: bool,
     },
