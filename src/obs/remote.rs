@@ -1297,6 +1297,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         return Ok(DirectoryListing {
             entries: Vec::new(),
             linkinfo: None,
+            link_error: None,
             serviceinfo: None,
             srcmd5,
         });
@@ -1347,7 +1348,20 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         });
         rest = &after_tag[end..];
     }
+    // The link target: the first `<linkinfo>` wins (a listing
+    // carries at most one). A linkinfo without a package points at
+    // the same package name in the parent project — the forward
+    // path defaults the missing package to the package the link
+    // lives in, so the listing does the same from its own
+    // `<directory name>`. A linkinfo without a project names no
+    // parent, so it carries no target. The error rides its own
+    // field: a linkinfo can name its target and still carry an
+    // expansion error, and the error must reach callers instead of
+    // being swallowed. The tag end is scanned quote-aware: a `>`
+    // inside the free-form error text must not end the tag, or a
+    // broken link would read as unbroken.
     let mut linkinfo = None;
+    let mut link_error = None;
     let mut rest = inner;
     while let Some(pos) = rest.find("<linkinfo") {
         let after_tag = &rest[pos + "<linkinfo".len()..];
@@ -1358,18 +1372,20 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
-        if let (Some(project), Some(package)) =
-            (tag_attr(element, "project"), tag_attr(element, "package"))
-        {
-            // The first linkinfo wins: a listing carries at most one.
-            linkinfo = Some((xml_unescape(&project), xml_unescape(&package)));
-            break;
+        link_error = tag_attr(element, "error").map(|value| xml_unescape(&value));
+        let project = tag_attr(element, "project").map(|value| xml_unescape(&value));
+        let package = tag_attr(element, "package").map(|value| xml_unescape(&value));
+        let own_package = tag_attr(open_tag, "name")
+            .map(|value| xml_unescape(&value))
+            .and_then(|name| name.split_once('/').map(|(_, package)| package.to_string()));
+        if let (Some(project), Some(package)) = (project, package.or(own_package)) {
+            linkinfo = Some((project, package));
         }
-        rest = &after_tag[end..];
+        break;
     }
     // The service run state, when the listing carries one: the
     // first `<serviceinfo>` wins (a listing carries at most one). An
@@ -1479,6 +1495,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
     Ok(DirectoryListing {
         entries,
         linkinfo,
+        link_error,
         serviceinfo,
         srcmd5,
     })
@@ -4085,7 +4102,9 @@ impl<'a> ObsClient<'a> {
     /// reason as `authed_directory_listing`: the public file route
     /// cannot address the pseudo-package. A missing file is an
     /// error, never an empty string. No revision parameter: the
-    /// service read needs none.
+    /// service read needs none. A `.changes` file transcodes
+    /// instead of failing on legacy bytes, like [`ObsClient::cat`]
+    /// and [`ObsClient::cat_expanded`]; any other file stays strict.
     pub(crate) fn authed_cat(
         &self,
         project: &str,
@@ -4107,7 +4126,19 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let url = build_url(&self.base, &["source", project, package, file], &[]);
-        self.http.get_with(&url, &self.credentials)
+        // A `.changes` file transcodes instead of failing on legacy bytes: the
+        // authenticated read must see the same text the public read sees, or a
+        // Latin-1 `.changes` file files without credentials and errors with them.
+        // Any other file stays strict.
+        if file
+            .get(file.len().saturating_sub(".changes".len())..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".changes"))
+        {
+            let bytes = self.http.get_bytes(&url, &self.credentials)?;
+            Ok(decode_legacy_text(&bytes))
+        } else {
+            self.http.get_with(&url, &self.credentials)
+        }
     }
 
     /// Read file `file` of package `package` in project `project`
@@ -14753,6 +14784,80 @@ mod tests {
     }
 
     #[test]
+    fn directory_listing_reads_a_linkinfo_error() {
+        // A linkinfo can name its target and still carry an
+        // expansion error: the error rides its own field instead
+        // of clearing the target.
+        let listing = parse_directory(
+            "<directory name=\"home:alice/foo\"><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"patch bad.patch failed to apply\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(
+            listing.linkinfo,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            listing.link_error.as_deref(),
+            Some("patch bad.patch failed to apply")
+        );
+    }
+
+    #[test]
+    fn directory_listing_reads_a_linkinfo_error_containing_an_angle_bracket() {
+        // The error is free-form text: a `>` inside the quoted
+        // value must not end the tag, or a broken link would read
+        // as unbroken.
+        let listing = parse_directory(
+            "<directory name=\"home:alice/foo\"><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"patch failed: a > b\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(
+            listing.linkinfo,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(listing.link_error.as_deref(), Some("patch failed: a > b"));
+    }
+
+    #[test]
+    fn directory_listing_defaults_a_package_less_linkinfo() {
+        // A linkinfo without a package points at the same package
+        // name in the parent project, like the forward path reads
+        // it: the missing package defaults to the listing's own.
+        let listing = parse_directory(
+            "<directory name=\"home:alice/foo\"><linkinfo project=\"openSUSE:Factory\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(
+            listing.linkinfo,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(listing.link_error, None);
+    }
+
+    #[test]
+    fn directory_listing_package_less_linkinfo_without_a_name_is_no_link() {
+        // No `<directory name>` to default the package from, so a
+        // package-less linkinfo carries no target.
+        let listing =
+            parse_directory("<directory><linkinfo project=\"openSUSE:Factory\"/></directory>")
+                .unwrap();
+        assert_eq!(listing.linkinfo, None);
+        assert_eq!(listing.link_error, None);
+    }
+
+    #[test]
+    fn directory_listing_linkinfo_without_a_project_is_no_link() {
+        // A linkinfo without a project names no parent: the
+        // package alone is not a target.
+        let listing = parse_directory(
+            "<directory name=\"home:alice/foo\"><linkinfo package=\"foo\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(listing.linkinfo, None);
+        assert_eq!(listing.link_error, None);
+    }
+
+    #[test]
     fn directory_listing_rejects_non_hex_srcmd5() {
         // The srcmd5 pins the revision the entries belong to: a
         // non-hex value is a malformed listing, never a revision
@@ -15292,6 +15397,35 @@ mod tests {
             http.get_calls(),
             vec![(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn authed_cat_transcodes_a_legacy_changes_file() {
+        // The authenticated twin of `cat_expanded`'s transcode: a
+        // Latin-1 `.changes` file reads instead of erroring
+        // ("response body is not valid UTF-8"), so the filing
+        // check sees the same text with credentials as without.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+            b"Fix the th\xe9\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .authed_cat("openSUSE:Factory", "foo", "foo.changes")
+                .unwrap(),
+            "Fix the th\u{e9}\n"
+        );
+        assert!(http.get_calls().is_empty());
+        // The `.changes` read goes through `get_bytes`, not `get`:
+        // the URL and the authenticated flag pin the routing.
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
                 true
             )]
         );

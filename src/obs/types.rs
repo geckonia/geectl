@@ -409,6 +409,11 @@ pub struct DirectoryListing {
     /// `(project, package)` from `<linkinfo project package/>`, when
     /// the listing carries one.
     pub linkinfo: Option<(String, String)>,
+    /// The `<linkinfo>` element's `error` attribute, when the listing carries one: the
+    /// expansion error of a broken link. A linkinfo can name its target and still carry
+    /// an error — the link is broken even though its target is known — so the error rides
+    /// its own field instead of clearing `linkinfo`.
+    pub link_error: Option<String>,
     /// The service run state from `<serviceinfo>`, when the listing
     /// carries one (a run is in progress, failed, or finished).
     pub serviceinfo: Option<ServiceState>,

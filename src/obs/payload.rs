@@ -18,6 +18,8 @@ use super::RequestSearch;
 use super::RequestState;
 use super::FACTORY_PROJECT;
 use crate::auth::OBS_CREDENTIALS_HINT;
+use crate::changelog::changes::normalize_changes_content;
+use crate::changelog::validate::{validate, PackageSnapshot, Rule, ValidateOptions};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -31,7 +33,7 @@ use crate::version::compare_versions;
 use crate::xml::xml_escape;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// What OBS does with the source branch when a submit request is
@@ -79,8 +81,12 @@ impl SourceUpdate {
 ///
 /// The `.changes` entry is not part of the OBS request XML (it lives
 /// in the package's `.changes` file, in the branch); it is carried
-/// here so the filing step can log the complete submission and the
-/// caller can validate the changelog rules before anything is filed.
+/// here so the filing step can log the complete submission. The
+/// filing path runs the target-relative changelog rules
+/// (SubmissionCarriesEntry, ChangesFileFormat older-entries,
+/// EntrySequence) on the source's `.changes` against the target's
+/// before anything is filed, and reports the source's link status
+/// — see `SrFiling::check_changes_against_target`.
 ///
 /// The description follows the guide's SR message format
 /// (`references/request-text.md` "SR and PR messages"): one headline
@@ -2570,6 +2576,13 @@ pub struct SrFiling<'a> {
     /// the dry-run path returns no `FiledRequest`, so the CLI
     /// reads the outcome here to render the remedy.
     no_recorded_devel: RefCell<Option<NoRecordedDevel>>,
+    /// The source link status of the last filing on this object,
+    /// when the filing ran the target-relative changelog check:
+    /// the dry-run path returns no `FiledRequest`, so the CLI
+    /// reads the outcome here to render it. Cleared at the start
+    /// of every filing, so a skip or a forward — which never set
+    /// it — reports `None` instead of the previous filing's value.
+    link_status: RefCell<Option<SourceLinkStatus>>,
     /// The other open submissions on the target package of the
     /// last filing on this object: the dry-run path returns no
     /// `FiledRequest`, so the CLI reads the outcome here to render
@@ -2827,6 +2840,57 @@ enum TargetDevelCheck {
     /// it, so the Factory-record check is skipped and the filing
     /// proceeds without it.
     SkippedNonDevelTarget,
+}
+
+/// Whether the source package links to the target package, from
+/// the source listing's `<linkinfo>`: a branch package links to
+/// the package it was branched from, a plain package carries no
+/// `_link` at all. A `_link` the listing cannot resolve to a
+/// target is broken, not absent: an expansion error, or a
+/// linkinfo naming no target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceLinkStatus {
+    /// The source's `_link` names the target project and package.
+    LinksToTarget,
+    /// The source's `_link` names another project or package.
+    LinksElsewhere { project: String, package: String },
+    /// The source carries a `_link` the listing cannot resolve to a target: the link
+    /// is broken. `error` carries the server's expansion error when the linkinfo names
+    /// one; `None` when the linkinfo names no target at all.
+    LinkBroken { error: Option<String> },
+    /// The source carries no `_link`.
+    NoLink,
+}
+
+impl SourceLinkStatus {
+    /// The status spelling: `links_to_target`,
+    /// `links_elsewhere`, `link_broken`, `no_link`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceLinkStatus::LinksToTarget => "links_to_target",
+            SourceLinkStatus::LinksElsewhere { .. } => "links_elsewhere",
+            SourceLinkStatus::LinkBroken { .. } => "link_broken",
+            SourceLinkStatus::NoLink => "no_link",
+        }
+    }
+
+    /// The one-line report: where the source links, that its
+    /// `_link` is broken, or that it carries no `_link`.
+    pub fn describe(&self) -> String {
+        match self {
+            SourceLinkStatus::LinksToTarget => "source links to the target".to_string(),
+            SourceLinkStatus::LinksElsewhere { project, package } => {
+                format!("source links to {project}/{package}, not the target")
+            }
+            SourceLinkStatus::LinkBroken { error: Some(error) } => {
+                format!("source _link is broken: {error}")
+            }
+            SourceLinkStatus::LinkBroken { error: None } => {
+                "source carries a _link the server cannot resolve".to_string()
+            }
+            SourceLinkStatus::NoLink => "source has no _link".to_string(),
+        }
+    }
 }
 
 /// Expand `%{name}` / `%name` in a name from the spec's `Name:`.
@@ -3224,6 +3288,7 @@ impl<'a> SrFiling<'a> {
             dry_run,
             debug: Debug::disabled(),
             no_recorded_devel: RefCell::new(None),
+            link_status: RefCell::new(None),
             open_submission_warnings: RefCell::new(Vec::new()),
             open_submission_warnings_skipped: RefCell::new(Vec::new()),
             allowed_missing_factory_deps: Vec::new(),
@@ -3275,6 +3340,12 @@ impl<'a> SrFiling<'a> {
     /// object, if the Factory target recorded no devel project.
     pub fn no_recorded_devel(&self) -> Option<NoRecordedDevel> {
         self.no_recorded_devel.borrow().clone()
+    }
+
+    /// The source link status of the last filing on this object,
+    /// if the filing ran the target-relative changelog check.
+    pub fn source_link_status(&self) -> Option<SourceLinkStatus> {
+        self.link_status.borrow().clone()
     }
 
     /// Wire the Gitea client the open-submission warnings read
@@ -3848,6 +3919,12 @@ impl<'a> SrFiling<'a> {
         hop_source: (&str, &str),
         verify_devel_target: bool,
     ) -> Result<Option<FiledRequest>, GeectlError> {
+        // The link status records the last filing on this object:
+        // clear it before this filing runs, so a skip or a forward
+        // — which never set it — reports `None` instead of the
+        // previous filing's value. `SrFiling` is reused (file+refile
+        // in tests), so a stale status would outlive its filing.
+        *self.link_status.borrow_mut() = None;
         let policy = dedup_policy_for(action);
         // The payload is validated on the filing path, not only at
         // construction: the semantic checks run here as well as the
@@ -3887,6 +3964,21 @@ impl<'a> SrFiling<'a> {
             } else {
                 None
             };
+        // The source's `.changes` against the target's: the
+        // target-relative changelog rules refuse a submission
+        // whose `.changes` does not descend from the target's,
+        // and the source's link status is reported. The check
+        // runs here, before the dry-run branch, like the target
+        // check above — and only when the caller asks for it, so
+        // a forward (which carries its own verification) skips
+        // it. A dry-run plan never prints "would file" for a
+        // submission the check refuses; the plan records the
+        // link status.
+        let changes_link = if verify_devel_target {
+            Some(self.check_changes_against_target(payload)?)
+        } else {
+            None
+        };
         // The no-recorded-devel outcome, recorded for the caller:
         // the live path carries it in `FiledRequest`, the dry-run
         // path returns none, so the CLI reads it here. Only a
@@ -4071,6 +4163,14 @@ impl<'a> SrFiling<'a> {
                 Some(TargetDevelCheck::SkippedNonDevelSource)
                 | Some(TargetDevelCheck::SkippedDryRunWithoutCredentials)
                 | None => {}
+            }
+            match &changes_link {
+                Some(Some(link)) => self.dry_run.note(&link.describe()),
+                Some(None) => self.dry_run.note(&format!(
+                    "source .changes check skipped: {}/{} not found",
+                    payload.source_project, payload.source_package
+                )),
+                None => {}
             }
             for note in dry_run_supersede {
                 self.dry_run.note(note);
@@ -4383,6 +4483,161 @@ impl<'a> SrFiling<'a> {
                 ),
             )),
         }
+    }
+
+    /// Verify the source's `.changes` against the target's
+    /// before filing, and report the source's link status. The
+    /// check runs on the filing path, live and dry-run alike,
+    /// like [`check_target`]: a dry-run plan never prints "would
+    /// file" for a submission the check refuses, and the plan
+    /// records the link status. The target-relative changelog
+    /// rules run on the source's `.changes` files against the
+    /// target's — SubmissionCarriesEntry (the submission carries
+    /// a new entry), EntrySequence (the newest source entry is
+    /// newer than the target's newest), and ChangesFileFormat
+    /// older-entries (the older entries are unchanged) — and any
+    /// finding refuses the filing with the rule named. A target
+    /// with no package yet is a first submission: there is no
+    /// target `.changes` to compare against, so the rules are
+    /// skipped with their no-target reasons. A source with no
+    /// `.changes` file carries nothing to compare, so the rules
+    /// are skipped too. A source package that does not exist for
+    /// this caller skips the whole check, like the version guard
+    /// skips a missing source: there is nothing to compare, and
+    /// the server still decides the filing. The link status comes
+    /// from the source listing's `<linkinfo>`: the source links
+    /// to the target, links elsewhere, carries a broken `_link`,
+    /// or carries no `_link` — only a listing with no `_link`
+    /// entry at all reads as no link.
+    /// Returns `None` when the source package is missing and the
+    /// check is skipped.
+    fn check_changes_against_target(
+        &self,
+        payload: &SrPayload,
+    ) -> Result<Option<SourceLinkStatus>, GeectlError> {
+        let source = format!("{}/{}", payload.source_project, payload.source_package);
+        let target = format!("{}/{}", payload.target_project, payload.target_package);
+        // The source listing: a missing source skips the check —
+        // there is nothing to compare — and the listing carries
+        // the link status with it, so no second read is needed.
+        // Any other read failure propagates: a failed read must
+        // not silently skip the check.
+        let source_listing =
+            match self.spec_listing(&payload.source_project, &payload.source_package) {
+                Ok(listing) => listing,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    self.debug.emit(&format!(
+                    "decision: no package {source}; skipping the target-relative changelog check"
+                ));
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+        // `NoLink` only when the entries lack a `_link` entry at all: a `_link` the
+        // listing cannot resolve is a broken link, not an absent one — and an expansion
+        // error is surfaced instead of swallowed, even when the linkinfo names a target.
+        let has_link_entry = source_listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "_link");
+        let link_status = match (&source_listing.linkinfo, &source_listing.link_error) {
+            (Some((project, package)), None)
+                if project == &payload.target_project && package == &payload.target_package =>
+            {
+                SourceLinkStatus::LinksToTarget
+            }
+            (Some((project, package)), None) => SourceLinkStatus::LinksElsewhere {
+                project: project.clone(),
+                package: package.clone(),
+            },
+            (_, Some(error)) => SourceLinkStatus::LinkBroken {
+                error: Some(error.clone()),
+            },
+            (None, None) if has_link_entry => SourceLinkStatus::LinkBroken { error: None },
+            (None, None) => SourceLinkStatus::NoLink,
+        };
+        *self.link_status.borrow_mut() = Some(link_status.clone());
+        let source_snapshot = self.changes_snapshot(
+            &payload.source_project,
+            &payload.source_package,
+            &source_listing,
+        )?;
+        if source_snapshot.files.is_empty() {
+            self.debug.emit(&format!(
+                "decision: no .changes file in {source}; skipping the target-relative changelog check"
+            ));
+            return Ok(Some(link_status));
+        }
+        // The target listing: a 404 means the package does not
+        // exist yet — a first submission — so the target snapshot
+        // is None and the target-relative rules are skipped with
+        // their no-target reasons, like `changelog validate`
+        // without a target. Any other read failure propagates: a
+        // failed read must not silently skip the check.
+        let target_snapshot =
+            match self.spec_listing(&payload.target_project, &payload.target_package) {
+                Ok(listing) => Some(self.changes_snapshot(
+                    &payload.target_project,
+                    &payload.target_package,
+                    &listing,
+                )?),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
+        let report = validate(
+            &source_snapshot,
+            target_snapshot.as_ref(),
+            &ValidateOptions::default(),
+        );
+        let findings: Vec<String> = report
+            .findings
+            .iter()
+            .filter(|finding| {
+                matches!(
+                    finding.rule,
+                    Rule::SubmissionCarriesEntry | Rule::ChangesFileFormat | Rule::EntrySequence
+                )
+            })
+            .map(|finding| format!("{}: {}", finding.rule.id(), finding.message))
+            .collect();
+        if !findings.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to submit {source} to {target}: {}",
+                    findings.join("; ")
+                ),
+            ));
+        }
+        Ok(Some(link_status))
+    }
+
+    /// The `.changes` files of a package as a snapshot: every
+    /// `*.changes` entry in the listing, read on the route the
+    /// credentials allow and normalized the way a directory load
+    /// normalizes them, so the target comparison sees the same
+    /// content `changelog validate` sees. A listed file that
+    /// cannot be read fails the check — a file that disappears
+    /// between listing and read must not silently skip it.
+    fn changes_snapshot(
+        &self,
+        project: &str,
+        package: &str,
+        listing: &DirectoryListing,
+    ) -> Result<PackageSnapshot, GeectlError> {
+        let mut files = BTreeMap::new();
+        let mut names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| name.ends_with(".changes"))
+            .collect();
+        names.sort_unstable();
+        for name in names {
+            let text = self.spec_text(project, package, name)?;
+            files.insert(name.to_string(), normalize_changes_content(text.as_bytes()));
+        }
+        Ok(PackageSnapshot { files })
     }
 
     /// Verify the target: the source must be the recorded
@@ -6797,7 +7052,7 @@ mod tests {
         // guard read the target project meta, then the
         // version-guard spec reads, then the open-request search,
         // then the filing POST.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -8762,7 +9017,7 @@ mod tests {
         // The guard read the target project meta first, then the
         // version guard read both specs, then the open-request
         // search ran, then the filing POST.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -8876,7 +9131,7 @@ mod tests {
         );
         // Only the target-meta read and the two spec reads ran:
         // no search, no filing POST.
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9287,7 +9542,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 5);
+        assert_eq!(http.get_calls().len(), 6);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9469,7 +9724,7 @@ mod tests {
             "{}",
             err.context
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9714,7 +9969,7 @@ mod tests {
         // guard read both specs, then the open-request search
         // ran, then the new-dependency check read both specs and
         // listed both packages again, then the filing POST.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         assert_eq!(
             http.get_calls()[0],
             (
@@ -9874,7 +10129,7 @@ mod tests {
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep ran.
-        assert_eq!(http.get_calls().len(), 12);
+        assert_eq!(http.get_calls().len(), 13);
     }
 
     #[test]
@@ -9959,7 +10214,7 @@ mod tests {
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
         // the two Factory meta reads ran.
-        assert_eq!(http.get_calls().len(), 12);
+        assert_eq!(http.get_calls().len(), 13);
     }
 
     #[test]
@@ -10037,7 +10292,7 @@ mod tests {
         // specs, the open-request search ran, and the
         // new-dependency check read both specs and listed both
         // packages — and no Factory meta read for `foo*` ran.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
     }
 
     #[test]
@@ -10101,7 +10356,7 @@ mod tests {
             err.context
         );
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 12);
+        assert_eq!(http.get_calls().len(), 13);
     }
 
     #[test]
@@ -10178,7 +10433,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 12);
+        assert_eq!(http.get_calls().len(), 13);
         // The doc dep costs no Factory read: it is provided by
         // the submission itself, so no meta read for it runs.
         assert!(
@@ -10372,7 +10627,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         // The allowed dep costs no Factory read: it is filtered
         // before probing, so no meta read for it ever runs.
         assert!(
@@ -10446,7 +10701,7 @@ mod tests {
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep on the line ran —
         // `bar` is already in the target, so it is never read.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         assert!(
             !http
                 .get_calls()
@@ -10523,7 +10778,7 @@ mod tests {
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
         // the Factory meta read for the new dep ran.
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
     }
 
     #[test]
@@ -10595,7 +10850,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         assert!(
             !http
                 .get_calls()
@@ -10740,7 +10995,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for a dep.
@@ -10825,7 +11080,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for the own subpackage.
@@ -10908,7 +11163,7 @@ mod tests {
             })
         );
         assert_eq!(http.post_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         // The only Factory meta reads are the devel check target
         // meta read and the scmsync check project meta read: no
         // Factory meta read runs for a dep.
@@ -10990,7 +11245,7 @@ mod tests {
         // search ran, then the new-dependency check read the missing
         // source spec and the source listing: the skip returns
         // before the target spec is read.
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -11060,7 +11315,7 @@ mod tests {
         // the open-request search ran, the new-dependency check read
         // the source spec and its listing, the missing target spec
         // and listing, then the two Factory meta reads ran.
-        assert_eq!(http.get_calls().len(), 14);
+        assert_eq!(http.get_calls().len(), 15);
     }
 
     #[test]
@@ -11110,7 +11365,7 @@ mod tests {
         // version guard read both specs, then the open-request
         // search ran: the new-dependency check itself reads
         // nothing.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
     }
 
     #[test]
@@ -12119,6 +12374,8 @@ mod tests {
                 format!("[dry-run] {}", payload.to_xml()),
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] openSUSE:Factory/foo records no devel project for devel:languages:python/foo".to_string(),
+
+                "[dry-run] source has no _link".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
             ]
         );
@@ -12359,6 +12616,10 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
                         .to_string(),
                     true
@@ -12454,6 +12715,10 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
                     true
                 ),
                 (
@@ -12768,6 +13033,10 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
                         .to_string(),
                     true
@@ -12997,6 +13266,10 @@ mod tests {
                     true
                 ),
                 (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
                     "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec"
                         .to_string(),
                     true
@@ -13135,6 +13408,14 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+
+                (
+
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+
+                    true
+
+                ),
                 (warnings_search_url("devel:other", "foo"), true),
                 (
                     "https://api.opensuse.org/source/devel:other/_meta".to_string(),
@@ -13245,7 +13526,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13713,6 +13994,14 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+
+                (
+
+                    "https://api.opensuse.org/source/home:scarabeus_iv:branches:devel:other/foo".to_string(),
+
+                    true
+
+                ),
                 (warnings_search_url("devel:other", "foo"), true),
                 (
                     "https://api.opensuse.org/source/devel:other/_meta".to_string(),
@@ -13944,7 +14233,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 11);
+        assert_eq!(http.get_calls().len(), 12);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -13987,7 +14276,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14026,7 +14315,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14085,7 +14374,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert!(
             !http
                 .get_calls()
@@ -14151,7 +14440,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert!(
             !http
                 .get_calls()
@@ -14218,7 +14507,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 6);
+        assert_eq!(http.get_calls().len(), 7);
         assert!(
             !http
                 .get_calls()
@@ -14599,7 +14888,7 @@ mod tests {
                 freshness: FreshnessOutcome::Checked,
             })
         );
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14663,6 +14952,14 @@ mod tests {
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta".to_string(),
                     true
+                ),
+
+                (
+
+                    "https://api.opensuse.org/source/science/gsl".to_string(),
+
+                    true
+
                 ),
                 (warnings_search_url("devel:languages:python", "gsl"), true),
                 (
@@ -14746,7 +15043,7 @@ mod tests {
                 freshness: FreshnessOutcome::NotGitBacked,
             })
         );
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14796,7 +15093,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14855,7 +15152,7 @@ mod tests {
             })
         );
         assert!(!resolved.get());
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -14946,7 +15243,7 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoToken,
             })
         );
-        assert_eq!(http.get_calls().len(), 9);
+        assert_eq!(http.get_calls().len(), 10);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -15168,7 +15465,7 @@ mod tests {
         // Target package meta, target project meta, source meta,
         // obsinfo, version-guard spec reads, open-request search —
         // no branch read: the pin is the expected head.
-        assert_eq!(http.get_calls().len(), 10);
+        assert_eq!(http.get_calls().len(), 11);
         assert_eq!(http.post_calls().len(), 1);
     }
 
@@ -15227,7 +15524,7 @@ mod tests {
         // POST — file before supersede, so superseded_by always
         // names a request that exists. The search ran against the
         // hop-scoped URL.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
@@ -15301,7 +15598,7 @@ mod tests {
         // version guard read both specs, then the search ran
         // against the hop-scoped URL, then the filing POST, then
         // the one supersede POST.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
@@ -15584,6 +15881,10 @@ mod tests {
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
                     true
                 ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
+                    true
+                ),
                 (warnings_search_url("devel:languages:python", "foo"), true),
                 (
                     "https://api.opensuse.org/source/devel:languages:python/_meta".to_string(),
@@ -15683,7 +15984,7 @@ mod tests {
         // search, then the filing POST,
         // then the supersede POST — file before supersede, so
         // superseded_by always names a request that exists.
-        assert_eq!(http.get_calls().len(), 8);
+        assert_eq!(http.get_calls().len(), 9);
         assert_eq!(
             http.get_calls()[0].0,
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"
@@ -16412,7 +16713,7 @@ mod tests {
         // pre-create search, the filing POST, the sweep search, then
         // the supersede POST — file before supersede, so
         // superseded_by always names a request that exists.
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
         assert_eq!(http.get_calls()[6].0, sweep_url);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
@@ -19035,6 +19336,7 @@ mod tests {
         assert_eq!(
             got,
             [
+                "decision: no .changes file in home:scarabeus_iv/foo; skipping the target-relative changelog check".to_string(),
                 "decision: skipping the open-pull-request warnings for devel:languages:python/foo: no Gitea client wired in".to_string(),
                 "decision: proceeding without the scmsync guard for devel:languages:python: the target meta read failed: network_error: a network error occurred (no canned GET response for https://api.opensuse.org/source/devel:languages:python/_meta)"
                     .to_string(),
@@ -19094,6 +19396,7 @@ mod tests {
         assert_eq!(
             got,
             [
+                "decision: no .changes file in home:scarabeus_iv/foo; skipping the target-relative changelog check".to_string(),
                 "decision: skipping the open-pull-request warnings for devel:languages:python/foo: no Gitea client wired in".to_string(),
                 "decision: proceeding without the scmsync guard for devel:languages:python: the target meta read failed: network_error: a network error occurred (no canned GET response for https://api.opensuse.org/source/devel:languages:python/_meta)"
                     .to_string(),

@@ -13955,6 +13955,7 @@ mod tests {
                 },
             ],
             linkinfo: None,
+            link_error: None,
             serviceinfo: None,
             srcmd5: Some("0123456789abcdef0123456789abcdef".to_string()),
         };
