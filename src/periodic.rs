@@ -699,10 +699,14 @@ fn run_command(os: PeriodicOs, command: &PeriodicCommand) -> Result<Vec<String>,
 /// Run each command in order. A failure stops the run and names the
 /// command, its exit status and its stderr; the commands before it
 /// already ran.
-fn run_all(os: PeriodicOs, commands: &[PeriodicCommand]) -> Result<Vec<Vec<String>>, GeectlError> {
+fn run_all(
+    os: PeriodicOs,
+    commands: &[PeriodicCommand],
+    scheduler: &dyn Scheduler,
+) -> Result<Vec<Vec<String>>, GeectlError> {
     let mut ran = Vec::new();
     for command in commands {
-        ran.push(run_command(os, command)?);
+        ran.push(scheduler.run(os, command)?);
     }
     Ok(ran)
 }
@@ -892,6 +896,19 @@ pub fn install(
     xdg_config_home: Option<&str>,
     dry_run: bool,
 ) -> Result<PeriodicOutcome, GeectlError> {
+    install_with_scheduler(os, exe, home, xdg_config_home, dry_run, &RealScheduler)
+}
+
+/// The install, with the scheduler injected: production passes the
+/// real scheduler, tests a fake.
+fn install_with_scheduler(
+    os: PeriodicOs,
+    exe: &Path,
+    home: &Path,
+    xdg_config_home: Option<&str>,
+    dry_run: bool,
+    scheduler: &dyn Scheduler,
+) -> Result<PeriodicOutcome, GeectlError> {
     let plan = install_plan(os, exe, home, xdg_config_home)?;
     let files: Vec<PathBuf> = plan.files.iter().map(|f| f.path.clone()).collect();
     if dry_run {
@@ -934,7 +951,7 @@ pub fn install(
         write_file_locked(&file.path, &file.content)?;
     }
     let mut enable = plan.enable;
-    if os == PeriodicOs::MacOs && launchctl_loaded(&plan.label) == Some(false) {
+    if os == PeriodicOs::MacOs && scheduler.loaded(&plan.label) == Some(false) {
         // Nothing loaded: the unload-first step is vacuous, and
         // over ssh it aborts before the load ever runs. Find the
         // unload by its argv, not its position: a plan reorder
@@ -950,7 +967,7 @@ pub fn install(
         };
         enable.remove(position);
     }
-    let commands = run_all(os, &enable)?;
+    let commands = run_all(os, &enable, scheduler)?;
     let files = if os == PeriodicOs::Windows {
         vec![]
     } else {
@@ -977,6 +994,18 @@ pub fn uninstall(
     xdg_config_home: Option<&str>,
     dry_run: bool,
 ) -> Result<PeriodicOutcome, GeectlError> {
+    uninstall_with_scheduler(os, home, xdg_config_home, dry_run, &RealScheduler)
+}
+
+/// The uninstall, with the scheduler injected: production passes
+/// the real scheduler, tests a fake.
+fn uninstall_with_scheduler(
+    os: PeriodicOs,
+    home: &Path,
+    xdg_config_home: Option<&str>,
+    dry_run: bool,
+    scheduler: &dyn Scheduler,
+) -> Result<PeriodicOutcome, GeectlError> {
     let plan = uninstall_plan(os, home, xdg_config_home)?;
     let files: Vec<PathBuf> = plan.files.iter().map(|f| f.path.clone()).collect();
     if dry_run {
@@ -993,12 +1022,12 @@ pub fn uninstall(
         });
     }
     let mut disable = plan.disable;
-    if os == PeriodicOs::MacOs && launchctl_loaded(&plan.label) == Some(false) {
+    if os == PeriodicOs::MacOs && scheduler.loaded(&plan.label) == Some(false) {
         // Nothing loaded: there is nothing to unload, and over ssh
         // the unload would abort before the files are even touched.
         disable.clear();
     }
-    let commands = run_all(os, &disable)?;
+    let commands = run_all(os, &disable, scheduler)?;
     for file in &plan.files {
         match fs::remove_file(&file.path) {
             Ok(()) => {}
@@ -1194,6 +1223,44 @@ fn query_enabled_active(os: PeriodicOs, label: &str) -> SchedulerState {
     }
 }
 
+/// The scheduler surface the periodic code talks to: asking what
+/// the scheduler reports about a unit, running its commands, and
+/// (macOS) asking whether an agent is loaded. Production uses the
+/// real scheduler; tests inject a fake, so no test consults the
+/// real scheduler or the real home — a test whose outcome depended
+/// on the developer's own installed schedule would pass on one
+/// machine and fail on another.
+trait Scheduler {
+    /// Ask the scheduler what it reports about `label`.
+    fn query(&self, os: PeriodicOs, label: &str) -> SchedulerState;
+    /// Run one scheduler command, returning the command's argv on
+    /// success. A command that tolerates a missing target counts
+    /// as run when the scheduler says the target is already gone,
+    /// as in `run_command`.
+    fn run(&self, os: PeriodicOs, command: &PeriodicCommand) -> Result<Vec<String>, GeectlError>;
+    /// On macOS, whether the agent is loaded: `Some` when the
+    /// answer is known, `None` when the query itself fails
+    /// ambiguously.
+    fn loaded(&self, label: &str) -> Option<bool>;
+}
+
+/// The real scheduler: every call shells out, exactly as before.
+struct RealScheduler;
+
+impl Scheduler for RealScheduler {
+    fn query(&self, os: PeriodicOs, label: &str) -> SchedulerState {
+        query_enabled_active(os, label)
+    }
+
+    fn run(&self, os: PeriodicOs, command: &PeriodicCommand) -> Result<Vec<String>, GeectlError> {
+        run_command(os, command)
+    }
+
+    fn loaded(&self, label: &str) -> Option<bool> {
+        launchctl_loaded(label)
+    }
+}
+
 /// The status of the schedule for `os`: whether its files exist,
 /// and what the scheduler reports. The per-field, per-platform
 /// meaning is documented on [`PeriodicStatus`]: on Windows the
@@ -1204,8 +1271,19 @@ pub fn status(
     home: &Path,
     xdg_config_home: Option<&str>,
 ) -> Result<PeriodicStatus, GeectlError> {
+    status_with_scheduler(os, home, xdg_config_home, &RealScheduler)
+}
+
+/// The status, with the scheduler injected: production passes the
+/// real scheduler, tests a fake.
+fn status_with_scheduler(
+    os: PeriodicOs,
+    home: &Path,
+    xdg_config_home: Option<&str>,
+    scheduler: &dyn Scheduler,
+) -> Result<PeriodicStatus, GeectlError> {
     let plan = install_plan(os, Path::new("geectl"), home, xdg_config_home)?;
-    let state = query_enabled_active(os, &plan.label);
+    let state = scheduler.query(os, &plan.label);
     let installed = match os {
         // The query is the only answer on Windows: a failed query
         // is unknown, not absent.
@@ -1375,6 +1453,18 @@ pub fn maybe_auto_install(
     home: &Path,
     xdg_config_home: Option<&str>,
 ) -> Option<String> {
+    maybe_auto_install_with_scheduler(os, exe, home, xdg_config_home, &RealScheduler)
+}
+
+/// The auto-install, with the scheduler injected: production
+/// passes the real scheduler, tests a fake.
+fn maybe_auto_install_with_scheduler(
+    os: PeriodicOs,
+    exe: &Path,
+    home: &Path,
+    xdg_config_home: Option<&str>,
+    scheduler: &dyn Scheduler,
+) -> Option<String> {
     let marker = auto_install_marker_path(home, xdg_config_home).ok()?;
     if marker.is_file() {
         return None;
@@ -1391,13 +1481,13 @@ pub fn maybe_auto_install(
     // so a later build retries once the scheduler answers; a unit
     // the scheduler reports disabled is not installed either, so it
     // falls through to the install attempt below.
-    if let Ok(status) = status(os, home, xdg_config_home) {
+    if let Ok(status) = status_with_scheduler(os, home, xdg_config_home, scheduler) {
         if already_installed(&status) {
             record_auto_install_decided(home, xdg_config_home);
             return None;
         }
     }
-    let outcome = match install(os, exe, home, xdg_config_home, false) {
+    let outcome = match install_with_scheduler(os, exe, home, xdg_config_home, false, scheduler) {
         Ok(outcome) => outcome,
         Err(_) => {
             record_auto_install_failed(home, xdg_config_home);
@@ -1971,16 +2061,105 @@ mod tests {
             .exists());
     }
 
+    /// A canned scheduler for tests: the query answers the canned
+    /// state, every command succeeds when `run_ok` and fails
+    /// otherwise, `loaded` answers the canned load state. No test
+    /// consults the real scheduler or the real home through it.
+    struct FakeScheduler {
+        enabled: Option<bool>,
+        active: Option<bool>,
+        exists: Option<bool>,
+        run_ok: bool,
+        loaded: Option<bool>,
+    }
+
+    impl Scheduler for FakeScheduler {
+        fn query(&self, _os: PeriodicOs, _label: &str) -> SchedulerState {
+            SchedulerState {
+                enabled: self.enabled,
+                active: self.active,
+                exists: self.exists,
+            }
+        }
+
+        fn run(
+            &self,
+            _os: PeriodicOs,
+            command: &PeriodicCommand,
+        ) -> Result<Vec<String>, GeectlError> {
+            if self.run_ok {
+                Ok(command.argv.clone())
+            } else {
+                Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "fake scheduler cannot run commands",
+                ))
+            }
+        }
+
+        fn loaded(&self, _label: &str) -> Option<bool> {
+            self.loaded
+        }
+    }
+
+    #[test]
+    fn maybe_auto_install_records_the_decision_when_already_installed() {
+        // Unit files exist and the scheduler reports the unit
+        // enabled: the schedule is already installed by hand, so
+        // the decision is recorded and no install is attempted —
+        // the fake scheduler refuses every command, so an install
+        // attempt would fail the test instead of recording the
+        // marker. This is the host-dependent path the old test
+        // tripped on: a real home with the timer enabled records
+        // the marker here, a real home without it does not.
+        let scheduler = FakeScheduler {
+            enabled: Some(true),
+            active: Some(false),
+            exists: None,
+            run_ok: false,
+            loaded: None,
+        };
+        let tmp = TempDir::new("already-installed");
+        let home = tmp.0.join("home");
+        let xdg = tmp.0.join("xdg");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        let xdg = xdg.to_str().unwrap();
+        let plan = install_plan(PeriodicOs::Linux, &exe(), &home, Some(xdg)).unwrap();
+        for file in &plan.files {
+            std::fs::create_dir_all(file.path.parent().unwrap()).unwrap();
+            std::fs::write(&file.path, &file.content).unwrap();
+        }
+        assert_eq!(
+            maybe_auto_install_with_scheduler(
+                PeriodicOs::Linux,
+                &exe(),
+                &home,
+                Some(xdg),
+                &scheduler
+            ),
+            None
+        );
+        assert!(auto_install_marker_path(&home, Some(xdg))
+            .unwrap()
+            .is_file());
+    }
+
     #[test]
     fn maybe_auto_install_does_not_decide_when_the_scheduler_cannot_be_asked() {
-        // Unit files exist but the scheduler cannot confirm the
-        // unit enabled: no marker is recorded, so a later build
-        // retries once the scheduler answers. The enabled answer
-        // comes from the real scheduler — on Linux a unit absent
-        // from the real home reads disabled (or unknown with no
-        // user manager), elsewhere the query fails — but every path
-        // ends in an install attempt that fails without writing the
-        // marker.
+        // Unit files exist but the scheduler cannot be asked: the
+        // fake scheduler answers unknown to every query and fails
+        // every command, so no decision marker is recorded and a
+        // later build retries once the scheduler answers. The
+        // install attempt fails the same way, and records the
+        // failed attempt instead of the decision.
+        let scheduler = FakeScheduler {
+            enabled: None,
+            active: None,
+            exists: None,
+            run_ok: false,
+            loaded: None,
+        };
         let tmp = TempDir::new("unconfirmed-installed");
         let home = tmp.0.join("home");
         let xdg = tmp.0.join("xdg");
@@ -1993,10 +2172,19 @@ mod tests {
             std::fs::write(&file.path, &file.content).unwrap();
         }
         assert_eq!(
-            maybe_auto_install(PeriodicOs::Linux, &exe(), &home, Some(xdg)),
+            maybe_auto_install_with_scheduler(
+                PeriodicOs::Linux,
+                &exe(),
+                &home,
+                Some(xdg),
+                &scheduler
+            ),
             None
         );
         assert!(!auto_install_marker_path(&home, Some(xdg))
+            .unwrap()
+            .is_file());
+        assert!(auto_install_failed_marker_path(&home, Some(xdg))
             .unwrap()
             .is_file());
     }
