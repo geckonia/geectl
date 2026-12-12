@@ -939,17 +939,20 @@ impl HttpClient for FakeHttp {
                 format!("canned GET error for {url}"),
             ));
         }
-        self.get_bytes
-            .lock()
-            .unwrap()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| {
-                GeectlError::new(
-                    ErrorKind::NetworkError,
-                    format!("no canned GET bytes response for {url}"),
-                )
-            })
+        if let Some(bytes) = self.get_bytes.lock().unwrap().get(url).cloned() {
+            return Ok(bytes);
+        }
+        // A canned string body is the same response: the byte read
+        // returns its bytes, so a test that cans a `.spec` or
+        // `.changes` read as text keeps working now that the file
+        // reads decode from bytes. Explicit byte cans win.
+        if let Some(body) = self.gets.lock().unwrap().get(url).cloned() {
+            return Ok(body.into_bytes());
+        }
+        Err(GeectlError::new(
+            ErrorKind::NetworkError,
+            format!("no canned GET bytes response for {url}"),
+        ))
     }
 
     fn get_to_file(
@@ -1515,6 +1518,29 @@ pub(crate) fn with_factory_meta_recording_target(
 /// own spec: the new-dependency check unions the listed specs,
 /// and a listing failure other than a 404 fails the filing, so
 /// a filing that reaches the check needs both listings to answer.
+/// The `.changes` text the filing fixtures share: one new entry
+/// on top of the target's entries, in the shape the changelog
+/// validator accepts — a blank line before each separator, the
+/// detail as `* ` sub-bullets under the top bullet, and no
+/// version claim in the new entry, so equal-version filings
+/// pass. The tail (the target's entries) is byte-identical to
+/// [`FILING_CHANGES_BASE`], which is how the validator tells
+/// the new entries from the base. Mirrors the B-round
+/// `CHANGES_NEW` in `payload.rs` tests.
+pub(crate) const FILING_CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+
+/// The target side of [`FILING_CHANGES_NEW`]: the two older
+/// entries, byte-identical to the new file's tail. Mirrors the
+/// B-round `CHANGES_BASE` in `payload.rs` tests.
+pub(crate) const FILING_CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+
+/// [`FILING_CHANGES_NEW`] with the new entry covering a
+/// dependency change: for a filing whose spec adds a
+/// `Requires:` at an unchanged version, the coverage rule
+/// needs the new entry to name the change, so the detail line
+/// says so.
+pub(crate) const FILING_CHANGES_NEW_DEP: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n  * Add a dependency.\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+
 pub(crate) fn with_filing_spec_versions(
     http: FakeHttp,
     source_project: &str,
@@ -1541,6 +1567,14 @@ pub(crate) fn with_filing_spec_versions(
     // too: a test that files with open submissions on the target
     // overrides this URL with its own canned response.
     let warnings_url = warnings_search_url(target_project, target_package);
+    // The filing check runs the changelog validator over the
+    // source-vs-base file sets, and a submission carries a
+    // `.changes` entry: the source carries one new entry on top of
+    // the target's entry, so the check sees the submission instead
+    // of refusing it as entry-less. The shared texts are
+    // [`FILING_CHANGES_NEW`] / [`FILING_CHANGES_BASE`]: the new
+    // entry claims no version, so equal-version filings pass,
+    // and the old entries are byte-identical on both sides.
     with_factory_meta_recording_target(http, target_project, target_package)
         .with_get(&sweep_url, "<collection matches=\"0\"></collection>")
         .with_get(&warnings_url, "<collection matches=\"0\"></collection>")
@@ -1548,24 +1582,36 @@ pub(crate) fn with_filing_spec_versions(
         &format!(
             "https://api.opensuse.org/source/{source_project}/{source_package}/{source_package}.spec"
         ),
-        &format!("Name: {source_package}\nVersion: {source_version}\nRelease: 1\n"),
+        &format!("Name: {source_package}\nVersion: {source_version}\nRelease: 1\n%changelog\n"),
+    )
+    .with_get(
+        &format!(
+            "https://api.opensuse.org/source/{source_project}/{source_package}/{source_package}.changes"
+        ),
+        FILING_CHANGES_NEW,
     )
     .with_get(
         &format!("https://api.opensuse.org/source/{source_project}/{source_package}"),
         &format!(
-            "<directory name=\"{source_project}/{source_package}\"><entry name=\"{source_package}.spec\"/></directory>"
+            "<directory name=\"{source_project}/{source_package}\"><entry name=\"{source_package}.spec\"/><entry name=\"{source_package}.changes\"/></directory>"
         ),
     )
     .with_get(
         &format!(
             "https://api.opensuse.org/source/{target_project}/{target_package}/{target_package}.spec"
         ),
-        &format!("Name: {target_package}\nVersion: {target_version}\nRelease: 1\n"),
+        &format!("Name: {target_package}\nVersion: {target_version}\nRelease: 1\n%changelog\n"),
+    )
+    .with_get(
+        &format!(
+            "https://api.opensuse.org/source/{target_project}/{target_package}/{target_package}.changes"
+        ),
+        FILING_CHANGES_BASE,
     )
     .with_get(
         &format!("https://api.opensuse.org/source/{target_project}/{target_package}"),
         &format!(
-            "<directory name=\"{target_project}/{target_package}\"><entry name=\"{target_package}.spec\"/></directory>"
+            "<directory name=\"{target_project}/{target_package}\"><entry name=\"{target_package}.spec\"/><entry name=\"{target_package}.changes\"/></directory>"
         ),
     )
 }

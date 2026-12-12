@@ -65,6 +65,7 @@ use crate::pull_request::{
     SubmitTarget, Submitted,
 };
 use crate::table::render_table;
+use crate::validators::ValidatorRegistry;
 use crate::working_copy::{self, Backend};
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -1109,11 +1110,16 @@ fn submit(
                     }
                 };
             crate::cli_arms::with_obs(debug, true, instance, |obs| {
+                // The source-vs-base validator registry: the
+                // built-ins run on every OBS-arm filing, live and
+                // dry-run alike.
+                let validators = ValidatorRegistry::new();
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
                     .with_open_pr_reader(gitea.as_ref().map(|g| g as &dyn OpenPrReader))
                     .with_gitea_client_error(gitea_error)
-                    .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None });
+                    .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
+                    .with_validators(Some(&validators));
                 let outcome = client.submit_from_checkout(&wc, &filing, None, None, &dry_run)?;
                 record_submitted_request(&wc.root, &outcome.submitted);
                 Ok((
@@ -1565,7 +1571,12 @@ fn merge_obs(
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let reference = PullRequestRef::Obs(id);
     crate::cli_arms::with_obs(debug, live, instance, |obs| {
-        let client = PullRequestClient::new(Some(obs), None).with_debug(debug.clone());
+        // The source-vs-base validator registry: the built-ins run
+        // on the accept-coupled forward, live and dry-run alike.
+        let validators = ValidatorRegistry::new();
+        let client = PullRequestClient::new(Some(obs), None)
+            .with_debug(debug.clone())
+            .with_validators(Some(&validators));
         let outcome = client.merge_with_forward(
             &reference,
             &MergeOptions {
@@ -1667,7 +1678,12 @@ fn merge_gitea(
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let obs = merge_obs_client(&http, debug, instance)?;
     crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
-        let client = PullRequestClient::new(obs.as_ref(), Some(gitea)).with_debug(debug.clone());
+        // The source-vs-base validator registry: the built-ins run
+        // on the merge's forward, live and dry-run alike.
+        let validators = ValidatorRegistry::new();
+        let client = PullRequestClient::new(obs.as_ref(), Some(gitea))
+            .with_debug(debug.clone())
+            .with_validators(Some(&validators));
         let outcome = client.merge_with_forward(
             &reference,
             &MergeOptions {

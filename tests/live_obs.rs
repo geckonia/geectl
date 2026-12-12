@@ -102,6 +102,7 @@ use geectl::pull_request::{
 };
 use geectl::pull_request_handle::PullRequestTarget;
 use geectl::url::sanitize_url_for_error;
+use geectl::validators::ValidatorRegistry;
 use geectl::working_copy;
 use geectl::working_copy::ServiceSkips;
 
@@ -464,7 +465,8 @@ fn submit_action(
 fn file_live_request(client: &ObsClient<'_>, version: &str) -> (String, String) {
     let (source_project, target_project, package) = setup_branch(client);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(client, &dry);
+    let registry = ValidatorRegistry::new();
+    let filing = SrFiling::new(client, &dry).with_validators(Some(&registry));
     let payload = live_payload(&source_project, &package, &target_project, version);
     let id = filing
         .file(&payload)
@@ -497,7 +499,8 @@ fn file_live_request_with_file(
             DevelGuardBypass::Enforce,
         )
         .expect("upload a file into the source branch on the live instance");
-    let filing = SrFiling::new(client, &dry);
+    let registry = ValidatorRegistry::new();
+    let filing = SrFiling::new(client, &dry).with_validators(Some(&registry));
     let payload = live_payload(&source_project, &package, &target_project, version);
     let id = filing
         .file(&payload)
@@ -788,7 +791,8 @@ fn live_filed_request_shows_up_on_server() {
     let client = live_client_authed(&base);
     let (source_project, target_project, package) = setup_branch(&client);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let registry = ValidatorRegistry::new();
+    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
     let payload = live_payload(&source_project, &package, &target_project, "2.0");
     let id = filing
         .file(&payload)
@@ -837,7 +841,7 @@ fn live_without_cleanup_from_branch_project_files_explicit_update() {
             &origin_project,
             &package,
             &format!("{package}.spec"),
-            "Name: geectl-live-pkg\nVersion: 1.0\n",
+            &format!("Name: {package}\nVersion: 1.0\n%changelog\n"),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
         )
@@ -864,13 +868,28 @@ fn live_without_cleanup_from_branch_project_files_explicit_update() {
             &branch_project,
             &package,
             &format!("{package}.spec"),
-            "Name: geectl-live-pkg\nVersion: 2.0\n",
+            &format!("Name: {package}\nVersion: 2.0\n%changelog\n"),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
         )
         .expect("upload the v2 spec to the branch on the live instance");
+    // The branch carries the submission's changelog entry: the
+    // origin has no `.changes` file, so the branch's entry is
+    // the submission whole, and the spec `Name:` is the package
+    // name so the entry belongs to it.
+    client
+        .upload_file(
+            &branch_project,
+            &package,
+            &format!("{package}.changes"),
+            "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n",
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .expect("upload the .changes file to the branch on the live instance");
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let registry = ValidatorRegistry::new();
+    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
     let payload = live_payload(&branch_project, &package, &origin_project, "2.0");
     let id = filing
         .file(&payload)
@@ -924,7 +943,8 @@ fn live_refile_supersedes_and_deletes_on_server() {
     let client = live_client_authed(&base);
     let (source_a, target_project, package) = setup_branch(&client);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let registry = ValidatorRegistry::new();
+    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
     let id1 = filing
         .file(&live_payload(&source_a, &package, &target_project, "2.0"))
         .expect("file the first submit request on the live instance")
@@ -1009,7 +1029,8 @@ fn live_file_supersedes_only_the_same_hop_open_sr() {
     let client = live_client_authed(&base);
     let (source_a, target_project, package) = setup_branch(&client);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let registry = ValidatorRegistry::new();
+    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
     let id1 = filing
         .file(&live_payload(&source_a, &package, &target_project, "2.0"))
         .expect("file the first submit request on the live instance")
@@ -1212,7 +1233,8 @@ fn live_accept_lands_target_package_on_server() {
     let client = live_client_authed(&base);
     let (source_project, target_project, package) = setup_branch(&client);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let registry = ValidatorRegistry::new();
+    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
     let payload = live_payload(&source_project, &package, &target_project, "2.0");
     let id = filing
         .file(&payload)
@@ -9666,7 +9688,9 @@ fn live_working_copy_submit_files_a_request() {
         &target_project,
         "2.0",
     ));
-    let pr_client = PullRequestClient::new(Some(&client), None);
+    let registry = ValidatorRegistry::new();
+    let pr_client =
+        PullRequestClient::new(Some(&client), None).with_validators(Some(&registry));
     let (submitted, _, _) = pr_client
         .submit(&target, &[], &DryRun::new(false))
         .expect("submit from the working copy");

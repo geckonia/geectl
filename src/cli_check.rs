@@ -604,8 +604,15 @@ fn split_url_rename(value: &str) -> (&str, &str) {
 /// generates from a committed `.obscpio`: the tarball is generated
 /// during the build and never committed, so there is no committed
 /// file to compare — the same stem rule `resolves_via_obscpio`
-/// applies to a `Source:` entry.
+/// applies to a `Source:` entry. The `_service` presence gate is
+/// part of the rule: without a `_service` file no service runs,
+/// so a committed `.obscpio` alone never skips the download — a
+/// package carrying `foo-2.0.obscpio` with no `_service` has its
+/// URL verified like any other.
 fn resolves_via_obscpio_for_name(local: &str, committed: &HashMap<String, String>) -> bool {
+    if !committed.contains_key("_service") {
+        return false;
+    }
     let Some(suffix) = TARBALL_SUFFIXES
         .iter()
         .find(|suffix| local.ends_with(*suffix))
@@ -875,6 +882,15 @@ fn source_urls_remote(
                 version: parsed.version.clone(),
             });
         }
+        for value in parsed.patches {
+            entries.push(SourceEntry {
+                spec: spec_name.clone(),
+                kind: "Patch",
+                value,
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+            });
+        }
     }
     let reports = check_url_sources(downloader, &entries, &committed)?;
     finish_url_sources(
@@ -920,11 +936,14 @@ fn source_urls_dir(
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
-    let spec_names: Vec<String> = names
+    let mut spec_names: Vec<String> = names
         .iter()
         .filter(|name| name.ends_with(".spec"))
         .cloned()
         .collect();
+    // `read_dir` order is filesystem-dependent: sort so the
+    // output reads the same on every run.
+    spec_names.sort();
     if spec_names.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -937,17 +956,30 @@ fn source_urls_dir(
     }
     let mut entries: Vec<SourceEntry> = Vec::new();
     for spec_name in &spec_names {
-        let text = fs::read_to_string(dir.join(spec_name)).map_err(|e| {
+        // The spec reads lossy, like the gate's
+        // PackageSnapshot: one non-UTF8 byte must not fail the
+        // whole check with an InternalError.
+        let bytes = fs::read(dir.join(spec_name)).map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
                 format!("cannot read {}: {e}", dir.join(spec_name).display()),
             )
         })?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         let parsed = parse_spec(&text);
         for value in parsed.sources {
             entries.push(SourceEntry {
                 spec: spec_name.clone(),
                 kind: "Source",
+                value,
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+            });
+        }
+        for value in parsed.patches {
+            entries.push(SourceEntry {
+                spec: spec_name.clone(),
+                kind: "Patch",
                 value,
                 name: parsed.name.clone(),
                 version: parsed.version.clone(),
@@ -1737,6 +1769,8 @@ mod tests {
 
     const URL_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nPatch0: fix-crash.patch\n";
+    const URL_PATCH_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\nPatch0: https://example.com/fix-crash.patch\n";
     const URL_RENAME_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/extra-1.0.tar.gz#/renamed-1.0.tar.gz\n";
     const URL_MACRO_SPEC: &str =
@@ -1855,6 +1889,50 @@ mod tests {
         assert_eq!(
             downloader.seen.borrow().as_slice(),
             ["https://example.com/foo-2.0.tar.gz".to_string()]
+        );
+    }
+
+    #[test]
+    fn source_urls_remote_checks_a_url_patch() {
+        // A URL Patch: entry is download-checked like a URL
+        // Source:: the patch is fetched and its md5 compared
+        // against the committed file.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz", "fix-crash.patch"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_PATCH_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![
+            ServiceUrlOutcome::Downloaded {
+                md5: LISTING_MD5.to_string(),
+                size: 23,
+            },
+            ServiceUrlOutcome::Downloaded {
+                md5: LISTING_MD5.to_string(),
+                size: 23,
+            },
+        ]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(payload["sources"][1]["status"], "match");
+        assert_eq!(
+            payload["sources"][1]["url"],
+            "https://example.com/fix-crash.patch"
+        );
+        assert_eq!(payload["sources"][1]["file"], "fix-crash.patch");
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            [
+                "https://example.com/foo-2.0.tar.gz".to_string(),
+                "https://example.com/fix-crash.patch".to_string(),
+            ]
         );
     }
 
@@ -2020,6 +2098,35 @@ mod tests {
 
     #[test]
     fn source_urls_remote_skips_a_service_generated_tarball() {
+        // The service-generated skip needs the `_service` file:
+        // the committed `.obscpio` alone proves nothing runs to
+        // generate the tarball.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.obscpio", "_service"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![]);
+        let (payload, rendered) =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "skipped");
+        assert_eq!(payload["sources"][0]["reason"], "service-generated");
+        assert!(downloader.seen.borrow().is_empty());
+        assert!(rendered.contains(" (service-generated)"));
+    }
+
+    #[test]
+    fn source_urls_remote_verifies_an_obscpio_without_a_service() {
+        // A committed `.obscpio` with no `_service` file is no
+        // service-generated tarball: no service runs, so the URL
+        // is not skipped as generated — it reports no committed
+        // file instead of silently passing unverified.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo?expand=1",
@@ -2035,9 +2142,9 @@ mod tests {
             source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         assert_eq!(payload["sources"][0]["status"], "skipped");
-        assert_eq!(payload["sources"][0]["reason"], "service-generated");
+        assert_eq!(payload["sources"][0]["reason"], "no committed file");
         assert!(downloader.seen.borrow().is_empty());
-        assert!(rendered.contains(" (service-generated)"));
+        assert!(rendered.contains(" (no committed file)"));
     }
 
     #[test]
@@ -2177,6 +2284,87 @@ mod tests {
     }
 
     #[test]
+    fn source_urls_dir_checks_a_url_patch() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("foo.spec"), URL_PATCH_SPEC).unwrap();
+        std::fs::write(temp.path().join("foo-2.0.tar.gz"), b"tarball-bytes").unwrap();
+        std::fs::write(temp.path().join("fix-crash.patch"), b"patch-bytes").unwrap();
+        let downloader = FakeDownloader::with(vec![
+            ServiceUrlOutcome::Downloaded {
+                md5: format!("{:x}", md5::compute(b"tarball-bytes")),
+                size: 13,
+            },
+            ServiceUrlOutcome::Downloaded {
+                md5: format!("{:x}", md5::compute(b"patch-bytes")),
+                size: 11,
+            },
+        ]);
+        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(payload["sources"][1]["status"], "match");
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            [
+                "https://example.com/foo-2.0.tar.gz".to_string(),
+                "https://example.com/fix-crash.patch".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn source_urls_dir_reads_a_non_utf8_spec_lossily() {
+        // One non-UTF8 byte in a spec must not fail the whole
+        // check: the spec reads lossy, like the gate's
+        // PackageSnapshot, and the URL source is still checked.
+        let temp = tempfile::tempdir().unwrap();
+        let spec = b"Name: foo\nVersion: 2.0\n# bar\xff comment\nSource0: https://example.com/foo-2.0.tar.gz\n".to_vec();
+        std::fs::write(temp.path().join("foo.spec"), &spec).unwrap();
+        std::fs::write(temp.path().join("foo-2.0.tar.gz"), b"tarball-bytes").unwrap();
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: format!("{:x}", md5::compute(b"tarball-bytes")),
+            size: 13,
+        }]);
+        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "match");
+    }
+
+    #[test]
+    fn source_urls_dir_reports_specs_in_sorted_order() {
+        // `read_dir` order is filesystem-dependent: the check sorts
+        // the spec names, so the output reads the same on every run
+        // — the later-created spec never leads.
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("zebra.spec"),
+            "Name: zebra\nVersion: 1.0\nSource0: https://example.com/zebra-1.0.tar.gz\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("apple.spec"),
+            "Name: apple\nVersion: 1.0\nSource0: https://example.com/apple-1.0.tar.gz\n",
+        )
+        .unwrap();
+        std::fs::write(temp.path().join("zebra-1.0.tar.gz"), b"zebra-bytes").unwrap();
+        std::fs::write(temp.path().join("apple-1.0.tar.gz"), b"apple-bytes").unwrap();
+        let downloader = FakeDownloader::with(vec![
+            ServiceUrlOutcome::Downloaded {
+                md5: format!("{:x}", md5::compute(b"apple-bytes")),
+                size: 11,
+            },
+            ServiceUrlOutcome::Downloaded {
+                md5: format!("{:x}", md5::compute(b"zebra-bytes")),
+                size: 11,
+            },
+        ]);
+        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["specs"], json!(["apple.spec", "zebra.spec"]));
+    }
+
+    #[test]
     fn source_urls_dir_downloads_a_shared_url_once() {
         // The same URL named by two specs costs one download: the
         // downloader sees the URL once, and both reports still
@@ -2280,19 +2468,21 @@ mod tests {
             "project: home:alice package: foo\nOK: clean — 2 Source:/Patch: entries resolve to 5 committed file(s), no mismatches"
         );
         // The expanded listing first, then the spec pinned to its revision — both authed.
+        // The listing reads as text, the spec through the byte route.
         assert_eq!(
             http.get_calls(),
-            vec![
-                (
-                    "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
-                    true
-                ),
-                (
-                    "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7"
-                        .to_string(),
-                    true
-                ),
-            ]
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                true
+            ),]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7"
+                    .to_string(),
+                true
+            ),]
         );
     }
 
@@ -2494,7 +2684,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo?expand=1",
-                &directory_xml(&["foo.spec", "foo-2.0.obscpio", "foo.obsinfo"]),
+                &directory_xml(&["foo.spec", "foo-2.0.obscpio", "foo.obsinfo", "_service"]),
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
@@ -2503,7 +2693,7 @@ mod tests {
         let client = source_files_client(&http);
         let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
-        assert_eq!(payload["files"], 3);
+        assert_eq!(payload["files"], 4);
         assert_eq!(payload["entries"], 1);
     }
 
@@ -2517,7 +2707,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo?expand=1",
-                &directory_xml(&["foo.spec", "foo-1.0.obscpio", "foo.obsinfo"]),
+                &directory_xml(&["foo.spec", "foo-1.0.obscpio", "foo.obsinfo", "_service"]),
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
@@ -2564,19 +2754,21 @@ mod tests {
         let client = ObsClient::new(&http);
         let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
+        // The listing reads as text, the spec through the byte route.
         assert_eq!(
             http.get_calls(),
-            vec![
-                (
-                    "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?expand=1&rev=7"
-                        .to_string(),
-                    false
-                ),
-            ]
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                false
+            ),]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?expand=1&rev=7"
+                    .to_string(),
+                false
+            ),]
         );
     }
 
@@ -2622,18 +2814,20 @@ mod tests {
         let client = source_files_client(&http);
         let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
+        // The listing reads as text, the spec through the byte route.
         assert_eq!(
             http.get_calls(),
-            vec![
-                (
-                    "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
-                    true
-                ),
-                (
-                    "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1".to_string(),
-                    true
-                ),
-            ]
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                true
+            ),]
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1".to_string(),
+                true
+            ),]
         );
     }
 
