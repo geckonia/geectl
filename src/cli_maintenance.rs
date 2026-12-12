@@ -39,7 +39,10 @@ use crate::obs::{
     MaintenanceIncidentPayload, MaintenanceIncidentResult, ObsClient,
 };
 use crate::plan::dry_run_for;
-use crate::pull_request::{MaintenanceTarget, PullRequestBackend, PullRequestClient, Submitted};
+use crate::pull_request::{
+    refuse_other_arm_flags, MaintenanceTarget, PullRequestBackend, PullRequestClient, SubmitFlags,
+    SubmitKind, Submitted,
+};
 use crate::table::render_table_array;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -847,7 +850,12 @@ fn submit_target(args: &SubmitArgs) -> Result<MaintenanceTarget, GeectlError> {
     let backend = args.backend.parse::<PullRequestBackend>()?;
     match backend {
         PullRequestBackend::Obs => {
-            refuse_other_arm_flags(args, backend)?;
+            refuse_other_arm_flags(
+                SubmitKind::Maintenance,
+                &args.set_flags(),
+                backend,
+                "an OBS maintenance submission",
+            )?;
             let source_project = required_flag(
                 &args.source_project,
                 "--source-project",
@@ -886,7 +894,12 @@ fn submit_target(args: &SubmitArgs) -> Result<MaintenanceTarget, GeectlError> {
             Ok(MaintenanceTarget::Obs(payload))
         }
         PullRequestBackend::Gitea => {
-            refuse_other_arm_flags(args, backend)?;
+            refuse_other_arm_flags(
+                SubmitKind::Maintenance,
+                &args.set_flags(),
+                backend,
+                "a Gitea maintenance submission",
+            )?;
             let repo = required_flag(&args.repo, "--repo", "open a Gitea pull request")?;
             let (owner, repo) = parse_gitea_repo(repo)?;
             let head = required_flag(&args.head, "--head", "open a Gitea pull request")?;
@@ -925,72 +938,53 @@ fn required_flag<'a>(
     })
 }
 
-/// Refuse the other arm's flags when set: a filing names one
-/// forge, and a flag from the other arm names no forge. The
-/// refusal names the first such flag, in flag order, as
-/// [`ErrorKind::UnsupportedFlagForBackend`]: the flag belongs to
-/// the other backend, so the caller drops it or scopes the call
-/// to that backend — not a malformed value, which stays
-/// [`ErrorKind::InvalidInput`].
-fn refuse_other_arm_flags(
-    args: &SubmitArgs,
-    backend: PullRequestBackend,
-) -> Result<(), GeectlError> {
-    let (set, kind, other) = match backend {
-        PullRequestBackend::Obs => {
-            let mut set = Vec::new();
-            if args.repo.is_some() {
-                set.push("--repo");
-            }
-            if args.head.is_some() {
-                set.push("--head");
-            }
-            if args.base.is_some() {
-                set.push("--base");
-            }
-            if args.title.is_some() {
-                set.push("--title");
-            }
-            if args.body.is_some() {
-                set.push("--body");
-            }
-            if args.draft {
-                set.push("--draft");
-            }
-            (set, "an OBS", "a Gitea pull request")
+/// The maintenance filing's set submit flags, in the order
+/// the refusal names them: the Gitea arm's flags first, then
+/// the OBS arm's, each in the order the old per-arm refusal
+/// checked them. `--title`/`--body` are Gitea-only here — the
+/// OBS incident takes `--description` — unlike a checkout
+/// filing, where they spell the OBS submission text too.
+impl SubmitFlags for SubmitArgs {
+    fn set_flags(&self) -> Vec<&'static str> {
+        let mut set = Vec::new();
+        if self.repo.is_some() {
+            set.push("--repo");
         }
-        PullRequestBackend::Gitea => {
-            let mut set = Vec::new();
-            if args.source_project.is_some() {
-                set.push("--source-project");
-            }
-            if !args.source_package.is_empty() {
-                set.push("--source-package");
-            }
-            if args.target_project.is_some() {
-                set.push("--target-project");
-            }
-            if args.release_project.is_some() {
-                set.push("--release-project");
-            }
-            if args.description.is_some() {
-                set.push("--description");
-            }
-            if args.with_cleanup {
-                set.push("--with-cleanup");
-            }
-            (set, "a Gitea", "an OBS maintenance incident")
+        if self.head.is_some() {
+            set.push("--head");
         }
-    };
-    if let Some(flag) = set.first() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            format!(
-                "{flag} does not apply to {kind} maintenance submission: it belongs to {other}"
-            ),
-        ));
+        if self.base.is_some() {
+            set.push("--base");
+        }
+        if self.title.is_some() {
+            set.push("--title");
+        }
+        if self.body.is_some() {
+            set.push("--body");
+        }
+        if self.draft {
+            set.push("--draft");
+        }
+        if self.source_project.is_some() {
+            set.push("--source-project");
+        }
+        if !self.source_package.is_empty() {
+            set.push("--source-package");
+        }
+        if self.target_project.is_some() {
+            set.push("--target-project");
+        }
+        if self.release_project.is_some() {
+            set.push("--release-project");
+        }
+        if self.description.is_some() {
+            set.push("--description");
+        }
+        if self.with_cleanup {
+            set.push("--with-cleanup");
+        }
+        set
     }
-    Ok(())
 }
 
 /// File a maintenance update on the named forge through the
@@ -1805,6 +1799,23 @@ mod tests {
         let err = submit_target(&args).expect_err("an OBS flag on a Gitea filing must fail");
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--with-cleanup"));
+    }
+
+    #[test]
+    fn submit_target_refuses_title_on_an_obs_filing() {
+        // --title is Gitea-only on a maintenance filing, unlike
+        // a checkout filing where it spells the OBS submission
+        // text: an OBS maintenance incident takes --description.
+        let mut args = obs_submit_args();
+        args.title = Some("Update foo".to_string());
+        let err = submit_target(&args).expect_err("--title on an OBS filing must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(
+            err.to_string().contains(
+                "--title does not apply to an OBS maintenance submission: it belongs to a Gitea pull request"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
