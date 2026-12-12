@@ -5560,31 +5560,17 @@ impl<'a> GiteaClient<'a> {
         ) {
             Ok(forked) => forked,
             Err(fork_err) => {
-                // The fork failed after this branch generated the
-                // target project: delete the orphaned empty project
-                // it leaves behind instead of littering the user's
-                // home-project namespace with it. Only a project
-                // this branch created is deleted — a pre-existing
-                // target is left alone. The delete is
-                // non-recursive: a fork that partially populated the
-                // project, or a concurrent branch that added to it,
-                // leaves the project behind rather than deleting
-                // another branch's package, and a delete failure is
-                // reported alongside the fork error instead of
-                // silently swallowing the orphan.
+                // The fork failed after this branch created the
+                // target project: delete the orphan it leaves behind.
                 if created_target_project {
                     if let Some(target) = &target_project {
-                        if let Err(delete_err) =
-                            obs.delete_project(target, &DeleteProjectOptions::default(), dry_run)
-                        {
-                            return Err(GeectlError::new(
-                                fork_err.kind(),
-                                format!(
-                                    "{fork_err} (and deleting the just-created test project {target} failed: {delete_err})"
-                                ),
-                            )
-                            .with_status_opt(fork_err.status()));
-                        }
+                        return Err(Self::delete_created_target_project(
+                            obs,
+                            target,
+                            "test project",
+                            dry_run,
+                            fork_err,
+                        ));
                     }
                 }
                 return Err(fork_err);
@@ -5830,32 +5816,16 @@ impl<'a> GiteaClient<'a> {
             Ok(()) => {}
             Err(create_err) => {
                 // The package creation failed after this branch
-                // generated the target project: delete the
-                // orphaned empty project it leaves behind instead
-                // of littering the user's home-project namespace
-                // with it. Only a project this branch created is
-                // deleted — a pre-existing target is left alone.
-                // The delete is non-recursive: a package that
-                // partially landed, or a concurrent branch that
-                // added to the project, leaves the project behind
-                // rather than deleting another branch's package,
-                // and a delete failure is reported alongside the
-                // creation error instead of silently swallowing
-                // the orphan.
+                // created the target project: delete the orphan it
+                // leaves behind.
                 if created_target_project {
-                    if let Err(delete_err) = obs.delete_project(
+                    return Err(Self::delete_created_target_project(
+                        obs,
                         &target_project,
-                        &DeleteProjectOptions::default(),
+                        "maintenance branch project",
                         dry_run,
-                    ) {
-                        return Err(GeectlError::new(
-                            create_err.kind(),
-                            format!(
-                                "{create_err} (and deleting the just-created maintenance branch project {target_project} failed: {delete_err})"
-                            ),
-                        )
-                        .with_status_opt(create_err.status()));
-                    }
+                        create_err,
+                    ));
                 }
                 return Err(create_err);
             }
@@ -6074,8 +6044,8 @@ impl<'a> GiteaClient<'a> {
     /// `put_with_registration_retry`, before the caller forks into
     /// it. In dry-run nothing is created, so there is nothing to
     /// wait for. The budget bounds the registration wait; a wait
-    /// that times out deletes the just-created project again, like
-    /// the fork-failure path in `branch`, instead of orphaning it.
+    /// that times out deletes the just-created project again,
+    /// through the shared orphan cleanup, instead of orphaning it.
     /// The budget is a parameter so tests can pass a zero budget
     /// for the never-registers case instead of waiting out the
     /// 30 s the branch passes. `kind` names the project being
@@ -6108,32 +6078,12 @@ impl<'a> GiteaClient<'a> {
                             if let Err(wait_err) =
                                 self.wait_for_branch_target_project(obs, target, budget)
                             {
-                                // The wait timed out after this branch
+                                // The wait timed out after this call
                                 // created the project: delete the
-                                // orphaned empty project it leaves
-                                // behind, like the fork-failure path
-                                // in `branch`. The delete is
-                                // non-recursive: a concurrent branch
-                                // that populated the project leaves it
-                                // behind rather than deleting another
-                                // branch's package, and a delete
-                                // failure is reported alongside the
-                                // wait error instead of silently
-                                // swallowing the orphan.
-                                if let Err(delete_err) = obs.delete_project(
-                                    target,
-                                    &DeleteProjectOptions::default(),
-                                    dry_run,
-                                ) {
-                                    return Err(GeectlError::new(
-                                        wait_err.kind(),
-                                        format!(
-                                            "{wait_err} (and deleting the just-created {kind} {target} failed: {delete_err})"
-                                        ),
-                                    )
-                                    .with_status_opt(wait_err.status()));
-                                }
-                                return Err(wait_err);
+                                // orphan it leaves behind.
+                                return Err(Self::delete_created_target_project(
+                                    obs, target, kind, dry_run, wait_err,
+                                ));
                             }
                         }
                         self.debug.emit(&format!("created {kind} {target}"));
@@ -6144,6 +6094,38 @@ impl<'a> GiteaClient<'a> {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Delete a just-created branch target project after a later step
+    /// failed, and report a delete failure alongside the original error.
+    /// Only a project this call created is deleted — a pre-existing
+    /// target is left alone — and the delete is non-recursive, so a
+    /// partially populated project, or a concurrent branch that added
+    /// to it, leaves the project behind rather than deleting another
+    /// branch's package. A delete failure is reported alongside the
+    /// original error instead of silently swallowing the orphan, and
+    /// the combined error keeps the original error's kind and status.
+    /// One home for the fork-failure, package-creation-failure, and
+    /// wait-timeout orphan cleanups.
+    fn delete_created_target_project(
+        obs: &ObsClient,
+        target: &str,
+        kind: &str,
+        dry_run: &DryRun,
+        err: GeectlError,
+    ) -> GeectlError {
+        if let Err(delete_err) =
+            obs.delete_project(target, &DeleteProjectOptions::default(), dry_run)
+        {
+            return GeectlError::new(
+                err.kind(),
+                format!(
+                    "{err} (and deleting the just-created {kind} {target} failed: {delete_err})"
+                ),
+            )
+            .with_status_opt(err.status());
+        }
+        err
     }
 
     /// Poll the public project-meta read until project `target` is
