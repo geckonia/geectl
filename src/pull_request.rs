@@ -2761,6 +2761,22 @@ impl<'a> PullRequestClient<'a> {
                         }
                     }
                 }
+                // The registry is resolved before the merge lands
+                // when a live forward will run after it: the merge
+                // is a mutating POST, and a client without a
+                // registry must fail before anything mutates, not
+                // after the merge and cleanup already ran. The
+                // preflight above resolves it only when a package
+                // resolves, so without this an unwired client whose
+                // forward would skip - or whose package appears
+                // between the preflight and the forward - merges
+                // first and fails after. --no-forward files nothing
+                // and a dry-run merges nothing, so neither needs
+                // the registry up front. The CLI always wires a
+                // registry, so this changes nothing there.
+                if options.forward && !dry_run.enabled() {
+                    self.validators_for_filing()?;
+                }
                 let outcome =
                     self.merge(reference, options.comment, options.method, false, dry_run)?;
                 let cleanup_dry_run = DryRun::new(dry_run.enabled()).with_debug(self.debug.clone());
@@ -11748,6 +11764,47 @@ please fix this</comment></comments>"#,
             .contains("cannot merge a Gitea pull request without OBS credentials"));
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn merge_with_forward_gitea_without_a_registry_fails_before_the_merge() {
+        // A live forward runs after the merge, so a client without
+        // a validator registry must fail before the merge lands —
+        // even when no OBS package resolves and the forward would
+        // skip: the preflight resolves the registry only when a
+        // package resolves, so without the hoist the merge would
+        // land and only the forward would fail. Both search arms
+        // answer empty, so the preflight passes without touching
+        // the registry and the hoist is what fails.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                PR_JSON,
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl",
+                REPO_JSON,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2FopenSUSE%2Fgeectl%27%29",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let err = act_client(Some(&obs), Some(&gitea))
+            .merge_with_forward(&gitea_ref(), &merge_options(), &DryRun::new(false))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("without a source-vs-base validator registry"),
+            "unwired client fails on the registry: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 4);
     }
 
     #[test]
