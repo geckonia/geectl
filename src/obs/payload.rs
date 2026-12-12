@@ -10391,9 +10391,8 @@ mod tests {
         let err = filing.file_forward(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
-            err.context.contains(
-                "evil file.tar.gz is not referenced by any Source: or Patch: entry"
-            ),
+            err.context
+                .contains("evil file.tar.gz is not referenced by any Source: or Patch: entry"),
             "{}",
             err.context
         );

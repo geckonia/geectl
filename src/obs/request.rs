@@ -6454,7 +6454,10 @@ mod tests {
             ..
         } = &result.actions[1]
         else {
-            panic!("the second hop must file an incident, got {:?}", result.actions[1]);
+            panic!(
+                "the second hop must file an incident, got {:?}",
+                result.actions[1]
+            );
         };
         assert_eq!(source, "devel:languages:python/bar");
         assert_eq!(target, "openSUSE:Maintenance:1234");
@@ -6469,7 +6472,10 @@ mod tests {
             "the incident hop carries no skips: {validator_skipped:?}"
         );
         assert_eq!(result.validator_findings.len(), 1);
-        assert_eq!(result.validator_findings[0].rule, "copyright-holder-removed");
+        assert_eq!(
+            result.validator_findings[0].rule,
+            "copyright-holder-removed"
+        );
         assert_eq!(result.validator_skipped.len(), 3);
         assert_eq!(http.post_calls().len(), 2);
     }

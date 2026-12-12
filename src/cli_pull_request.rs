@@ -4435,15 +4435,17 @@ mod tests {
             "source-entry-unresolved",
             "foo.spec: Source: a\tb\nc\u{1b}[31md\u{2028}e".to_string(),
         )];
-        submitted.validator_skipped = vec![
-            "skipped: changelog: file foo\u{202e}\u{200b}bar.changes\ninjected".to_string(),
-        ];
+        submitted.validator_skipped =
+            vec!["skipped: changelog: file foo\u{202e}\u{200b}bar.changes\ninjected".to_string()];
         let submitted = Some(submitted);
         let dry_run = DryRun::new(false);
         let payload = submit_payload(&submitted, &[], &[], &dry_run).unwrap();
         let skipped = payload["validator_skipped"][0].as_str().unwrap();
         assert!(!skipped.contains("\u{202e}"), "bidi survives into JSON");
-        assert!(!skipped.contains("\u{200b}"), "zero-width survives into JSON");
+        assert!(
+            !skipped.contains("\u{200b}"),
+            "zero-width survives into JSON"
+        );
         assert!(skipped.contains("foobar.changes"), "readable tail survives");
         let message = payload["validator_findings"][0]["message"]
             .as_str()
