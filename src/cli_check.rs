@@ -645,7 +645,11 @@ fn check_url_sources(
             entry.name.as_deref(),
             entry.version.as_deref(),
         );
-        if !(expanded.starts_with("http://") || expanded.starts_with("https://")) {
+        // The scheme compares case-insensitively: an
+        // `HTTP://` Source: URL downloads like an `http://` one,
+        // instead of reporting as a skipped non-http(s) URL.
+        let lower = expanded.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
             // A URL the downloader cannot fetch is still a URL
             // source: report it as skipped, so a package whose only
             // URL source is ftp:// says so instead of reporting
@@ -1782,6 +1786,8 @@ mod tests {
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-%%{version}.tar.gz\n";
     const FTP_URL_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: ftp://example.com/foo-2.0.tar.gz\nSource1: foo-2.0.tar.gz\n";
+    const HTTP_URL_SPEC: &str =
+        "Name: foo\nVersion: 2.0\nSource0: HTTP://example.com/foo-2.0.tar.gz\n";
     const URL_FRAGMENT_SPEC: &str =
         "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz#sha256=deadbeef\n";
     const URL_SHARED_SPEC: &str =
@@ -1979,6 +1985,35 @@ mod tests {
             "project: home:alice package: foo\nftp://example.com/foo-2.0.tar.gz: skipped (non-http(s) URL)\nOK: clean — 0 URL Source(s) match their committed files, 1 skipped"
         );
         assert!(downloader.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn source_urls_remote_downloads_an_uppercase_http_url() {
+        // An `HTTP://` Source: URL downloads like an `http://`
+        // one: the scheme check is case-insensitive, so the URL
+        // is fetched and compared, not reported as a skipped
+        // non-http(s) URL.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                HTTP_URL_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: LISTING_MD5.to_string(),
+            size: 23,
+        }]);
+        let (payload, _) = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "match");
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["HTTP://example.com/foo-2.0.tar.gz".to_string()]
+        );
     }
 
     #[test]
