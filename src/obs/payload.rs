@@ -17637,7 +17637,7 @@ mod tests {
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.context.contains("1400001"), "error names the new id");

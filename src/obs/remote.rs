@@ -8853,6 +8853,12 @@ mod tests {
             "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" / >"
         )
         .is_err());
+        // The same malformed form with a closing tag is rejected too:
+        // the slash is not an open tag, so there is no element to close.
+        assert!(parse_directory_rev(
+            "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" / ></directory>"
+        )
+        .is_err());
         assert_eq!(
             parse_directory_rev(
                 "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" />"
