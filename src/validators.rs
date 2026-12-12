@@ -466,13 +466,15 @@ impl SourceValidator for ChangelogValidator {
 impl ChangelogValidator {
     /// The scoped changelog report for the file sets: the whole
     /// changelog validation, scoped to the submission. The target
-    /// kind rides in from the call: on a target that allows
-    /// downgrades the UpstreamReleases OLDER finding is skipped
-    /// with a reason instead of refusing, so the version validator
-    /// is the one place a downgrade refuses. `validate` reads its
-    /// findings and `skipped` its skipped rules, so the validation
-    /// runs once per call — pure in-memory work over the snapshots,
-    /// no server reads.
+    /// kind rides in from the call: on Tumbleweed the UpstreamReleases
+    /// OLDER finding is skipped because a downgrade is allowed, and
+    /// on a known release target it is skipped because the version
+    /// validator refuses the downgrade there — the one place a
+    /// downgrade refuses. With no target kind named (the precommit
+    /// gate) the OLDER finding stands: there the changelog is the
+    /// only voice. `validate` reads its findings and `skipped` its
+    /// skipped rules, so the validation runs once per call — pure
+    /// in-memory work over the snapshots, no server reads.
     fn run_changelog(
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
@@ -482,6 +484,15 @@ impl ChangelogValidator {
         let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
         let options = ValidateOptions {
             downgrade_allowed: ctx.target_kind == Some(TargetKind::Tumbleweed),
+            // A known release target defers the OLDER finding to
+            // the version validator: it is the one place a
+            // downgrade refuses there, so the changelog records a
+            // skip with a reason instead of a second refusal of
+            // the same downgrade. An unknown target keeps the
+            // OLDER finding — the gate runs with no target kind,
+            // and there the changelog is the only voice.
+            downgrade_deferred: ctx.target_kind.is_some()
+                && ctx.target_kind != Some(TargetKind::Tumbleweed),
             ..ValidateOptions::default()
         };
         scope_to_submission(
@@ -2389,6 +2400,92 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("skipped: version-downgrade:")),
             "no target named: the rule is reported skipped"
+        );
+    }
+
+    #[test]
+    fn registry_reports_a_release_downgrade_once_through_the_version_validator() {
+        // The clean changelog pair, with the base spec bumped to
+        // 2.0: a downgrade, and the only defect in the pair. On a
+        // release target the version validator refuses it, and the
+        // changelog OLDER finding defers to it — one refusal, not
+        // two. With no target kind named the changelog still
+        // reports OLDER, and the version validator stays quiet.
+        let (new, _base) = changelog_pair();
+        let base = EffectivePackage::new(vec![
+            (
+                "foo.spec".to_string(),
+                CHANGELOG_SPEC.replace("Version: 1.0", "Version: 2.0"),
+            ),
+            ("foo.changes".to_string(), CHANGES_BASE.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ]);
+        let registry = ValidatorRegistry::new();
+        let findings = registry.run(&new, Some(&base), release_ctx());
+        assert_eq!(
+            findings.len(),
+            1,
+            "one refusal for one downgrade: {:?}",
+            findings
+                .iter()
+                .map(|finding| finding.rule)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.rule == "version-downgrade")
+                .count(),
+            1,
+            "one version-downgrade refusal: {:?}",
+            findings
+                .iter()
+                .map(|finding| finding.rule)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.rule == "UpstreamReleases"),
+            "the changelog OLDER finding must defer: {:?}",
+            findings
+                .iter()
+                .map(|finding| finding.rule)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            registry
+                .skipped(&new, Some(&base), release_ctx())
+                .iter()
+                .any(|line| line.contains("UpstreamReleases")
+                    && line.contains("version validator")),
+            "the deferral is reported skipped"
+        );
+        let findings = registry.run(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(
+            findings.len(),
+            1,
+            "no target named: the changelog is the only voice: {:?}",
+            findings
+                .iter()
+                .map(|finding| finding.rule)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "UpstreamReleases"),
+            "no target named: the changelog still reports OLDER: {:?}",
+            findings
+                .iter()
+                .map(|finding| finding.rule)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|finding| finding.rule == "version-downgrade"),
+            "no target named: the version validator stays quiet"
         );
     }
 }
