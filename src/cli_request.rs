@@ -69,7 +69,7 @@
 use crate::auth::{obs_alias_vars, snapshot_env, OBS_USERNAME_VAR};
 use crate::cli::CommandOutput;
 use crate::cli_gitea::gitea_client;
-use crate::debug::{strip_terminal_controls_marked, Debug};
+use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
 use crate::http::{HttpClient, Timeout, UreqClient};
@@ -1925,18 +1925,20 @@ fn file_request_json(
 /// the expansion error when the link is broken. Null when the
 /// check never read the source listing. Every server-controlled
 /// value is stripped of terminal controls before it lands in
-/// the output.
+/// the output — silently, like every other JSON path: the
+/// marked strip would leave its marker in the machine-readable
+/// project, package and error values.
 fn source_link_status_json(status: Option<&SourceLinkStatus>) -> Value {
     match status {
         Some(SourceLinkStatus::LinksToTarget) => json!({"status": "links_to_target"}),
         Some(SourceLinkStatus::LinksElsewhere { project, package }) => json!({
             "status": "links_elsewhere",
-            "project": strip_terminal_controls_marked(project),
-            "package": strip_terminal_controls_marked(package),
+            "project": strip_terminal_controls(project),
+            "package": strip_terminal_controls(package),
         }),
         Some(SourceLinkStatus::LinkBroken { error: Some(error) }) => json!({
             "status": "link_broken",
-            "error": strip_terminal_controls_marked(error),
+            "error": strip_terminal_controls(error),
         }),
         Some(SourceLinkStatus::LinkBroken { error: None }) => json!({"status": "link_broken"}),
         Some(SourceLinkStatus::NoLink) => json!({"status": "no_link"}),
@@ -1945,12 +1947,16 @@ fn source_link_status_json(status: Option<&SourceLinkStatus>) -> Value {
 }
 
 /// The JSON for one source-vs-base validator finding: its
-/// severity, the rule that fired, and the message.
+/// severity, the rule that fired, and the message. The message
+/// is server-controlled bytes — a spec comment — so it is
+/// stripped of terminal controls, silently like the adjacent
+/// link values: bidi and zero-width characters must not survive
+/// serde into machine-readable output.
 pub(crate) fn validator_finding_json(finding: &Finding) -> Value {
     json!({
         "severity": finding.severity.as_str(),
         "rule": finding.rule,
-        "message": finding.message,
+        "message": strip_terminal_controls(&finding.message),
     })
 }
 
@@ -6736,6 +6742,52 @@ mod tests {
                 .unwrap()
                 .contains("Ioda-Net"),
             "finding message carries the dropped holder: {value}"
+        );
+    }
+
+    #[test]
+    fn file_request_json_strips_terminal_controls_silently() {
+        // A finding message and a link target carrying bidi,
+        // zero-width and escape bytes: the JSON must carry the
+        // stripped values, with no marker and no control bytes
+        // left — the marked strip would leave its ellipsis in
+        // machine-readable output.
+        let file = sample_file_args();
+        let cves = parse_cves(&file);
+        let findings = vec![Finding::warning(
+            "copyright-holder-removed",
+            "\u{1b}[31mdropped copyright holder \u{202e}Ioda-Net\u{200b} from foo.spec".to_string(),
+        )];
+        let status = SourceLinkStatus::LinksElsewhere {
+            project: "openSUSE:Factory\u{202e}".to_string(),
+            package: "foo\u{200b}".to_string(),
+        };
+        let value = file_request_json(
+            Some("123"),
+            None,
+            &file,
+            &cves,
+            None,
+            &[],
+            &[],
+            &findings,
+            &[],
+            Some(&status),
+        );
+        assert_eq!(
+            value["validator_findings"][0]["message"],
+            "dropped copyright holder Ioda-Net from foo.spec"
+        );
+        assert_eq!(value["link_status"]["project"], "openSUSE:Factory");
+        assert_eq!(value["link_status"]["package"], "foo");
+        let serialized = value.to_string();
+        assert!(
+            !serialized.contains('\u{2026}'),
+            "no strip marker in machine-readable output: {serialized}"
+        );
+        assert!(
+            !serialized.contains('\u{202e}') && !serialized.contains('\u{200b}'),
+            "no bidi or zero-width bytes in machine-readable output: {serialized}"
         );
     }
 
