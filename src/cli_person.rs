@@ -43,15 +43,14 @@
 //! repositories the login owns or reaches through an org team (see
 //! `crate::membership`).
 
-use crate::auth::Credentials;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::GeectlError;
-use crate::gitea::{GiteaClient, GiteaUser};
-use crate::http::{HttpClient, Timeout, UreqClient};
+use crate::gitea::GiteaUser;
+use crate::http::{Timeout, UreqClient};
 use crate::membership::{
     Membership, MembershipClient, MembershipKind, MembershipsByPerson, MembershipsList,
 };
-use crate::obs::{ObsClient, ProjectMatch};
+use crate::obs::ProjectMatch;
 use crate::person::{PersonBackend, PersonClient, PersonSearch, PersonSearchResult};
 use crate::table::{render_table, with_header};
 use clap::{Args, Subcommand};
@@ -134,12 +133,16 @@ pub fn run_person(
             };
             query.validate()?;
             match query.backend {
-                Some(PersonBackend::Obs) => with_obs(debug, instance, |obs| {
-                    search_with(&PersonClient::new(Some(obs), None), &query, &[])
-                }),
-                Some(PersonBackend::Gitea) => with_gitea(debug, instance, |gitea| {
-                    search_with(&PersonClient::new(None, Some(gitea)), &query, &[])
-                }),
+                Some(PersonBackend::Obs) => {
+                    crate::cli_arms::with_obs(debug, false, instance, |obs| {
+                        search_with(&PersonClient::new(Some(obs), None), &query, &[])
+                    })
+                }
+                Some(PersonBackend::Gitea) => {
+                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                        search_with(&PersonClient::new(None, Some(gitea)), &query, &[])
+                    })
+                }
                 None => {
                     // Each arm builds lazily: an arm without
                     // credentials is skipped and the search runs
@@ -150,8 +153,14 @@ pub fn run_person(
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let mut skipped = Vec::new();
-                    let obs = try_obs_client(&obs_http, debug, instance, &mut skipped)?;
-                    let gitea = try_gitea_client(&gitea_http, debug, instance, &mut skipped)?;
+                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance)?;
+                    if obs.is_none() {
+                        skipped.push(PersonBackend::Obs);
+                    }
+                    let gitea = crate::cli_arms::try_gitea_client(&gitea_http, debug, instance)?;
+                    if gitea.is_none() {
+                        skipped.push(PersonBackend::Gitea);
+                    }
                     search_with(
                         &PersonClient::new(obs.as_ref(), gitea.as_ref()),
                         &query,
@@ -180,24 +189,28 @@ pub fn run_person(
             };
             query.validate()?;
             match backend {
-                Some(PersonBackend::Obs) => with_obs(debug, instance, |obs| {
-                    let searched = searched_kinds(&query, true, false);
-                    memberships_with(
-                        &MembershipClient::new(Some(obs), None),
-                        &query,
-                        &[],
-                        &searched,
-                    )
-                }),
-                Some(PersonBackend::Gitea) => with_gitea(debug, instance, |gitea| {
-                    let searched = searched_kinds(&query, false, true);
-                    memberships_with(
-                        &MembershipClient::new(None, Some(gitea)),
-                        &query,
-                        &[],
-                        &searched,
-                    )
-                }),
+                Some(PersonBackend::Obs) => {
+                    crate::cli_arms::with_obs(debug, false, instance, |obs| {
+                        let searched = searched_kinds(&query, true, false);
+                        memberships_with(
+                            &MembershipClient::new(Some(obs), None),
+                            &query,
+                            &[],
+                            &searched,
+                        )
+                    })
+                }
+                Some(PersonBackend::Gitea) => {
+                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                        let searched = searched_kinds(&query, false, true);
+                        memberships_with(
+                            &MembershipClient::new(None, Some(gitea)),
+                            &query,
+                            &[],
+                            &searched,
+                        )
+                    })
+                }
                 None => {
                     // Each arm builds lazily: an arm without
                     // credentials is skipped and the list runs on
@@ -208,8 +221,14 @@ pub fn run_person(
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let mut skipped = Vec::new();
-                    let obs = try_obs_client(&obs_http, debug, instance, &mut skipped)?;
-                    let gitea = try_gitea_client(&gitea_http, debug, instance, &mut skipped)?;
+                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance)?;
+                    if obs.is_none() {
+                        skipped.push(PersonBackend::Obs);
+                    }
+                    let gitea = crate::cli_arms::try_gitea_client(&gitea_http, debug, instance)?;
+                    if gitea.is_none() {
+                        skipped.push(PersonBackend::Gitea);
+                    }
                     let searched = searched_kinds(&query, obs.is_some(), gitea.is_some());
                     memberships_with(
                         &MembershipClient::new(obs.as_ref(), gitea.as_ref()),
@@ -245,7 +264,7 @@ fn search_with(
             .iter()
             .map(|backend| json!({
                 "backend": backend.as_str(),
-                "reason": skipped_arm_reason(*backend),
+                "reason": crate::cli_arms::skipped_arm_reason(*backend),
             }))
             .collect::<Vec<_>>(),
     });
@@ -289,7 +308,7 @@ fn memberships_with(
             .iter()
             .map(|backend| json!({
                 "backend": backend.as_str(),
-                "reason": skipped_arm_reason(*backend),
+                "reason": crate::cli_arms::skipped_arm_reason(*backend),
             }))
             .collect::<Vec<_>>(),
         "skipped_items": list.skipped_items,
@@ -407,7 +426,7 @@ fn render_memberships_text(
         text.push_str(&format!(
             "\nnote: skipped the {} arm: {}",
             backend.as_str(),
-            skipped_arm_reason(*backend)
+            crate::cli_arms::skipped_arm_reason(*backend)
         ));
     }
     Ok(text)
@@ -473,116 +492,6 @@ fn membership_name(row: &Membership) -> String {
     }
 }
 
-/// Build the OBS client from the effective config and the
-/// environment credentials for the configured base URL (resolved
-/// for the URL from its instance alias — see
-/// `auth::resolve_obs_for_url`), wiring the debug sink through.
-/// The client borrows the transport, so both live in this scope
-/// and the caller runs inside it. Reads fail fast on a credential
-/// resolution error.
-fn with_obs<T>(
-    debug: &Debug,
-    instance: Option<&str>,
-    f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
-) -> Result<T, GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client_from(&http, debug, instance)?;
-    f(&client)
-}
-
-/// The OBS client build behind `with_obs`: the configured base
-/// URL and its environment credentials.
-fn obs_client_from<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
-}
-
-/// Build the OBS client for an unscoped search, or `None` when
-/// its credentials are not configured: the arm is skipped and
-/// the search runs on the other arm. A resolution failure is
-/// not "not configured" and still fails the search. With an
-/// explicit `--instance` the skip does not apply: the flagged
-/// account is the one asked for, so its client builds as usual
-/// (with `Credentials::None` when the account has none, and the
-/// library fails closed on the arm).
-fn try_obs_client<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    instance: Option<&str>,
-    skipped: &mut Vec<PersonBackend>,
-) -> Result<Option<ObsClient<'a>>, GeectlError> {
-    let (base, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    if instance.is_none() && matches!(credentials, Credentials::None) {
-        skipped.push(PersonBackend::Obs);
-        return Ok(None);
-    }
-    Ok(Some(
-        ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
-    ))
-}
-
-/// A `GiteaClient` for the configured Gitea instance: the `gitea`
-/// group's one construction (see [`crate::cli_gitea::gitea_client`]).
-/// Person reads are live reads, so construction fails closed
-/// without a token, as it does for every live Gitea read.
-fn gitea_client<'a>(
-    http: &'a dyn HttpClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<GiteaClient<'a>, GeectlError> {
-    crate::cli_gitea::gitea_client(http, debug, instance, true)
-}
-
-/// Build the Gitea client for an unscoped search, or `None`
-/// when no token is configured: the arm is skipped and the
-/// search runs on the other arm. A resolution failure is not
-/// "not configured" and still fails the search; with an
-/// explicit `--instance` the skip does not apply.
-fn try_gitea_client<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    instance: Option<&str>,
-    skipped: &mut Vec<PersonBackend>,
-) -> Result<Option<GiteaClient<'a>>, GeectlError> {
-    let (base, _instances, resolve) = crate::cli_arms::gitea_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    if instance.is_none() && matches!(credentials, Credentials::None) {
-        skipped.push(PersonBackend::Gitea);
-        return Ok(None);
-    }
-    Ok(Some(
-        GiteaClient::with_base(http, &base, credentials)
-            .map(|client| client.with_debug(debug.clone()))?,
-    ))
-}
-
-/// Why an unscoped search skipped an arm, for the payload and
-/// the text note: the arm had no credentials configured. The
-/// wording lives once in `crate::cli_arms::Arm`, shared with the
-/// `pull-request` search, so the two `skipped` payloads cannot drift.
-fn skipped_arm_reason(backend: PersonBackend) -> &'static str {
-    crate::cli_arms::Arm::from(backend).skipped_reason()
-}
-
-/// Run `f` with a `GiteaClient` for the configured instance. The
-/// client borrows the transport, so both live in this scope and
-/// the caller runs inside it.
-fn with_gitea<T>(
-    debug: &Debug,
-    instance: Option<&str>,
-    f: impl FnOnce(&GiteaClient) -> Result<T, GeectlError>,
-) -> Result<T, GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = gitea_client(&http, debug, instance)?;
-    f(&client)
-}
-
 fn project_match_json(match_: &ProjectMatch) -> Value {
     json!({
         "source": "obs",
@@ -623,7 +532,7 @@ fn render_search_text(
         text.push_str(&format!(
             "\nnote: skipped the {} arm: {}",
             backend.as_str(),
-            skipped_arm_reason(*backend)
+            crate::cli_arms::skipped_arm_reason(*backend)
         ));
     }
     Ok(text)
@@ -684,7 +593,7 @@ mod tests {
     use super::*;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
-    use crate::obs::ProjectMatch;
+    use crate::obs::{ObsClient, ProjectMatch};
     use clap::Parser;
 
     /// A minimal CLI for parsing `person` subcommands in tests.
