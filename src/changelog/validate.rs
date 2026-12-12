@@ -230,6 +230,16 @@ impl PackageSnapshot {
             .map(String::as_str)
             .collect()
     }
+
+    /// Whether a `.changes` file pairs with the spec, matched by
+    /// stem case-insensitively: `FOO.SPEC` pairs with
+    /// `FOO.CHANGES`, as the collection already does.
+    pub fn has_changes_for_spec(&self, spec_name: &str) -> bool {
+        let wanted = stem(spec_name, ".spec");
+        self.changes_names()
+            .iter()
+            .any(|name| stem(name, ".changes").eq_ignore_ascii_case(wanted))
+    }
 }
 
 /// Options for [`validate`].
@@ -296,6 +306,31 @@ struct Parsed {
     changes: BTreeMap<String, ChangesFile>,
 }
 
+impl Parsed {
+    /// The spec paired with a `.changes` file, matched by stem
+    /// case-insensitively: `FOO.CHANGES` pairs with `foo.spec`,
+    /// as the collection already does. The returned name is the
+    /// spec file name as collected.
+    fn spec_for_changes(&self, changes_name: &str) -> Option<(&str, &SpecInfo)> {
+        let wanted = stem(changes_name, ".changes");
+        self.specs
+            .iter()
+            .find(|(name, _)| stem(name, ".spec").eq_ignore_ascii_case(wanted))
+            .map(|(name, spec)| (name.as_str(), spec))
+    }
+
+    /// The `.changes` file paired with a local one, matched by
+    /// stem case-insensitively: `FOO.CHANGES` pairs with
+    /// `foo.changes`.
+    fn changes_for(&self, changes_name: &str) -> Option<&ChangesFile> {
+        let wanted = stem(changes_name, ".changes");
+        self.changes
+            .iter()
+            .find(|(name, _)| stem(name, ".changes").eq_ignore_ascii_case(wanted))
+            .map(|(_, file)| file)
+    }
+}
+
 fn parse_snapshot(snapshot: &PackageSnapshot) -> Parsed {
     let mut specs = BTreeMap::new();
     let mut changes = BTreeMap::new();
@@ -313,10 +348,11 @@ fn stem<'a>(file: &'a str, suffix: &str) -> &'a str {
     // `changes_names` already collect `FOO.SPEC` / `FOO.CHANGES`,
     // so the stem of such a file must drop its suffix too —
     // otherwise SpecHasChangesFile wants a literal
-    // `FOO.SPEC.changes` for a `FOO.SPEC` file.
-    if file.len() >= suffix.len() && file[file.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-    {
-        &file[..file.len() - suffix.len()]
+    // `FOO.SPEC.changes` for a `FOO.SPEC` file. The cut uses
+    // `get`, never indexing: a non-ASCII name whose suffix-length
+    // cut lands mid-character keeps its suffix instead of panicking.
+    if has_suffix_ci(file, suffix) {
+        file.get(..file.len() - suffix.len()).unwrap_or(file)
     } else {
         file
     }
@@ -458,14 +494,14 @@ pub fn validate(
 
     // SpecHasChangesFile: every spec has a matching `<name>.changes` file.
     for spec_name in local.spec_names() {
-        let wanted = format!("{}.changes", stem(spec_name, ".spec"));
-        if !local.files.contains_key(&wanted) {
+        let wanted = stem(spec_name, ".spec");
+        if !local.has_changes_for_spec(spec_name) {
             report.findings.push(Finding {
                 rule: Rule::SpecHasChangesFile,
                 file: spec_name.to_string(),
                 line: 0,
                 upper_line: None,
-                message: format!("no matching {wanted} file for this spec"),
+                message: format!("no matching {wanted}.changes file for this spec"),
             });
         }
     }
@@ -664,11 +700,13 @@ pub fn validate(
         let Some(entry) = newest_entry(file) else {
             continue;
         };
-        let spec_name = format!("{}.spec", stem(changes_name, ".changes"));
-        let spec = parsed.specs.get(&spec_name);
+        let spec = parsed
+            .spec_for_changes(changes_name)
+            .map(|(_, spec)| spec);
         let target_spec = target_parsed
             .as_ref()
-            .and_then(|parsed| parsed.specs.get(&spec_name));
+            .and_then(|parsed| parsed.spec_for_changes(changes_name))
+            .map(|(_, spec)| spec);
         check_bare_update(changes_name, entry, spec, target_spec, options, &mut report);
         check_url_only_body(changes_name, entry, &mut report);
         if let Some(spec) = spec {
@@ -1877,7 +1915,7 @@ fn check_target_rules(
             }
             continue;
         };
-        if let Some(target_file) = target_parsed.changes.get(name) {
+        if let Some(target_file) = target_parsed.changes_for(name) {
             if let Some(target_newest) = newest_timestamp(target_file) {
                 if local_newest <= target_newest {
                     report.findings.push(Finding {
@@ -1909,7 +1947,7 @@ fn check_target_rules(
     // fix, an added bug reference, a header the validator itself
     // rejects) are for the human to judge — the finding names them.
     for (name, file) in &parsed.changes {
-        let Some(target_file) = target_parsed.changes.get(name) else {
+        let Some(target_file) = target_parsed.changes_for(name) else {
             // No target pair for this file: the check cannot run
             // for it — record the skip, like the EntrySequence
             // loop above (the empty-target case is covered by the
@@ -2017,14 +2055,12 @@ fn check_spec_change_coverage(
     let mut baselibs_texts: Vec<String> = Vec::new();
     let mut baselibs_loc: Option<(String, usize)> = None;
     for (name, file) in &parsed.changes {
-        let Some(target_file) = target_parsed.changes.get(name) else {
+        let Some(target_file) = target_parsed.changes_for(name) else {
             continue;
         };
-        let stem = name.strip_suffix(".changes").unwrap_or(name);
-        let spec_name = format!("{stem}.spec");
-        let (Some(spec), Some(target_spec)) = (
-            parsed.specs.get(&spec_name),
-            target_parsed.specs.get(&spec_name),
+        let (Some((_, spec)), Some((_, target_spec))) = (
+            parsed.spec_for_changes(name),
+            target_parsed.spec_for_changes(name),
         ) else {
             continue;
         };
@@ -2210,14 +2246,12 @@ fn check_entry_claims(
     // no-pair skip when no .changes file has a spec on both sides.
     let mut any_pair = false;
     for (name, file) in &parsed.changes {
-        let Some(target_file) = target_parsed.changes.get(name) else {
+        let Some(target_file) = target_parsed.changes_for(name) else {
             continue;
         };
-        let stem = name.strip_suffix(".changes").unwrap_or(name);
-        let spec_name = format!("{stem}.spec");
-        let (Some(spec), Some(target_spec)) = (
-            parsed.specs.get(&spec_name),
-            target_parsed.specs.get(&spec_name),
+        let (Some((_, spec)), Some((_, target_spec))) = (
+            parsed.spec_for_changes(name),
+            target_parsed.spec_for_changes(name),
         ) else {
             continue;
         };
@@ -3446,20 +3480,18 @@ struct ReleasePair<'a> {
 fn release_pairs<'a>(parsed: &'a Parsed, target_parsed: &'a Parsed) -> Vec<ReleasePair<'a>> {
     let mut out = Vec::new();
     for (name, file) in &parsed.changes {
-        let Some(target_file) = target_parsed.changes.get(name) else {
+        let Some(target_file) = target_parsed.changes_for(name) else {
             continue;
         };
-        let stem = name.strip_suffix(".changes").unwrap_or(name);
-        let spec_name = format!("{stem}.spec");
-        let (Some(spec), Some(target_spec)) = (
-            parsed.specs.get(&spec_name),
-            target_parsed.specs.get(&spec_name),
+        let (Some((spec_name, spec)), Some((_, target_spec))) = (
+            parsed.spec_for_changes(name),
+            target_parsed.spec_for_changes(name),
         ) else {
             continue;
         };
         out.push(ReleasePair {
             name,
-            spec_name,
+            spec_name: spec_name.to_string(),
             file,
             target_file,
             old: target_spec.version.as_deref(),
@@ -8184,6 +8216,54 @@ mod tests {
                     && s.reason.contains("version validator")),
             "skipped: {:?}",
             report.skipped
+        );
+    }
+
+    #[test]
+    fn stem_keeps_a_non_ascii_name_without_panicking() {
+        // The suffix-length cut of a non-ASCII name can land
+        // mid-character: the stem keeps its suffix instead of
+        // panicking on the slice.
+        assert_eq!(stem("xöyyyy", ".spec"), "xöyyyy");
+        assert_eq!(stem("FOO.SPEC", ".spec"), "FOO");
+        assert_eq!(stem("FOO.CHANGES", ".changes"), "FOO");
+    }
+
+    #[test]
+    fn uppercase_spec_and_changes_pair_across_case() {
+        // FOO.SPEC + FOO.CHANGES locally, foo.spec + foo.changes
+        // on the target: the pair is the same package, so the
+        // OLDER finding fires across the case difference instead
+        // of the no-pair skip, and no SpecHasChangesFile fires
+        // for the uppercase spec.
+        let local = snapshot(&[
+            ("FOO.SPEC", &spec_with("1.0")),
+            (
+                "FOO.CHANGES",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("2.0")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report.findings.iter().any(|finding| finding.rule == Rule::UpstreamReleases
+                && finding.message.contains("older than")),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == Rule::SpecHasChangesFile),
+            "findings: {:?}",
+            report.findings
         );
     }
 
