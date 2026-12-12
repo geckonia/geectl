@@ -2210,6 +2210,17 @@ mod tests {
 
     #[test]
     fn find_attr_unescapes_exactly_once() {
+        // `&amp;amp;` is one escaped ampersand plus the literal
+        // text `amp;`: a single unescape yields `&amp;`, never
+        // `&` — a second unescape would corrupt it.
+        assert_eq!(
+            find_attr("name=\"a &amp;amp; b\"", "name").as_deref(),
+            Some("a &amp; b")
+        );
+        assert_eq!(
+            find_attr("name=\"a &amp; b\"", "name").as_deref(),
+            Some("a & b")
+        );
         // `&amp;lt;` is `&lt;` once read: a second unescape would
         // turn it into `<`, so the reader unescapes once, not once
         // for the blank check and once for the return.

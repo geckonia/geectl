@@ -6852,6 +6852,20 @@ mod tests {
     }
 
     #[test]
+    fn xml_attr_unescapes_exactly_once() {
+        // Like `find_attr`: `&amp;amp;` unescapes once to
+        // `&amp;`, never twice to `&`.
+        assert_eq!(
+            xml_attr("name=\"a &amp;amp; b\"", "name"),
+            Some("a &amp; b".to_string())
+        );
+        assert_eq!(
+            xml_attr("name=\"a &amp; b\"", "name"),
+            Some("a & b".to_string())
+        );
+    }
+
+    #[test]
     fn xml_attr_non_blank_reads_an_empty_value_as_absent() {
         assert_eq!(xml_attr_non_blank("code=\"\"", "code"), None);
         assert_eq!(
