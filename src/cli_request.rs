@@ -90,6 +90,7 @@ use crate::plan::{add_plan, add_plan_lines};
 use crate::pull_request::{
     OpenPrReader, OpenSubmission, OpenSubmissions, PullRequestClient, PullRequestEndpoint,
 };
+use crate::table::render_table;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::sync::{
@@ -798,7 +799,7 @@ pub fn run(
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
                     "count": requests.len(),
                 });
-                Ok((payload, render_search_text(&coordinates, &requests)))
+                Ok((payload, render_search_text(&coordinates, &requests)?))
             })
         }
         RequestCommand::List {
@@ -848,7 +849,7 @@ pub fn run(
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
                     "count": requests.len(),
                 });
-                Ok((payload, render_list_text(&coordinates, &requests)))
+                Ok((payload, render_list_text(&coordinates, &requests)?))
             })?;
             // Deprecated: `request search` is the same search with
             // the wider default (new/review/declined). The warning
@@ -3775,7 +3776,7 @@ fn search_header(coordinates: &str, count: usize) -> String {
 /// under the header when nothing matched. The table never renders
 /// history, even with `--with-history`: that flag enriches the JSON
 /// payload only.
-fn render_search_text(coordinates: &str, requests: &[Request]) -> String {
+fn render_search_text(coordinates: &str, requests: &[Request]) -> Result<String, GeectlError> {
     render_request_list(&search_header(coordinates, requests.len()), requests)
 }
 
@@ -3783,7 +3784,7 @@ fn render_search_text(coordinates: &str, requests: &[Request]) -> String {
 /// `list` header echoing the coordinates. The list leaf is a thin
 /// wrapper over the search operation, so the table is shared, not
 /// re-implemented.
-fn render_list_text(coordinates: &str, requests: &[Request]) -> String {
+fn render_list_text(coordinates: &str, requests: &[Request]) -> Result<String, GeectlError> {
     render_request_list(
         &format!(
             "list{coordinates} ({} request{})",
@@ -3796,9 +3797,9 @@ fn render_list_text(coordinates: &str, requests: &[Request]) -> String {
 
 /// A header line plus the narrow request table (id, state, creator,
 /// actions) — or `no requests` under the header when nothing matched.
-fn render_request_list(header: &str, requests: &[Request]) -> String {
+fn render_request_list(header: &str, requests: &[Request]) -> Result<String, GeectlError> {
     if requests.is_empty() {
-        return format!("{header}\nno requests");
+        return Ok(format!("{header}\nno requests"));
     }
     let rows: Vec<Vec<String>> = requests
         .iter()
@@ -3816,10 +3817,10 @@ fn render_request_list(header: &str, requests: &[Request]) -> String {
             ]
         })
         .collect();
-    format!(
+    Ok(format!(
         "{header}\n{}",
-        render_table(&["ID", "STATE", "CREATOR", "ACTIONS"], &rows)
-    )
+        render_table(&["ID", "STATE", "CREATOR", "ACTIONS"], &rows)?
+    ))
 }
 
 /// The SIGTERM cut-off flag for a forward-check run, shared with
@@ -4362,52 +4363,6 @@ fn forward_check_gitea<'a>(
     Ok(Some(gitea_client(http, debug, instance, true)?))
 }
 
-/// A table with a header and space-aligned columns, never truncated:
-/// the last column is unpadded, the rest are padded to the widest
-/// cell, and columns are joined with two spaces.
-fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect();
-    for row in rows {
-        // A row longer than the headers would panic on the width
-        // lookup below; fail with a clear message instead of an
-        // index-out-of-bounds panic in the shipped binary.
-        assert_eq!(
-            row.len(),
-            headers.len(),
-            "row has {} cells, headers have {}",
-            row.len(),
-            headers.len()
-        );
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.chars().count());
-        }
-    }
-    let render_row = |cells: &[String]| -> String {
-        cells
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| {
-                if index + 1 == cells.len() {
-                    cell.clone()
-                } else {
-                    format!("{:<width$}", cell, width = widths[index])
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-    };
-    let mut lines = vec![render_row(
-        &headers.iter().map(ToString::to_string).collect::<Vec<_>>(),
-    )];
-    for row in rows {
-        lines.push(render_row(row));
-    }
-    lines.join("\n")
-}
-
 // ---------- Tests ----------
 // Fixture requests come from the library's public `parse_request`
 // on server-shaped XML, so the converters and renderers are tested
@@ -4743,7 +4698,7 @@ mod tests {
     #[test]
     fn search_text_renders_a_table_and_names_the_empty_case() {
         let request = fixture_request();
-        let text = render_search_text("", &[request]);
+        let text = render_search_text("", &[request]).expect("table renders");
         let mut lines = text.lines();
         let header = lines.next().expect("a header line");
         assert_eq!(header, "search (1 request)");
@@ -4759,7 +4714,7 @@ mod tests {
         assert!(row.contains("submit abc"));
         assert!(row.contains("add_role bar"));
         assert_eq!(
-            render_search_text(" project=home:foo", &[]),
+            render_search_text(" project=home:foo", &[]).expect("table renders"),
             "search project=home:foo (0 requests)\nno requests"
         );
     }
@@ -4774,8 +4729,9 @@ mod tests {
                 vec!["é".to_string(), "x".to_string()],
                 vec!["yy".to_string(), "z".to_string()],
             ],
-        );
-        assert_eq!(text, "ID  STATE\né   x\nyy  z");
+        )
+        .expect("table renders");
+        assert_eq!(text, "ID STATE\né  x\nyy z");
     }
 
     #[test]
@@ -6821,17 +6777,17 @@ mod tests {
     #[test]
     fn list_text_matches_the_search_table() {
         let request = parse_request(REQUEST_XML).expect("fixture parses");
-        let text = render_list_text("", &[request]);
+        let text = render_list_text("", &[request]).expect("table renders");
         let mut lines = text.lines();
         assert_eq!(lines.next().unwrap(), "list (1 request)");
-        assert_eq!(lines.next().unwrap(), "ID   STATE   CREATOR  ACTIONS");
+        assert_eq!(lines.next().unwrap(), "ID  STATE  CREATOR ACTIONS");
         assert_eq!(
             lines.next().unwrap(),
-            "123  review  creator  submit abc, add_role bar"
+            "123 review creator submit abc, add_role bar"
         );
         assert!(lines.next().is_none());
         assert_eq!(
-            render_list_text(" project=foo", &[]),
+            render_list_text(" project=foo", &[]).expect("table renders"),
             "list project=foo (0 requests)\nno requests"
         );
     }
@@ -6839,11 +6795,11 @@ mod tests {
     #[test]
     fn search_text_matches_the_design_example() {
         let request = parse_request(DESIGN_SHOW_XML).expect("design example parses");
-        let text = render_search_text("", &[request]);
+        let text = render_search_text("", &[request]).expect("table renders");
         let mut lines = text.lines();
         assert_eq!(lines.next().unwrap(), "search (1 request)");
-        assert_eq!(lines.next().unwrap(), "ID       STATE  CREATOR  ACTIONS");
-        assert_eq!(lines.next().unwrap(), "1398977  new    alice    submit foo");
+        assert_eq!(lines.next().unwrap(), "ID      STATE CREATOR ACTIONS");
+        assert_eq!(lines.next().unwrap(), "1398977 new   alice   submit foo");
         assert!(lines.next().is_none());
     }
 

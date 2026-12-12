@@ -64,6 +64,7 @@ use crate::pull_request::{
     ReviewComment, ReviewOpinion, ReviewRequestOutcome, SkippedSearchItem, SubmitFiling,
     SubmitTarget, Submitted,
 };
+use crate::table::render_table;
 use crate::working_copy::{self, Backend};
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -3338,55 +3339,6 @@ fn endpoint_cell(endpoint: &PullRequestEndpoint) -> String {
         Some(branch) => format!("{} ({branch})", endpoint.repository),
         None => endpoint.repository.clone(),
     }
-}
-
-/// A table with a header and space-aligned columns, never truncated:
-/// the last column is unpadded, the rest are padded to the widest
-/// cell, and columns are joined with two spaces. A row with the
-/// wrong cell count is an internal error: the table is built from
-/// library shapes, so a mismatch is a caller bug, and the CLI
-/// reports it instead of panicking.
-fn render_table(headers: &[&str], rows: &[Vec<String>]) -> Result<String, GeectlError> {
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect();
-    for row in rows {
-        if row.len() != headers.len() {
-            return Err(GeectlError::new(
-                ErrorKind::InternalError,
-                format!(
-                    "search table row has {} cells, headers have {}",
-                    row.len(),
-                    headers.len()
-                ),
-            ));
-        }
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.chars().count());
-        }
-    }
-    let render_row = |cells: &[String]| -> String {
-        cells
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| {
-                if index + 1 == cells.len() {
-                    cell.clone()
-                } else {
-                    format!("{:<width$}", cell, width = widths[index])
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-    };
-    let mut lines = vec![render_row(
-        &headers.iter().map(ToString::to_string).collect::<Vec<_>>(),
-    )];
-    for row in rows {
-        lines.push(render_row(row));
-    }
-    Ok(lines.join("\n"))
 }
 
 // ---------- Tests ----------

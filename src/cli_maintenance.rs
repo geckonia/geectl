@@ -40,6 +40,7 @@ use crate::obs::{
 };
 use crate::plan::dry_run_for;
 use crate::pull_request::{MaintenanceTarget, PullRequestBackend, PullRequestClient, Submitted};
+use crate::table::render_table_array;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -343,7 +344,7 @@ fn maintained_instances(
         "package": args.package,
         "instances": instances.iter().map(instance_json).collect::<Vec<_>>(),
     });
-    let text = render_instances_text(&args.package, &instances);
+    let text = render_instances_text(&args.package, &instances)?;
     Ok((payload, text))
 }
 
@@ -363,9 +364,12 @@ fn instance_json(instance: &MaintainedInstance) -> Value {
 /// Render the instances as a table: one header row, space-aligned
 /// columns, no borders. An empty listing prints an explicit line,
 /// never empty output.
-fn render_instances_text(package: &str, instances: &[MaintainedInstance]) -> String {
+fn render_instances_text(
+    package: &str,
+    instances: &[MaintainedInstance],
+) -> Result<String, GeectlError> {
     if instances.is_empty() {
-        return format!("no maintained instances for {package}");
+        return Ok(format!("no maintained instances for {package}"));
     }
     let rows: Vec<[String; 6]> = instances
         .iter()
@@ -386,7 +390,7 @@ fn render_instances_text(package: &str, instances: &[MaintainedInstance]) -> Str
             ]
         })
         .collect();
-    let table = render_table(
+    let table = render_table_array(
         [
             "SOURCE_PROJECT",
             "SOURCE_PACKAGE",
@@ -396,36 +400,8 @@ fn render_instances_text(package: &str, instances: &[MaintainedInstance]) -> Str
             "TARGET_PACKAGE",
         ],
         &rows,
-    );
-    format!("package: {package}\n{table}")
-}
-
-/// Render a header row plus one row per item, columns space-aligned to
-/// the widest value in the printed set. No truncation: a long value
-/// makes a wide line, and the JSON payload remains the complete
-/// record. No trailing spaces: the last column is never padded.
-fn render_table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String {
-    let mut widths: [usize; N] = header.map(|h| h.chars().count());
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(cell.chars().count());
-        }
-    }
-    let mut lines = vec![render_row(&header.map(str::to_string), &widths)];
-    for row in rows {
-        lines.push(render_row(row, &widths));
-    }
-    lines.join("\n")
-}
-
-fn render_row<const N: usize>(cells: &[String; N], widths: &[usize; N]) -> String {
-    let joined = cells
-        .iter()
-        .enumerate()
-        .map(|(i, cell)| format!("{:<width$}", cell, width = widths[i]))
-        .collect::<Vec<_>>()
-        .join(" ");
-    joined.trim_end().to_string()
+    )?;
+    Ok(format!("package: {package}\n{table}"))
 }
 
 /// The `maintenance maintenance-branch` backend: the OBS arm
@@ -2030,7 +2006,7 @@ mod tests {
     fn instances_text_is_a_table_with_every_identifying_field() {
         let instances = fixture_instances();
         let payload: Vec<Value> = instances.iter().map(instance_json).collect();
-        let text = render_instances_text("foo", &instances);
+        let text = render_instances_text("foo", &instances).expect("table renders");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 4, "text:\n{text}");
         assert_eq!(lines[0], "package: foo");
@@ -2074,7 +2050,7 @@ mod tests {
     #[test]
     fn instances_text_empty_is_explicit() {
         assert_eq!(
-            render_instances_text("foo", &[]),
+            render_instances_text("foo", &[]).expect("table renders"),
             "no maintained instances for foo"
         );
     }

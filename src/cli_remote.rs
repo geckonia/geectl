@@ -123,6 +123,7 @@ use crate::obs_name::{valid_obs_login, valid_obs_name, valid_role_name, RoleKind
 use crate::plan::{
     dry_run_skip_result_line, dry_run_would_change, mutation_result, plan_bypass_suffix,
 };
+use crate::table::{render_table, with_header};
 use crate::url::normalize_authority;
 use crate::working_copy::{
     check_file_names, download_verified, ensure_commit_identity, token_env, GiteaAuth,
@@ -1508,20 +1509,20 @@ pub fn run_remote(
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),
-                    render_source_files(&listing.entries),
+                    render_source_files(&listing.entries)?,
                 ),
             ))
         }
         RemoteCommand::ListPackages { project } => {
             let packages = client.list_packages(&project)?;
-            Ok(list_packages_result(&project, packages))
+            list_packages_result(&project, packages)
         }
         RemoteCommand::ListProjects => {
             let projects = client.list_projects()?;
             let payload = json!({
                 "projects": projects,
             });
-            Ok((payload, render_project_names(&projects)))
+            Ok((payload, render_project_names(&projects)?))
         }
         RemoteCommand::ListStagingProjects {
             project,
@@ -1535,7 +1536,7 @@ pub fn run_remote(
             let projects = client.list_staging_projects(&project, options)?;
             let text = with_header(
                 &format!("project: {project}"),
-                render_staging_projects(&projects),
+                render_staging_projects(&projects)?,
             );
             let payload = json!({
                 "project": project,
@@ -1556,7 +1557,7 @@ pub fn run_remote(
             let staging = client.staging_project(&project, &name, options)?;
             let text = with_header(
                 &format!("project: {project} staging: {name}"),
-                render_staging_projects(std::slice::from_ref(&staging)),
+                render_staging_projects(std::slice::from_ref(&staging))?,
             );
             let mut payload = staging_project_json(&staging);
             payload["project"] = json!(project);
@@ -1581,7 +1582,7 @@ pub fn run_remote(
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),
-                    render_history(&entries),
+                    render_history(&entries)?,
                 ),
             ))
         }
@@ -1980,12 +1981,12 @@ pub fn run_remote(
             });
             Ok((
                 payload,
-                with_header(&header, render_package_matches(&label, &matches)),
+                with_header(&header, render_package_matches(&label, &matches)?),
             ))
         }
         RemoteCommand::DevelPackages { devel_project } => {
             let packages = client.devel_packages(&devel_project)?;
-            Ok(devel_packages_result(&devel_project, packages))
+            devel_packages_result(&devel_project, packages)
         }
         RemoteCommand::SearchProjects { term, exact } => {
             let matches = apply_exact(client.search_projects(&term)?, &term, exact, |match_| {
@@ -2000,7 +2001,7 @@ pub fn run_remote(
                 payload,
                 with_header(
                     &format!("term: {term}"),
-                    render_project_matches(&term, &matches),
+                    render_project_matches(&term, &matches)?,
                 ),
             ))
         }
@@ -2008,7 +2009,7 @@ pub fn run_remote(
             let matches = client.search_projects_by_person(&userid)?;
             let text = with_header(
                 &format!("login: {userid}"),
-                render_project_matches(&userid, &matches),
+                render_project_matches(&userid, &matches)?,
             );
             let payload = json!({
                 "login": userid,
@@ -2020,7 +2021,7 @@ pub fn run_remote(
             let matches = client.search_packages_by_person(&userid)?;
             let text = with_header(
                 &format!("login: {userid}"),
-                render_package_matches(&userid, &matches),
+                render_package_matches(&userid, &matches)?,
             );
             let payload = json!({
                 "login": userid,
@@ -2058,7 +2059,7 @@ pub fn run_remote(
                 payload,
                 with_header(
                     &format!("url-prefix: {url_prefix}"),
-                    render_scmsync_projects(&url_prefix, &list),
+                    render_scmsync_projects(&url_prefix, &list)?,
                 ),
             ))
         }
@@ -2111,11 +2112,11 @@ pub fn run_remote(
         }
         RemoteCommand::Maintainers { project, package } => {
             let maintainers = client.maintainers(&project, &package)?;
-            Ok(maintainers_result(&project, &package, maintainers))
+            maintainers_result(&project, &package, maintainers)
         }
         RemoteCommand::ProjectMaintainers { project } => {
             let maintainers = client.project_maintainers(&project)?;
-            Ok(project_maintainers_result(&project, maintainers))
+            project_maintainers_result(&project, maintainers)
         }
         RemoteCommand::MaintainersUnion { project, package } => maintainers_union(
             &http, &client, debug, instance, &instances, &project, &package,
@@ -2141,12 +2142,7 @@ pub fn run_remote(
         } => {
             let rev = rev.as_deref().map(RevisionSpec::parse).transpose()?;
             let expanded = client.expand_link(&project, &package, rev.as_ref())?;
-            Ok(expand_link_result(
-                &project,
-                &package,
-                rev.as_ref(),
-                &expanded,
-            ))
+            expand_link_result(&project, &package, rev.as_ref(), &expanded)
         }
         RemoteCommand::ProjectDiff {
             old,
@@ -2167,7 +2163,7 @@ pub fn run_remote(
                 "annotate_requests": annotate_requests,
                 "packages": packages.iter().map(package_diff_json).collect::<Vec<_>>(),
             });
-            let text = render_project_diff(&packages);
+            let text = render_project_diff(&packages)?;
             // Content stays verbatim; only the synthetic empty line
             // carries the header (design rule 1).
             let text = if packages.is_empty() {
@@ -2189,7 +2185,7 @@ pub fn run_remote(
         }
         RemoteCommand::Versions { package } => {
             let versions = client.package_versions(&package)?;
-            Ok(versions_result(&package, versions))
+            versions_result(&package, versions)
         }
         RemoteCommand::DiffPackages {
             old_project,
@@ -2529,7 +2525,7 @@ pub fn run_remote(
         }
         RemoteCommand::ListTokens => {
             let tokens = client.list_tokens()?;
-            Ok(list_tokens_result(tokens))
+            list_tokens_result(tokens)
         }
         RemoteCommand::DeleteToken { id } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
@@ -2893,13 +2889,7 @@ fn maintainers_union(
     let scmsync = client.package_scmsync_with_obsinfo(meta.scmsync, project, package)?;
     let git = git_maintainers_for_package(http, debug, instance, instances, package, scmsync)?;
     let merged = union_maintainers(obs, git.names);
-    Ok(maintainers_union_result(
-        project,
-        package,
-        git.repo.as_deref(),
-        git.status,
-        merged,
-    ))
+    maintainers_union_result(project, package, git.repo.as_deref(), git.status, merged)
 }
 
 /// The git side of a union lookup: the `owner/repo` the package
@@ -3129,10 +3119,6 @@ fn repo_add_result_line(
 
 /// Prepend the one-line coordinate header to a text rendering
 /// (design rule 1): `header` first, then the body unchanged.
-fn with_header(header: &str, text: String) -> String {
-    format!("{header}\n{text}")
-}
-
 fn cat_result(
     project: &str,
     package: &str,
@@ -3391,11 +3377,11 @@ fn create_token_result(
 /// The `list-tokens` result: the payload carries the tokens; the
 /// text renders them as a table, or `no tokens`. The secret rides
 /// both: listing is how a token is recovered, like `osc token`.
-fn list_tokens_result(tokens: Vec<TokenEntry>) -> (Value, String) {
+fn list_tokens_result(tokens: Vec<TokenEntry>) -> Result<(Value, String), GeectlError> {
     let payload = json!({
         "tokens": tokens.iter().map(token_entry_json).collect::<Vec<_>>(),
     });
-    (payload, render_token_entries(&tokens))
+    Ok((payload, render_token_entries(&tokens)?))
 }
 
 fn token_entry_json(entry: &TokenEntry) -> Value {
@@ -3413,9 +3399,9 @@ fn token_entry_json(entry: &TokenEntry) -> Value {
 
 /// The tokens as a table. An empty list reads `no tokens`, not an
 /// empty table.
-fn render_token_entries(tokens: &[TokenEntry]) -> String {
+fn render_token_entries(tokens: &[TokenEntry]) -> Result<String, GeectlError> {
     if tokens.is_empty() {
-        return "no tokens".to_string();
+        return Ok("no tokens".to_string());
     }
     let rows: Vec<Vec<String>> = tokens
         .iter()
@@ -5087,11 +5073,17 @@ fn add_containers_result(
     )
 }
 
-fn list_packages_result(project: &str, packages: Vec<String>) -> (Value, String) {
+fn list_packages_result(
+    project: &str,
+    packages: Vec<String>,
+) -> Result<(Value, String), GeectlError> {
     packages_result("project", "project", project, packages)
 }
 
-fn devel_packages_result(devel_project: &str, packages: Vec<String>) -> (Value, String) {
+fn devel_packages_result(
+    devel_project: &str,
+    packages: Vec<String>,
+) -> Result<(Value, String), GeectlError> {
     packages_result("devel_project", "devel-project", devel_project, packages)
 }
 
@@ -5103,22 +5095,22 @@ fn packages_result(
     label: &str,
     project: &str,
     packages: Vec<String>,
-) -> (Value, String) {
+) -> Result<(Value, String), GeectlError> {
     let mut payload = serde_json::Map::new();
     payload.insert(key.to_string(), json!(project));
     payload.insert("packages".to_string(), json!(packages));
-    (
+    Ok((
         Value::Object(payload),
         with_header(
             &format!("{label}: {project}"),
-            render_package_names(&packages),
+            render_package_names(&packages)?,
         ),
-    )
+    ))
 }
 
-fn render_package_names(packages: &[String]) -> String {
+fn render_package_names(packages: &[String]) -> Result<String, GeectlError> {
     if packages.is_empty() {
-        return "no packages".to_string();
+        return Ok("no packages".to_string());
     }
     let rows: Vec<Vec<String>> = packages.iter().map(|name| vec![name.clone()]).collect();
     render_table(&["NAME"], &rows)
@@ -5127,9 +5119,9 @@ fn render_package_names(packages: &[String]) -> String {
 /// The top-level project names as a table. No coordinate header:
 /// the query names no project, package, or term to echo, so the
 /// table is the whole rendering.
-fn render_project_names(projects: &[String]) -> String {
+fn render_project_names(projects: &[String]) -> Result<String, GeectlError> {
     if projects.is_empty() {
-        return "no projects".to_string();
+        return Ok("no projects".to_string());
     }
     let rows: Vec<Vec<String>> = projects.iter().map(|name| vec![name.clone()]).collect();
     render_table(&["NAME"], &rows)
@@ -5472,38 +5464,41 @@ fn maintainers_result(
     project: &str,
     package: &str,
     maintainers: Vec<NamedRole>,
-) -> (Value, String) {
+) -> Result<(Value, String), GeectlError> {
     let payload = json!({
         "project": project,
         "package": package,
         "maintainers": maintainers.iter().map(named_role_json).collect::<Vec<_>>(),
     });
-    (
+    Ok((
         payload,
         with_header(
             &format!("project: {project} package: {package}"),
-            render_maintainers(&maintainers),
+            render_maintainers(&maintainers)?,
         ),
-    )
+    ))
 }
 
-fn project_maintainers_result(project: &str, maintainers: Vec<NamedRole>) -> (Value, String) {
+fn project_maintainers_result(
+    project: &str,
+    maintainers: Vec<NamedRole>,
+) -> Result<(Value, String), GeectlError> {
     let payload = json!({
         "project": project,
         "maintainers": maintainers.iter().map(named_role_json).collect::<Vec<_>>(),
     });
-    (
+    Ok((
         payload,
         with_header(
             &format!("project: {project}"),
-            render_maintainers(&maintainers),
+            render_maintainers(&maintainers)?,
         ),
-    )
+    ))
 }
 
-fn render_maintainers(maintainers: &[NamedRole]) -> String {
+fn render_maintainers(maintainers: &[NamedRole]) -> Result<String, GeectlError> {
     if maintainers.is_empty() {
-        return "no maintainers".to_string();
+        return Ok("no maintainers".to_string());
     }
     // The name and email are stripped at the render, leaving a
     // marker where characters were removed.
@@ -5644,7 +5639,7 @@ fn maintainers_union_result(
     git_repo: Option<&str>,
     git_status: &str,
     maintainers: Vec<UnionMaintainer>,
-) -> (Value, String) {
+) -> Result<(Value, String), GeectlError> {
     let payload = json!({
         "project": project,
         "package": package,
@@ -5652,13 +5647,13 @@ fn maintainers_union_result(
         "git_status": git_status,
         "maintainers": maintainers.iter().map(union_maintainer_json).collect::<Vec<_>>(),
     });
-    (
+    Ok((
         payload,
         with_header(
             &format!("project: {project} package: {package}"),
-            render_union_maintainers(git_repo, git_status, package, &maintainers),
+            render_union_maintainers(git_repo, git_status, package, &maintainers)?,
         ),
-    )
+    ))
 }
 
 fn union_maintainer_json(maintainer: &UnionMaintainer) -> Value {
@@ -5678,7 +5673,7 @@ fn render_union_maintainers(
     git_status: &str,
     package: &str,
     maintainers: &[UnionMaintainer],
-) -> String {
+) -> Result<String, GeectlError> {
     let git_line = match (git_repo, git_status) {
         (Some(repo), "ok") => format!("git: {repo}"),
         (Some(repo), "no-file") => format!("git: {repo} (no _maintainership.json)"),
@@ -5687,10 +5682,10 @@ fn render_union_maintainers(
         (Some(repo), _) => format!("git: {repo}"),
     };
     if maintainers.is_empty() {
-        return format!(
+        return Ok(format!(
             "{git_line}
 no maintainers"
-        );
+        ));
     }
     let rows: Vec<Vec<String>> = maintainers
         .iter()
@@ -5711,11 +5706,11 @@ no maintainers"
             ]
         })
         .collect();
-    format!(
+    Ok(format!(
         "{git_line}
 {}",
-        render_table(&["NAME", "SOURCES", "OBS_SCOPE", "EMAIL"], &rows)
-    )
+        render_table(&["NAME", "SOURCES", "OBS_SCOPE", "EMAIL"], &rows)?
+    ))
 }
 
 fn link_target_result(
@@ -5750,7 +5745,7 @@ fn expand_link_result(
     package: &str,
     rev: Option<&RevisionSpec>,
     expanded: &ExpandedLink,
-) -> (Value, String) {
+) -> Result<(Value, String), GeectlError> {
     let payload = json!({
         "project": project,
         "package": package,
@@ -5785,13 +5780,13 @@ fn expand_link_result(
         }
         None => "no link".to_string(),
     };
-    (
+    Ok((
         payload,
         with_header(
             &format!("project: {project} package: {package}"),
-            format!("{link_line}\n{}", render_source_files(&expanded.files)),
+            format!("{link_line}\n{}", render_source_files(&expanded.files)?),
         ),
-    )
+    ))
 }
 
 fn devel_project_result(
@@ -5827,7 +5822,10 @@ fn devel_project_result(
 /// product/version pair per still-supported product (null when the
 /// product does not carry the package); the text carries the package
 /// header and the same pairs as a table, with `-` for no version.
-fn versions_result(package: &str, versions: Vec<ProductVersion>) -> (Value, String) {
+fn versions_result(
+    package: &str,
+    versions: Vec<ProductVersion>,
+) -> Result<(Value, String), GeectlError> {
     // The version is server-parsed spec text: the payload keeps it
     // raw, like the other builders, and only the table strips it at
     // the render, leaving a marker where characters were removed.
@@ -5854,13 +5852,13 @@ fn versions_result(package: &str, versions: Vec<ProductVersion>) -> (Value, Stri
             ]
         })
         .collect();
-    (
+    Ok((
         payload,
         with_header(
             &format!("package: {package}"),
-            render_table(&["product", "version"], &rows),
+            render_table(&["product", "version"], &rows)?,
         ),
-    )
+    ))
 }
 
 /// Keep only exact-name matches when `exact` is set; otherwise the
@@ -6194,67 +6192,9 @@ fn package_diff_status(status: PackageDiffStatus) -> &'static str {
 // and verification values (md5, srcmd5) live in the JSON payload only.
 // ---------------------------------------------------------------------
 
-/// Render rows as a space-aligned table with a header row. Widths are
-/// the widest value in the printed set, in characters.
-fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    // Server text reaches the terminal through these tables, and
-    // `xml_unescape` decodes numeric references such as `&#27;`
-    // into real control characters: strip them from every cell
-    // with the shared terminal-safety helper before measuring or
-    // printing, so a crafted name cannot move the cursor or inject
-    // terminal sequences, and flatten newlines and tabs to spaces
-    // so one cell cannot break the row layout. JSON output is
-    // unaffected — it escapes structurally.
-    let rows: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|cell| strip_terminal_controls_marked(cell).replace(['\n', '\t'], " "))
-                .collect()
-        })
-        .collect();
-    let rows: &[Vec<String>] = &rows;
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect();
-    for row in rows {
-        // A row longer than the headers would panic on the width
-        // lookup below; fail with a clear message instead of an
-        // index-out-of-bounds panic in the shipped binary.
-        assert_eq!(
-            row.len(),
-            headers.len(),
-            "row has {} cells, headers have {}",
-            row.len(),
-            headers.len()
-        );
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.chars().count());
-        }
-    }
-    let mut lines = vec![join_row(headers, &widths)];
-    for row in rows {
-        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
-        lines.push(join_row(&cells, &widths));
-    }
-    lines.join("\n")
-}
-
-fn join_row(cells: &[&str], widths: &[usize]) -> String {
-    cells
-        .iter()
-        .enumerate()
-        .map(|(index, cell)| format!("{:<width$}", cell, width = widths[index]))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end()
-        .to_string()
-}
-
-fn render_source_files(files: &[SourceFile]) -> String {
+fn render_source_files(files: &[SourceFile]) -> Result<String, GeectlError> {
     if files.is_empty() {
-        return "no files".to_string();
+        return Ok("no files".to_string());
     }
     // md5 stays JSON-only: it is a verification value, not a
     // human-readable identifier.
@@ -6275,9 +6215,9 @@ fn render_source_files(files: &[SourceFile]) -> String {
     render_table(&["NAME", "SIZE", "MTIME"], &rows)
 }
 
-fn render_history(entries: &[HistoryEntry]) -> String {
+fn render_history(entries: &[HistoryEntry]) -> Result<String, GeectlError> {
     if entries.is_empty() {
-        return "no revisions".to_string();
+        return Ok("no revisions".to_string());
     }
     // The comment is long free text and the srcmd5 a verification
     // value: both stay JSON-only.
@@ -8042,9 +7982,9 @@ fn package_scmsync_payload(
     Ok((payload, text))
 }
 
-fn render_package_matches(term: &str, matches: &[PackageMatch]) -> String {
+fn render_package_matches(term: &str, matches: &[PackageMatch]) -> Result<String, GeectlError> {
     if matches.is_empty() {
-        return format!("no packages matching '{term}'");
+        return Ok(format!("no packages matching '{term}'"));
     }
     // Descriptions are long free text and stay JSON-only; titles are
     // short identifiers and stay in the table.
@@ -8065,9 +8005,9 @@ fn render_package_matches(term: &str, matches: &[PackageMatch]) -> String {
     render_table(&["NAME", "PROJECT", "TITLE"], &rows)
 }
 
-fn render_project_matches(term: &str, matches: &[ProjectMatch]) -> String {
+fn render_project_matches(term: &str, matches: &[ProjectMatch]) -> Result<String, GeectlError> {
     if matches.is_empty() {
-        return format!("no projects matching '{term}'");
+        return Ok(format!("no projects matching '{term}'"));
     }
     let rows: Vec<Vec<String>> = matches
         .iter()
@@ -8089,22 +8029,22 @@ fn render_project_matches(term: &str, matches: &[ProjectMatch]) -> String {
 /// so the table is names only. A page shorter than the server's
 /// total names the shortfall, so a caller paging with
 /// `--limit`/`--offset` can see there is more.
-fn render_scmsync_projects(term: &str, list: &ScmsyncProjectList) -> String {
+fn render_scmsync_projects(term: &str, list: &ScmsyncProjectList) -> Result<String, GeectlError> {
     if list.projects.is_empty() {
         if list.matches > 0 {
-            return format!(
+            return Ok(format!(
                 "no projects on this page for '{term}' ({} matches in total; use --limit/--offset to page)",
                 list.matches
-            );
+            ));
         }
-        return format!("no projects matching '{term}'");
+        return Ok(format!("no projects matching '{term}'"));
     }
     let rows: Vec<Vec<String>> = list
         .projects
         .iter()
         .map(|name| vec![name.clone()])
         .collect();
-    let mut text = render_table(&["NAME"], &rows);
+    let mut text = render_table(&["NAME"], &rows)?;
     if list.truncated() {
         text.push_str(&format!(
             "\nshowing {} of {} matches (use --limit/--offset to page)",
@@ -8112,16 +8052,16 @@ fn render_scmsync_projects(term: &str, list: &ScmsyncProjectList) -> String {
             list.matches
         ));
     }
-    text
+    Ok(text)
 }
 
 /// Render staging projects: one section per project, with the state
 /// on the name line and the staged, untracked, and obsolete request
 /// lists as tables. A list the read did not ask for is absent, never
 /// an empty table; an asked-for list with no requests reads `none`.
-fn render_staging_projects(projects: &[StagingProject]) -> String {
+fn render_staging_projects(projects: &[StagingProject]) -> Result<String, GeectlError> {
     if projects.is_empty() {
-        return "no staging projects".to_string();
+        return Ok("no staging projects".to_string());
     }
     let mut sections: Vec<String> = Vec::new();
     for project in projects {
@@ -8129,19 +8069,19 @@ fn render_staging_projects(projects: &[StagingProject]) -> String {
             Some(state) => format!("name: {} state: {}", project.name, state),
             None => format!("name: {}", project.name),
         }];
-        render_staged_requests(&mut lines, "staged", &project.staged_requests);
-        render_staged_requests(&mut lines, "untracked", &project.untracked_requests);
-        render_staged_requests(&mut lines, "obsolete", &project.obsolete_requests);
+        render_staged_requests(&mut lines, "staged", &project.staged_requests)?;
+        render_staged_requests(&mut lines, "untracked", &project.untracked_requests)?;
+        render_staged_requests(&mut lines, "obsolete", &project.obsolete_requests)?;
         sections.push(lines.join("\n"));
     }
-    sections.join("\n")
+    Ok(sections.join("\n"))
 }
 
 fn render_staged_requests(
     lines: &mut Vec<String>,
     label: &str,
     requests: &Option<Vec<StagedRequest>>,
-) {
+) -> Result<(), GeectlError> {
     match requests {
         None => {}
         Some(requests) if requests.is_empty() => {
@@ -8164,9 +8104,10 @@ fn render_staged_requests(
             lines.push(render_table(
                 &["ID", "TYPE", "CREATOR", "STATE", "PACKAGE"],
                 &rows,
-            ));
+            )?);
         }
     }
+    Ok(())
 }
 
 fn render_owners(owners: &[Owner], verbose: bool) -> String {
@@ -8282,9 +8223,9 @@ fn render_person(person: &Person) -> String {
     lines.join("\n")
 }
 
-fn render_project_diff(packages: &[PackageDiff]) -> String {
+fn render_project_diff(packages: &[PackageDiff]) -> Result<String, GeectlError> {
     if packages.is_empty() {
-        return "no packages".to_string();
+        return Ok("no packages".to_string());
     }
     let rows: Vec<Vec<String>> = packages
         .iter()
@@ -8295,7 +8236,7 @@ fn render_project_diff(packages: &[PackageDiff]) -> String {
             ]
         })
         .collect();
-    let mut text = render_table(&["NAME", "STATUS"], &rows);
+    let mut text = render_table(&["NAME", "STATUS"], &rows)?;
     for package in packages {
         if package.status != PackageDiffStatus::Differs {
             continue;
@@ -8311,7 +8252,7 @@ fn render_project_diff(packages: &[PackageDiff]) -> String {
             text.push_str(&format!("\nrequests: {}", package.requests.join(", ")));
         }
     }
-    text
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -9382,7 +9323,7 @@ mod tests {
                 package: Some("geectl".to_string()),
             },
         ];
-        let (payload, text) = list_tokens_result(tokens);
+        let (payload, text) = list_tokens_result(tokens).expect("table renders");
         assert_eq!(payload["tokens"].as_array().unwrap().len(), 2);
         assert_eq!(payload["tokens"][0]["id"], 12795);
         assert_eq!(payload["tokens"][0]["token"], "ybtQ9GiEPCyhqQbjaXpYzjzX");
@@ -9391,7 +9332,7 @@ mod tests {
         assert!(text.contains("ybtQ9GiEPCyhqQbjaXpYzjzX"));
         assert!(text.contains("nightly"));
         assert!(text.contains("home:scarabeus_iv"));
-        let (payload, text) = list_tokens_result(Vec::new());
+        let (payload, text) = list_tokens_result(Vec::new()).expect("table renders");
         assert_eq!(payload["tokens"].as_array().unwrap().len(), 0);
         assert_eq!(text, "no tokens");
     }
@@ -13660,10 +13601,14 @@ mod tests {
     #[test]
     fn list_projects_renders_a_name_table() {
         let text =
-            render_project_names(&["openSUSE:Factory".to_string(), "home:alice".to_string()]);
+            render_project_names(&["openSUSE:Factory".to_string(), "home:alice".to_string()])
+                .expect("table renders");
         assert!(text.contains("openSUSE:Factory"));
         assert!(text.contains("home:alice"));
-        assert_eq!(render_project_names(&[]), "no projects");
+        assert_eq!(
+            render_project_names(&[]).expect("table renders"),
+            "no projects"
+        );
     }
 
     #[test]
@@ -13709,7 +13654,7 @@ mod tests {
             files,
             requests: vec![],
         }];
-        let text = render_project_diff(&packages);
+        let text = render_project_diff(&packages).expect("table renders");
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(
             text.contains("file: a\u{2026}.spec (modified)"),
@@ -13838,7 +13783,8 @@ mod tests {
             matches: 1,
             offset: 0,
         };
-        let text = render_scmsync_projects("https://github.com/openSUSE/", &list);
+        let text =
+            render_scmsync_projects("https://github.com/openSUSE/", &list).expect("table renders");
         assert_eq!(text, "NAME\nhome:alice:branches:foo");
     }
 
@@ -13849,7 +13795,8 @@ mod tests {
             matches: 2,
             offset: 0,
         };
-        let text = render_scmsync_projects("https://github.com/openSUSE/", &list);
+        let text =
+            render_scmsync_projects("https://github.com/openSUSE/", &list).expect("table renders");
         assert!(text.contains("showing 1 of 2 matches"));
     }
 
@@ -13860,7 +13807,8 @@ mod tests {
             matches: 0,
             offset: 0,
         };
-        let text = render_scmsync_projects("https://github.com/openSUSE/", &list);
+        let text =
+            render_scmsync_projects("https://github.com/openSUSE/", &list).expect("table renders");
         assert_eq!(text, "no projects matching 'https://github.com/openSUSE/'");
     }
 
@@ -13873,7 +13821,8 @@ mod tests {
             matches: 3,
             offset: 5,
         };
-        let text = render_scmsync_projects("https://github.com/openSUSE/", &list);
+        let text =
+            render_scmsync_projects("https://github.com/openSUSE/", &list).expect("table renders");
         assert!(text.contains("no projects on this page"));
         assert!(text.contains("3 matches in total"));
     }
@@ -13900,7 +13849,7 @@ mod tests {
         assert_eq!(payload["staged_requests"][0]["id"], 123456);
         assert_eq!(payload["untracked_requests"], json!([]));
         assert_eq!(payload["obsolete_requests"], serde_json::Value::Null);
-        let text = render_staging_projects(std::slice::from_ref(&project));
+        let text = render_staging_projects(std::slice::from_ref(&project)).expect("table renders");
         for field in [
             "openSUSE:Factory:Staging:A",
             "acceptable",
@@ -13917,7 +13866,10 @@ mod tests {
 
     #[test]
     fn staging_projects_renders_empty_list() {
-        assert_eq!(render_staging_projects(&[]), "no staging projects");
+        assert_eq!(
+            render_staging_projects(&[]).expect("table renders"),
+            "no staging projects"
+        );
     }
 
     #[test]
@@ -13961,7 +13913,8 @@ mod tests {
                 vec!["a".to_string(), "1".to_string()],
                 vec!["long-name".to_string(), "22".to_string()],
             ],
-        );
+        )
+        .expect("table renders");
         assert_eq!(text, "NAME      SIZE\na         1\nlong-name 22");
     }
 
@@ -13971,7 +13924,8 @@ mod tests {
         // must not reach the terminal: the sequence is consumed
         // whole, a marker shows where it was, and the printable
         // remainder stays.
-        let text = render_table(&["NAME"], &[vec!["a\x1b[31mred".to_string()]]);
+        let text =
+            render_table(&["NAME"], &[vec!["a\x1b[31mred".to_string()]]).expect("table renders");
         assert_eq!(text, "NAME\na…red");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
     }
@@ -13985,9 +13939,10 @@ mod tests {
         let text = render_table(
             &["NAME"],
             &[vec!["a\u{202e}b\u{200b}c\u{e0001}d".to_string()]],
-        );
+        )
+        .expect("table renders");
         assert_eq!(text, "NAME\na…b…c…d");
-        let text = render_table(&["NAME"], &[vec!["a\nb\tc".to_string()]]);
+        let text = render_table(&["NAME"], &[vec!["a\nb\tc".to_string()]]).expect("table renders");
         assert_eq!(text, "NAME\na b c");
     }
 
@@ -13998,7 +13953,8 @@ mod tests {
             matches: 1,
             offset: 0,
         };
-        let text = render_scmsync_projects("https://github.com/openSUSE/", &list);
+        let text =
+            render_scmsync_projects("https://github.com/openSUSE/", &list).expect("table renders");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
         assert!(text.contains("home:alice"));
         assert!(!text.contains("[31m"));
@@ -14036,14 +13992,14 @@ mod tests {
         assert_eq!(payload["srcmd5"], "0123456789abcdef0123456789abcdef");
         assert_eq!(payload["files"][0]["md5"], "deadbeef");
         assert_eq!(payload["files"][1]["md5"], Value::Null);
-        let text = render_source_files(&listing.entries);
+        let text = render_source_files(&listing.entries).expect("table renders");
         assert!(text.contains("vim.spec"));
         assert!(text.contains("1234"));
         assert!(text.contains("1700000000"));
         assert!(text.contains("README"));
         assert!(!text.contains("deadbeef"));
         assert!(!text.contains("0123456789abcdef0123456789abcdef"));
-        assert_eq!(render_source_files(&[]), "no files");
+        assert_eq!(render_source_files(&[]).expect("table renders"), "no files");
     }
 
     #[test]
@@ -14066,14 +14022,14 @@ mod tests {
             "Fix a long-standing bug in the parser"
         );
         assert_eq!(payload["entries"][0]["srcmd5"], "abcd1234");
-        let text = render_history(&entries);
+        let text = render_history(&entries).expect("table renders");
         assert!(text.contains("3"));
         assert!(text.contains("9.1"));
         assert!(text.contains("alice"));
         assert!(text.contains("123456"));
         assert!(!text.contains("abcd1234"));
         assert!(!text.contains("Fix a long-standing bug"));
-        assert_eq!(render_history(&[]), "no revisions");
+        assert_eq!(render_history(&[]).expect("table renders"), "no revisions");
     }
 
     #[test]
@@ -14456,17 +14412,17 @@ mod tests {
             payload["packages"][0]["description"],
             "A very long description of the editor"
         );
-        let text = render_package_matches("vim", &packages);
+        let text = render_package_matches("vim", &packages).expect("table renders");
         assert!(text.contains("vim"));
         assert!(text.contains("openSUSE:Factory"));
         assert!(text.contains("Vi IMproved"));
         assert!(!text.contains("A very long description"));
         assert_eq!(
-            render_package_matches("nothing", &[]),
+            render_package_matches("nothing", &[]).expect("table renders"),
             "no packages matching 'nothing'"
         );
         assert_eq!(
-            render_project_matches("nothing", &[]),
+            render_project_matches("nothing", &[]).expect("table renders"),
             "no projects matching 'nothing'"
         );
     }
@@ -14589,7 +14545,7 @@ mod tests {
             title: Some("Vi\u{1b}[2J IMproved".to_string()),
             description: Some("A very long description of the editor".to_string()),
         }];
-        let text = render_package_matches("vim", &packages);
+        let text = render_package_matches("vim", &packages).expect("table renders");
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(text.contains("Vi… IMproved"), "text: {text}");
         assert!(!text.contains("A very long description"), "text: {text}");
@@ -14598,7 +14554,7 @@ mod tests {
             title: Some("Py\u{7}thon\u{202e}".to_string()),
             description: None,
         }];
-        let text = render_project_matches("python", &projects);
+        let text = render_project_matches("python", &projects).expect("table renders");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
         assert!(text.contains("Py…thon…"), "text: {text}");
@@ -14721,7 +14677,7 @@ mod tests {
             email: Some("alice\u{7}@example.com".to_string()),
             realname: None,
         }];
-        let text = render_maintainers(&maintainers);
+        let text = render_maintainers(&maintainers).expect("table renders");
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(text.contains("al…ice"), "text: {text}");
@@ -14757,7 +14713,7 @@ mod tests {
                 requests: vec![],
             },
         ];
-        let text = render_project_diff(&packages);
+        let text = render_project_diff(&packages).expect("table renders");
         assert!(text.contains("same"));
         assert!(text.contains("identical"));
         assert!(text.contains("vim"));
@@ -14773,7 +14729,10 @@ mod tests {
         });
         assert_eq!(payload["packages"][1]["status"], "differs");
         assert_eq!(payload["packages"][1]["requests"][0], "123");
-        assert_eq!(render_project_diff(&[]), "no packages");
+        assert_eq!(
+            render_project_diff(&[]).expect("table renders"),
+            "no packages"
+        );
     }
 
     #[test]
@@ -14803,7 +14762,7 @@ mod tests {
             ],
             requests: vec![],
         }];
-        let text = render_project_diff(&packages);
+        let text = render_project_diff(&packages).expect("table renders");
         assert!(
             text.contains(
                 "file: vim.bin (added)\nbinary file, md5: 0123456789abcdef0123456789abcdef, size: 4096 bytes"
@@ -14853,7 +14812,8 @@ mod tests {
             branch: true,
             levels: vec![],
         };
-        let (payload, text) = expand_link_result("home:alice", "foo", None, &expanded);
+        let (payload, text) =
+            expand_link_result("home:alice", "foo", None, &expanded).expect("table renders");
         assert_eq!(payload["target"]["project"], "openSUSE:Factory");
         assert_eq!(payload["target"]["package"], "foo");
         assert_eq!(payload["baserev"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
@@ -14876,7 +14836,8 @@ mod tests {
             branch: false,
             levels: vec![],
         };
-        let (payload, text) = expand_link_result("openSUSE:Factory", "foo", None, &plain);
+        let (payload, text) =
+            expand_link_result("openSUSE:Factory", "foo", None, &plain).expect("table renders");
         assert_eq!(payload["target"], Value::Null);
         assert_eq!(payload["branch"], false);
         assert!(text.contains("no link"));
@@ -14981,12 +14942,14 @@ mod tests {
         let (payload, text) = list_packages_result(
             "openSUSE:Factory",
             vec!["curl".to_string(), "vim".to_string()],
-        );
+        )
+        .expect("table renders");
         assert_eq!(payload["project"], "openSUSE:Factory");
         assert_eq!(payload["packages"][0], "curl");
         assert_eq!(payload["packages"][1], "vim");
         assert_eq!(text, "project: openSUSE:Factory\nNAME\ncurl\nvim");
-        let (payload, text) = list_packages_result("openSUSE:Factory", vec![]);
+        let (payload, text) =
+            list_packages_result("openSUSE:Factory", vec![]).expect("table renders");
         assert_eq!(payload["packages"], json!([]));
         assert_eq!(text, "project: openSUSE:Factory\nno packages");
     }
@@ -14994,11 +14957,13 @@ mod tests {
     #[test]
     fn devel_packages_result_renders_table_or_empty_line() {
         let (payload, text) =
-            devel_packages_result("devel:languages:python", vec!["foo".to_string()]);
+            devel_packages_result("devel:languages:python", vec!["foo".to_string()])
+                .expect("table renders");
         assert_eq!(payload["devel_project"], "devel:languages:python");
         assert_eq!(payload["packages"][0], "foo");
         assert_eq!(text, "devel-project: devel:languages:python\nNAME\nfoo");
-        let (payload, text) = devel_packages_result("devel:languages:python", vec![]);
+        let (payload, text) =
+            devel_packages_result("devel:languages:python", vec![]).expect("table renders");
         assert_eq!(payload["packages"], json!([]));
         assert_eq!(text, "devel-project: devel:languages:python\nno packages");
     }
@@ -15014,7 +14979,8 @@ mod tests {
                 email: Some("alice@example.com".to_string()),
                 realname: None,
             }],
-        );
+        )
+        .expect("table renders");
         assert_eq!(payload["maintainers"][0]["name"], "alice");
         assert_eq!(payload["maintainers"][0]["role"], "maintainer");
         assert_eq!(payload["maintainers"][0]["email"], "alice@example.com");
@@ -15023,7 +14989,8 @@ mod tests {
         assert!(text.contains("maintainer"));
         assert!(text.contains("EMAIL"));
         assert!(text.contains("alice@example.com"));
-        let (payload, text) = maintainers_result("openSUSE:Factory", "vim", vec![]);
+        let (payload, text) =
+            maintainers_result("openSUSE:Factory", "vim", vec![]).expect("table renders");
         assert_eq!(payload["maintainers"], json!([]));
         assert_eq!(
             text,
@@ -15041,7 +15008,8 @@ mod tests {
                 email: Some("alice@example.com".to_string()),
                 realname: None,
             }],
-        );
+        )
+        .expect("table renders");
         assert_eq!(payload["project"], "openSUSE:Tools");
         assert_eq!(payload["maintainers"][0]["name"], "alice");
         assert_eq!(payload["maintainers"][0]["role"], "maintainer");
@@ -15051,7 +15019,8 @@ mod tests {
         assert!(text.contains("maintainer"));
         assert!(text.contains("EMAIL"));
         assert!(text.contains("alice@example.com"));
-        let (payload, text) = project_maintainers_result("openSUSE:Tools", vec![]);
+        let (payload, text) =
+            project_maintainers_result("openSUSE:Tools", vec![]).expect("table renders");
         assert_eq!(payload["maintainers"], json!([]));
         assert_eq!(text, "project: openSUSE:Tools\nno maintainers");
     }
@@ -15393,7 +15362,8 @@ mod tests {
             Some("perl/_ObsPrj"),
             "ok",
             merged,
-        );
+        )
+        .expect("table renders");
         assert_eq!(payload["git_repo"], "perl/_ObsPrj");
         assert_eq!(payload["git_status"], "ok");
         assert_eq!(payload["maintainers"][0]["name"], "alice");
@@ -15410,7 +15380,8 @@ mod tests {
         assert!(text.contains("obs, git"));
         assert!(text.contains("bob@example.com"));
         let (payload, text) =
-            maintainers_union_result("openSUSE:Factory", "vim", None, "no-scmsync", vec![]);
+            maintainers_union_result("openSUSE:Factory", "vim", None, "no-scmsync", vec![])
+                .expect("table renders");
         assert_eq!(payload["git_repo"], Value::Null);
         assert_eq!(payload["git_status"], "no-scmsync");
         assert_eq!(payload["maintainers"], json!([]));
@@ -15424,7 +15395,8 @@ mod tests {
             Some("pool/vim"),
             "no-entry",
             vec![],
-        );
+        )
+        .expect("table renders");
         assert!(text.contains("git: pool/vim (no entry for vim)"));
         let (_, text) = maintainers_union_result(
             "openSUSE:Factory",
@@ -15432,7 +15404,8 @@ mod tests {
             Some("pool/vim"),
             "no-file",
             vec![],
-        );
+        )
+        .expect("table renders");
         assert!(text.contains("git: pool/vim (no _maintainership.json)"));
     }
 
@@ -15498,7 +15471,8 @@ mod tests {
                     version: None,
                 },
             ],
-        );
+        )
+        .expect("table renders");
         assert_eq!(payload["package"], "vim");
         assert_eq!(payload["versions"][0]["product"], "openSUSE:Factory");
         assert_eq!(payload["versions"][0]["version"], "9.1");
@@ -15523,7 +15497,8 @@ mod tests {
                 product: "openSUSE:Factory".to_string(),
                 version,
             }],
-        );
+        )
+        .expect("table renders");
         assert_eq!(
             payload["versions"][0]["version"].as_str(),
             Some("1.0\u{202e}2.0")
@@ -15569,7 +15544,7 @@ mod tests {
             title: Some("Factory".to_string()),
             description: Some("A very long description".to_string()),
         }];
-        let text = render_project_matches("openSUSE", &matches);
+        let text = render_project_matches("openSUSE", &matches).expect("table renders");
         assert!(text.contains("openSUSE:Factory"));
         assert!(text.contains("Factory"));
         assert!(!text.contains("A very long description"));
@@ -15804,7 +15779,7 @@ mod tests {
         ];
         let text = with_header(
             "project: openSUSE:Factory package: vim",
-            render_source_files(&files),
+            render_source_files(&files).expect("table renders"),
         );
         assert_eq!(
             text,
@@ -15826,7 +15801,7 @@ mod tests {
         }];
         let text = with_header(
             "project: openSUSE:Factory package: vim",
-            render_history(&entries),
+            render_history(&entries).expect("table renders"),
         );
         let mut lines = text.lines();
         assert_eq!(
@@ -15939,7 +15914,7 @@ mod tests {
             title: Some("Vi IMproved".to_string()),
             description: Some("A very long description".to_string()),
         }];
-        let text = render_package_matches("vim", &matches);
+        let text = render_package_matches("vim", &matches).expect("table renders");
         for field in ["vim", "openSUSE:Factory", "Vi IMproved"] {
             assert!(text.contains(field), "search text misses {field}:\n{text}");
         }

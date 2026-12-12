@@ -41,6 +41,7 @@ use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::GeectlError;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{DryRun, ObsClient, ServiceDef, ServiceState, ServiceTrigger};
+use crate::table::{render_table, with_header};
 use clap::Subcommand;
 use serde_json::{json, Value};
 
@@ -116,7 +117,7 @@ pub fn run_service(
                 payload,
                 with_header(
                     &format!("project: {project} package: {package}"),
-                    render_services(&services),
+                    render_services(&services)?,
                 ),
             ))
         }
@@ -196,12 +197,6 @@ fn obs_client<'a>(
         .map(|client| client.with_debug(debug.clone()))
 }
 
-/// Prepend the one-line coordinate header to a text rendering
-/// (design rule 1): `header` first, then the body unchanged.
-fn with_header(header: &str, text: String) -> String {
-    format!("{header}\n{text}")
-}
-
 fn service_json(service: &ServiceDef) -> Value {
     json!({
         "name": service.name,
@@ -232,10 +227,10 @@ fn service_state_json(state: &ServiceState) -> Value {
 /// `comment (<name>):` lines, one per comment. `None` means the
 /// package has no `_service` file at all; an empty list means the
 /// file defines no services.
-fn render_services(services: &Option<Vec<ServiceDef>>) -> String {
+fn render_services(services: &Option<Vec<ServiceDef>>) -> Result<String, GeectlError> {
     match services {
-        None => "no _service file".to_string(),
-        Some(services) if services.is_empty() => "no services".to_string(),
+        None => Ok("no _service file".to_string()),
+        Some(services) if services.is_empty() => Ok("no services".to_string()),
         Some(services) => {
             let rows: Vec<Vec<String>> = services
                 .iter()
@@ -260,7 +255,7 @@ fn render_services(services: &Option<Vec<ServiceDef>>) -> String {
                     ]
                 })
                 .collect();
-            let mut text = render_table(&["NAME", "MODE", "PARAMS"], &rows);
+            let mut text = render_table(&["NAME", "MODE", "PARAMS"], &rows)?;
             for service in services {
                 for comment in &service.comments {
                     // The parser never lists an empty comment, but
@@ -275,7 +270,7 @@ fn render_services(services: &Option<Vec<ServiceDef>>) -> String {
                     text.push_str(&rendered);
                 }
             }
-            text
+            Ok(text)
         }
     }
 }
@@ -372,47 +367,6 @@ fn render_trigger(
     lines.join("\n")
 }
 
-/// Render rows as a space-aligned table with a header row. Widths are
-/// the widest value in the printed set, in characters.
-fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect();
-    for row in rows {
-        // A row longer than the headers would panic on the width
-        // lookup below; fail with a clear message instead of an
-        // index-out-of-bounds panic in the shipped binary.
-        assert_eq!(
-            row.len(),
-            headers.len(),
-            "row has {} cells, headers have {}",
-            row.len(),
-            headers.len()
-        );
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.chars().count());
-        }
-    }
-    let mut lines = vec![join_row(headers, &widths)];
-    for row in rows {
-        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
-        lines.push(join_row(&cells, &widths));
-    }
-    lines.join("\n")
-}
-
-fn join_row(cells: &[&str], widths: &[usize]) -> String {
-    cells
-        .iter()
-        .enumerate()
-        .map(|(index, cell)| format!("{:<width$}", cell, width = widths[index]))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end()
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,7 +447,7 @@ mod tests {
 
     #[test]
     fn list_renders_name_mode_and_params() {
-        let text = render_services(&Some(sample_services()));
+        let text = render_services(&Some(sample_services())).expect("table renders");
         assert!(text.contains("download_url"));
         assert!(text.contains("url=https://example.com/foo-1.0.tar.gz"));
         assert!(text.contains("set_version"));
@@ -513,8 +467,14 @@ mod tests {
         );
         assert_eq!(payload["services"][1]["comments"], json!([]));
         assert!(text.contains("comment (download_url): fetched upstream"));
-        assert_eq!(render_services(&Some(vec![])), "no services");
-        assert_eq!(render_services(&None), "no _service file");
+        assert_eq!(
+            render_services(&Some(vec![])).expect("table renders"),
+            "no services"
+        );
+        assert_eq!(
+            render_services(&None).expect("table renders"),
+            "no _service file"
+        );
     }
 
     #[test]
@@ -525,7 +485,7 @@ mod tests {
             params: vec![],
             comments: vec!["first line\nsecond line".to_string()],
         }];
-        let text = render_services(&Some(services));
+        let text = render_services(&Some(services)).expect("table renders");
         assert!(text.contains("comment (download_url): first line\n  second line"));
     }
 
@@ -537,7 +497,7 @@ mod tests {
             params: vec![],
             comments: vec!["   ".to_string()],
         }];
-        let text = render_services(&Some(services));
+        let text = render_services(&Some(services)).expect("table renders");
         assert!(!text.contains("comment ("));
     }
 
@@ -667,7 +627,7 @@ mod tests {
     fn text_carries_every_identifying_field() {
         let services = sample_services();
         let payload: Vec<Value> = services.iter().map(service_json).collect();
-        let text = render_services(&Some(services));
+        let text = render_services(&Some(services)).expect("table renders");
         for service in &payload {
             let name = service["name"].as_str().expect("name is a string");
             assert!(text.contains(name), "list text misses name {name}:\n{text}");
