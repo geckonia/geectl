@@ -2595,8 +2595,10 @@ fn metrics_text(outcome: &CleanupRootOutcome) -> String {
 /// The payload for a submit: the filed handle (`null` in
 /// dry-run), the superseded handles (`null` in dry-run), the
 /// open-submission warnings in either mode, why the warnings are
-/// partial when a read was skipped or failed, and `dry_run`, plus
-/// the plan in dry-run.
+/// partial when a read was skipped or failed, the validator
+/// findings and the rules the registry could not run — from the
+/// filed handle live, empty in dry-run, where they ride the
+/// plan — and `dry_run`, plus the plan in dry-run.
 fn submit_payload(
     submitted: &Option<Submitted>,
     warnings: &[OpenSubmission],
@@ -2624,6 +2626,20 @@ fn submit_payload(
         },
         "warnings": Value::Array(warning_items),
         "warnings_skipped": warnings_skipped,
+        "validator_findings": match submitted {
+            Some(submitted) => Value::Array(
+                submitted
+                    .validator_findings
+                    .iter()
+                    .map(crate::cli_request::validator_finding_json)
+                    .collect(),
+            ),
+            None => Value::Array(Vec::new()),
+        },
+        "validator_skipped": match submitted {
+            Some(submitted) => json!(submitted.validator_skipped),
+            None => Value::Array(Vec::new()),
+        },
         "dry_run": dry_run.enabled(),
         "freshness": match submitted {
             Some(submitted) => match submitted.freshness {
@@ -2690,6 +2706,12 @@ fn submit_text(
                 }
                 for skipped in warnings_skipped {
                     text.push_str(&format!("\nwarning: {skipped}"));
+                }
+                for finding in &submitted.validator_findings {
+                    text.push_str(&format!("\n{}", finding.render()));
+                }
+                for skipped in &submitted.validator_skipped {
+                    text.push_str(&format!("\n{skipped}"));
                 }
                 text
             }
@@ -4306,6 +4328,8 @@ mod tests {
             provenance: None,
             freshness: Some(FreshnessOutcome::Checked),
             warnings: vec![],
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
         }
     }
 
@@ -4326,6 +4350,8 @@ mod tests {
             }),
             freshness: None,
             warnings: vec![],
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
         }
     }
 
@@ -4357,6 +4383,41 @@ mod tests {
         assert_eq!(
             text,
             "dry-run: would file a submit request for home:alice/foo to home:devel"
+        );
+    }
+    #[test]
+    fn submit_payload_and_text_carry_the_validator_findings() {
+        let mut submitted = obs_submitted_fixture();
+        submitted.validator_findings = vec![crate::validators::Finding::warning(
+            "copyright-holder-removed",
+            "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec".to_string(),
+        )];
+        submitted.validator_skipped = vec![
+            "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved".to_string(),
+        ];
+        let submitted = Some(submitted);
+        let dry_run = DryRun::new(false);
+        let payload = submit_payload(&submitted, &[], &[], &dry_run).unwrap();
+        assert_eq!(
+            payload["validator_findings"][0]["rule"],
+            "copyright-holder-removed"
+        );
+        assert!(
+            payload["validator_skipped"][0]
+                .as_str()
+                .unwrap()
+                .contains("EntryAuthorMatchesSubmitter"),
+            "{payload}"
+        );
+        let target = obs_submit_target_fixture();
+        let text = submit_text(&target, &submitted, &[], &[], &dry_run);
+        assert!(
+            text.contains("warning: copyright-holder-removed: dropped copyright holder"),
+            "live text carries the finding: {text}"
+        );
+        assert!(
+            text.contains("skipped: EntryAuthorMatchesSubmitter:"),
+            "live text carries the skipped rule: {text}"
         );
     }
 
@@ -4435,6 +4496,8 @@ mod tests {
             provenance: None,
             freshness: Some(FreshnessOutcome::SkippedNoToken),
             warnings: vec![],
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
         });
         let dry_run = DryRun::new(false);
         let payload = submit_payload(&submitted, &[], &[], &dry_run).unwrap();

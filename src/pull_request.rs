@@ -30,7 +30,7 @@ pub use crate::pull_request_handle::{
     PullRequestEndpoint, PullRequestRef, PullRequestStatus, PullRequestTarget, SubmittedProvenance,
 };
 use crate::text::has_visible_content;
-use crate::validators::ValidatorRegistry;
+use crate::validators::{Finding, ValidatorRegistry};
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs,
     unverifiable_without_token, Backend, GitTargetVerification, GiteaAuth, WorkingCopy,
@@ -1314,6 +1314,15 @@ pub struct Submitted {
     /// warnings ride the outcome instead, and in dry-run, where
     /// the warnings ride the plan.
     pub warnings: Vec<OpenSubmission>,
+    /// The source-vs-base validator findings the filing
+    /// recorded: the warnings the submission filed with. Empty
+    /// on the Gitea arm, which runs no validators, and in
+    /// dry-run, where the findings ride the plan.
+    pub validator_findings: Vec<Finding>,
+    /// The rules the registry could not run for this filing.
+    /// Empty on the Gitea arm, and in dry-run, where the skips
+    /// ride the plan.
+    pub validator_skipped: Vec<String>,
     /// The submit-time provenance of a filed Gitea pull request:
     /// the source and base it was filed from, and the instance it
     /// was filed on. `None` on an OBS filing — the OBS cleanup
@@ -3185,7 +3194,9 @@ impl<'a> PullRequestClient<'a> {
     /// are also on the filed handle, dry-run only the tuple
     /// carries them; the third element carries why the warnings
     /// are partial, one line per warnings read skipped or failed
-    /// — empty when the read ran whole. The caller builds the
+    /// — empty when the read ran whole. The validator findings
+    /// ride the filed handle live, like the warnings; dry-run
+    /// they ride the plan. The caller builds the
     /// target from the checkout: the backend kind recorded there
     /// decides the arm.
     #[allow(clippy::type_complexity)]
@@ -3211,6 +3222,8 @@ impl<'a> PullRequestClient<'a> {
                 let filed = filing.file(payload)?;
                 let warnings = filing.open_submission_warnings();
                 let warnings_skipped = filing.open_submission_warnings_skipped();
+                let validator_findings = filing.validator_findings();
+                let validator_skipped = filing.validator_skipped();
                 let Some(filed) = filed else {
                     return Ok((None, warnings, warnings_skipped));
                 };
@@ -3229,6 +3242,8 @@ impl<'a> PullRequestClient<'a> {
                         provenance: None,
                         freshness: Some(filed.freshness),
                         warnings: warnings.clone(),
+                        validator_findings,
+                        validator_skipped,
                     }),
                     warnings,
                     warnings_skipped,
@@ -3271,6 +3286,8 @@ impl<'a> PullRequestClient<'a> {
                         provenance,
                         freshness: None,
                         warnings: Vec::new(),
+                        validator_findings: Vec::new(),
+                        validator_skipped: Vec::new(),
                     }),
                     Vec::new(),
                     Vec::new(),
@@ -3325,6 +3342,10 @@ impl<'a> PullRequestClient<'a> {
                     provenance: None,
                     freshness: None,
                     warnings: filing.open_submission_warnings(),
+                    // The maintenance filing never runs the
+                    // registry, so the handle carries no report.
+                    validator_findings: Vec::new(),
+                    validator_skipped: Vec::new(),
                 }))
             }
             MaintenanceTarget::Gitea {
@@ -3362,6 +3383,8 @@ impl<'a> PullRequestClient<'a> {
                     provenance,
                     freshness: None,
                     warnings: Vec::new(),
+                    validator_findings: Vec::new(),
+                    validator_skipped: Vec::new(),
                 }))
             }
         }
@@ -9804,6 +9827,77 @@ please fix this</comment></comments>"#,
     }
 
     #[test]
+    fn submit_obs_live_carries_the_validator_findings_on_the_handle() {
+        // The source drops a copyright holder the target carries:
+        // the filing proceeds — a warning — and the finding rides
+        // the filed handle, so the live submit output can show it.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = with_filing_spec_versions(
+        FakeHttp::new(),
+        "home:scarabeus_iv",
+        "foo",
+        "2.0",
+        "devel:languages:python",
+        "foo",
+        "1.0",
+    )
+    .with_get(
+        "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+        "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+    )
+    .with_get(
+        "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+        "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+    )
+    .with_get("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>")
+    .with_get(
+            &search_url,
+            "<collection matches=\"1\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
+        )
+    .with_get(&warnings_search_url("devel:languages:python", "foo"), "<collection matches=\"1\"><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        )
+        .with_post(
+            "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001",
+            "<status code=\"ok\" />",
+        );
+        let obs = obs_client(&http);
+        let registry = ValidatorRegistry::new();
+        let (submitted, _, _) = act_client(Some(&obs), None)
+            .with_validators(registry)
+            .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
+            .unwrap();
+        let submitted = submitted.unwrap();
+        assert_eq!(submitted.reference, PullRequestRef::Obs(1400001));
+        assert_eq!(submitted.validator_findings.len(), 1);
+        assert_eq!(
+            submitted.validator_findings[0].rule,
+            "copyright-holder-removed"
+        );
+        assert_eq!(submitted.validator_findings[0].severity.as_str(), "warning");
+        assert!(
+            submitted.validator_findings[0].message.contains("Ioda-Net"),
+            "finding names the dropped holder: {}",
+            submitted.validator_findings[0].message
+        );
+        // The registry could not run the upstream-release
+        // and entry-author rules in this canned setup: the skips
+        // ride the handle beside the findings.
+        assert_eq!(
+            submitted.validator_skipped,
+            vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+            ]
+        );
+    }
+    #[test]
     fn submit_gitea_live_returns_the_handle() {
         let http = FakeHttp::new().with_post(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls",
@@ -12227,6 +12321,8 @@ please fix this</comment></comments>"#,
                 provenance: None,
                 freshness: Some(FreshnessOutcome::SkippedNoClient),
                 warnings: vec![],
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             })
         );
         let SubmitTarget::Obs(payload) = &outcome.target else {
@@ -12371,6 +12467,8 @@ please fix this</comment></comments>"#,
                 provenance: None,
                 freshness: Some(FreshnessOutcome::SkippedNoClient),
                 warnings: vec![],
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             })
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -12545,6 +12643,8 @@ please fix this</comment></comments>"#,
                 }),
                 freshness: None,
                 warnings: vec![],
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             })
         );
         let SubmitTarget::Gitea {
@@ -12709,6 +12809,8 @@ please fix this</comment></comments>"#,
                 }),
                 freshness: None,
                 warnings: vec![],
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             })
         );
         let SubmitTarget::Gitea {

@@ -38,7 +38,7 @@ use crate::obs_name::valid_obs_name;
 use crate::plan::truncate_plan_text;
 use crate::text::has_visible_content;
 use crate::url::build_url;
-use crate::validators::ValidatorRegistry;
+use crate::validators::{Finding, ValidatorRegistry};
 use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
 use std::fmt;
@@ -936,6 +936,13 @@ pub enum ForwardActionResult {
         target: String,
         /// The new request id.
         new_id: Option<String>,
+        /// The source-vs-base validator findings the filing
+        /// recorded for this hop: the warnings the forward filed
+        /// with. An error finding refuses the filing before the
+        /// hop is filed, so a filed hop carries warnings only.
+        validator_findings: Vec<Finding>,
+        /// The rules the registry could not run for this hop.
+        validator_skipped: Vec<String>,
     },
     /// A maintenance incident filed instead: the link parent is a
     /// maintained project, so the submit would be refused.
@@ -949,6 +956,12 @@ pub enum ForwardActionResult {
         release_project: String,
         /// The new request id.
         new_id: Option<String>,
+        /// The source-vs-base validator findings the filing
+        /// recorded for this hop: the warnings the incident
+        /// filed with, like [`ForwardActionResult::Forwarded`].
+        validator_findings: Vec<Finding>,
+        /// The rules the registry could not run for this hop.
+        validator_skipped: Vec<String>,
     },
     /// Not forwarded: the action names no target, or neither a
     /// link parent nor a recorded Factory devel names a forward
@@ -976,6 +989,13 @@ pub struct ForwardResult {
     pub id: u64,
     /// One outcome per submit action.
     pub actions: Vec<ForwardActionResult>,
+    /// The validator findings across every filed hop, in hop
+    /// order: the warnings the forward filed with. A skipped
+    /// hop files nothing, so it contributes none.
+    pub validator_findings: Vec<Finding>,
+    /// The rules the registry could not run across every filed
+    /// hop, in hop order.
+    pub validator_skipped: Vec<String>,
 }
 
 /// One step of a branch cleanup: what happened to the home package
@@ -4075,6 +4095,11 @@ impl<'a> ObsClient<'a> {
         let filing = SrFiling::new(self, dry_run, validators.clone())
             .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
         let mut actions = Vec::new();
+        // The validator report accumulates across hops: each
+        // hop's filing overwrites the report, so the findings
+        // are read off the filing right after the hop files.
+        let mut validator_findings = Vec::new();
+        let mut validator_skipped = Vec::new();
         let mut hops = hops.into_iter();
         while let Some(hop) = hops.next() {
             match hop {
@@ -4125,6 +4150,8 @@ impl<'a> ObsClient<'a> {
                                     target: maintenance_project,
                                     release_project: target_project,
                                     new_id: filed.map(|filed| filed.id),
+                                    validator_findings: filing.validator_findings(),
+                                    validator_skipped: filing.validator_skipped(),
                                 })
                             })()
                         }
@@ -4144,11 +4171,32 @@ impl<'a> ObsClient<'a> {
                                 source: source.clone(),
                                 target: target.clone(),
                                 new_id: filed.map(|filed| filed.id),
+                                validator_findings: filing.validator_findings(),
+                                validator_skipped: filing.validator_skipped(),
                             })
                         })(),
                     };
                     match outcome {
-                        Ok(action) => actions.push(action),
+                        Ok(action) => {
+                            // The result carries the report across
+                            // hops, in hop order, beside the
+                            // per-action report on each filed hop.
+                            if let ForwardActionResult::Forwarded {
+                                validator_findings: findings,
+                                validator_skipped: skipped,
+                                ..
+                            }
+                            | ForwardActionResult::Incident {
+                                validator_findings: findings,
+                                validator_skipped: skipped,
+                                ..
+                            } = &action
+                            {
+                                validator_findings.extend(findings.iter().cloned());
+                                validator_skipped.extend(skipped.iter().cloned());
+                            }
+                            actions.push(action);
+                        }
                         Err(err) => {
                             // Only forwardable hops are named as not
                             // filed: a skipped hop was never going to
@@ -4170,6 +4218,8 @@ impl<'a> ObsClient<'a> {
         Ok(ForwardResult {
             id: request.id,
             actions,
+            validator_findings,
+            validator_skipped,
         })
     }
 
@@ -4503,6 +4553,8 @@ impl<'a> ObsClient<'a> {
                             target: maintenance_project,
                             release_project: target_project,
                             new_id: filed.map(|filed| filed.id),
+                            validator_findings: filing.validator_findings(),
+                            validator_skipped: filing.validator_skipped(),
                         })
                     }
                     None => {
@@ -4537,6 +4589,8 @@ impl<'a> ObsClient<'a> {
                             source,
                             target,
                             new_id: filed.map(|filed| filed.id),
+                            validator_findings: filing.validator_findings(),
+                            validator_skipped: filing.validator_skipped(),
                         })
                     }
                 }
@@ -4566,6 +4620,7 @@ impl<'a> ObsClient<'a> {
                     source,
                     target,
                     new_id,
+                    ..
                 } => Some(format!(
                     "{source} -> {target} as request {}",
                     new_id.as_deref().unwrap_or("<no id>")
@@ -6192,6 +6247,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }
         );
         let posted = http.post_calls();
@@ -6216,6 +6273,80 @@ mod tests {
         assert!(!posted[0].1.contains("sourceupdate"));
     }
 
+    #[test]
+    fn forward_request_carries_the_validator_findings_across_hops() {
+        // The forwarded source drops a copyright holder the
+        // Factory copy carries: the forward files with the
+        // warning, and the report rides the result and the filed
+        // hop — the live merge output can show it.
+        let search_url =
+            own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let http = with_filing_spec_versions(
+        FakeHttp::new(),
+        "devel:languages:python",
+        "foo",
+        "2.0",
+        "openSUSE:Factory",
+        "foo",
+        "1.0",
+    )
+    .with_get(
+        "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+        "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+    )
+    .with_get(
+        "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+        "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+    )
+    .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
+    .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+    .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+    .with_get(
+        FORWARD_FACTORY_SEARCH_URL,
+        "<collection matches=\"0\"></collection>",
+    )
+    .with_get(&search_url, "<collection matches=\"0\"></collection>")
+    .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+    .with_post(
+        FORWARD_CREATE_URL,
+        "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+    );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let result = client
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
+            .unwrap();
+        assert_eq!(result.validator_findings.len(), 1);
+        assert_eq!(
+            result.validator_findings[0].rule,
+            "copyright-holder-removed"
+        );
+        // The registry could not run the upstream-release
+        // and entry-author rules in this canned setup, and the
+        // downgrade rule never runs on a Tumbleweed target: the
+        // skips ride the result beside the findings.
+        assert_eq!(
+            result.validator_skipped,
+            vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ]
+        );
+        assert_eq!(result.actions.len(), 1);
+        let ForwardActionResult::Forwarded {
+            validator_findings,
+            validator_skipped,
+            ..
+        } = &result.actions[0]
+        else {
+            panic!("the hop must forward, got {:?}", result.actions[0]);
+        };
+        assert_eq!(validator_findings, &result.validator_findings);
+        assert_eq!(validator_skipped, &result.validator_skipped);
+    }
     #[test]
     fn forward_request_refuses_a_new_dep_missing_from_factory() {
         // The forwarded source adds `Requires: baz` over the
@@ -6361,6 +6492,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -6424,6 +6557,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }
         );
         assert!(http.post_calls().is_empty());
@@ -6600,6 +6735,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }]
         );
         let posted = http.post_calls();
@@ -6678,6 +6815,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -6769,6 +6908,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -6841,6 +6982,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -7037,6 +7180,8 @@ mod tests {
                 target: "openSUSE:Maintenance:1234".to_string(),
                 release_project: "openSUSE:Leap:15.6:Update".to_string(),
                 new_id: Some("1400002".to_string()),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }]
         );
         let posted = http.post_calls();
@@ -7169,6 +7314,8 @@ mod tests {
                     source: "devel:languages:python/foo".to_string(),
                     target: "openSUSE:Factory/foo".to_string(),
                     new_id: Some("1400001".to_string()),
+                    validator_findings: Vec::new(),
+                    validator_skipped: Vec::new(),
                 },
                 ForwardActionResult::Skipped {
                     source: "devel:languages:python/bar".to_string(),
@@ -7273,6 +7420,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -7317,6 +7466,8 @@ mod tests {
                 target: "openSUSE:Maintenance:1234".to_string(),
                 release_project: "openSUSE:Leap:15.6:Update".to_string(),
                 new_id: None,
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -7457,6 +7608,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }
         );
         let posted = http.post_calls();
@@ -7546,6 +7699,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }
         );
         assert!(http.post_calls().is_empty());
@@ -7724,6 +7879,8 @@ mod tests {
                 source: "devel:languages:python/foo".to_string(),
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -7828,6 +7985,8 @@ mod tests {
                 target: "openSUSE:Maintenance:1234".to_string(),
                 release_project: "openSUSE:Leap:15.6:Update".to_string(),
                 new_id: Some("1400002".to_string()),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
             }
         );
         let posted = http.post_calls();
