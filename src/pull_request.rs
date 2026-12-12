@@ -1376,6 +1376,49 @@ pub struct SubmitFiling {
     pub allow_parallel_open: bool,
 }
 
+impl SubmitFlags for SubmitFiling {
+    fn set_flags(&self) -> Vec<&'static str> {
+        let mut set = Vec::new();
+        if self.repo.is_some() {
+            set.push("--repo");
+        }
+        if self.head.is_some() {
+            set.push("--head");
+        }
+        if self.base.is_some() {
+            set.push("--base");
+        }
+        if self.draft {
+            set.push("--draft");
+        }
+        if self.target_project.is_some() {
+            set.push("--target-project");
+        }
+        if self.target_package.is_some() {
+            set.push("--target-package");
+        }
+        if self.description.is_some() {
+            set.push("--description");
+        }
+        if self.changes_entry.is_some() {
+            set.push("--changes-entry");
+        }
+        if !self.cve.is_empty() {
+            set.push("--cve");
+        }
+        if self.without_cleanup {
+            set.push("--without-cleanup");
+        }
+        if !self.allow_missing_factory_deps.is_empty() {
+            set.push("--allow-missing-factory-dep");
+        }
+        // --title/--body are shared on a checkout filing: they
+        // spell the OBS submission text too, so they are never
+        // refused here.
+        set
+    }
+}
+
 /// What `submit_from_checkout` filed — or would file in
 /// dry-run: the submission (`None` in dry-run) and the target
 /// it resolved from the checkout, for the caller to render the
@@ -4406,34 +4449,186 @@ pub(crate) fn obs_submit_target(
     Ok(SubmitTarget::Obs(payload))
 }
 
-/// Refuse the Gitea arm's flags on an OBS-native checkout: each
-/// names what applies instead, so the agent sees the OBS spelling.
-fn refuse_gitea_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
-    if filing.repo.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--repo does not apply to an OBS-native checkout: an OBS submit request targets a project, not a Gitea repo",
-        ));
-    }
-    if filing.head.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--head does not apply to an OBS-native checkout: the request files the checkout as it stands",
-        ));
-    }
-    if filing.base.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--base does not apply to an OBS-native checkout: the target is --target-project",
-        ));
-    }
-    if filing.draft {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--draft does not apply to an OBS-native checkout: OBS has no draft requests",
-        ));
+/// The submit flag-ownership table, one row per flag:
+/// (flag, the backend it belongs to, what applies instead when
+/// the flag is refused on the other backend). One table per
+/// filing kind, read by [`refuse_other_arm_flags`], so a flag
+/// added to one filing and not the other is a visible gap, not
+/// a silent acceptance. The checkout filing
+/// (`pull-request submit`) and the maintenance filing
+/// (`maintenance submit`) spell different flag sets, and
+/// `--title`/`--body` are shared on a checkout filing — they
+/// spell the OBS submission text too — but Gitea-only on a
+/// maintenance filing, so the tables differ there.
+const CHECKOUT_FLAG_OWNERSHIP: &[(&str, PullRequestBackend, &str)] = &[
+    (
+        "--repo",
+        PullRequestBackend::Gitea,
+        "an OBS submit request targets a project, not a Gitea repo",
+    ),
+    (
+        "--head",
+        PullRequestBackend::Gitea,
+        "the request files the checkout as it stands",
+    ),
+    (
+        "--base",
+        PullRequestBackend::Gitea,
+        "the target is --target-project",
+    ),
+    (
+        "--draft",
+        PullRequestBackend::Gitea,
+        "OBS has no draft requests",
+    ),
+    (
+        "--target-project",
+        PullRequestBackend::Obs,
+        "the pull request goes to --repo",
+    ),
+    (
+        "--target-package",
+        PullRequestBackend::Obs,
+        "the pull request files the whole branch",
+    ),
+    (
+        "--description",
+        PullRequestBackend::Obs,
+        "the pull request takes --title and --body",
+    ),
+    ("--changes-entry", PullRequestBackend::Obs, "OBS-only"),
+    ("--cve", PullRequestBackend::Obs, "OBS-only"),
+    ("--without-cleanup", PullRequestBackend::Obs, "OBS-only"),
+    (
+        "--allow-missing-factory-dep",
+        PullRequestBackend::Obs,
+        "OBS-only",
+    ),
+];
+
+const MAINTENANCE_FLAG_OWNERSHIP: &[(&str, PullRequestBackend, &str)] = &[
+    (
+        "--repo",
+        PullRequestBackend::Gitea,
+        "it belongs to a Gitea pull request",
+    ),
+    (
+        "--head",
+        PullRequestBackend::Gitea,
+        "it belongs to a Gitea pull request",
+    ),
+    (
+        "--base",
+        PullRequestBackend::Gitea,
+        "it belongs to a Gitea pull request",
+    ),
+    (
+        "--title",
+        PullRequestBackend::Gitea,
+        "it belongs to a Gitea pull request",
+    ),
+    (
+        "--body",
+        PullRequestBackend::Gitea,
+        "it belongs to a Gitea pull request",
+    ),
+    (
+        "--draft",
+        PullRequestBackend::Gitea,
+        "it belongs to a Gitea pull request",
+    ),
+    (
+        "--source-project",
+        PullRequestBackend::Obs,
+        "it belongs to an OBS maintenance incident",
+    ),
+    (
+        "--source-package",
+        PullRequestBackend::Obs,
+        "it belongs to an OBS maintenance incident",
+    ),
+    (
+        "--target-project",
+        PullRequestBackend::Obs,
+        "it belongs to an OBS maintenance incident",
+    ),
+    (
+        "--release-project",
+        PullRequestBackend::Obs,
+        "it belongs to an OBS maintenance incident",
+    ),
+    (
+        "--description",
+        PullRequestBackend::Obs,
+        "it belongs to an OBS maintenance incident",
+    ),
+    (
+        "--with-cleanup",
+        PullRequestBackend::Obs,
+        "it belongs to an OBS maintenance incident",
+    ),
+];
+
+/// Which filing the flag-ownership table is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubmitKind {
+    /// A checkout filing (`pull-request submit`).
+    Checkout,
+    /// A maintenance filing (`maintenance submit`).
+    Maintenance,
+}
+
+/// A filing's set submit flags, in the order the refusal names
+/// them: the first set flag belonging to the other backend is
+/// the one refused. The ownership lives once in the
+/// flag-ownership table; each filing lists only which of its
+/// flags are set.
+pub(crate) trait SubmitFlags {
+    fn set_flags(&self) -> Vec<&'static str>;
+}
+
+/// Refuse the first set flag that belongs to the other backend,
+/// in flag order, as [`ErrorKind::UnsupportedFlagForBackend`]:
+/// the flag belongs to the other backend, so the caller drops
+/// it or scopes the call to that backend — not a malformed
+/// value, which stays [`ErrorKind::InvalidInput`]. One refusal
+/// for both filing paths: the table and the message shape live
+/// here once.
+pub(crate) fn refuse_other_arm_flags(
+    kind: SubmitKind,
+    set: &[&str],
+    backend: PullRequestBackend,
+    context: &str,
+) -> Result<(), GeectlError> {
+    let table = match kind {
+        SubmitKind::Checkout => CHECKOUT_FLAG_OWNERSHIP,
+        SubmitKind::Maintenance => MAINTENANCE_FLAG_OWNERSHIP,
+    };
+    for flag in set {
+        let Some((_, owner, instead)) = table.iter().find(|(name, _, _)| name == flag) else {
+            continue;
+        };
+        if *owner != backend {
+            return Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                format!("{flag} does not apply to {context}: {instead}"),
+            ));
+        }
     }
     Ok(())
+}
+
+/// Refuse the Gitea arm's flags on an OBS-native checkout: each
+/// names what applies instead, so the agent sees the OBS spelling.
+/// The table and the refusal live once in
+/// [`refuse_other_arm_flags`]; this names only the direction.
+fn refuse_gitea_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
+    refuse_other_arm_flags(
+        SubmitKind::Checkout,
+        &filing.set_flags(),
+        PullRequestBackend::Obs,
+        "an OBS-native checkout",
+    )
 }
 
 /// The parts of a Gitea filing target the checkout already
@@ -4770,49 +4965,12 @@ pub(crate) fn resolve_git_submit_target(
 /// Refuse the OBS arm's flags on a git-backed checkout: each names
 /// what applies instead, so the agent sees the Gitea spelling.
 fn refuse_obs_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
-    if filing.target_project.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--target-project does not apply to a git-backed checkout: the pull request goes to --repo",
-        ));
-    }
-    if filing.target_package.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--target-package does not apply to a git-backed checkout: the pull request files the whole branch",
-        ));
-    }
-    if filing.description.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--description does not apply to a git-backed checkout: the pull request takes --title and --body",
-        ));
-    }
-    if filing.changes_entry.is_some() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--changes-entry does not apply to a git-backed checkout: OBS-only",
-        ));
-    }
-    if !filing.cve.is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--cve does not apply to a git-backed checkout: OBS-only",
-        ));
-    }
-    if filing.without_cleanup {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--without-cleanup does not apply to a git-backed checkout: OBS-only",
-        ));
-    }
-    if !filing.allow_missing_factory_deps.is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::UnsupportedFlagForBackend,
-            "--allow-missing-factory-dep does not apply to a git-backed checkout: OBS-only",
-        ));
-    }
-    Ok(())
+    refuse_other_arm_flags(
+        SubmitKind::Checkout,
+        &filing.set_flags(),
+        PullRequestBackend::Gitea,
+        "a git-backed checkout",
+    )
 }
 
 /// The missing-OBS-arm error: the read needs OBS credentials.
@@ -12025,6 +12183,65 @@ please fix this</comment></comments>"#,
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(
             err.to_string().contains("--allow-missing-factory-dep"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn refuse_other_arm_flags_names_the_first_set_flag() {
+        // The refusal names the first set flag in flag order,
+        // with the context it does not apply to and what applies
+        // instead.
+        let err = refuse_other_arm_flags(
+            SubmitKind::Checkout,
+            &["--head", "--repo"],
+            PullRequestBackend::Obs,
+            "an OBS-native checkout",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(
+            err.to_string()
+                .contains("--head does not apply to an OBS-native checkout: the request files the checkout as it stands"),
+            "{err}"
+        );
+        let err = refuse_other_arm_flags(
+            SubmitKind::Checkout,
+            &["--description", "--target-project"],
+            PullRequestBackend::Gitea,
+            "a git-backed checkout",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(
+            "--description does not apply to a git-backed checkout: the pull request takes --title and --body"
+        ), "{err}");
+    }
+
+    #[test]
+    fn title_is_shared_on_a_checkout_filing_but_gitea_only_on_maintenance() {
+        // --title/--body spell the OBS submission text on a
+        // checkout filing, so the checkout table never refuses
+        // them; on a maintenance filing the OBS incident takes
+        // --description, so --title belongs to Gitea there.
+        assert!(refuse_other_arm_flags(
+            SubmitKind::Checkout,
+            &["--title", "--body"],
+            PullRequestBackend::Obs,
+            "an OBS-native checkout",
+        )
+        .is_ok());
+        let err = refuse_other_arm_flags(
+            SubmitKind::Maintenance,
+            &["--title"],
+            PullRequestBackend::Obs,
+            "an OBS maintenance submission",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(
+            err.to_string().contains(
+                "--title does not apply to an OBS maintenance submission: it belongs to a Gitea pull request"
+            ),
             "{err}"
         );
     }
