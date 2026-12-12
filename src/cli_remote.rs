@@ -8301,13 +8301,11 @@ fn render_project_diff(packages: &[PackageDiff]) -> String {
             continue;
         }
         text.push_str(&format!("\npackage {}:", package.name));
-        for file in &package.files {
-            text.push_str(&format!(
-                "\nfile: {} ({})\n{}",
-                file.filename,
-                file_patch_status(file.status),
-                file.diff
-            ));
+        if !package.files.is_empty() {
+            // The per-file sections come from the binary-aware
+            // helper: a binary file carries a note with its md5
+            // and size instead of an (empty) diff.
+            text.push_str(&format!("\n{}", render_file_patch_sections(&package.files)));
         }
         if !package.requests.is_empty() {
             text.push_str(&format!("\nrequests: {}", package.requests.join(", ")));
@@ -11069,11 +11067,11 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/public/source/P/K?rev=6",
-                "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"old.txt\" md5=\"oooooooooooooooooooooooooooooooo\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"old.txt\" md5=\"00000000000000000000000000000000\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/P/K?rev=7",
-                "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"new.txt\" md5=\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"new.txt\" md5=\"99999999999999999999999999999999\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/P/K/foo.spec?rev=6",
@@ -11093,11 +11091,11 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/public/source/old/old-pkg",
-                "<directory><entry name=\"foo.spec\" md5=\"aaa\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/new/new-pkg",
-                "<directory><entry name=\"foo.spec\" md5=\"bbb\"/><entry name=\"extra.txt\" md5=\"eee\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"extra.txt\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/old/old-pkg/foo.spec",
@@ -11121,11 +11119,11 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/public/source/old/K",
-                "<directory><entry name=\"f\" md5=\"aaa\"/></directory>",
+                "<directory><entry name=\"f\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/new/K",
-                "<directory><entry name=\"f\" md5=\"aaa\"/></directory>",
+                "<directory><entry name=\"f\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get("https://api.opensuse.org/public/source/P/_meta", project_meta)
             .with_get("https://api.opensuse.org/public/source/P/K/_meta", package_meta)
@@ -14741,6 +14739,43 @@ mod tests {
         assert_eq!(payload["packages"][1]["status"], "differs");
         assert_eq!(payload["packages"][1]["requests"][0], "123");
         assert_eq!(render_project_diff(&[]), "no packages");
+    }
+
+    #[test]
+    fn project_diff_renders_binary_note_for_binary_files() {
+        // A binary file carries no diff text: the section shows
+        // the note with its md5 and size, not an empty section.
+        let packages = vec![PackageDiff {
+            name: "vim".to_string(),
+            status: PackageDiffStatus::Differs,
+            files: vec![
+                FilePatch {
+                    filename: "vim.spec".to_string(),
+                    status: FilePatchStatus::Modified,
+                    diff: "--- a/vim.spec\n+++ b/vim.spec\n".to_string(),
+                    binary: false,
+                    md5: None,
+                    size: None,
+                },
+                FilePatch {
+                    filename: "vim.bin".to_string(),
+                    status: FilePatchStatus::Added,
+                    diff: String::new(),
+                    binary: true,
+                    md5: Some("0123456789abcdef0123456789abcdef".to_string()),
+                    size: Some(4096),
+                },
+            ],
+            requests: vec![],
+        }];
+        let text = render_project_diff(&packages);
+        assert!(
+            text.contains(
+                "file: vim.bin (added)\nbinary file, md5: 0123456789abcdef0123456789abcdef, size: 4096 bytes"
+            ),
+            "text: {text}"
+        );
+        assert!(text.contains("file: vim.spec (modified)"), "text: {text}");
     }
 
     #[test]
