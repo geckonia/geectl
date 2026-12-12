@@ -215,12 +215,24 @@ impl PackageSnapshot {
             .map(|name| parse_spec(&self.files[name]))
     }
 
-    /// The `.changes` file the first spec names: the spec stem
-    /// with `.changes`, the fallback the generate leaf and the
+    /// The `.changes` file the first spec names: the actual file
+    /// paired with the spec when one exists, matched by stem
+    /// case-insensitively — `FOO.SPEC` pairs with `FOO.CHANGES`,
+    /// and the write path must land on the real file, not a
+    /// synthesized lowercase twin — else the spec stem with
+    /// `.changes`, the fallback the generate leaf and the
     /// SubmissionCarriesEntry file both use.
     pub fn first_spec_changes_name(&self) -> Option<String> {
-        self.first_spec_name()
-            .map(|spec| format!("{}.changes", stem(spec, ".spec")))
+        let spec = self.first_spec_name()?;
+        let wanted = stem(spec, ".spec");
+        if let Some(actual) = self
+            .changes_names()
+            .iter()
+            .find(|name| stem(name, ".changes").eq_ignore_ascii_case(wanted))
+        {
+            return Some(actual.to_string());
+        }
+        Some(format!("{wanted}.changes"))
     }
 
     pub fn changes_names(&self) -> Vec<&str> {
@@ -5429,6 +5441,29 @@ mod tests {
         assert_eq!(empty.first_spec_name(), None);
         assert_eq!(empty.first_spec(), None);
         assert_eq!(empty.first_spec_changes_name(), None);
+    }
+
+    #[test]
+    fn first_spec_changes_name_returns_the_actual_paired_file() {
+        // `FOO.SPEC` pairs with `FOO.CHANGES`: the name is the
+        // real file, so the generate write path lands on it
+        // instead of a synthesized `FOO.changes` twin.
+        let upper = snapshot(&[
+            ("FOO.SPEC", SPEC),
+            (
+                "FOO.CHANGES",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        assert_eq!(
+            upper.first_spec_changes_name().as_deref(),
+            Some("FOO.CHANGES")
+        );
+        let unpaired = snapshot(&[("FOO.SPEC", SPEC)]);
+        assert_eq!(
+            unpaired.first_spec_changes_name().as_deref(),
+            Some("FOO.changes")
+        );
     }
 
     #[test]

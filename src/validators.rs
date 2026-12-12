@@ -1397,15 +1397,19 @@ pub(crate) fn split_url_rename(value: &str) -> (&str, &str) {
 }
 
 /// Committed md5s from a remote listing: every md5 is already in
-/// hand, so both lookups are map reads.
-pub struct ListingCommitted<'a> {
+/// hand, so both lookups are map reads. Presence is the listing's
+/// file names, tracked separately from the md5s — a file without
+/// an md5 is still committed, so the `_service` / `*.obscpio`
+/// presence gate sees it.
+pub(crate) struct ListingCommitted<'a> {
     md5s: &'a HashMap<String, String>,
+    names: &'a HashSet<String>,
 }
 
 impl<'a> ListingCommitted<'a> {
-    /// The committed side over a listing's md5 map.
-    pub(crate) fn new(md5s: &'a HashMap<String, String>) -> Self {
-        ListingCommitted { md5s }
+    /// The committed side over a listing's md5 map and file names.
+    pub(crate) fn new(md5s: &'a HashMap<String, String>, names: &'a HashSet<String>) -> Self {
+        ListingCommitted { md5s, names }
     }
 }
 
@@ -1415,13 +1419,13 @@ impl CommittedFiles for ListingCommitted<'_> {
     }
 
     fn contains(&self, name: &str) -> bool {
-        self.md5s.contains_key(name)
+        self.names.contains(name)
     }
 }
 
 /// Committed files on disk: the md5 is hashed on first use, and
 /// presence is the directory listing.
-pub struct DirCommitted<'a> {
+pub(crate) struct DirCommitted<'a> {
     dir: &'a Path,
     names: &'a HashSet<String>,
 }
@@ -1607,35 +1611,38 @@ pub(crate) fn check_url_sources(
     Ok(scan.reports)
 }
 
-/// Whether the view carries a URL `Source:` the downloader could
-/// fetch: an http(s) value after `%{name}`/`%{version}` expansion.
-/// The run sites probe podman only when this is true — a package
-/// with no URL source never needs a downloader at all.
-pub(crate) fn has_downloadable_url_sources(new_files: &EffectivePackage) -> bool {
-    source_entries(new_files).iter().any(|entry| {
-        let expanded = expand_source_value(
-            &entry.value,
-            entry.name.as_deref(),
-            entry.version.as_deref(),
-        );
-        let lower = expanded.to_ascii_lowercase();
-        lower.starts_with("http://") || lower.starts_with("https://")
-    })
+/// Whether the view carries a URL `Source:` that still needs a
+/// download: the pure scan found at least one pending download
+/// against the committed side. The run sites probe podman and
+/// construct a downloader only when this is true — a package
+/// whose URL sources are all pure-skipped (service-generated,
+/// unresolved macro, no committed file, non-http(s)) never needs
+/// podman at all. A scan failure counts as pending: the validator
+/// must run to report the mechanism error instead of a podman
+/// refusal masking it.
+pub(crate) fn has_pending_url_downloads(
+    new_files: &EffectivePackage,
+    committed: &dyn CommittedFiles,
+) -> bool {
+    match scan_url_sources(&source_entries(new_files), committed) {
+        Ok(scan) => !scan.pending.is_empty(),
+        Err(_) => true,
+    }
 }
 
 /// Whether the run must refuse for a missing podman after the
 /// registry ran: registry errors refuse first — the caller refuses
 /// on those before asking — so a missing podman refuses only when
-/// the registry is otherwise clean and URL sources exist. A
-/// package with no URL source never probes podman at all. Shared
-/// by the precommit gate and the filing check so the two sites
-/// cannot drift apart.
+/// the registry is otherwise clean and a download is still
+/// pending. A package with no pending download never probes
+/// podman at all. Shared by the precommit gate and the filing
+/// check so the two sites cannot drift apart.
 pub(crate) fn refuse_for_missing_podman(
     errors: &[Finding],
-    has_url_sources: bool,
+    has_pending_downloads: bool,
     podman_available: bool,
 ) -> bool {
-    errors.is_empty() && has_url_sources && !podman_available
+    errors.is_empty() && has_pending_downloads && !podman_available
 }
 
 /// The per-source pure skip lines of a scan: `skipped:
@@ -1681,7 +1688,23 @@ impl SourceValidator for SourceUrlValidator {
         _base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
-        let (Some(downloader), Some(committed)) = (ctx.downloader, ctx.committed) else {
+        let Some(downloader) = ctx.downloader else {
+            // No downloader, so nothing downloads — but a scan
+            // failure is still a mechanism error, not a silent
+            // pass: an unreadable referenced file must refuse
+            // even where the run sites never probe podman, and
+            // skipped() alone would swallow it.
+            if let Some(committed) = ctx.committed {
+                if let Err(err) = scan_url_sources(&source_entries(new_files), committed) {
+                    return vec![Finding::error(
+                        "source-url-mechanism",
+                        format!("source-url check failed: {err}"),
+                    )];
+                }
+            }
+            return Vec::new();
+        };
+        let Some(committed) = ctx.committed else {
             return Vec::new();
         };
         let entries = source_entries(new_files);
@@ -1745,6 +1768,9 @@ impl SourceValidator for SourceUrlValidator {
                 }
             }
             (None, Some(committed)) => {
+                // A scan error returns nothing — the mechanism
+                // finding in validate() already reports the
+                // failure.
                 match scan_url_sources(&source_entries(new_files), committed) {
                     Ok(scan) => {
                         let pending = !scan.pending.is_empty();
@@ -2023,6 +2049,24 @@ mod tests {
                 .any(|line| line == "skipped: source-urls: no downloader"),
             "the missing downloader is recorded: {skipped:?}"
         );
+    }
+
+    #[test]
+    fn source_url_validator_reports_a_scan_failure_without_a_downloader() {
+        let committed = FailingCommitted;
+        let view = url_view(URL_SPEC);
+        let ctx = ValidationCtx {
+            downloader: None,
+            committed: Some(&committed),
+            ..ValidationCtx::default()
+        };
+        let findings = SourceUrlValidator.validate(&view, None, ctx);
+        assert_eq!(
+            findings.len(),
+            1,
+            "a scan failure is a mechanism error: {findings:?}"
+        );
+        assert_eq!(findings[0].rule, "source-url-mechanism");
     }
 
     #[test]
@@ -2389,11 +2433,11 @@ mod tests {
     }
 
     #[test]
-    fn refuse_for_missing_podman_only_refuses_a_clean_run_with_url_sources() {
+    fn refuse_for_missing_podman_only_refuses_a_clean_run_with_pending_downloads() {
         let errors = vec![Finding::error("fake-rule", "fake problem".to_string())];
         assert!(
             refuse_for_missing_podman(&[], true, false),
-            "clean run, URL sources, no podman refuses"
+            "clean run, pending downloads, no podman refuses"
         );
         assert!(
             !refuse_for_missing_podman(&[], true, true),
@@ -2401,11 +2445,94 @@ mod tests {
         );
         assert!(
             !refuse_for_missing_podman(&[], false, false),
-            "no URL sources never probes podman"
+            "no pending downloads never probes podman"
         );
         assert!(
             !refuse_for_missing_podman(&errors, true, false),
             "registry errors refuse first, not podman"
+        );
+    }
+
+    #[test]
+    fn has_pending_url_downloads_is_false_for_pure_skipped_sources() {
+        // A package whose URL sources are all pure-skipped needs
+        // no podman: service-generated, unresolved macro, no
+        // committed file, and non-http(s) alike.
+        let service_generated = MapCommitted::new(
+            &[("foo-2.0.obscpio", COMMITTED_MD5)],
+            &["_service", "foo-2.0.obscpio"],
+        );
+        assert!(
+            !has_pending_url_downloads(&url_view(URL_SPEC), &service_generated),
+            "a service-generated tarball needs no download"
+        );
+        let unresolved = MapCommitted::new(&[], &[]);
+        let unresolved_view = url_view(
+            "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{unknown}/foo-2.0.tar.gz\n",
+        );
+        assert!(
+            !has_pending_url_downloads(&unresolved_view, &unresolved),
+            "an unresolved macro needs no download"
+        );
+        let no_committed = MapCommitted::new(&[], &[]);
+        assert!(
+            !has_pending_url_downloads(&url_view(URL_SPEC), &no_committed),
+            "no committed file needs no download"
+        );
+        let non_http = MapCommitted::new(&[], &[]);
+        let non_http_view =
+            url_view("Name: foo\nVersion: 2.0\nSource0: ftp://example.com/foo-2.0.tar.gz\n");
+        assert!(
+            !has_pending_url_downloads(&non_http_view, &non_http),
+            "a non-http(s) URL needs no download"
+        );
+    }
+
+    #[test]
+    fn has_pending_url_downloads_is_true_for_a_pending_download() {
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        assert!(
+            has_pending_url_downloads(&url_view(URL_SPEC), &committed),
+            "a committed tarball with an md5 still needs its download"
+        );
+    }
+
+    #[test]
+    fn has_pending_url_downloads_counts_a_scan_failure_as_pending() {
+        // The validator must run to report the mechanism error
+        // instead of a podman refusal masking it.
+        assert!(
+            has_pending_url_downloads(&url_view(URL_SPEC), &FailingCommitted),
+            "a scan failure counts as pending"
+        );
+    }
+
+    #[test]
+    fn listing_committed_sees_a_service_file_without_an_md5() {
+        // Presence is the listing's file names, not its md5 map:
+        // a `_service` file without an md5 still opens the
+        // service-generated gate, so the tarball skips instead of
+        // reporting no committed file — and the downloader is
+        // never called for it.
+        let downloader = FakeDownloader::with(vec![]);
+        let mut md5s = HashMap::new();
+        md5s.insert("foo-2.0.obscpio".to_string(), COMMITTED_MD5.to_string());
+        let names: HashSet<String> = ["_service", "foo-2.0.obscpio"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let listing = ListingCommitted::new(&md5s, &names);
+        assert!(resolves_via_obscpio_for_name("foo-2.0.tar.gz", &listing));
+        let reports =
+            check_url_sources(&downloader, &source_entries(&url_view(URL_SPEC)), &listing)
+                .expect("the scan runs");
+        assert_eq!(reports.len(), 1, "one report: {reports:?}");
+        assert_eq!(reports[0].status, UrlSourceStatus::Skipped);
+        assert_eq!(reports[0].reason.as_deref(), Some("service-generated"));
+        assert!(
+            downloader.seen().is_empty(),
+            "no download for a service-generated tarball"
         );
     }
 
