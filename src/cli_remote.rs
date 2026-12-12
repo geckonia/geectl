@@ -88,7 +88,7 @@ use crate::auth::{
 use crate::branch_marker::validate_git_branch_name;
 use crate::cli_gitea;
 use crate::config;
-use crate::debug::{strip_terminal_controls_marked, Debug};
+use crate::debug::{flatten_one_line, strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::{git_error, run_git};
 use crate::gitea::{
@@ -6276,14 +6276,14 @@ fn render_file_patch_sections(files: &[FilePatch]) -> String {
         if file.binary {
             sections.push(format!(
                 "file: {} ({})\n{}",
-                strip_terminal_controls_marked(&file.filename),
+                flatten_one_line(&file.filename),
                 file_patch_status(file.status),
                 binary_file_note(file)
             ));
         } else {
             sections.push(format!(
                 "file: {} ({})\n{}",
-                strip_terminal_controls_marked(&file.filename),
+                flatten_one_line(&file.filename),
                 file_patch_status(file.status),
                 file.diff
             ));
@@ -13625,6 +13625,41 @@ mod tests {
         assert!(text.contains("file: vim.spec (modified)"));
         assert!(text.contains("--- a/vim.spec"));
         assert_eq!(render_diff_packages(&[]), "no changes");
+    }
+
+    #[test]
+    fn file_patch_headers_flatten_a_newline_in_the_file_name() {
+        // A file name is server-controlled, and `xml_unescape`
+        // decodes `&#10;` into a real newline at parse: the header
+        // is one line — `file: <name> (<status>)` — so a crafted
+        // name must flatten to a space, not split the header.
+        // Both branches render through the same helper.
+        let files = vec![
+            FilePatch {
+                filename: "a\nb.spec".to_string(),
+                status: FilePatchStatus::Modified,
+                diff: "--- a/x.spec\n+++ b/x.spec\n".to_string(),
+                binary: false,
+                md5: None,
+                size: None,
+            },
+            FilePatch {
+                filename: "c\nd.bin".to_string(),
+                status: FilePatchStatus::Added,
+                diff: String::new(),
+                binary: true,
+                md5: Some("d41d8cd98f00b204e9800998ecf8427e".to_string()),
+                size: Some(42),
+            },
+        ];
+        let text = render_file_patch_sections(&files);
+        let first = text.lines().next().expect("a header line");
+        assert_eq!(first, "file: a b.spec (modified)");
+        assert!(text.contains("file: c d.bin (added)"), "text: {text}");
+        assert!(
+            text.contains("binary file, md5: d41d8cd98f00b204e9800998ecf8427e, size: 42 bytes"),
+            "text: {text}"
+        );
     }
 
     #[test]

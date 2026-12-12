@@ -538,6 +538,17 @@ pub fn strip_terminal_controls_marked(text: &str) -> String {
     strip_terminal_impl(text, true)
 }
 
+/// One line of untrusted text for a single-line display slot:
+/// the shared strip, then every line separator — newline, tab,
+/// U+2028, U+2029 — flattened to a space, so one value cannot
+/// break the row, header, or plan line it is printed on. The
+/// union of the separators the plan text, the table cells, and
+/// the file-patch headers each flattened separately, in one
+/// place so a new separator is fixed everywhere at once.
+pub fn flatten_one_line(text: &str) -> String {
+    strip_terminal_controls_marked(text).replace(['\n', '\t', '\u{2028}', '\u{2029}'], " ")
+}
+
 /// Accumulates stripper output, collapsing each run of removed content to one [`STRIP_MARKER`] when `marked`.
 struct StripSink {
     out: String,
@@ -1092,6 +1103,18 @@ Host: api.opensuse.org";
         assert_eq!(strip_terminal_controls_marked("\u{1b}ab\u{202e}"), "…b…");
         assert_eq!(strip_terminal_controls_marked("plain"), "plain");
         assert_eq!(strip_terminal_controls_marked(""), "");
+    }
+
+    #[test]
+    fn flatten_one_line_flattens_every_separator_and_marks_controls() {
+        // The shared one-line form: newlines, tabs, and the Unicode
+        // line/paragraph separators all become spaces, and terminal
+        // controls are stripped with one marker per run — the same
+        // flattening the plan text, the table cells, and the file
+        // headers each did separately before.
+        assert_eq!(flatten_one_line("a\nb\tc\u{2028}d\u{2029}e"), "a b c d e");
+        assert_eq!(flatten_one_line("a\u{1b}[31mred"), "a…red");
+        assert_eq!(flatten_one_line("plain"), "plain");
     }
 
     #[test]
