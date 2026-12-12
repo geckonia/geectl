@@ -34,6 +34,7 @@ use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{ExpandedLinkLevel, ObsClient, Person, RevisionSpec};
+use crate::text::has_suffix_ci;
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -418,13 +419,13 @@ fn load_from_git_ref(
             files.insert(name.clone(), String::new());
             continue;
         }
-        let content = if name.ends_with(".changes") {
+        let content = if has_suffix_ci(name, ".changes") {
             let out = run_git(&root, "show", &[&format!("{commit}:{read_from}")], &[])?;
             if !out.success {
                 return Err(git_ref_error("show", &out.stderr));
             }
             normalize_changes_content(&out.stdout)
-        } else if name.ends_with(".spec") {
+        } else if has_suffix_ci(name, ".spec") {
             let out = run_git(&root, "show", &[&format!("{commit}:{read_from}")], &[])?;
             if !out.success {
                 return Err(git_ref_error("show", &out.stderr));
@@ -786,7 +787,7 @@ fn fetch_target_with_client(
         // needs its name alone for the file-list rules
         // (PatchesMentionedInChangelog), and a binary file must
         // never be read as text.
-        let content = if file.name.ends_with(".changes") {
+        let content = if has_suffix_ci(&file.name, ".changes") {
             fetch_target_file(
                 &candidates,
                 file.md5.as_deref(),
@@ -796,7 +797,7 @@ fn fetch_target_with_client(
                 },
             )?
             .map(|bytes| normalize_changes_content(&bytes))
-        } else if file.name.ends_with(".spec") {
+        } else if has_suffix_ci(&file.name, ".spec") {
             fetch_target_file(
                 &candidates,
                 file.md5.as_deref(),
@@ -2885,6 +2886,57 @@ mod tests {
         assert!(load_from_git_ref(outside.path(), "HEAD").is_err());
     }
 
+    #[test]
+    fn load_from_git_ref_reads_uppercase_spec_and_changes_content() {
+        // The snapshot reads `.spec`/`.changes` content
+        // case-insensitively, like the validators: a `FOO.SPEC`
+        // file carries its spec text, not an empty string, and a
+        // `FOO.CHANGES` file carries its entries.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg = root.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let sep = "-".repeat(67);
+        let committed = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n"
+        );
+        std::fs::write(
+            pkg.join("FOO.SPEC"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("FOO.CHANGES"), &committed).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "git {} failed", args.join(" "));
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "--local", "user.name", "Git Author"]);
+        git(&["config", "--local", "user.email", "git@example.com"]);
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ]);
+        let (snapshot, _) = load_from_git_ref(&pkg, "HEAD").unwrap();
+        assert!(snapshot
+            .files
+            .get("FOO.SPEC")
+            .unwrap()
+            .contains("Version:        2.0"));
+        assert_eq!(snapshot.files.get("FOO.CHANGES").unwrap(), &committed);
+    }
+
     fn commit_all(root: &Path) {
         let git = |args: &[&str]| {
             let status = std::process::Command::new("git")
@@ -3238,6 +3290,58 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn fetch_target_reads_uppercase_spec_and_changes_content() {
+        // The target snapshot reads `.spec`/`.changes` content
+        // case-insensitively, like the validators: a `FOO.SPEC` /
+        // `FOO.CHANGES` pair carries its content, not an empty
+        // string, on both sides of the link.
+        const PLAIN_LINK: &str = "<link project=\"openSUSE:Factory\" package=\"foo\"><patches><apply name=\"foo.patch\"/></patches></link>";
+        const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"FOO.SPEC\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
+        const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"FOO.SPEC\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"FOO.CHANGES\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
+        const TARGET_CHANGES: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n";
+        const TARGET_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
+        const LINK_SPEC: &str =
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo",
+                LINK_LISTING,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                PLAIN_LINK,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                TARGET_LISTING,
+            )
+            .with_get_bytes(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/FOO.CHANGES",
+                TARGET_CHANGES.as_bytes(),
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/FOO.SPEC",
+                TARGET_SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:alice/foo/FOO.SPEC",
+                LINK_SPEC,
+            );
+        let client = ObsClient::new(&http);
+        let (debug, _) = Debug::captured(true, false);
+        let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
+            .unwrap()
+            .expect("a linked target exists");
+        let mut names: Vec<&str> = snapshot.files.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["FOO.CHANGES", "FOO.SPEC", "foo.patch"]);
+        assert_eq!(snapshot.files["FOO.CHANGES"], TARGET_CHANGES);
+        assert_eq!(snapshot.files["FOO.SPEC"], LINK_SPEC);
+        assert_eq!(snapshot.files["foo.patch"], "");
     }
 
     #[test]

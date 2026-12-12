@@ -2620,8 +2620,9 @@ impl<'a> PullRequestClient<'a> {
     /// forward stays retryable by a direct submit from the devel
     /// project. A cleanup that cannot run is never an error: it is
     /// reported in the outcome. The validator registry is resolved
-    /// before the merge lands on the OBS arm, so a client without
-    /// one fails before anything mutates. In dry-run nothing merges, so
+    /// before the merge lands on the OBS arm when a live forward
+    /// will run after it, so a client without one fails before
+    /// anything mutates. In dry-run nothing merges, so
     /// nothing is forwarded either — the outcome records the
     /// forward as planned.
     pub fn merge_with_forward(
@@ -2654,15 +2655,21 @@ impl<'a> PullRequestClient<'a> {
                     ));
                 }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
-                // The registry is resolved before the merge lands:
-                // a read-only client merge is a mutating POST, and
-                // a client without a registry must fail before
+                // The registry is resolved before the merge lands
+                // when a live forward will run after it: a
+                // read-only client merge is a mutating POST, and a
+                // client without a registry must fail before
                 // anything mutates, not after the merge and cleanup
-                // already ran. The CLI always wires a registry, so
-                // this changes nothing there; an unwired library
-                // client fails closed earlier. The forward below
-                // reuses the resolved registry.
-                let validators = self.validators_for_filing()?;
+                // already ran. A dry-run merges nothing and
+                // forwards nothing, so it needs no registry — the
+                // same gate as the Gitea arm below. The CLI always
+                // wires a registry, so this changes nothing there;
+                // an unwired library client fails closed earlier.
+                // The live forward below resolves the registry
+                // again; it cannot fail once this check passed.
+                if !dry_run.enabled() {
+                    self.validators_for_filing()?;
+                }
                 let outcome =
                     self.merge(reference, options.comment, None, options.force, dry_run)?;
                 // The cleanup runs with its own dry-run mode so its
@@ -2690,7 +2697,7 @@ impl<'a> PullRequestClient<'a> {
                         &id.to_string(),
                         options.forward_message,
                         options.allow_missing_factory_deps,
-                        validators,
+                        self.validators_for_filing()?,
                         dry_run,
                     )
                     .map(MergeForwardOutcome::Obs)
@@ -11560,6 +11567,36 @@ please fix this</comment></comments>"#,
         );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn merge_with_forward_obs_dry_run_without_a_registry_plans_forward() {
+        // A dry-run merges nothing and forwards nothing, so it
+        // needs no registry — the same gate as the Gitea arm: an
+        // unwired client plans the forward instead of failing on
+        // the registry before the merge.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                REQUEST_XML,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/xyz/_meta",
+                PROJECT_META_XML,
+            );
+        let obs = obs_client(&http);
+        let dry = DryRun::new(true);
+        let outcome = act_client(Some(&obs), None)
+            .merge_with_forward(&obs_ref(), &merge_options(), &dry)
+            .unwrap();
+        assert!(outcome.status.is_none());
+        assert_eq!(
+            outcome.forward,
+            MergeForwardOutcome::Planned {
+                preflight_skipped: false
+            }
+        );
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
