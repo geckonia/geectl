@@ -1036,6 +1036,20 @@ fn submit_payload(submitted: &Option<Submitted>, dry_run: &DryRun) -> Result<Val
             None => Value::Null,
         },
         "dry_run": dry_run.enabled(),
+        "validator_findings": match submitted {
+            Some(submitted) => Value::Array(
+                submitted
+                    .validator_findings
+                    .iter()
+                    .map(crate::cli_request::validator_finding_json)
+                    .collect(),
+            ),
+            None => Value::Array(Vec::new()),
+        },
+        "validator_skipped": match submitted {
+            Some(submitted) => json!(submitted.validator_skipped),
+            None => Value::Array(Vec::new()),
+        },
         "freshness": match submitted {
             Some(submitted) => match submitted.freshness {
                 Some(freshness) => Value::String(freshness.as_str().to_string()),
@@ -1083,6 +1097,12 @@ fn submit_text(
                         .map(ToString::to_string)
                         .collect();
                     text.push_str(&format!(" (supersedes {})", names.join(", ")));
+                }
+                for finding in &submitted.validator_findings {
+                    text.push_str(&format!("\n{}", finding.render()));
+                }
+                for skipped in &submitted.validator_skipped {
+                    text.push_str(&format!("\n{skipped}"));
                 }
                 text
             }
@@ -1877,6 +1897,8 @@ mod tests {
             provenance: None,
             freshness: None,
             warnings: vec![],
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
         };
         let live = submit_payload(&Some(submitted), &dry_run_for(true, &Debug::disabled()))
             .expect("a filed payload must render");

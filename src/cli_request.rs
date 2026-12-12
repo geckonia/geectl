@@ -1946,7 +1946,7 @@ fn source_link_status_json(status: Option<&SourceLinkStatus>) -> Value {
 
 /// The JSON for one source-vs-base validator finding: its
 /// severity, the rule that fired, and the message.
-fn validator_finding_json(finding: &Finding) -> Value {
+pub(crate) fn validator_finding_json(finding: &Finding) -> Value {
     json!({
         "severity": finding.severity.as_str(),
         "rule": finding.rule,
@@ -2740,7 +2740,9 @@ pub(crate) fn forward(
 }
 
 /// The forward result as JSON: the original id, one outcome per
-/// submit action, and the dry-run plan when dry-running.
+/// submit action, the validator findings across the filed hops,
+/// the rules the registry could not run, and the dry-run plan
+/// when dry-running.
 pub(crate) fn forward_json(result: &ForwardResult, dry_run: &DryRun) -> Value {
     let mut payload = json!({
         "id": result.id,
@@ -2749,6 +2751,14 @@ pub(crate) fn forward_json(result: &ForwardResult, dry_run: &DryRun) -> Value {
             .iter()
             .map(|action| forward_action_json(action, dry_run))
             .collect::<Vec<_>>(),
+        "validator_findings": Value::Array(
+            result
+                .validator_findings
+                .iter()
+                .map(validator_finding_json)
+                .collect(),
+        ),
+        "validator_skipped": result.validator_skipped,
         "dry_run": dry_run.enabled(),
     });
     add_plan(&mut payload, dry_run);
@@ -2768,18 +2778,26 @@ pub(crate) fn forward_action_json(action: &ForwardActionResult, dry_run: &DryRun
             source,
             target,
             new_id,
+            validator_findings,
+            validator_skipped,
         } => json!({
             "source": source,
             "target": target,
             "outcome": "forwarded",
             "new_id": new_id.as_ref().map(|id| request_id_json(id)).unwrap_or(Value::Null),
             "reason": Value::Null,
+            "validator_findings": Value::Array(
+                validator_findings.iter().map(validator_finding_json).collect(),
+            ),
+            "validator_skipped": validator_skipped,
         }),
         ForwardActionResult::Incident {
             source,
             target,
             release_project,
             new_id,
+            validator_findings,
+            validator_skipped,
         } => json!({
             "source": source,
             "target": target,
@@ -2787,6 +2805,10 @@ pub(crate) fn forward_action_json(action: &ForwardActionResult, dry_run: &DryRun
             "outcome": "incident",
             "new_id": new_id.as_ref().map(|id| request_id_json(id)).unwrap_or(Value::Null),
             "reason": Value::Null,
+            "validator_findings": Value::Array(
+                validator_findings.iter().map(validator_finding_json).collect(),
+            ),
+            "validator_skipped": validator_skipped,
         }),
         ForwardActionResult::Skipped {
             source,
@@ -2841,6 +2863,29 @@ pub(crate) fn forward_text(result: &ForwardResult, dry_run: &DryRun) -> String {
     for action in &result.actions {
         text.push('\n');
         text.push_str(&forward_action_text(action, dry_run));
+        // Live only: in dry-run the findings ride the plan, so
+        // the text stays the would-forward lines — the same
+        // shape as `file_request_text`.
+        if !dry_run.enabled() {
+            if let ForwardActionResult::Forwarded {
+                validator_findings,
+                validator_skipped,
+                ..
+            }
+            | ForwardActionResult::Incident {
+                validator_findings,
+                validator_skipped,
+                ..
+            } = action
+            {
+                for finding in validator_findings {
+                    text.push_str(&format!("\n{}", finding.render()));
+                }
+                for skipped in validator_skipped {
+                    text.push_str(&format!("\n{skipped}"));
+                }
+            }
+        }
     }
     text
 }
@@ -2853,6 +2898,7 @@ pub(crate) fn forward_action_text(action: &ForwardActionResult, dry_run: &DryRun
             source,
             target,
             new_id,
+            ..
         } => {
             if dry_run.enabled() {
                 format!("would forward {source} to {target}")
@@ -2868,6 +2914,7 @@ pub(crate) fn forward_action_text(action: &ForwardActionResult, dry_run: &DryRun
             target,
             release_project,
             new_id,
+            ..
         } => {
             if dry_run.enabled() {
                 format!(
@@ -6226,6 +6273,67 @@ mod tests {
                 .starts_with("record the devel project first: geectl request file-change-devel"),
             "{}",
             forward_action_json(&action, &planned)
+        );
+    }
+    #[test]
+    fn forward_json_and_text_carry_the_validator_findings() {
+        let finding = Finding::warning(
+            "copyright-holder-removed",
+            "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec".to_string(),
+        );
+        let skipped =
+            "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved".to_string();
+        let result = ForwardResult {
+            id: 1398492,
+            actions: vec![ForwardActionResult::Forwarded {
+                source: "devel:languages:python/foo".to_string(),
+                target: "openSUSE:Factory/foo".to_string(),
+                new_id: Some("1400001".to_string()),
+                validator_findings: vec![finding.clone()],
+                validator_skipped: vec![skipped.clone()],
+            }],
+            validator_findings: vec![finding],
+            validator_skipped: vec![skipped],
+        };
+        let dry_run = DryRun::new(false);
+        let value = forward_json(&result, &dry_run);
+        assert_eq!(
+            value["validator_findings"][0]["rule"],
+            "copyright-holder-removed"
+        );
+        assert_eq!(
+            value["actions"][0]["validator_findings"][0]["message"],
+            "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec"
+        );
+        assert!(
+            value["validator_skipped"][0]
+                .as_str()
+                .unwrap()
+                .contains("EntryAuthorMatchesSubmitter"),
+            "{value}"
+        );
+        let text = forward_text(&result, &dry_run);
+        assert!(
+            text.contains("warning: copyright-holder-removed: dropped copyright holder"),
+            "live text carries the finding: {text}"
+        );
+        assert!(
+            text.contains("skipped: EntryAuthorMatchesSubmitter:"),
+            "live text carries the skipped rule: {text}"
+        );
+        // Dry-run: the would-forward lines stay bare — the
+        // finding rides the dry-run plan, not the text.
+        let planned = DryRun::new(true);
+        let dry = forward_text(&result, &planned);
+        assert!(
+            !dry.contains("copyright-holder-removed"),
+            "dry-run text stays bare: {dry}"
+        );
+        // The JSON carries the report in either mode.
+        let dry_value = forward_json(&result, &planned);
+        assert_eq!(
+            dry_value["validator_findings"][0]["rule"],
+            "copyright-holder-removed"
         );
     }
 
