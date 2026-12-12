@@ -1,7 +1,10 @@
 use super::build::xml_attr;
 use super::build::{has_blank_element, xml_split_element};
 use super::build_link_meta;
-use super::common::{parse_obsinfo_commit, parse_obsinfo_scmsync};
+use super::common::{
+    malformed_xml_document, open_xml_document, parse_obsinfo_commit, parse_obsinfo_scmsync,
+    validate_obs_names, validate_project_package,
+};
 use super::element_text;
 use super::elements;
 use super::filter_history;
@@ -80,7 +83,6 @@ use crate::url::build_url;
 use crate::xml::find_attr;
 use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
-use crate::xml::skip_xml_prolog;
 use crate::xml::strip_xml_misc_around_root;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_content_blank;
@@ -502,59 +504,13 @@ pub(crate) struct LinkInfo {
 /// attributes are read from the open tag only, so a linkinfo with
 /// `<linked>` children still parses.
 pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError> {
-    let body = body.trim();
-    // A malformed linkinfo response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <directory> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS directory response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <directory> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <directory>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    if after_open[..end].trim_end().ends_with('/') {
+    let malformed = || malformed_xml_document(body, "directory", "directory");
+    let doc = open_xml_document(body, "directory", "directory")?;
+    let Some(inner) = doc.inner else {
         // Self-closing `<directory .../>`: no children, no linkinfo.
         return Ok(None);
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
     };
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let mut rest = &inner[..close];
+    let mut rest = inner;
     while let Some(pos) = rest.find("<linkinfo") {
         let after_tag = &rest[pos + "<linkinfo".len()..];
         let Some(first) = after_tag.chars().next() else {
@@ -830,57 +786,9 @@ pub(crate) type DirectoryRev = (Option<String>, Option<String>, Option<String>);
 /// for an expanded fetch it is the revision to pin, where `rev`
 /// is only the revision number.
 pub(crate) fn parse_directory_rev(body: &str) -> Result<DirectoryRev, GeectlError> {
-    let body = body.trim();
-    // A malformed response still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS directory response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version=\"1.0\"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let tag = &after_open[..end];
-    let self_closing = tag.ends_with('/');
+    let malformed = || malformed_xml_document(body, "directory", "directory");
+    let doc = open_xml_document(body, "directory", "directory")?;
+    let tag = doc.open_tag;
     let rev = find_attr(tag, "rev");
     let vrev = find_attr(tag, "vrev");
     // The srcmd5 is a checksum, not free text: a value that is
@@ -891,19 +799,6 @@ pub(crate) fn parse_directory_rev(body: &str) -> Result<DirectoryRev, GeectlErro
         Some(_) => return Err(malformed()),
         None => None,
     };
-    let rest = &after_open[end + 1..];
-    if self_closing {
-        if !rest.trim().is_empty() {
-            return Err(malformed());
-        }
-        return Ok((rev, vrev, srcmd5));
-    }
-    let Some(close) = rest.find("</directory>") else {
-        return Err(malformed());
-    };
-    if !rest[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
     Ok((rev, vrev, srcmd5))
 }
 
@@ -911,67 +806,13 @@ pub(crate) fn parse_directory_rev(body: &str) -> Result<DirectoryRev, GeectlErro
 /// `name` of every `<entry>`. An error when the body is not a
 /// `<directory>` document, or when an entry carries no name.
 pub(crate) fn parse_package_names(body: &str) -> Result<Vec<String>, GeectlError> {
-    let body = body.trim();
-    // A malformed listing still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS directory response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    if after_open[..end].trim_end().ends_with('/') {
+    let malformed = || malformed_xml_document(body, "directory", "directory");
+    let doc = open_xml_document(body, "directory", "directory")?;
+    let Some(inner) = doc.inner else {
         return Ok(Vec::new());
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
     };
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
     let mut names = Vec::new();
-    let mut rest = &inner[..close];
+    let mut rest = inner;
     while let Some(pos) = rest.find("<entry") {
         let after_tag = &rest[pos + "<entry".len()..];
         let Some(first) = after_tag.chars().next() else {
@@ -981,7 +822,7 @@ pub(crate) fn parse_package_names(body: &str) -> Result<Vec<String>, GeectlError
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let tag = &after_tag[..end];
@@ -1006,7 +847,7 @@ pub(crate) fn parse_revision(body: &str) -> Option<u64> {
     // The revision number is the `rev` attribute of this element, not
     // text after it — and it must be the `rev` attribute, not a longer
     // name that ends in it (`vrev="3"` is not `rev`).
-    let end = after_tag.find('>')?;
+    let end = find_tag_end(after_tag)?;
     let element = &after_tag[..end];
     let mut rest = element;
     while let Some(pos) = rest.find("rev=") {
@@ -1044,7 +885,7 @@ fn staged_revision_ok(body: &str) -> bool {
     if !(first.is_whitespace() || first == '/' || first == '>') {
         return false;
     }
-    let Some(end) = after_tag.find('>') else {
+    let Some(end) = find_tag_end(after_tag) else {
         return false;
     };
     tag_attr(&after_tag[..end], "rev").as_deref() == Some("repository")
@@ -1062,59 +903,9 @@ fn staged_revision_ok(body: &str) -> bool {
 /// resends the list with `hash="sha256:..."` on those entries. An
 /// `<entry>` without a `name` attribute is malformed, not skippable.
 fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, GeectlError> {
-    let body = body.trim();
-    // A malformed answer still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS commitfilelist response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<directorylisting>` is not a
-    // directory element. The next character is whitespace, `/`, or `>`.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    // The opening tag ends at the first `>`.
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
+    let malformed = || malformed_xml_document(body, "directory", "commitfilelist");
+    let doc = open_xml_document(body, "directory", "commitfilelist")?;
+    let open_tag = doc.open_tag;
     let error = tag_attr(open_tag, "error");
     if let Some(error) = &error {
         if error != "missing" {
@@ -1137,7 +928,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
         Some(_) => return Err(malformed()),
         None => None,
     };
-    if open_tag.trim_end().ends_with('/') {
+    let Some(inner) = doc.inner else {
         // Self-closing `<directory .../>`: no children, so no missing
         // files and no service state.
         return Ok(CommitFilelistResponse {
@@ -1147,16 +938,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
             hash_challenge: Vec::new(),
             service_running: false,
         });
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
     };
-    // Nothing but whitespace may follow the closing tag.
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
     let mut missing = Vec::new();
     let mut hash_challenge = Vec::new();
     let mut rest = inner;
@@ -1172,7 +954,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
             rest = &after_tag[first.len_utf8()..];
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
@@ -1193,7 +975,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
     let service_running = match inner.find("<serviceinfo") {
         Some(pos) => {
             let after_tag = &inner[pos + "<serviceinfo".len()..];
-            let Some(end) = after_tag.find('>') else {
+            let Some(end) = find_tag_end(after_tag) else {
                 return Err(malformed());
             };
             tag_attr(&after_tag[..end], "code").as_deref() == Some("running")
@@ -1228,59 +1010,9 @@ pub(crate) fn is_md5(value: &str) -> bool {
 /// .../>` and the like) are ignored: this parser reads files and the
 /// link target only.
 pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlError> {
-    let body = body.trim();
-    // A malformed listing still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS directory response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<directorylisting>` is not a
-    // directory element. The next character is whitespace, `/`, or `>`.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    // The opening tag ends at the first `>`.
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
+    let malformed = || malformed_xml_document(body, "directory", "directory");
+    let doc = open_xml_document(body, "directory", "directory")?;
+    let open_tag = doc.open_tag;
     // The listing's srcmd5 pins the revision the entries belong to
     // (see the `srcmd5` field): read it off the opening tag once,
     // before the self-closing early return. The srcmd5 is a
@@ -1291,7 +1023,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         Some(_) => return Err(malformed()),
         None => None,
     };
-    if open_tag.trim_end().ends_with('/') {
+    let Some(inner) = doc.inner else {
         // Self-closing `<directory .../>`: no children, so no files
         // and no service state.
         return Ok(DirectoryListing {
@@ -1300,16 +1032,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             serviceinfo: None,
             srcmd5,
         });
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
     };
-    // Nothing but whitespace may follow the closing tag.
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
     let mut entries = Vec::new();
     let mut rest = inner;
     while let Some(pos) = rest.find("<entry") {
@@ -1323,9 +1046,11 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             rest = after_tag;
             continue;
         }
-        // The element ends at the first `>`: an unterminated entry is
-        // a malformed listing, not a skippable element.
-        let Some(end) = after_tag.find('>') else {
+        // The element ends at the first `>` outside a quoted attribute
+        // value: a `>` inside a file name must not end the tag early.
+        // An unterminated entry is a malformed listing, not a
+        // skippable element.
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
@@ -1358,7 +1083,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
@@ -1494,62 +1219,12 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
 /// history. The entries come back in server order (oldest first); the
 /// parser preserves it.
 pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError> {
-    let body = body.trim();
-    // A malformed history response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <revisionlist> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS history response: not a <revisionlist> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <revisionlist> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <revisionlist>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<revisionlist") else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<revisionlists>` is not a
-    // revision list. The next character is whitespace, `/`, or `>`.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let malformed = || malformed_xml_document(body, "revisionlist", "history");
+    let doc = open_xml_document(body, "revisionlist", "history")?;
+    let Some(inner) = doc.inner else {
         // Self-closing `<revisionlist/>`: no revisions.
         return Ok(Vec::new());
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</revisionlist>") else {
-        return Err(malformed());
     };
-    if !inner[close + "</revisionlist>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
     let mut entries = Vec::new();
     let mut rest = inner;
     while let Some(pos) = rest.find("<revision") {
@@ -1564,7 +1239,7 @@ pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
@@ -2690,14 +2365,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<Option<DevelRecord>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         let meta = match self.package_meta(project, package) {
             Ok(meta) => meta,
             // A 404 means the package (or the project itself) is not
@@ -2821,14 +2489,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<SpecVersion, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         let spec_name = format!("{package}.spec");
         match self.cat_routed(project, package, &spec_name) {
             Ok(spec) => Ok(SpecVersion::Present(extract_spec_version(&spec))),
@@ -2853,22 +2514,12 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<SpecVersion, GeectlError> {
-        let listing = if self.has_auth() {
-            match self.directory_listing_expanded(project, package) {
-                Ok((listing, _)) => listing,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Ok(SpecVersion::Absent);
-                }
-                Err(err) => return Err(err),
+        let listing = match self.directory_listing_expanded_routed(project, package, None) {
+            Ok(listing) => listing,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(SpecVersion::Absent);
             }
-        } else {
-            match self.directory_listing_expanded_rev(project, package, None) {
-                Ok(listing) => listing,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Ok(SpecVersion::Absent);
-                }
-                Err(err) => return Err(err),
-            }
+            Err(err) => return Err(err),
         };
         let specs: Vec<&str> = listing
             .entries
@@ -2904,12 +2555,7 @@ impl<'a> ObsClient<'a> {
     /// that kept its old name after a rename is found by listing
     /// the package (see [`Self::renamed_spec_version`]).
     pub fn package_versions(&self, package: &str) -> Result<Vec<ProductVersion>, GeectlError> {
-        if !valid_obs_name(package) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS package name: {package:?}"),
-            ));
-        }
+        validate_obs_names(&[("package", package)])?;
         let spec_file = format!("{package}.spec");
         let mut versions = Vec::with_capacity(SUPPORTED_PRODUCTS.len());
         for product in SUPPORTED_PRODUCTS {
@@ -2945,24 +2591,13 @@ impl<'a> ObsClient<'a> {
         product: &str,
         package: &str,
     ) -> Result<Option<String>, GeectlError> {
-        let listing = if self.has_auth() {
-            match self.directory_listing_expanded(product, package) {
-                Ok((listing, _)) => listing,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.ensure_product_visible(product)?;
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
+        let listing = match self.directory_listing_expanded_routed(product, package, None) {
+            Ok(listing) => listing,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.ensure_product_visible(product)?;
+                return Ok(None);
             }
-        } else {
-            match self.directory_listing_expanded_rev(product, package, None) {
-                Ok(listing) => listing,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.ensure_product_visible(product)?;
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e),
         };
         let specs: Vec<&str> = listing
             .entries
@@ -3001,6 +2636,13 @@ impl<'a> ObsClient<'a> {
     /// decides for a public product; a 404 there is retried
     /// authenticated when credentials are held, so a hidden
     /// product reads as present instead of missing.
+    ///
+    /// The retry form is deliberate, not a missed routed read: a
+    /// public product confirms on the public route even when the
+    /// held credentials are stale, and the two 404s carry different
+    /// diagnoses - hidden from this caller without credentials,
+    /// deleted or renamed with them - which an upfront route
+    /// branch could not tell apart.
     fn ensure_product_visible(&self, product: &str) -> Result<(), GeectlError> {
         match self.project_meta(product) {
             Ok(_) => Ok(()),
@@ -3103,14 +2745,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         // Validate the message before the dry-run guard, so a
         // dry-run plan never promises a delete the server would
         // refuse.
@@ -3200,12 +2835,7 @@ impl<'a> ObsClient<'a> {
         description: &str,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         // The dry-run guard: in dry-run the creation is recorded in
         // the plan and nothing is created — not even the credentials
         // check runs. Without this, a dry-run caller invoking create
@@ -3307,14 +2937,7 @@ impl<'a> ObsClient<'a> {
         description: &str,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         // The dry-run guard: in dry-run the creation is recorded in
         // the plan and nothing is created — not even the credentials
         // check runs. Without this, a dry-run caller invoking create
@@ -3382,14 +3005,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<Option<u64>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -3456,14 +3072,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<Option<u64>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -3597,14 +3206,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         put: impl FnOnce(&str) -> Result<String, GeectlError>,
     ) -> Result<Option<()>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(filename) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -3667,14 +3269,7 @@ impl<'a> ObsClient<'a> {
         options: &CommitFilelistOptions,
         dry_run: &DryRun,
     ) -> Result<Option<CommitFilelistResponse>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         for file in files {
             if !valid_obs_filename(&file.name) {
                 return Err(GeectlError::new(
@@ -3753,14 +3348,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<DirectoryRev, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         let url = build_url(&self.base, &["public", "source", project, package], &[]);
         let body = self.http.get_with(&url, &Credentials::None)?;
         parse_directory_rev(&body)
@@ -3779,14 +3367,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<(DirectoryRev, Vec<String>), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         let url = build_url(&self.base, &["public", "source", project, package], &[]);
         let body = self.http.get_with(&url, &Credentials::None)?;
         let rev = parse_directory_rev(&body)?;
@@ -3820,14 +3401,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         rev: Option<&RevisionSpec>,
     ) -> Result<(DirectoryListing, DirectoryRev), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         assert_obs_revision(rev)?;
         let mut query: Vec<(&str, &str)> = Vec::new();
         let rev_text;
@@ -3857,14 +3431,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         rev: Option<&RevisionSpec>,
     ) -> Result<DirectoryListing, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         assert_obs_revision(rev)?;
         let mut query: Vec<(&str, &str)> = vec![("expand", "1")];
         let rev_text;
@@ -3888,14 +3455,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<(DirectoryListing, DirectoryRev), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         let url = build_url(
             &self.base,
             &["source", project, package],
@@ -3905,6 +3465,28 @@ impl<'a> ObsClient<'a> {
         let listing = parse_directory(&body)?;
         let rev = parse_directory_rev(&body)?;
         Ok((listing, rev))
+    }
+
+    /// List the expanded files of package `package` in project
+    /// `project` through the route the credentials allow: the
+    /// authenticated expanded listing when credentials are held,
+    /// the public expanded listing otherwise. The one place the
+    /// expanded-listing route split lives: `spec_version_from_listing`
+    /// and `renamed_spec_version` read through it, instead of each
+    /// spelling the split out. `rev` pins the public read only; the
+    /// authenticated read has no revision form.
+    pub(crate) fn directory_listing_expanded_routed(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<DirectoryListing, GeectlError> {
+        if self.has_auth() {
+            self.directory_listing_expanded(project, package)
+                .map(|(listing, _)| listing)
+        } else {
+            self.directory_listing_expanded_rev(project, package, rev)
+        }
     }
 
     /// GET a public directory listing (`/public/source/...`) and
@@ -3937,14 +3519,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         query: &[(&str, &str)],
     ) -> Result<DirectoryListing, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         let url = build_url(&self.base, &["source", project, package], query);
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_directory(&body)
@@ -3963,14 +3538,7 @@ impl<'a> ObsClient<'a> {
         file: &str,
         rev: Option<RevisionSpec>,
     ) -> Result<String, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(file) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4036,6 +3604,20 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// The public-vs-authed route split, for the reads that build
+    /// their own URL instead of delegating to `cat_routed`: the
+    /// authenticated `/source` prefix with the client's credentials
+    /// when credentials are held, the public `/public/source`
+    /// prefix with no credentials otherwise. One place, so a new
+    /// read kind copies the rule instead of restating it.
+    fn source_route(&self) -> (&'static [&'static str], &Credentials) {
+        if self.has_auth() {
+            (&["source"], &self.credentials)
+        } else {
+            (&["public", "source"], &Credentials::None)
+        }
+    }
+
     /// Read file `file` of package `package` in project `project`
     /// as raw bytes (`GET /public/source/<project>/<package>/<file>`),
     /// optionally at revision `rev`. The byte twin of `cat`: same
@@ -4050,14 +3632,7 @@ impl<'a> ObsClient<'a> {
         file: &str,
         rev: Option<RevisionSpec>,
     ) -> Result<Vec<u8>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(file) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4092,14 +3667,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         file: &str,
     ) -> Result<String, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(file) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4131,14 +3699,7 @@ impl<'a> ObsClient<'a> {
         file: &str,
         rev: Option<RevisionSpec>,
     ) -> Result<String, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(file) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4157,14 +3718,9 @@ impl<'a> ObsClient<'a> {
         // route otherwise — a hidden package's file 404s on the
         // public route, so a caller that must see a hidden package
         // holds credentials and reads authenticated.
-        let (segments, credentials) = if self.has_auth() {
-            (vec!["source", project, package, file], &self.credentials)
-        } else {
-            (
-                vec!["public", "source", project, package, file],
-                &Credentials::None,
-            )
-        };
+        let (prefix, credentials) = self.source_route();
+        let mut segments: Vec<&str> = prefix.to_vec();
+        segments.extend_from_slice(&[project, package, file]);
         let url = build_url(&self.base, &segments, &query);
         if file
             .get(file.len().saturating_sub(".changes".len())..)
@@ -4196,14 +3752,7 @@ impl<'a> ObsClient<'a> {
         rev: Option<&RevisionSpec>,
         dest: &Path,
     ) -> Result<u64, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(file) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4243,14 +3792,7 @@ impl<'a> ObsClient<'a> {
         rev: Option<&RevisionSpec>,
         dest: &Path,
     ) -> Result<u64, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename(file) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4266,6 +3808,30 @@ impl<'a> ObsClient<'a> {
         }
         let url = build_url(&self.base, &["source", project, package, file], &query);
         self.http.get_to_file(&url, &self.credentials, dest)
+    }
+
+    /// Download file `file` of package `package` in project `project`
+    /// through the route the `expanded` flag selects: the
+    /// authenticated expanded download for a linked package's
+    /// effective file set, the public download otherwise. The one
+    /// place the download route split lives: `download_verified`
+    /// reads through it, instead of choosing between the two
+    /// download twins itself. Same validation and `?rev=` forms as
+    /// the twins. Returns the bytes written.
+    pub(crate) fn download_source_routed_to_file(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&RevisionSpec>,
+        dest: &Path,
+        expanded: bool,
+    ) -> Result<u64, GeectlError> {
+        if expanded {
+            self.download_source_expanded_to_file(project, package, file, rev, dest)
+        } else {
+            self.download_source_to_file(project, package, file, rev, dest)
+        }
     }
 
     /// GET a directory listing, optionally at revision `rev`
@@ -4288,14 +3854,7 @@ impl<'a> ObsClient<'a> {
         rev: Option<&RevisionSpec>,
         include_deleted: bool,
     ) -> Result<DirectoryListing, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         assert_obs_revision(rev)?;
         let mut query: Vec<(&str, &str)> = Vec::new();
         let rev_text;
@@ -4348,12 +3907,7 @@ impl<'a> ObsClient<'a> {
     /// Multibuild flavors (`pkg:flavor1`, `pkg:flavor2`) are separate
     /// entries, exactly as the listing carries them.
     pub fn list_packages(&self, project: &str) -> Result<Vec<String>, GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         let listing = self.public_directory(&[project], &[])?;
         Ok(listing
             .entries
@@ -4372,12 +3926,7 @@ impl<'a> ObsClient<'a> {
     /// like any other authenticated read). The patchinfo
     /// pre-check reads here.
     pub fn list_packages_authenticated(&self, project: &str) -> Result<Vec<String>, GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         let url = build_url(&self.base, &["source", project], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         Ok(parse_directory(&body)?
@@ -4426,14 +3975,7 @@ impl<'a> ObsClient<'a> {
         range: Option<&RevisionRange>,
         limit: Option<u32>,
     ) -> Result<Vec<HistoryEntry>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if limit == Some(0) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4487,14 +4029,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         md5: &str,
     ) -> Result<(u64, String), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         let md5 = md5.to_ascii_lowercase();
         if !is_md5(&md5) {
             return Err(GeectlError::new(
@@ -4567,14 +4102,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         rev: u64,
     ) -> Result<RevisionPatch, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         // The one revision guard, not a local copy of it: the wording changes in one place instead of once per leaf.
         assert_obs_revision(Some(&RevisionSpec::Rev(rev)))?;
         if rev == 1 {
@@ -4668,12 +4196,7 @@ impl<'a> ObsClient<'a> {
     /// here; callers that need the scmsync URL use
     /// [`ObsClient::project_meta_authenticated`].
     pub fn project_meta(&self, project: &str) -> Result<ProjectMeta, GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         let url = build_url(&self.base, &["public", "source", project, "_meta"], &[]);
         let body = self.http.get_with(&url, &Credentials::None)?;
         parse_project_meta(&body)
@@ -4692,12 +4215,7 @@ impl<'a> ObsClient<'a> {
     /// element when the project is git-backed. Requires credentials;
     /// without them the read fails before any request.
     pub fn project_meta_authenticated(&self, project: &str) -> Result<ProjectMeta, GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -4719,14 +4237,7 @@ impl<'a> ObsClient<'a> {
     /// here; callers that need the scmsync URL use
     /// [`ObsClient::package_meta_authenticated`].
     pub fn package_meta(&self, project: &str, package: &str) -> Result<PackageMeta, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         let url = build_url(
             &self.base,
             &["public", "source", project, package, "_meta"],
@@ -4756,14 +4267,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<PackageMeta, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -5199,12 +4703,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         term: Option<&str>,
     ) -> Result<Vec<PackageMatch>, GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         let term = match term {
             Some(term) => Some(validate_search_term(term)?),
             None => None,
@@ -5300,14 +4799,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<Vec<PackageMatch>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -5748,14 +5240,7 @@ impl<'a> ObsClient<'a> {
     /// Whether `/search/owner` itself returns emails for git-backed
     /// packages settles only against the live API, not the tree.
     pub fn owners(&self, project: &str, package: &str) -> Result<Vec<Owner>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         self.owner_search(
             &[("project", project), ("package", package)],
             &format!("package {project}/{package}"),
@@ -5770,12 +5255,7 @@ impl<'a> ObsClient<'a> {
     /// Persons carry their email and realname, as in
     /// [`ObsClient::owners`].
     pub fn project_owners(&self, project: &str) -> Result<Vec<Owner>, GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         self.owner_search(&[("project", project)], &format!("project {project:?}"))
     }
 
@@ -5784,12 +5264,7 @@ impl<'a> ObsClient<'a> {
     /// unexpected response is an error, never an empty list. Persons
     /// carry their email and realname, as in [`ObsClient::owners`].
     pub fn owners_for_binary(&self, binary: &str) -> Result<Vec<Owner>, GeectlError> {
-        if !valid_obs_name(binary) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS binary name: {binary:?}"),
-            ));
-        }
+        validate_obs_names(&[("binary", binary)])?;
         self.owner_search(&[("binary", binary)], &format!("binary {binary:?}"))
     }
 
@@ -5810,12 +5285,7 @@ impl<'a> ObsClient<'a> {
     /// owner the server reports. Persons carry their email and realname, as in
     /// [`ObsClient::owners`].
     pub fn owners_for_package(&self, package: &str) -> Result<Vec<Owner>, GeectlError> {
-        if !valid_obs_name(package) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS package name: {package:?}"),
-            ));
-        }
+        validate_obs_names(&[("package", package)])?;
         match self.owner_search(&[("package", package)], &format!("package {package:?}")) {
             Ok(owners) => Ok(owners),
             // A 400/404 here is the server saying the package lives
@@ -5903,12 +5373,7 @@ impl<'a> ObsClient<'a> {
     /// loudly before any request. An unknown group is an error,
     /// never an empty list.
     pub fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        if !valid_obs_name(group) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS group name: {group:?}"),
-            ));
-        }
+        validate_obs_names(&[("group", group)])?;
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
@@ -5954,14 +5419,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         Ok(self.public_directory(&[project, package], &[])?.linkinfo)
     }
 
@@ -6038,14 +5496,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         rev: Option<&RevisionSpec>,
     ) -> Result<ExpandedLink, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         assert_obs_revision(rev)?;
         let (listing, link) = self.raw_link_files(project, package, rev)?;
         let (target, baserev, branch) = match &link {
@@ -6375,19 +5826,12 @@ impl<'a> ObsClient<'a> {
         new_project: &str,
         new_package: &str,
     ) -> Result<Vec<FilePatch>, GeectlError> {
-        for (label, value) in [
+        validate_obs_names(&[
             ("old project", old_project),
             ("old package", old_package),
             ("new project", new_project),
             ("new package", new_package),
-        ] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        ])?;
         let old_files = self
             .list_files(old_project, old_package, None, false)?
             .entries;
@@ -6440,21 +5884,9 @@ impl<'a> ObsClient<'a> {
         exclude: &[&str],
         annotate_requests: bool,
     ) -> Result<Vec<PackageDiff>, GeectlError> {
-        for (label, value) in [("old project", old), ("new project", new)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_obs_names(&[("old project", old), ("new project", new)])?;
         for name in include.iter().chain(exclude.iter()) {
-            if !valid_obs_name(name) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS package name: {name:?}"),
-                ));
-            }
+            validate_obs_names(&[("package", name)])?;
         }
         let old_packages = self.list_packages(old)?;
         let new_packages = self.list_packages(new)?;
@@ -6517,12 +5949,7 @@ impl<'a> ObsClient<'a> {
     /// quoted, because XPath has no string escape and a quote in the
     /// name would break out of the literal.
     pub fn search_url(&self, package: &str) -> Result<String, GeectlError> {
-        if !valid_obs_name(package) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS package name: {package:?}"),
-            ));
-        }
+        validate_obs_names(&[("package", package)])?;
         // The match narrows to actions targeting the package in the
         // open states. It does NOT filter by action type: the submit
         // filter lives client-side in `parse_submit_request_ids`, on
@@ -6656,14 +6083,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if !valid_obs_filename_for_delete(filename) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -6719,14 +6139,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a delete the live path would refuse.
         refuse_devel_project_target(self, project, package, "delete-link", bypass)?;
@@ -6780,12 +6193,7 @@ impl<'a> ObsClient<'a> {
         options: &DeleteProjectOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         // Validate the comment before the dry-run guard, so a
         // dry-run plan never promises a delete the server would
         // refuse — the same rule as the delete-package message.
@@ -6882,14 +6290,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         // The opt-in devel-project guard runs before the dry-run
         // plan, so the plan refuses a restore the live path would refuse.
         refuse_devel_project_target(self, project, package, "undelete-package", bypass)?;
@@ -6940,12 +6341,7 @@ impl<'a> ObsClient<'a> {
     /// Success is the `<status code="ok"/>` body; any other body is a
     /// server error, never success.
     pub fn undelete_project(&self, project: &str, dry_run: &DryRun) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         // The dry-run guard: in dry-run the restore is recorded in
         // the plan and nothing is restored — not even the credentials
         // check runs.
@@ -6996,28 +6392,14 @@ impl<'a> ObsClient<'a> {
         options: &AggregateOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [
+        validate_obs_names(&[
             ("project", source_project),
             ("package", source_package),
             ("project", target_project),
             ("package", target_package),
-        ] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        ])?;
         for (source, target) in &options.repository_map {
-            for (label, value) in [("repository", source), ("repository", target)] {
-                if !valid_obs_name(value) {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!("invalid OBS {label} name: {value:?}"),
-                    ));
-                }
-            }
+            validate_obs_names(&[("repository", source), ("repository", target)])?;
         }
         if source_project == target_project && source_package == target_package {
             return Err(GeectlError::new(
@@ -7167,14 +6549,7 @@ impl<'a> ObsClient<'a> {
         options: &ReleaseOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         validate_release_options(options)?;
         if !dry_run.allow(&format!(
             "release package {project}/{package}{} (unverified: dry-run does not check the package exists)",
@@ -7213,12 +6588,7 @@ impl<'a> ObsClient<'a> {
         options: &ReleaseOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         validate_release_options(options)?;
         if !dry_run.allow(&format!(
             "release project {project}{} (unverified: dry-run does not check the project exists)",
@@ -7330,19 +6700,9 @@ impl<'a> ObsClient<'a> {
         message: Option<&str>,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         if let Some(package) = package {
-            if !valid_obs_name(package) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS package name: {package:?}"),
-                ));
-            }
+            validate_obs_names(&[("package", package)])?;
         }
         let what = match package {
             Some(package) => format!("package {project}/{package}"),
@@ -7408,19 +6768,9 @@ impl<'a> ObsClient<'a> {
         message: &str,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         if let Some(package) = package {
-            if !valid_obs_name(package) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS package name: {package:?}"),
-                ));
-            }
+            validate_obs_names(&[("package", package)])?;
         }
         if message.trim().is_empty() {
             return Err(GeectlError::new(
@@ -7474,19 +6824,9 @@ impl<'a> ObsClient<'a> {
         options: &AddChannelsOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
         if let Some(package) = package {
-            if !valid_obs_name(package) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS package name: {package:?}"),
-                ));
-            }
+            validate_obs_names(&[("package", package)])?;
         }
         validate_add_channels_options(options)?;
         let what = match package {
@@ -7540,18 +6880,8 @@ impl<'a> ObsClient<'a> {
         options: &AddContainersOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
-        if !valid_obs_name(package) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS package name: {package:?}"),
-            ));
-        }
+        validate_obs_names(&[("project", project)])?;
+        validate_obs_names(&[("package", package)])?;
         let suffix = if options.extend_package_names {
             " (extend package names)"
         } else {
@@ -7787,14 +7117,7 @@ impl<'a> ObsClient<'a> {
         options: &CreatePackageOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
+        validate_project_package(project, package)?;
         if let Some(scmsync) = &options.scmsync {
             validate_scmsync(scmsync)?;
         }
@@ -9232,6 +8555,19 @@ mod tests {
                 Some("ffffffffffffffffffffffffffffffff".to_string()),
             )
         );
+    }
+
+    #[test]
+    fn parse_directory_rev_reads_a_blank_srcmd5_as_absent() {
+        // Blank means absent everywhere: parse_directory already reads
+        // a blank srcmd5 as absent, and the revision-pinned read must
+        // agree on the same body.
+        let body = "<directory name=\"foo\" rev=\"7\" vrev=\"1\" srcmd5=\" \"></directory>";
+        assert_eq!(
+            parse_directory_rev(body).unwrap(),
+            (Some("7".to_string()), Some("1".to_string()), None,)
+        );
+        assert_eq!(parse_directory(body).unwrap().srcmd5, None);
     }
 
     #[test]
@@ -13515,6 +12851,52 @@ mod tests {
     }
 
     #[test]
+    fn directory_listing_expanded_routed_reads_the_authed_route_with_credentials() {
+        // The routed expanded listing takes the authenticated route
+        // when credentials are held: the same read the authed twin
+        // serves, through the one route split.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let listing = client
+            .directory_listing_expanded_routed("home:alice", "foo", None)
+            .unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "foo");
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn directory_listing_expanded_routed_reads_the_public_route_without_credentials() {
+        // Without credentials the same call takes the public route:
+        // one helper, two routes, decided by the credentials held.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo?expand=1",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let listing = client
+            .directory_listing_expanded_routed("openSUSE:Factory", "foo", None)
+            .unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?expand=1".to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
     fn upload_file_without_credentials_fails_closed() {
         let http = FakeHttp::new().with_put(
             "https://api.opensuse.org/source/home:alice/foo/foo.spec",
@@ -14753,6 +14135,20 @@ mod tests {
     }
 
     #[test]
+    fn directory_listing_reads_an_entry_name_carrying_a_gt() {
+        // A `>` inside a quoted attribute value does not end the tag:
+        // a file named `a>b.spec` is legal in OBS, and the listing
+        // must read it instead of failing as malformed.
+        let listing = parse_directory(
+            "<directory name=\"foo\"><entry name=\"a>b.spec\" size=\"123\" mtime=\"1700000000\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>",
+        )
+        .unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "a>b.spec");
+        assert_eq!(listing.entries[0].size, Some(123));
+    }
+
+    #[test]
     fn directory_listing_rejects_non_hex_srcmd5() {
         // The srcmd5 pins the revision the entries belong to: a
         // non-hex value is a malformed listing, never a revision
@@ -14829,6 +14225,9 @@ mod tests {
         assert!(parse_directory("<directory name=\"foo\"><entry name=\"x\"/>").is_err());
         // Trailing garbage after the closing tag.
         assert!(parse_directory("<directory></directory> junk").is_err());
+        // Trailing garbage after a self-closing root is malformed too:
+        // the envelope owns the trailing check in both arms.
+        assert!(parse_directory("<directory name=\"foo\"/> junk").is_err());
         // An entry without a name, or with a non-numeric size/mtime.
         // A whitespace-only name is no name: the shared `tag_attr`
         // rule reads it as absent, so the listing is malformed.
@@ -15530,6 +14929,58 @@ mod tests {
         assert_eq!(
             http.get_to_file_calls(),
             vec![(url_rev.to_string(), true), (url_md5.to_string(), true)]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn download_source_routed_to_file_routes_on_the_expanded_flag() {
+        // The routed download takes the authenticated expanded route
+        // for a linked package and the public route otherwise: the
+        // one route split, decided by the flag, not by the caller.
+        let bytes: &[u8] = b"Name: bar\n";
+        let http = FakeHttp::new()
+            .with_get_to_file(
+                "https://api.opensuse.org/source/home:alice/foo-link/bar.spec?expand=1",
+                bytes,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
+                bytes,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let path = download_dest("routed-expanded");
+        let written = client
+            .download_source_routed_to_file("home:alice", "foo-link", "bar.spec", None, &path, true)
+            .unwrap();
+        assert_eq!(written, bytes.len() as u64);
+        let _ = std::fs::remove_file(&path);
+        let path = download_dest("routed-plain");
+        let written = client
+            .download_source_routed_to_file(
+                "openSUSE:Factory",
+                "foo",
+                "foo-1.0.tar.gz",
+                None,
+                &path,
+                false,
+            )
+            .unwrap();
+        assert_eq!(written, bytes.len() as u64);
+        assert_eq!(
+            http.get_to_file_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo-link/bar.spec?expand=1"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz"
+                        .to_string(),
+                    false
+                ),
+            ]
         );
         let _ = std::fs::remove_file(&path);
     }

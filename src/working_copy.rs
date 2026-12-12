@@ -2633,11 +2633,7 @@ pub(crate) fn download_verified(
     expected_md5: Option<&str>,
     expanded: bool,
 ) -> Result<(), GeectlError> {
-    if expanded {
-        client.download_source_expanded_to_file(project, package, name, rev, dest)?;
-    } else {
-        client.download_source_to_file(project, package, name, rev, dest)?;
-    }
+    client.download_source_routed_to_file(project, package, name, rev, dest, expanded)?;
     if let Some(expected) = expected_md5 {
         let actual = md5_of_file(dest)?;
         if actual != expected {
