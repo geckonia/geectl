@@ -552,12 +552,16 @@ pub fn run_pull_request(
             // its filters this way).
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, false, instance, |obs| {
-                    show_with(&PullRequestClient::new(Some(obs), None), &reference)
-                }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
-                    show_with(&PullRequestClient::new(None, Some(gitea)), &reference)
-                }),
+                PullRequestRef::Obs(_) => {
+                    crate::cli_arms::with_obs(debug, false, instance, |obs| {
+                        show_with(&PullRequestClient::new(Some(obs), None), &reference)
+                    })
+                }
+                PullRequestRef::Gitea { .. } => {
+                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                        show_with(&PullRequestClient::new(None, Some(gitea)), &reference)
+                    })
+                }
             }
         }
         PullRequestCommand::Diff { reference, xml } => {
@@ -576,12 +580,16 @@ pub fn run_pull_request(
                 }
             }
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, false, instance, |obs| {
-                    diff_with(&PullRequestClient::new(Some(obs), None), &reference, xml)
-                }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
-                    diff_with(&PullRequestClient::new(None, Some(gitea)), &reference, xml)
-                }),
+                PullRequestRef::Obs(_) => {
+                    crate::cli_arms::with_obs(debug, false, instance, |obs| {
+                        diff_with(&PullRequestClient::new(Some(obs), None), &reference, xml)
+                    })
+                }
+                PullRequestRef::Gitea { .. } => {
+                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                        diff_with(&PullRequestClient::new(None, Some(gitea)), &reference, xml)
+                    })
+                }
             }
         }
         PullRequestCommand::Approve(args) => review_act_with(
@@ -610,24 +618,36 @@ pub fn run_pull_request(
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
-                    let client = PullRequestClient::new(Some(obs), None);
-                    let comment =
-                        client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
-                    Ok((
-                        comment_payload(&reference, &comment, &dry_run)?,
-                        comment_text(&reference, &comment, &args.body, &dry_run),
-                    ))
-                }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
-                    let client = PullRequestClient::new(None, Some(gitea));
-                    let comment =
-                        client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
-                    Ok((
-                        comment_payload(&reference, &comment, &dry_run)?,
-                        comment_text(&reference, &comment, &args.body, &dry_run),
-                    ))
-                }),
+                PullRequestRef::Obs(_) => {
+                    crate::cli_arms::with_obs(debug, !live, instance, |obs| {
+                        let client = PullRequestClient::new(Some(obs), None);
+                        let comment = client.comment(
+                            &reference,
+                            &args.body,
+                            args.parent.as_deref(),
+                            &dry_run,
+                        )?;
+                        Ok((
+                            comment_payload(&reference, &comment, &dry_run)?,
+                            comment_text(&reference, &comment, &args.body, &dry_run),
+                        ))
+                    })
+                }
+                PullRequestRef::Gitea { .. } => {
+                    crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                        let client = PullRequestClient::new(None, Some(gitea));
+                        let comment = client.comment(
+                            &reference,
+                            &args.body,
+                            args.parent.as_deref(),
+                            &dry_run,
+                        )?;
+                        Ok((
+                            comment_payload(&reference, &comment, &dry_run)?,
+                            comment_text(&reference, &comment, &args.body, &dry_run),
+                        ))
+                    })
+                }
             }
         }
         PullRequestCommand::Edit(args) => {
@@ -645,7 +665,7 @@ pub fn run_pull_request(
                 ));
             }
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_gitea(debug, live, instance, |gitea| {
+            crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
                 let client = PullRequestClient::new(None, Some(gitea));
                 let pr = client.edit(
                     &reference,
@@ -662,22 +682,26 @@ pub fn run_pull_request(
         PullRequestCommand::Comments { reference } => {
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, false, instance, |obs| {
-                    let client = PullRequestClient::new(Some(obs), None);
-                    let comments = client.comments(&reference)?;
-                    Ok((
-                        comments_payload(&reference, &comments)?,
-                        comments_text(&reference, &comments),
-                    ))
-                }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, true, instance, |gitea| {
-                    let client = PullRequestClient::new(None, Some(gitea));
-                    let comments = client.comments(&reference)?;
-                    Ok((
-                        comments_payload(&reference, &comments)?,
-                        comments_text(&reference, &comments),
-                    ))
-                }),
+                PullRequestRef::Obs(_) => {
+                    crate::cli_arms::with_obs(debug, false, instance, |obs| {
+                        let client = PullRequestClient::new(Some(obs), None);
+                        let comments = client.comments(&reference)?;
+                        Ok((
+                            comments_payload(&reference, &comments)?,
+                            comments_text(&reference, &comments),
+                        ))
+                    })
+                }
+                PullRequestRef::Gitea { .. } => {
+                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                        let client = PullRequestClient::new(None, Some(gitea));
+                        let comments = client.comments(&reference)?;
+                        Ok((
+                            comments_payload(&reference, &comments)?,
+                            comments_text(&reference, &comments),
+                        ))
+                    })
+                }
             }
         }
         PullRequestCommand::PrBuildStatus(args) => {
@@ -712,66 +736,74 @@ pub fn run_pull_request(
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
-                    let client = PullRequestClient::new(Some(obs), None);
-                    let outcome = client.request_review(
-                        &reference,
-                        &args.reviewer,
-                        args.comment.as_deref(),
-                        &dry_run,
-                    )?;
-                    Ok((
-                        request_review_payload(&reference, &outcome, &dry_run)?,
-                        request_review_text(&reference, &args.reviewer, &outcome, &dry_run),
-                    ))
-                }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
-                    let client = PullRequestClient::new(None, Some(gitea));
-                    let outcome = client.request_review(
-                        &reference,
-                        &args.reviewer,
-                        args.comment.as_deref(),
-                        &dry_run,
-                    )?;
-                    Ok((
-                        request_review_payload(&reference, &outcome, &dry_run)?,
-                        request_review_text(&reference, &args.reviewer, &outcome, &dry_run),
-                    ))
-                }),
+                PullRequestRef::Obs(_) => {
+                    crate::cli_arms::with_obs(debug, !live, instance, |obs| {
+                        let client = PullRequestClient::new(Some(obs), None);
+                        let outcome = client.request_review(
+                            &reference,
+                            &args.reviewer,
+                            args.comment.as_deref(),
+                            &dry_run,
+                        )?;
+                        Ok((
+                            request_review_payload(&reference, &outcome, &dry_run)?,
+                            request_review_text(&reference, &args.reviewer, &outcome, &dry_run),
+                        ))
+                    })
+                }
+                PullRequestRef::Gitea { .. } => {
+                    crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                        let client = PullRequestClient::new(None, Some(gitea));
+                        let outcome = client.request_review(
+                            &reference,
+                            &args.reviewer,
+                            args.comment.as_deref(),
+                            &dry_run,
+                        )?;
+                        Ok((
+                            request_review_payload(&reference, &outcome, &dry_run)?,
+                            request_review_text(&reference, &args.reviewer, &outcome, &dry_run),
+                        ))
+                    })
+                }
             }
         }
         PullRequestCommand::CancelReviewRequest(args) => {
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
-                    let client = PullRequestClient::new(Some(obs), None);
-                    let cancelled = client.cancel_review_request(
-                        &reference,
-                        &args.reviewer,
-                        args.all,
-                        &args.exclude,
-                        &dry_run,
-                    )?;
-                    Ok((
-                        cancel_payload(&reference, &cancelled, &dry_run)?,
-                        cancel_text(&reference, &args.reviewer, args.all, &cancelled, &dry_run),
-                    ))
-                }),
-                PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
-                    let client = PullRequestClient::new(None, Some(gitea));
-                    let cancelled = client.cancel_review_request(
-                        &reference,
-                        &args.reviewer,
-                        args.all,
-                        &args.exclude,
-                        &dry_run,
-                    )?;
-                    Ok((
-                        cancel_payload(&reference, &cancelled, &dry_run)?,
-                        cancel_text(&reference, &args.reviewer, args.all, &cancelled, &dry_run),
-                    ))
-                }),
+                PullRequestRef::Obs(_) => {
+                    crate::cli_arms::with_obs(debug, !live, instance, |obs| {
+                        let client = PullRequestClient::new(Some(obs), None);
+                        let cancelled = client.cancel_review_request(
+                            &reference,
+                            &args.reviewer,
+                            args.all,
+                            &args.exclude,
+                            &dry_run,
+                        )?;
+                        Ok((
+                            cancel_payload(&reference, &cancelled, &dry_run)?,
+                            cancel_text(&reference, &args.reviewer, args.all, &cancelled, &dry_run),
+                        ))
+                    })
+                }
+                PullRequestRef::Gitea { .. } => {
+                    crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                        let client = PullRequestClient::new(None, Some(gitea));
+                        let cancelled = client.cancel_review_request(
+                            &reference,
+                            &args.reviewer,
+                            args.all,
+                            &args.exclude,
+                            &dry_run,
+                        )?;
+                        Ok((
+                            cancel_payload(&reference, &cancelled, &dry_run)?,
+                            cancel_text(&reference, &args.reviewer, args.all, &cancelled, &dry_run),
+                        ))
+                    })
+                }
             }
         }
         PullRequestCommand::Merge(args) => {
@@ -924,20 +956,24 @@ pub fn run_pull_request(
                 ("repo", &repo_values),
             ]);
             match query.backend {
-                Some(PullRequestBackend::Obs) => with_obs(debug, false, instance, |obs| {
-                    search_with(
-                        &PullRequestClient::new(Some(obs), None),
-                        &query,
-                        &coordinates,
-                    )
-                }),
-                Some(PullRequestBackend::Gitea) => with_gitea(debug, true, instance, |gitea| {
-                    search_with(
-                        &PullRequestClient::new(None, Some(gitea)),
-                        &query,
-                        &coordinates,
-                    )
-                }),
+                Some(PullRequestBackend::Obs) => {
+                    crate::cli_arms::with_obs(debug, false, instance, |obs| {
+                        search_with(
+                            &PullRequestClient::new(Some(obs), None),
+                            &query,
+                            &coordinates,
+                        )
+                    })
+                }
+                Some(PullRequestBackend::Gitea) => {
+                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                        search_with(
+                            &PullRequestClient::new(None, Some(gitea)),
+                            &query,
+                            &coordinates,
+                        )
+                    })
+                }
                 None => {
                     // Each arm builds lazily: an arm without
                     // credentials is skipped and the search runs
@@ -949,8 +985,8 @@ pub fn run_pull_request(
                     // payload names the arm it did not read.
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-                    let obs = try_obs_client(&obs_http, debug, instance)?;
-                    let gitea = try_gitea_client(&gitea_http, debug, instance)?;
+                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance)?;
+                    let gitea = crate::cli_arms::try_gitea_client(&gitea_http, debug, instance)?;
                     search_with(
                         &PullRequestClient::new(obs.as_ref(), gitea.as_ref()),
                         &query,
@@ -960,53 +996,6 @@ pub fn run_pull_request(
             }
         }
     }
-}
-
-/// Build the OBS client from the effective config and the
-/// environment credentials for the configured base URL (resolved
-/// for the URL from its instance alias — see
-/// `auth::resolve_for_call`), wiring the debug sink through. The
-/// client borrows the transport, so both live in this scope and
-/// the caller runs inside it. Credentials resolve through the
-/// shared absent-vs-misconfigured gate
-/// (`cli_arms::resolve_obs_for_plan`): a call that discards its
-/// credentials (`plan`) resolves none when nothing is configured
-/// for any scope at all, so a dry-run plan prints without them.
-/// A half-configured, conflicting, or malformed set fails fast
-/// here with a `ConfigError`, and a flagged instance with nothing
-/// configured fails closed. A filing passes `false`: it verifies
-/// the devel record for every target against the Factory package
-/// meta, so a dry-run plan needs credentials like a live filing
-/// does.
-fn with_obs<T>(
-    debug: &Debug,
-    plan: bool,
-    instance: Option<&str>,
-    f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
-) -> Result<T, GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client_from(&http, debug, plan, instance)?;
-    f(&client)
-}
-
-/// The OBS client build behind `with_obs`: the configured base
-/// URL and its environment credentials, resolved through the one
-/// mode-independent rule (see `auth::resolve_for_call`) and the
-/// shared absent-vs-misconfigured gate
-/// (`cli_arms::resolve_obs_for_plan`). `plan` is the call site's
-/// predicate: true when the call discards its credentials and a
-/// dry-run plan prints without them, false when the call needs
-/// credentials like a live filing does. Half-set or malformed
-/// still fails fast — only no credential configured anywhere
-/// resolves to none.
-fn obs_client_from<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    plan: bool,
-    instance: Option<&str>,
-) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, credentials) = crate::cli_arms::resolve_obs_for_plan(plan, instance)?;
-    Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
 }
 
 /// The OBS client for a Gitea merge's forward, or `None` when
@@ -1033,74 +1022,6 @@ fn merge_obs_client<'a>(
     ))
 }
 
-/// Build the OBS client for an unscoped search, or `None` when
-/// its credentials are not configured: the arm is skipped and
-/// the search runs on the other arm. A resolution failure is
-/// not "not configured" and still fails the search. With an
-/// explicit `--instance` the skip does not apply: the flagged
-/// account is the one asked for, so its client builds as usual
-/// (with `Credentials::None` when the account has none, and the
-/// library fails closed on the arm).
-fn try_obs_client<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<Option<ObsClient<'a>>, GeectlError> {
-    let (base, _instances, resolve) = crate::cli_arms::obs_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    if instance.is_none() && matches!(credentials, Credentials::None) {
-        return Ok(None);
-    }
-    Ok(Some(
-        ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
-    ))
-}
-
-/// Build the Gitea client for an unscoped search, or `None`
-/// when no token is configured: the arm is skipped and the
-/// search runs on the other arm. The resolution is the shared
-/// `crate::cli_arms::gitea_base_and_credentials`, without the
-/// build that fails closed on `Credentials::None`. A resolution
-/// failure is not "not configured" and still fails the search;
-/// with an explicit `--instance` the skip does not apply.
-fn try_gitea_client<'a>(
-    http: &'a UreqClient,
-    debug: &Debug,
-    instance: Option<&str>,
-) -> Result<Option<GiteaClient<'a>>, GeectlError> {
-    let (base, _instances, resolve) = crate::cli_arms::gitea_base_and_credentials(instance)?;
-    let credentials = resolve?;
-    if instance.is_none() && matches!(credentials, Credentials::None) {
-        return Ok(None);
-    }
-    Ok(Some(
-        GiteaClient::with_base(http, &base, credentials)
-            .map(|client| client.with_debug(debug.clone()))?,
-    ))
-}
-
-/// Why an unscoped search skipped an arm, for the payload and
-/// the text note: the arm had no credentials configured. The
-/// wording lives once in `crate::cli_arms::Arm`, shared with the
-/// `person` search, so the two `skipped` payloads cannot drift.
-fn skipped_arm_reason(backend: PullRequestBackend) -> &'static str {
-    crate::cli_arms::Arm::from(backend).skipped_reason()
-}
-
-/// Run `f` with a `GiteaClient` for the configured instance. The
-/// client borrows the transport, so both live in this scope and
-/// the caller runs inside it.
-fn with_gitea<T>(
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-    f: impl FnOnce(&GiteaClient) -> Result<T, GeectlError>,
-) -> Result<T, GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
-    f(&client)
-}
-
 /// Refuse an OBS handle for a Gitea-only staging read before
 /// any credential resolution, so the refusal is reachable
 /// without credentials — the library refuses again, as
@@ -1124,7 +1045,7 @@ fn with_both<T>(
     f: impl FnOnce(&ObsClient, &GiteaClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let obs = obs_client_from(&http, debug, false, instance)?;
+    let obs = crate::cli_arms::obs_client_from(&http, debug, false, instance)?;
     let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, true)?;
     f(&obs, &gitea)
 }
@@ -1203,7 +1124,7 @@ fn submit(
                         (None, Some(err))
                     }
                 };
-            with_obs(debug, false, instance, |obs| {
+            crate::cli_arms::with_obs(debug, false, instance, |obs| {
                 let client = PullRequestClient::new(Some(obs), None)
                     .with_debug(debug.clone())
                     .with_open_pr_reader(gitea.as_ref().map(|g| g as &dyn OpenPrReader))
@@ -1534,7 +1455,7 @@ fn review_act_with(
     )?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match &reference {
-        PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
+        PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, !live, instance, |obs| {
             let client = PullRequestClient::new(Some(obs), None);
             let opinion = act(
                 &client,
@@ -1557,29 +1478,31 @@ fn review_act_with(
                 ),
             ))
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
-            let client = PullRequestClient::new(None, Some(gitea));
-            let opinion = act(
-                &client,
-                &reference,
-                target.as_ref(),
-                args.message.as_deref(),
-                args.commit.as_deref(),
-                &dry_run,
-            )?;
-            Ok((
-                review_act_payload(&reference, &opinion, args.commit.as_deref(), &dry_run)?,
-                review_act_text(
-                    present,
-                    past,
+        PullRequestRef::Gitea { .. } => {
+            crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                let client = PullRequestClient::new(None, Some(gitea));
+                let opinion = act(
+                    &client,
                     &reference,
-                    &opinion,
+                    target.as_ref(),
                     args.message.as_deref(),
                     args.commit.as_deref(),
                     &dry_run,
-                ),
-            ))
-        }),
+                )?;
+                Ok((
+                    review_act_payload(&reference, &opinion, args.commit.as_deref(), &dry_run)?,
+                    review_act_text(
+                        present,
+                        past,
+                        &reference,
+                        &opinion,
+                        args.message.as_deref(),
+                        args.commit.as_deref(),
+                        &dry_run,
+                    ),
+                ))
+            })
+        }
     }
 }
 
@@ -1657,7 +1580,7 @@ fn merge_obs(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let reference = PullRequestRef::Obs(id);
-    with_obs(debug, !live, instance, |obs| {
+    crate::cli_arms::with_obs(debug, !live, instance, |obs| {
         let client = PullRequestClient::new(Some(obs), None).with_debug(debug.clone());
         let outcome = client.merge_with_forward(
             &reference,
@@ -1759,7 +1682,7 @@ fn merge_gitea(
     // merge before anything runs.
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let obs = merge_obs_client(&http, debug, instance)?;
-    with_gitea(debug, live, instance, |gitea| {
+    crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
         let client = PullRequestClient::new(obs.as_ref(), Some(gitea)).with_debug(debug.clone());
         let outcome = client.merge_with_forward(
             &reference,
@@ -1960,7 +1883,7 @@ fn level_act_with(
     let reference: PullRequestRef = reference.parse()?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match &reference {
-        PullRequestRef::Obs(_) => with_obs(debug, !live, instance, |obs| {
+        PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, !live, instance, |obs| {
             let client = PullRequestClient::new(Some(obs), None);
             let outcome = act(&client, &reference, &dry_run)?;
             Ok((
@@ -1968,14 +1891,16 @@ fn level_act_with(
                 level_act_text(present, past, &reference, &outcome, message, &dry_run),
             ))
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
-            let client = PullRequestClient::new(None, Some(gitea));
-            let outcome = act(&client, &reference, &dry_run)?;
-            Ok((
-                level_act_payload(&reference, &outcome, &dry_run)?,
-                level_act_text(present, past, &reference, &outcome, message, &dry_run),
-            ))
-        }),
+        PullRequestRef::Gitea { .. } => {
+            crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                let client = PullRequestClient::new(None, Some(gitea));
+                let outcome = act(&client, &reference, &dry_run)?;
+                Ok((
+                    level_act_payload(&reference, &outcome, &dry_run)?,
+                    level_act_text(present, past, &reference, &outcome, message, &dry_run),
+                ))
+            })
+        }
     }
 }
 
@@ -2201,7 +2126,7 @@ fn cleanup(
         working_copy::open_read(&current_dir()?)
     }?;
     if let Some(id) = working_copy::submitted_request(&wc.root)? {
-        return with_obs(debug, live, instance, |obs| {
+        return crate::cli_arms::with_obs(debug, live, instance, |obs| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let effective = config::effective_config(&file_config)?;
@@ -2212,24 +2137,26 @@ fn cleanup(
         return cleanup_result(&wc.project, &wc.package, None, None, &[], false, &dry_run);
     };
     match &reference {
-        PullRequestRef::Obs(id) => with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(id) => crate::cli_arms::with_obs(debug, live, instance, |obs| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let effective = config::effective_config(&file_config)?;
             cleanup_with(obs, &effective.config, &wc, *id, &dry_run)
         }),
-        PullRequestRef::Gitea { .. } => with_gitea(debug, live, instance, |gitea| {
-            let path = config::config_path()?;
-            let file_config = config::load_config_at(&path)?;
-            let effective = config::effective_config(&file_config)?;
-            // The wipe is local: the OBS client only supplies the
-            // local-build vertical, so it needs no credentials.
-            let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            let base = config::obs_base_url(instance, &file_config)?;
-            let obs = ObsClient::with_base(&http, &base)?;
-            let client = PullRequestClient::new(None, Some(gitea));
-            cleanup_with_gitea(&obs, &client, &effective.config, &wc, &reference, &dry_run)
-        }),
+        PullRequestRef::Gitea { .. } => {
+            crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                let path = config::config_path()?;
+                let file_config = config::load_config_at(&path)?;
+                let effective = config::effective_config(&file_config)?;
+                // The wipe is local: the OBS client only supplies the
+                // local-build vertical, so it needs no credentials.
+                let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+                let base = config::obs_base_url(instance, &file_config)?;
+                let obs = ObsClient::with_base(&http, &base)?;
+                let client = PullRequestClient::new(None, Some(gitea));
+                cleanup_with_gitea(&obs, &client, &effective.config, &wc, &reference, &dry_run)
+            })
+        }
     }
 }
 
@@ -3095,7 +3022,7 @@ fn search_with(
             .iter()
             .map(|backend| json!({
                 "backend": backend.as_str(),
-                "reason": skipped_arm_reason(*backend),
+                "reason": crate::cli_arms::skipped_arm_reason(*backend),
             }))
             .collect::<Vec<_>>(),
         "skipped_items": skipped_items,
@@ -3315,7 +3242,7 @@ fn render_search_text(
         text.push_str(&format!(
             "\nnote: skipped the {} arm: {}",
             backend.as_str(),
-            skipped_arm_reason(*backend)
+            crate::cli_arms::skipped_arm_reason(*backend)
         ));
     }
     Ok(text)

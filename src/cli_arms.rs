@@ -1,7 +1,10 @@
 //! The OBS/Gitea arm builders shared by the `pull-request` and
 //! `person` commands: the configured base URL and environment
 //! credentials for each arm, and the one reason table for an
-//! unscoped search's skipped arm.
+//! unscoped search's skipped arm. The unscoped-search prelude
+//! lives here too: the try-client pair, the `with_obs` /
+//! `with_gitea` closure runners, and the skipped-arm reason,
+//! so the two searches share one "which arm runs" rule.
 //!
 //! The builders above this resolver keep their own credential
 //! policies — a dry-run mutation plans without credentials while
@@ -18,7 +21,11 @@
 
 use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth};
 use crate::config::{self, DEFAULT_GITEA_URL, DEFAULT_OBS_URL};
+use crate::debug::Debug;
 use crate::error::GeectlError;
+use crate::gitea::GiteaClient;
+use crate::http::{Timeout, UreqClient};
+use crate::obs::ObsClient;
 use crate::person::PersonBackend;
 use crate::pull_request::PullRequestBackend;
 
@@ -190,6 +197,115 @@ impl From<PersonBackend> for Arm {
             PersonBackend::Gitea => Arm::Gitea,
         }
     }
+}
+
+/// Build the OBS client from the effective config and the
+/// environment credentials for the configured base URL, wiring
+/// the debug sink through. The client borrows the transport, so
+/// both live in this scope and the caller runs inside it.
+/// `plan` is the call site's predicate: true when the call
+/// discards its credentials and a dry-run plan prints without
+/// them, false when the call needs credentials like a live
+/// filing does — the shared absent-vs-misconfigured gate
+/// ([`resolve_obs_for_plan`]) decides. Half-set or malformed
+/// still fails fast — only no credential configured anywhere
+/// resolves to none.
+pub fn obs_client_from<'a>(
+    http: &'a UreqClient,
+    debug: &Debug,
+    plan: bool,
+    instance: Option<&str>,
+) -> Result<ObsClient<'a>, GeectlError> {
+    let (base, credentials) = resolve_obs_for_plan(plan, instance)?;
+    Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
+}
+
+/// Run `f` with an OBS client for the configured instance. The
+/// client borrows the transport, so both live in this scope and
+/// the caller runs inside it. `plan` is the same predicate as
+/// [`obs_client_from`].
+pub fn with_obs<T>(
+    debug: &Debug,
+    plan: bool,
+    instance: Option<&str>,
+    f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
+) -> Result<T, GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let client = obs_client_from(&http, debug, plan, instance)?;
+    f(&client)
+}
+
+/// Run `f` with a `GiteaClient` for the configured instance.
+/// The client borrows the transport, so both live in this scope
+/// and the caller runs inside it. `live` is the call site's
+/// predicate: a live read fails closed without a token, a
+/// dry-run plan builds without one.
+pub fn with_gitea<T>(
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+    f: impl FnOnce(&GiteaClient) -> Result<T, GeectlError>,
+) -> Result<T, GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
+    f(&client)
+}
+
+/// Build the OBS client for an unscoped search, or `None` when
+/// its credentials are not configured: the arm is skipped and
+/// the search runs on the other arm. A resolution failure is
+/// not "not configured" and still fails the search. With an
+/// explicit `--instance` the skip does not apply: the flagged
+/// account is the one asked for, so its client builds as usual
+/// (with `Credentials::None` when the account has none, and the
+/// library fails closed on the arm). The caller records the
+/// skip — the person search pushes the backend to its `skipped`
+/// list, the pull-request search derives it from the search
+/// result.
+pub fn try_obs_client<'a>(
+    http: &'a UreqClient,
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<Option<ObsClient<'a>>, GeectlError> {
+    let (base, _instances, resolve) = obs_base_and_credentials(instance)?;
+    let credentials = resolve?;
+    if instance.is_none() && matches!(credentials, Credentials::None) {
+        return Ok(None);
+    }
+    Ok(Some(
+        ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
+    ))
+}
+
+/// Build the Gitea client for an unscoped search, or `None`
+/// when no token is configured: the arm is skipped and the
+/// search runs on the other arm. A resolution failure is not
+/// "not configured" and still fails the search; with an
+/// explicit `--instance` the skip does not apply. The caller
+/// records the skip, as with [`try_obs_client`].
+pub fn try_gitea_client<'a>(
+    http: &'a UreqClient,
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<Option<GiteaClient<'a>>, GeectlError> {
+    let (base, _instances, resolve) = gitea_base_and_credentials(instance)?;
+    let credentials = resolve?;
+    if instance.is_none() && matches!(credentials, Credentials::None) {
+        return Ok(None);
+    }
+    Ok(Some(
+        GiteaClient::with_base(http, &base, credentials)
+            .map(|client| client.with_debug(debug.clone()))?,
+    ))
+}
+
+/// Why an unscoped search skipped an arm, for the payload and
+/// the text note: the arm had no credentials configured. The
+/// wording lives once in [`Arm`], so the two `skipped` payloads
+/// cannot drift.
+pub fn skipped_arm_reason<B: Into<Arm>>(backend: B) -> &'static str {
+    let arm: Arm = backend.into();
+    arm.skipped_reason()
 }
 
 #[cfg(test)]
@@ -411,6 +527,23 @@ mod tests {
             matches!(credentials, Credentials::Basic { ref username, .. } if username == "alice"),
             "{credentials:?}"
         );
+    }
+
+    #[test]
+    fn skipped_arm_reason_is_shared_across_backends() {
+        // One wording for the skipped arm, whatever the search
+        // that skipped it: the person and pull-request backends
+        // spell the same arms.
+        assert_eq!(
+            skipped_arm_reason(PersonBackend::Obs),
+            skipped_arm_reason(PullRequestBackend::Obs)
+        );
+        assert_eq!(
+            skipped_arm_reason(PersonBackend::Gitea),
+            skipped_arm_reason(PullRequestBackend::Gitea)
+        );
+        assert!(skipped_arm_reason(Arm::Obs).contains("OBS credentials"));
+        assert!(skipped_arm_reason(Arm::Gitea).contains("Gitea token"));
     }
 
     #[test]
