@@ -2018,6 +2018,29 @@ fn unstaged_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
     Ok(files)
 }
 
+/// The staged files: `git diff --cached` against HEAD, the
+/// staged counterpart of `unstaged_files`. One invocation for
+/// the sites that read the staged set, so a flag change lands
+/// once.
+fn staged_files(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
+    let out = git(
+        &wc.root,
+        "diff",
+        &[
+            "--cached",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-color",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            "HEAD",
+        ],
+        &[],
+    )?;
+    Ok(split_nul(&out))
+}
+
 /// The files carrying an index flag that hides them from the
 /// worktree diff, with the flag each carries: `git ls-files -v`
 /// prints one status letter per file — `S` is skip-worktree and
@@ -7635,22 +7658,8 @@ fn record_commit_plan(
             // instead of naming a destination the push would
             // never take.
             let upstream_branch = push_upstream_branch(wc)?;
-            let staged = git(
-                &wc.root,
-                "diff",
-                &[
-                    "--cached",
-                    "--no-renames",
-                    "--no-ext-diff",
-                    "--no-color",
-                    "--no-textconv",
-                    "--name-only",
-                    "-z",
-                    "HEAD",
-                ],
-                &[],
-            )?;
-            for name in split_nul(&staged) {
+            let staged = staged_files(wc)?;
+            for name in staged {
                 dry_run.note(&format!("would commit {name}"));
             }
             note_worktree_state(dry_run, &plan_state);
@@ -8182,6 +8191,26 @@ fn record_pushed_head(wc: &mut WorkingCopy, head: &str, context: &str) -> Result
     refresh_mtimes(wc)
 }
 
+/// Record a new base after a base move: the `base-rev` (and, for
+/// an OBS base, `base-srcmd5`) config keys plus the struct assign,
+/// one place for every move — the update paths, pull, resolve, and
+/// the parked-target adoption. `refresh_base` is not this home:
+/// it additionally synthesizes a new root commit, which none of
+/// these sites wants.
+fn record_base(wc: &mut WorkingCopy, base: &Base) -> Result<(), GeectlError> {
+    match base {
+        Base::Obs { rev, srcmd5 } => {
+            git_config_set(&wc.root, "base-rev", rev)?;
+            git_config_set(&wc.root, "base-srcmd5", srcmd5)?;
+        }
+        Base::Git { head } => {
+            git_config_set(&wc.root, "base-rev", head)?;
+        }
+    }
+    wc.base = base.clone();
+    Ok(())
+}
+
 /// The git-backed commit: commit staged changes, push, and poll the
 /// OBS side until the synced commit matches the pushed head. A
 /// pull-request checkout has no OBS side to sync: the push landing
@@ -8320,12 +8349,7 @@ pub fn push(
     let upstream_after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
         .trim()
         .to_string();
-    if upstream_after != upstream_before {
-        return Err(GeectlError::new(
-            ErrorKind::WorkingCopyOutdated,
-            "the remote has commits the checkout does not have: run update first",
-        ));
-    }
+    refuse_when_remote_moved(&upstream_before, &upstream_after)?;
     refuse_on_conflicts(wc)?;
     let upstream_branch = upstream_branch(wc)?;
     let mut head = git(&wc.root, "rev-parse", &["HEAD"], &[])?
@@ -8530,12 +8554,7 @@ fn commit_git(
         let after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
             .trim()
             .to_string();
-        if after != *before {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyOutdated,
-                "the remote has commits the checkout does not have: run update first",
-            ));
-        }
+        refuse_when_remote_moved(before, &after)?;
     }
     refuse_when_remote_ahead(wc)?;
     // The push lands on the upstream branch on origin, so it is
@@ -8543,25 +8562,11 @@ fn commit_git(
     // is not a branch on origin has no branch to land on.
     let upstream_branch = push_upstream_branch(wc)?;
     refuse_on_conflicts(wc)?;
-    let staged = git(
-        &wc.root,
-        "diff",
-        &[
-            "--cached",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-color",
-            "--no-textconv",
-            "--name-only",
-            "-z",
-            "HEAD",
-        ],
-        &[],
-    )?;
+    let staged = staged_files(wc)?;
     let head = git(&wc.root, "rev-parse", &["HEAD"], &[])?
         .trim()
         .to_string();
-    if split_nul(&staged).is_empty() && head == base_head {
+    if staged.is_empty() && head == base_head {
         return Err(GeectlError::new(
             ErrorKind::NothingToCommit,
             "there is nothing to commit: no local commits ahead of the base",
@@ -8573,24 +8578,14 @@ fn commit_git(
     // synthesized commit. Unstaged worktree changes are not sent:
     // the commit sends the index state plus the local commits,
     // never the worktree.
-    let gates = run_commit_gates(wc, client, config, skips, require_clean_worktree, |wc| {
-        let staged = git(
-            &wc.root,
-            "diff",
-            &[
-                "--cached",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-color",
-                "--no-textconv",
-                "--name-only",
-                "-z",
-                "HEAD",
-            ],
-            &[],
-        )?;
-        Ok(split_nul(&staged))
-    })?;
+    let gates = run_commit_gates(
+        wc,
+        client,
+        config,
+        skips,
+        require_clean_worktree,
+        staged_files,
+    )?;
     let staged = gates.staged_files;
     let snapshot = gates.commit_snapshot;
     // The commit, the gate, and the push run under the
@@ -8900,6 +8895,42 @@ fn autostash_entries(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
     Ok(entries)
 }
 
+/// Push the worktree changes as a named stash entry: the one
+/// stash discipline for the rebase paths. `keep_index` is the
+/// resolve shape — the stash holds the unstaged changes only and
+/// the staged resolutions stay in the index; without it the whole
+/// worktree state goes in. The message is the `geectl autostash`
+/// name `restore_autostash` looks for, so an entry a failed pop
+/// strands is restored by a later resolve instead of sitting in
+/// the list no restorer recognises.
+fn push_named_stash(wc: &WorkingCopy, keep_index: bool) -> Result<(), GeectlError> {
+    let mut args = vec!["push"];
+    if keep_index {
+        args.push("--keep-index");
+    }
+    args.extend(["-m", "geectl autostash"]);
+    git(&wc.root, "stash", &args, &[])?;
+    Ok(())
+}
+
+/// Pop one named stash entry by ref: `--index` restores staged
+/// changes as staged (the rebase_onto shape); without it only the
+/// worktree comes back (the resolve shape, whose stash holds
+/// unstaged changes only). Returns the pop's success and stderr.
+fn pop_stash_entry(
+    wc: &WorkingCopy,
+    entry: &str,
+    index: bool,
+) -> Result<(bool, String), GeectlError> {
+    let mut args = vec!["pop"];
+    if index {
+        args.push("--index");
+    }
+    args.push(entry);
+    let (ok, _, stderr) = git_status(&wc.root, "stash", &args, &[])?;
+    Ok((ok, stderr))
+}
+
 /// Rebase the local commits onto `new_root`, with the worktree
 /// stashed and restored. A clean rebase returns no conflicts; a
 /// rebase stopped on conflicts returns the conflicted files, and
@@ -8926,23 +8957,10 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
         ],
         &[],
     )?;
-    let staged = git(
-        &wc.root,
-        "diff",
-        &[
-            "--cached",
-            "--name-only",
-            "--no-ext-diff",
-            "--no-color",
-            "--no-textconv",
-            "-z",
-            "HEAD",
-        ],
-        &[],
-    )?;
-    let stashed = !split_nul(&unstaged).is_empty() || !split_nul(&staged).is_empty();
+    let staged = staged_files(wc)?;
+    let stashed = !split_nul(&unstaged).is_empty() || !staged.is_empty();
     if stashed {
-        git(&wc.root, "stash", &["push", "-m", "geectl autostash"], &[])?;
+        push_named_stash(wc, false)?;
     }
     let (success, _, stderr) = git_status(
         &wc.root,
@@ -8961,7 +8979,7 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
             // stash in the error when the restore does not take.
             if stashed {
                 if let Some(entry) = autostash_entries(wc)?.into_iter().next() {
-                    let _ = git_status(&wc.root, "stash", &["pop", "--index", &entry], &[]);
+                    let _ = pop_stash_entry(wc, &entry, true);
                 }
             }
             let mut err = git_error("rebase", stderr.as_bytes());
@@ -8984,7 +9002,7 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
             // A failed pop leaves the entry in the stash and the
             // conflicting files unmerged: both are reported below,
             // not swallowed.
-            let _ = git_status(&wc.root, "stash", &["pop", "--index", &entry], &[]);
+            let _ = pop_stash_entry(wc, &entry, true);
         }
     }
     let conflicts = unmerged_files(wc)?;
@@ -9540,6 +9558,24 @@ fn refuse_uncommitted(wc: &WorkingCopy) -> Result<(), GeectlError> {
     ))
 }
 
+/// Refuse when the tree is not clean, including files the user's
+/// excludes ignore: `status()` honours excludes, so its untracked
+/// half hides ignored files — the pull contract is a clean tree,
+/// not a clean status, so the untracked half is read with plain
+/// `ls-files --others` (no `--exclude-standard`). The filing path
+/// keeps `refuse_uncommitted`, which honours excludes.
+fn refuse_uncommitted_including_ignored(wc: &WorkingCopy) -> Result<(), GeectlError> {
+    let status_out = git(&wc.root, "status", &["--porcelain=v1", "-z"], &[])?;
+    let untracked_out = git(&wc.root, "ls-files", &["--others", "-z"], &[])?;
+    if !split_nul(&status_out).is_empty() || !split_nul(&untracked_out).is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "the working copy has uncommitted changes: commit or stash them before pull",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse when files are unmerged: a commit must not send a tree
 /// with unresolved conflicts.
 fn refuse_on_conflicts(wc: &WorkingCopy) -> Result<(), GeectlError> {
@@ -9597,6 +9633,27 @@ fn refuse_when_outdated_obs(wc: &WorkingCopy, client: &ObsClient) -> Result<(), 
 /// `commit_git` fetches first, so its upstream is current; the
 /// dry-run plan does not fetch, so it refuses only when the
 /// checkout is behind what was last fetched.
+/// The remote moved: it has commits the checkout does not have,
+/// so the checkout must update first. One sentence for the
+/// fetch-then-compare check and the merge-base check alike.
+fn remote_moved_error() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::WorkingCopyOutdated,
+        "the remote has commits the checkout does not have: run update first",
+    )
+}
+
+/// Refuse when a fetch moved the tracking ref: the value it had
+/// before the fetch is the head the checkout last saw, and a
+/// fetch that moves it means the remote gained commits the
+/// checkout does not have.
+fn refuse_when_remote_moved(before: &str, after: &str) -> Result<(), GeectlError> {
+    if after != before {
+        return Err(remote_moved_error());
+    }
+    Ok(())
+}
+
 fn refuse_when_remote_ahead(wc: &WorkingCopy) -> Result<(), GeectlError> {
     if let Ok(upstream) = git(&wc.root, "rev-parse", &["@{u}"], &[]) {
         let upstream = upstream.trim();
@@ -9610,10 +9667,7 @@ fn refuse_when_remote_ahead(wc: &WorkingCopy) -> Result<(), GeectlError> {
             return Err(git_error("merge-base", stderr.as_bytes()));
         }
         if !is_ancestor {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyOutdated,
-                "the remote has commits the checkout does not have: run update first",
-            ));
+            return Err(remote_moved_error());
         }
     }
     Ok(())
@@ -9804,23 +9858,22 @@ fn update_obs(
     let outcome = rebase_onto(wc, &new_root)?;
     match outcome.conflicts {
         None => {
-            git_config_set(&wc.root, "base-rev", &rev_number)?;
-            git_config_set(&wc.root, "base-srcmd5", &srcmd5)?;
-            refresh_mtimes(wc)?;
-            let report = UpdateReport {
-                updated: true,
-                old_base: wc.base.clone(),
-                new_base: Base::Obs {
+            let old_base = wc.base.clone();
+            record_base(
+                wc,
+                &Base::Obs {
                     rev: rev_number.clone(),
                     srcmd5: srcmd5.clone(),
                 },
+            )?;
+            refresh_mtimes(wc)?;
+            let report = UpdateReport {
+                updated: true,
+                old_base,
+                new_base: wc.base.clone(),
                 conflicts: Vec::new(),
                 resolved: Vec::new(),
                 stash_remaining: outcome.stash_remaining,
-            };
-            wc.base = Base::Obs {
-                rev: rev_number,
-                srcmd5,
             };
             Ok(report)
         }
@@ -10090,20 +10143,23 @@ fn update_git(
     let outcome = rebase_onto(wc, &target)?;
     match outcome.conflicts {
         None => {
-            git_config_set(&wc.root, "base-rev", &target)?;
+            let old_base = wc.base.clone();
+            record_base(
+                wc,
+                &Base::Git {
+                    head: target.clone(),
+                },
+            )?;
             repoint_pinned_scmsync_url(wc, &target)?;
             refresh_mtimes(wc)?;
             let report = UpdateReport {
                 updated: true,
-                old_base: wc.base.clone(),
-                new_base: Base::Git {
-                    head: target.clone(),
-                },
+                old_base,
+                new_base: wc.base.clone(),
                 conflicts: Vec::new(),
                 resolved: Vec::new(),
                 stash_remaining: outcome.stash_remaining,
             };
-            wc.base = Base::Git { head: target };
             Ok(report)
         }
         Some(conflicts) => {
@@ -10286,20 +10342,7 @@ pub fn pull(
     }
     let (link_project, link_package, old_baserev) = read_link(wc)?;
     refuse_on_rebase(wc)?;
-    // The clean-tree check must not honour user excludes:
-    // `status --porcelain` hides untracked files the user's
-    // excludes match, so the untracked half is read with plain
-    // `ls-files --others` (no `--exclude-standard`). An ignored
-    // file blocks the pull like any other untracked file: the
-    // contract is a clean tree.
-    let status_out = git(&wc.root, "status", &["--porcelain=v1", "-z"], &[])?;
-    let untracked_out = git(&wc.root, "ls-files", &["--others", "-z"], &[])?;
-    if !split_nul(&status_out).is_empty() || !split_nul(&untracked_out).is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "the working copy has uncommitted changes: commit or stash them before pull",
-        ));
-    }
+    refuse_uncommitted_including_ignored(wc)?;
     if !dry_run.allow(&format!("pull working copy {}/{}", wc.project, wc.package)) {
         record_pull_plan(wc, client, dry_run)?;
         return Ok(None);
@@ -10419,24 +10462,23 @@ pub fn pull(
     let outcome = rebase_onto(wc, &new_root)?;
     match outcome.conflicts {
         None => {
-            git_config_set(&wc.root, "base-rev", &own_rev)?;
-            git_config_set(&wc.root, "base-srcmd5", &own_srcmd5)?;
+            let old_base = wc.base.clone();
+            record_base(
+                wc,
+                &Base::Obs {
+                    rev: own_rev.clone(),
+                    srcmd5: own_srcmd5.clone(),
+                },
+            )?;
             refresh_mtimes(wc)?;
             let report = PullReport {
                 updated: true,
                 old_baserev,
                 new_baserev,
-                old_base: wc.base.clone(),
-                new_base: Base::Obs {
-                    rev: own_rev.clone(),
-                    srcmd5: own_srcmd5.clone(),
-                },
+                old_base,
+                new_base: wc.base.clone(),
                 conflicts: Vec::new(),
                 stash_remaining: outcome.stash_remaining,
-            };
-            wc.base = Base::Obs {
-                rev: own_rev,
-                srcmd5: own_srcmd5,
             };
             Ok(Some(report))
         }
@@ -10556,7 +10598,7 @@ fn restore_autostash(wc: &WorkingCopy) -> Result<(), GeectlError> {
     let Some(entry) = autostash_entries(wc)?.into_iter().next() else {
         return Ok(());
     };
-    let (pop_ok, _, pop_stderr) = git_status(&wc.root, "stash", &["pop", "--index", &entry], &[])?;
+    let (pop_ok, pop_stderr) = pop_stash_entry(wc, &entry, true)?;
     if pop_ok {
         return Ok(());
     }
@@ -10648,8 +10690,7 @@ fn adopt_pending_target(wc: &mut WorkingCopy) -> Result<bool, GeectlError> {
                     ));
                 }
             }
-            git_config_set(&wc.root, "base-rev", &target)?;
-            wc.base = Base::Git { head: target };
+            record_base(wc, &Base::Git { head: target })?;
             clear_pending_base_rev(&wc.root)?;
             pending_applied = true;
         }
@@ -10826,12 +10867,7 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
         )?;
         let stashed = !split_nul(&unstaged).is_empty();
         if stashed {
-            git(
-                &wc.root,
-                "stash",
-                &["push", "--keep-index", "-m", "geectl resolve"],
-                &[],
-            )?;
+            push_named_stash(wc, true)?;
         }
         let (success, _, stderr) =
             // `git rebase --continue` rejects `--no-verify`
@@ -10844,11 +10880,12 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
             // the stash: that is reported, not swallowed — the
             // agent would otherwise only see the conflict and
             // never know the stash entry is still there.
-            let pop_failed = if stashed {
-                git(&wc.root, "stash", &["pop"], &[]).is_err()
-            } else {
-                false
-            };
+            let mut pop_failed = false;
+            if stashed {
+                if let Some(entry) = autostash_entries(wc)?.into_iter().next() {
+                    pop_failed = !pop_stash_entry(wc, &entry, false)?.0;
+                }
+            }
             let still = unmerged_files(wc)?;
             if pop_failed && !still.is_empty() {
                 return Err(GeectlError::new(
@@ -10898,26 +10935,30 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
                         "the working copy root commit is not a geectl base commit",
                     )
                 })?;
-                git_config_set(&wc.root, "base-rev", &rev)?;
-                git_config_set(&wc.root, "base-srcmd5", &srcmd5)?;
-                wc.base = Base::Obs { rev, srcmd5 };
+                record_base(wc, &Base::Obs { rev, srcmd5 })?;
             }
             Backend::Git => {
-                git_config_set(&wc.root, "base-rev", &target)?;
+                record_base(
+                    wc,
+                    &Base::Git {
+                        head: target.clone(),
+                    },
+                )?;
                 repoint_pinned_scmsync_url(wc, &target)?;
-                wc.base = Base::Git { head: target };
             }
         }
         if stashed {
-            let (pop_ok, _, pop_stderr) = git_status(&wc.root, "stash", &["pop"], &[])?;
-            if !pop_ok {
-                return Err(GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!(
-                        "the rebase finished, but the stashed worktree changes could not be restored (they stay in the stash): {}",
-                        bounded(&pop_stderr).trim()
-                    ),
-                ));
+            if let Some(entry) = autostash_entries(wc)?.into_iter().next() {
+                let (pop_ok, pop_stderr) = pop_stash_entry(wc, &entry, false)?;
+                if !pop_ok {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "the rebase finished, but the stashed worktree changes could not be restored (they stay in the stash as {entry}): {}",
+                            bounded(&pop_stderr).trim()
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -16478,6 +16519,26 @@ mod tests {
     }
 
     #[test]
+    fn restore_autostash_restores_a_resolve_stash() {
+        // The unified stash discipline: resolve() pushes under
+        // the same `geectl autostash` message rebase_onto uses,
+        // so an entry a failed resolve strands is restored by a
+        // later resolve's no-conflicts arm instead of sitting in
+        // the list no restorer recognises.
+        let dir = TempDirGuard::new("restore-resolve-stash");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "foo.spec", "Name: edited\n");
+        push_named_stash(&wc, true).unwrap();
+        assert_eq!(autostash_entries(&wc).unwrap().len(), 1);
+        restore_autostash(&wc).unwrap();
+        assert_eq!(read_file(&dir.path, "foo.spec"), "Name: edited\n");
+        assert!(autostash_entries(&wc).unwrap().is_empty());
+        let _ = dir;
+    }
+
+    #[test]
     fn resolve_reports_a_stranded_stash_when_continue_fails() {
         let http = gtxt_http();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16520,7 +16581,7 @@ mod tests {
         assert!(message.contains("g.txt"), "message: {message}");
         // The stash entry is still there, holding the edit.
         let stash = git(&wc.root, "stash", &["list"], &[]).unwrap();
-        assert!(stash.contains("geectl resolve"), "stash: {stash}");
+        assert!(stash.contains("geectl autostash"), "stash: {stash}");
         let _ = dir;
     }
 
@@ -16621,7 +16682,7 @@ mod tests {
         );
         // The stash entry is still there, holding the edit.
         let stash = git(&wc.root, "stash", &["list"], &[]).unwrap();
-        assert!(stash.contains("geectl resolve"), "stash: {stash}");
+        assert!(stash.contains("geectl autostash"), "stash: {stash}");
         let _ = dir;
     }
 
