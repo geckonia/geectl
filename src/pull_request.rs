@@ -2619,7 +2619,9 @@ impl<'a> PullRequestClient<'a> {
     /// merge: the merge stands, nothing is declined, and the
     /// forward stays retryable by a direct submit from the devel
     /// project. A cleanup that cannot run is never an error: it is
-    /// reported in the outcome. In dry-run nothing merges, so
+    /// reported in the outcome. The validator registry is resolved
+    /// before the merge lands on the OBS arm, so a client without
+    /// one fails before anything mutates. In dry-run nothing merges, so
     /// nothing is forwarded either — the outcome records the
     /// forward as planned.
     pub fn merge_with_forward(
@@ -2652,6 +2654,15 @@ impl<'a> PullRequestClient<'a> {
                     ));
                 }
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
+                // The registry is resolved before the merge lands:
+                // a read-only client merge is a mutating POST, and
+                // a client without a registry must fail before
+                // anything mutates, not after the merge and cleanup
+                // already ran. The CLI always wires a registry, so
+                // this changes nothing there; an unwired library
+                // client fails closed earlier. The forward below
+                // reuses the resolved registry.
+                let validators = self.validators_for_filing()?;
                 let outcome =
                     self.merge(reference, options.comment, None, options.force, dry_run)?;
                 // The cleanup runs with its own dry-run mode so its
@@ -2679,7 +2690,7 @@ impl<'a> PullRequestClient<'a> {
                         &id.to_string(),
                         options.forward_message,
                         options.allow_missing_factory_deps,
-                        self.validators_for_filing()?,
+                        validators,
                         dry_run,
                     )
                     .map(MergeForwardOutcome::Obs)
@@ -11486,6 +11497,7 @@ please fix this</comment></comments>"#,
         let obs = obs_client(&http);
         let dry = DryRun::new(true);
         let outcome = act_client(Some(&obs), None)
+            .with_validators(ValidatorRegistry::new())
             .merge_with_forward(&obs_ref(), &merge_options(), &dry)
             .unwrap();
         assert!(outcome.status.is_none());
@@ -11513,6 +11525,25 @@ please fix this</comment></comments>"#,
         assert!(http.post_calls().is_empty());
         assert_eq!(dry.plan().len(), 1);
         assert!(dry.plan()[0].contains("to accepted"));
+    }
+
+    #[test]
+    fn merge_with_forward_obs_without_a_registry_fails_before_the_merge() {
+        // A client without a validator registry must fail before
+        // the merge lands: the merge is a mutating POST, and a
+        // failure after it would leave a landed merge behind.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let err = act_client(Some(&obs), None)
+            .merge_with_forward(&obs_ref(), &merge_options(), &DryRun::new(false))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("without a source-vs-base validator registry"),
+            "unwired client fails on the registry: {err}"
+        );
+        assert!(http.post_calls().is_empty());
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
