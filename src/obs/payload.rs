@@ -21,6 +21,7 @@ use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::{flatten_one_line, strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::local_build::{local_build_for_check, UrlDownloader};
 use crate::maintainership::Maintainership;
 use crate::obs_name::{is_home_project, is_plausible_devel_target, valid_obs_name};
 use crate::pull_request::{
@@ -29,11 +30,12 @@ use crate::pull_request::{
 use crate::spec::{parse_spec, SpecInfo};
 use crate::text::has_suffix_ci;
 use crate::validators::{
-    partition_findings, target_kind_for, EffectivePackage, Finding, ValidationCtx,
-    ValidatorRegistry, ValidatorReport,
+    has_downloadable_url_sources, partition_findings, refuse_for_missing_podman, target_kind_for,
+    EffectivePackage, Finding, ListingCommitted, ValidationCtx, ValidatorRegistry, ValidatorReport,
 };
 use crate::xml::xml_escape;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -5129,14 +5131,47 @@ impl<'a> SrFiling<'a> {
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
-        let (errors, warnings) = partition_findings(registry.run(
-            &source_view,
-            target_view.as_ref(),
-            ValidationCtx {
-                target_kind: Some(target_kind_for(&payload.target_project)),
-                ..ValidationCtx::default()
-            },
-        ));
+        // The URL validator downloads through a constructed
+        // local-build vertical, with the committed md5s from the
+        // listing the view already read (expanded when linked).
+        // When podman is absent the downloads cannot run, so the
+        // ctx carries no downloader and the validator reports
+        // `skipped` instead of failing the mechanism; the
+        // two-stage rule (§5) refuses registry errors first,
+        // otherwise a missing podman. A package with no URL
+        // source never constructs a vertical or probes podman.
+        let has_url_sources = has_downloadable_url_sources(&source_view);
+        let downloader_vertical = if has_url_sources {
+            Some(local_build_for_check(&self.debug, self.obs)?)
+        } else {
+            None
+        };
+        let podman_available = downloader_vertical
+            .as_ref()
+            .map(|vertical| vertical.podman_available())
+            .unwrap_or(true);
+        let md5s: HashMap<String, String> = source_listing
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .md5
+                    .as_ref()
+                    .map(|md5| (entry.name.clone(), md5.clone()))
+            })
+            .collect();
+        let committed = ListingCommitted::new(&md5s);
+        let downloader: Option<&(dyn UrlDownloader + Send + Sync)> = match &downloader_vertical {
+            Some(vertical) if podman_available => Some(vertical),
+            _ => None,
+        };
+        let ctx = ValidationCtx {
+            target_kind: Some(target_kind_for(&payload.target_project)),
+            downloader,
+            committed: Some(&committed),
+        };
+        let (errors, warnings) =
+            partition_findings(registry.run(&source_view, target_view.as_ref(), ctx));
         if !errors.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -5150,16 +5185,17 @@ impl<'a> SrFiling<'a> {
                 ),
             ));
         }
+        if refuse_for_missing_podman(&errors, has_url_sources, podman_available) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to submit {source} to {target}: podman is required to verify URL Source: entries but was not found",
+                ),
+            ));
+        }
         *self.validator_report.borrow_mut() = ValidatorReport::new(
             warnings,
-            registry.skipped(
-                &source_view,
-                target_view.as_ref(),
-                ValidationCtx {
-                    target_kind: Some(target_kind_for(&payload.target_project)),
-                    ..ValidationCtx::default()
-                },
-            ),
+            registry.skipped(&source_view, target_view.as_ref(), ctx),
         );
         Ok(())
     }
@@ -11376,6 +11412,54 @@ mod tests {
         let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
+    }
+
+    #[test]
+    fn check_source_validators_passes_without_a_downloader_when_no_url_sources_exist() {
+        // No URL Source: anywhere: no vertical is constructed and
+        // no podman probe runs, so the check passes on any host —
+        // a runner with no podman files the same filing. The
+        // local tarball rides the listing so the source-files
+        // validator resolves the Source: entry.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing.check_source_validators(&factory_payload()).unwrap();
+        assert!(filing.validator_findings().is_empty());
+        assert!(
+            !filing
+                .validator_skipped()
+                .iter()
+                .any(|line| line.contains("source-urls")),
+            "no URL check ran: {:?}",
+            filing.validator_skipped()
+        );
     }
 
     #[test]
