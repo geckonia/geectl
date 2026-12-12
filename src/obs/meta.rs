@@ -874,13 +874,24 @@ struct SpecMeta {
 
 /// Read the title, URL, and description from a spec file, like osc's
 /// `read_meta_from_spec`: the first `Summary:` and `Url:` lines
-/// (case insensitive) and the first bare `%description` section,
-/// whose lines run until a line starting with `%`. An absent or
-/// empty value clears the field, like osc.
+/// and the first bare `%description` section, whose lines run
+/// until a line starting with `%`. An absent or empty value
+/// clears the field, like osc. The tag scan stays its own reader
+/// instead of the shared `parse_spec`: rpm and osc read tags
+/// case-insensitively, and real specs spell the URL tag `Url:`
+/// as well as `URL:` — `parse_spec` is case-sensitive by design,
+/// so routing the meta read through it would drop the URL of
+/// every `Url:` spec. What the scan shares with `parse_spec` is
+/// the `%changelog` stop: a tag inside changelog prose is not a
+/// tag. The `%description` body stays hand-rolled too, since it
+/// is not in `parse_spec`'s output.
 fn parse_spec_meta(spec: &str) -> SpecMeta {
     let mut title = None;
     let mut url = None;
     for line in spec.lines() {
+        if is_changelog_section(line) {
+            break;
+        }
         if title.is_none() {
             title = spec_tag(line, "Summary");
         }
@@ -924,6 +935,15 @@ fn spec_tag(line: &str, tag: &str) -> Option<String> {
     let rest = line[tag.len()..].trim_start();
     let value = rest.strip_prefix(':')?;
     Some(value.trim().to_string())
+}
+
+/// True when `line` starts the `%changelog` section: the prose
+/// after it carries no tags — the same stop `parse_spec` applies.
+fn is_changelog_section(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed == "%changelog"
+        || trimmed.starts_with("%changelog ")
+        || trimmed.starts_with("%changelog\t")
 }
 
 /// True when `line` is exactly the bare section header `section`
@@ -5499,6 +5519,18 @@ mod tests {
         let parsed = parse_spec_meta("summary:   lower case\nURL : https://example.com/x\n");
         assert_eq!(parsed.title.as_deref(), Some("lower case"));
         assert_eq!(parsed.url.as_deref(), Some("https://example.com/x"));
+    }
+
+    #[test]
+    fn parse_spec_meta_tags_stop_at_the_changelog() {
+        // The `%changelog` stop is the discipline the tag scan
+        // shares with `parse_spec`: a tag inside changelog prose
+        // is not a tag.
+        let parsed = parse_spec_meta(
+            "Name: foo\nSummary: A foo package\nUrl: https://example.com/foo\n%changelog\n- Update to 2.0\n- Summary: evil\n",
+        );
+        assert_eq!(parsed.title.as_deref(), Some("A foo package"));
+        assert_eq!(parsed.url.as_deref(), Some("https://example.com/foo"));
     }
 
     #[test]

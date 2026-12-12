@@ -17,6 +17,14 @@ pub struct SpecInfo {
     /// already holds the first token.
     pub version_raw: Option<String>,
     pub license: Option<String>,
+    /// The first `URL:` line, first token only: a URL is one
+    /// token, and a trailing comment is not part of it — the same
+    /// first-token rule `version` already follows.
+    pub url: Option<String>,
+    /// The primary source: the first `Source0:` value, else the
+    /// first bare `Source:` value, first token only — the
+    /// upstream-detection read.
+    pub source0: Option<String>,
     pub has_changelog: bool,
     /// Whether the spec carries a `%check` section.
     pub has_check: bool,
@@ -133,6 +141,24 @@ pub fn parse_spec(text: &str) -> SpecInfo {
                 }
             }
         }
+        if info.url.is_none() {
+            if let Some(value) = tag_value(line, "URL") {
+                if !value.is_empty() {
+                    info.url = value.split_whitespace().next().map(str::to_string);
+                }
+            }
+        }
+        if info.source0.is_none() {
+            if let Some(value) = tag_value(line, "Source0") {
+                if !value.is_empty() {
+                    info.source0 = value.split_whitespace().next().map(str::to_string);
+                }
+            } else if let Some(value) = tag_value(line, "Source") {
+                if !value.is_empty() {
+                    info.source0 = value.split_whitespace().next().map(str::to_string);
+                }
+            }
+        }
         let trimmed = line.trim_start();
         if is_changelog_line(trimmed) {
             // The changelog prose is not spec: a `Requires:` line
@@ -213,6 +239,12 @@ impl SpecInfo {
         }
         if self.license.is_none() {
             self.license = other.license.clone();
+        }
+        if self.url.is_none() {
+            self.url = other.url.clone();
+        }
+        if self.source0.is_none() {
+            self.source0 = other.source0.clone();
         }
         self.has_changelog |= other.has_changelog;
         self.has_check |= other.has_check;
@@ -557,6 +589,26 @@ mod tests {
         let info = parse_spec("Name: foo\n%changelog\n- Version: 9.9\n");
         assert_eq!(info.version, None);
         assert_eq!(info.version_raw, None);
+    }
+
+    #[test]
+    fn parse_spec_reads_url_and_the_primary_source() {
+        // The upstream-detection read comes from the shared parser
+        // now: first occurrence, up to `%changelog`, first token
+        // for the single-token URL and source.
+        let info = parse_spec(
+            "Name: foo\nURL: https://example.com/foo # home\nSource0: foo-1.0.zip\nSource: foo-1.0.tar.gz\n",
+        );
+        assert_eq!(info.url.as_deref(), Some("https://example.com/foo"));
+        assert_eq!(info.source0.as_deref(), Some("foo-1.0.zip"));
+        // No Source0: the bare Source: is the primary source, and
+        // the first Source-ish line wins either way.
+        let info = parse_spec("Name: foo\nSource: foo-1.0.tar.gz\nSource0: foo-1.0.zip\n");
+        assert_eq!(info.source0.as_deref(), Some("foo-1.0.tar.gz"));
+        // A tag inside `%changelog` prose is not a tag.
+        let info =
+            parse_spec("Name: foo\n%changelog\n- Update to 2.0\n- URL: https://example.com/evil\n");
+        assert_eq!(info.url, None);
     }
 
     #[test]

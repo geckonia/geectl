@@ -172,6 +172,29 @@ impl PackageSnapshot {
             .collect()
     }
 
+    /// The first spec file, in `spec_names` order: the spec the
+    /// generator, the NEWS lookup, and the upstream lookup all
+    /// read as "the spec" of a snapshot.
+    pub fn first_spec_name(&self) -> Option<&str> {
+        self.spec_names().first().copied()
+    }
+
+    /// The first spec, parsed: the same prelude every reader
+    /// shares, instead of each resolving `spec_names().first()`
+    /// and parsing it again.
+    pub fn first_spec(&self) -> Option<SpecInfo> {
+        self.first_spec_name()
+            .map(|name| parse_spec(&self.files[name]))
+    }
+
+    /// The `.changes` file the first spec names: the spec stem
+    /// with `.changes`, the fallback the generate leaf and the
+    /// SubmissionCarriesEntry file both use.
+    pub fn first_spec_changes_name(&self) -> Option<String> {
+        self.first_spec_name()
+            .map(|spec| format!("{}.changes", stem(spec, ".spec")))
+    }
+
     pub fn changes_names(&self) -> Vec<&str> {
         self.files
             .keys()
@@ -1643,12 +1666,7 @@ fn check_target_rules(
                 .first()
                 .copied()
                 .map(str::to_string)
-                .or_else(|| {
-                    local
-                        .spec_names()
-                        .first()
-                        .map(|spec| format!("{}.changes", stem(spec, ".spec")))
-                })
+                .or_else(|| local.first_spec_changes_name())
                 .unwrap_or_default(),
             line: 0,
             upper_line: None,
@@ -5236,6 +5254,33 @@ mod tests {
         let tags = license_tokens_in_tag("GPL-3.0-only AND LGPL-2.1-or-later");
         assert!(tags.contains("GPL-3.0"));
         assert!(tags.contains("LGPL-2.1"));
+    }
+
+    #[test]
+    fn first_spec_names_the_first_spec_and_its_changes_file() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("bar.spec", "Name: bar\nVersion: 1.0\n"),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        // `spec_names` orders the names, so the alphabetically
+        // first spec is the snapshot's spec.
+        assert_eq!(local.first_spec_name(), Some("bar.spec"));
+        assert_eq!(
+            local.first_spec().and_then(|spec| spec.name),
+            Some("bar".to_string())
+        );
+        assert_eq!(
+            local.first_spec_changes_name().as_deref(),
+            Some("bar.changes")
+        );
+        let empty = snapshot(&[("foo.changes", &changes_file("- Update to 2.0", "- Initial"))]);
+        assert_eq!(empty.first_spec_name(), None);
+        assert_eq!(empty.first_spec(), None);
+        assert_eq!(empty.first_spec_changes_name(), None);
     }
 
     #[test]

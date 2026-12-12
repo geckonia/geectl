@@ -23,7 +23,6 @@
 use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::generate::{generate, message_bullets, prepend_entry, version_is_new};
 use crate::changelog::news::{extract_news_section, find_tarball, NewsSection};
-use crate::changelog::spec::parse_spec;
 use crate::changelog::target::{resolve_changelog_target, resolve_target, Target};
 use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
 use crate::changelog::validate::{
@@ -829,11 +828,9 @@ fn fetch_target_with_client(
 /// longer distinguishes the no-news cases: the finding message only
 /// says whether news was found.
 fn lookup_news(dir: &Path, local: &PackageSnapshot) -> (Option<NewsSection>, Option<String>) {
-    let spec_names = local.spec_names();
-    let Some(spec_name) = spec_names.first() else {
+    let Some(spec) = local.first_spec() else {
         return (None, None);
     };
-    let spec = parse_spec(&local.files[*spec_name]);
     let Some(version) = spec.version else {
         return (None, None);
     };
@@ -861,11 +858,10 @@ enum FirstUpstream {
 }
 
 fn first_upstream(local: &PackageSnapshot, service_text: Option<&str>) -> FirstUpstream {
-    let spec_names = local.spec_names();
-    let Some(spec_name) = spec_names.first() else {
+    let Some(spec_name) = local.first_spec_name() else {
         return FirstUpstream::NoSpec;
     };
-    let spec_text = &local.files[*spec_name];
+    let spec_text = &local.files[spec_name];
     match detect_source(spec_text, service_text) {
         Some(source) => FirstUpstream::Source(source),
         None => FirstUpstream::NoUpstream,
@@ -1661,16 +1657,10 @@ fn run_generate(
         news.as_ref(),
         &messages,
     )?;
-    let spec_name = local
-        .spec_names()
-        .first()
-        .copied()
-        .unwrap_or("")
-        .to_string();
-    let changes_name = format!(
-        "{}.changes",
-        spec_name.strip_suffix(".spec").unwrap_or(&spec_name)
-    );
+    // A spec-less snapshot still names `.changes`, as before.
+    let changes_name = local
+        .first_spec_changes_name()
+        .unwrap_or_else(|| ".changes".to_string());
     let mut payload = json!({
         "dir": dir.display().to_string(),
         "target_project": match &target {
