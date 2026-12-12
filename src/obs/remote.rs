@@ -1,7 +1,9 @@
 use super::build::xml_attr;
 use super::build::{has_blank_element, xml_split_element};
 use super::build_link_meta;
-use super::common::{parse_obsinfo_commit, parse_obsinfo_scmsync};
+use super::common::{
+    malformed_xml_document, open_xml_document, parse_obsinfo_commit, parse_obsinfo_scmsync,
+};
 use super::element_text;
 use super::elements;
 use super::filter_history;
@@ -80,7 +82,6 @@ use crate::url::build_url;
 use crate::xml::find_attr;
 use crate::xml::find_tag_end;
 use crate::xml::scan_tag;
-use crate::xml::skip_xml_prolog;
 use crate::xml::strip_xml_misc_around_root;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_content_blank;
@@ -502,59 +503,13 @@ pub(crate) struct LinkInfo {
 /// attributes are read from the open tag only, so a linkinfo with
 /// `<linked>` children still parses.
 pub(crate) fn parse_linkinfo(body: &str) -> Result<Option<LinkInfo>, GeectlError> {
-    let body = body.trim();
-    // A malformed linkinfo response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <directory> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS directory response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <directory> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <directory>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    if after_open[..end].trim_end().ends_with('/') {
+    let malformed = || malformed_xml_document(body, "directory", "directory");
+    let doc = open_xml_document(body, "directory", "directory")?;
+    let Some(inner) = doc.inner else {
         // Self-closing `<directory .../>`: no children, no linkinfo.
         return Ok(None);
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
     };
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let mut rest = &inner[..close];
+    let mut rest = inner;
     while let Some(pos) = rest.find("<linkinfo") {
         let after_tag = &rest[pos + "<linkinfo".len()..];
         let Some(first) = after_tag.chars().next() else {
@@ -830,57 +785,9 @@ pub(crate) type DirectoryRev = (Option<String>, Option<String>, Option<String>);
 /// for an expanded fetch it is the revision to pin, where `rev`
 /// is only the revision number.
 pub(crate) fn parse_directory_rev(body: &str) -> Result<DirectoryRev, GeectlError> {
-    let body = body.trim();
-    // A malformed response still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS directory response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version=\"1.0\"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let tag = &after_open[..end];
-    let self_closing = tag.ends_with('/');
+    let malformed = || malformed_xml_document(body, "directory", "directory");
+    let doc = open_xml_document(body, "directory", "directory")?;
+    let tag = doc.open_tag;
     let rev = find_attr(tag, "rev");
     let vrev = find_attr(tag, "vrev");
     // The srcmd5 is a checksum, not free text: a value that is
@@ -891,19 +798,6 @@ pub(crate) fn parse_directory_rev(body: &str) -> Result<DirectoryRev, GeectlErro
         Some(_) => return Err(malformed()),
         None => None,
     };
-    let rest = &after_open[end + 1..];
-    if self_closing {
-        if !rest.trim().is_empty() {
-            return Err(malformed());
-        }
-        return Ok((rev, vrev, srcmd5));
-    }
-    let Some(close) = rest.find("</directory>") else {
-        return Err(malformed());
-    };
-    if !rest[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
     Ok((rev, vrev, srcmd5))
 }
 
@@ -911,67 +805,13 @@ pub(crate) fn parse_directory_rev(body: &str) -> Result<DirectoryRev, GeectlErro
 /// `name` of every `<entry>`. An error when the body is not a
 /// `<directory>` document, or when an entry carries no name.
 pub(crate) fn parse_package_names(body: &str) -> Result<Vec<String>, GeectlError> {
-    let body = body.trim();
-    // A malformed listing still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS directory response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    if after_open[..end].trim_end().ends_with('/') {
+    let malformed = || malformed_xml_document(body, "directory", "directory");
+    let doc = open_xml_document(body, "directory", "directory")?;
+    let Some(inner) = doc.inner else {
         return Ok(Vec::new());
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
     };
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
     let mut names = Vec::new();
-    let mut rest = &inner[..close];
+    let mut rest = inner;
     while let Some(pos) = rest.find("<entry") {
         let after_tag = &rest[pos + "<entry".len()..];
         let Some(first) = after_tag.chars().next() else {
@@ -1062,59 +902,9 @@ fn staged_revision_ok(body: &str) -> bool {
 /// resends the list with `hash="sha256:..."` on those entries. An
 /// `<entry>` without a `name` attribute is malformed, not skippable.
 fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, GeectlError> {
-    let body = body.trim();
-    // A malformed answer still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS commitfilelist response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<directorylisting>` is not a
-    // directory element. The next character is whitespace, `/`, or `>`.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    // The opening tag ends at the first `>`.
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
+    let malformed = || malformed_xml_document(body, "directory", "commitfilelist");
+    let doc = open_xml_document(body, "directory", "commitfilelist")?;
+    let open_tag = doc.open_tag;
     let error = tag_attr(open_tag, "error");
     if let Some(error) = &error {
         if error != "missing" {
@@ -1137,7 +927,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
         Some(_) => return Err(malformed()),
         None => None,
     };
-    if open_tag.trim_end().ends_with('/') {
+    let Some(inner) = doc.inner else {
         // Self-closing `<directory .../>`: no children, so no missing
         // files and no service state.
         return Ok(CommitFilelistResponse {
@@ -1147,16 +937,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
             hash_challenge: Vec::new(),
             service_running: false,
         });
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
     };
-    // Nothing but whitespace may follow the closing tag.
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
     let mut missing = Vec::new();
     let mut hash_challenge = Vec::new();
     let mut rest = inner;
@@ -1228,59 +1009,9 @@ pub(crate) fn is_md5(value: &str) -> bool {
 /// .../>` and the like) are ignored: this parser reads files and the
 /// link target only.
 pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlError> {
-    let body = body.trim();
-    // A malformed listing still fails closed, but the error carries a
-    // bounded preview of what was received, so the failure is
-    // diagnosable instead of a bare "not a directory document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS directory response: not a <directory> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the directory element; skip it. The prolog must
-    // terminate (`?>`) — an unterminated prolog is malformed, not a
-    // missing directory.
-    let body = if let Some(after) = body.strip_prefix("<?xml") {
-        let first = after.chars().next();
-        if !matches!(first, Some(c) if c.is_whitespace() || c == '?') {
-            return Err(malformed());
-        }
-        let Some(end) = after.find("?>") else {
-            return Err(malformed());
-        };
-        after[end + 2..].trim_start()
-    } else {
-        body
-    };
-    let Some(after_open) = body.strip_prefix("<directory") else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<directorylisting>` is not a
-    // directory element. The next character is whitespace, `/`, or `>`.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    // The opening tag ends at the first `>`.
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
+    let malformed = || malformed_xml_document(body, "directory", "directory");
+    let doc = open_xml_document(body, "directory", "directory")?;
+    let open_tag = doc.open_tag;
     // The listing's srcmd5 pins the revision the entries belong to
     // (see the `srcmd5` field): read it off the opening tag once,
     // before the self-closing early return. The srcmd5 is a
@@ -1291,7 +1022,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         Some(_) => return Err(malformed()),
         None => None,
     };
-    if open_tag.trim_end().ends_with('/') {
+    let Some(inner) = doc.inner else {
         // Self-closing `<directory .../>`: no children, so no files
         // and no service state.
         return Ok(DirectoryListing {
@@ -1300,16 +1031,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             serviceinfo: None,
             srcmd5,
         });
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</directory>") else {
-        return Err(malformed());
     };
-    // Nothing but whitespace may follow the closing tag.
-    if !inner[close + "</directory>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
     let mut entries = Vec::new();
     let mut rest = inner;
     while let Some(pos) = rest.find("<entry") {
@@ -1496,62 +1218,12 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
 /// history. The entries come back in server order (oldest first); the
 /// parser preserves it.
 pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError> {
-    let body = body.trim();
-    // A malformed history response still fails closed, but the error
-    // carries a bounded preview of what was received, so the failure
-    // is diagnosable instead of a bare "not a <revisionlist> document". The
-    // preview is the debug channel's redacting preview: credential
-    // values are masked, binary bodies are never dumped, and the text
-    // is capped at DEBUG_BODY_CAP bytes.
-    let malformed = || {
-        let preview = crate::debug::format_body_preview(body);
-        let received = if preview.is_empty() {
-            "<empty response>".to_string()
-        } else {
-            preview
-        };
-        GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "unexpected OBS history response: not a <revisionlist> document; received: {received}"
-            ),
-        )
-    };
-    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
-    // before the <revisionlist> element; skip it. The prolog must terminate
-    // (`?>`) — an unterminated prolog is malformed, not a missing
-    // <revisionlist>.
-    let body = match skip_xml_prolog(body) {
-        Ok(body) => body,
-        Err(()) => return Err(malformed()),
-    };
-    let Some(after_open) = body.strip_prefix("<revisionlist") else {
-        return Err(malformed());
-    };
-    // The tag name must end here: `<revisionlists>` is not a
-    // revision list. The next character is whitespace, `/`, or `>`.
-    let Some(first) = after_open.chars().next() else {
-        return Err(malformed());
-    };
-    if !(first.is_whitespace() || first == '/' || first == '>') {
-        return Err(malformed());
-    }
-    let Some(end) = after_open.find('>') else {
-        return Err(malformed());
-    };
-    let open_tag = &after_open[..end];
-    if open_tag.trim_end().ends_with('/') {
+    let malformed = || malformed_xml_document(body, "revisionlist", "history");
+    let doc = open_xml_document(body, "revisionlist", "history")?;
+    let Some(inner) = doc.inner else {
         // Self-closing `<revisionlist/>`: no revisions.
         return Ok(Vec::new());
-    }
-    let inner = &after_open[end + 1..];
-    let Some(close) = inner.find("</revisionlist>") else {
-        return Err(malformed());
     };
-    if !inner[close + "</revisionlist>".len()..].trim().is_empty() {
-        return Err(malformed());
-    }
-    let inner = &inner[..close];
     let mut entries = Vec::new();
     let mut rest = inner;
     while let Some(pos) = rest.find("<revision") {
@@ -9278,6 +8950,19 @@ mod tests {
     }
 
     #[test]
+    fn parse_directory_rev_reads_a_blank_srcmd5_as_absent() {
+        // Blank means absent everywhere: parse_directory already reads
+        // a blank srcmd5 as absent, and the revision-pinned read must
+        // agree on the same body.
+        let body = "<directory name=\"foo\" rev=\"7\" vrev=\"1\" srcmd5=\" \"></directory>";
+        assert_eq!(
+            parse_directory_rev(body).unwrap(),
+            (Some("7".to_string()), Some("1".to_string()), None,)
+        );
+        assert_eq!(parse_directory(body).unwrap().srcmd5, None);
+    }
+
+    #[test]
     fn parse_directory_rev_rejects_non_hex_srcmd5() {
         // The srcmd5 pins the working-copy base: a non-hex value
         // is a malformed listing, never a base to record.
@@ -14932,6 +14617,9 @@ mod tests {
         assert!(parse_directory("<directory name=\"foo\"><entry name=\"x\"/>").is_err());
         // Trailing garbage after the closing tag.
         assert!(parse_directory("<directory></directory> junk").is_err());
+        // Trailing garbage after a self-closing root is malformed too:
+        // the envelope owns the trailing check in both arms.
+        assert!(parse_directory("<directory name=\"foo\"/> junk").is_err());
         // An entry without a name, or with a non-numeric size/mtime.
         // A whitespace-only name is no name: the shared `tag_attr`
         // rule reads it as absent, so the listing is malformed.
