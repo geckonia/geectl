@@ -5438,13 +5438,7 @@ impl<'a> SrFiling<'a> {
         let pairs = self.obs.open_action_request_ids_with_creators(target)?;
         Ok(pairs
             .into_iter()
-            .filter(|(id, _)| match except {
-                None => true,
-                // An id that does not parse cannot be the exempted
-                // one: it blocks, rather than being skipped on a
-                // failed comparison.
-                Some(n) => id.parse::<u64>() != Ok(n),
-            })
+            .filter(|(id, _)| Self::id_is_not_excepted(id, except))
             .collect())
     }
 
@@ -5506,13 +5500,14 @@ impl<'a> SrFiling<'a> {
                     "decision: open maintenance_incident request(s) {} already target {what}; refusing to file without a username to check ownership",
                     open.join(", ")
                 ));
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "an open maintenance_incident request already targets {what} ({}); not filing a duplicate",
-                        open.join(", ")
-                    ),
-                ));
+                self.refuse_if_open(open, &what, "maintenance_incident", except, |blocking| {
+                    format!("{what} ({})", blocking.join(", "))
+                })?;
+                // The open list is non-empty and already
+                // except-filtered, so the refusal above always
+                // errors; the check never falls through to the
+                // ownership partition without a username.
+                unreachable!("token credentials with an open incident always refuse");
             };
             let mut own: Vec<String> = Vec::new();
             let mut foreign: Vec<String> = Vec::new();
@@ -5524,16 +5519,13 @@ impl<'a> SrFiling<'a> {
                 }
             }
             if !foreign.is_empty() {
-                let foreign = foreign.join(", ");
-                self.debug.emit(&format!(
-                    "decision: open maintenance_incident request(s) {foreign} already target {what}; refusing to file"
-                ));
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "an open maintenance_incident request already targets {what} ({foreign}); not filing a duplicate"
-                    ),
-                ));
+                self.refuse_if_open(foreign, &what, "maintenance_incident", except, |blocking| {
+                    format!("{what} ({})", blocking.join(", "))
+                })?;
+                // The foreign list is non-empty, so the refusal
+                // above always errors; the check never falls
+                // through to supersede a foreign request.
+                unreachable!("a foreign open incident always refuses");
             }
             self.debug.emit(&format!(
                 "decision: open maintenance_incident request(s) {} already target {what}; superseding with the new request",
@@ -6000,22 +5992,21 @@ impl<'a> SrFiling<'a> {
             None => source_project.to_string(),
         };
         let open = self.obs.open_release_request_ids(source_project, package)?;
-        if !open.is_empty() {
-            let blocking = open.join(", ");
-            self.debug.emit(&format!(
-                "decision: open release request(s) {blocking} already target {what}; refusing to file"
-            ));
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+        self.refuse_if_open(open, &what, "release", None, |blocking| {
+            format!("{what} ({})", blocking.join(", "))
+        })
+        .map_err(|err| {
+            // The remedy names the next step: decline the open
+            // release, then file again — the same wrap the
+            // maintenance-release filing applies to its refusal.
+            GeectlError::new(
+                err.kind(),
                 format!(
-                    "an open release request already targets {what} ({blocking}); not filing a duplicate; decline the open request first, then file again"
+                    "{}; decline the open request first, then file again",
+                    err.context
                 ),
-            ));
-        }
-        self.debug.emit(&format!(
-            "decision: no open release request targets {what}; filing"
-        ));
-        Ok(())
+            )
+        })
     }
 
     /// File `payload` as a change devel request: move the devel
@@ -6332,6 +6323,69 @@ impl<'a> SrFiling<'a> {
     /// `home:alice:branches:foo/foo`. A declined request is closed
     /// and does not block — only `new`/`review` requests are in the
     /// search.
+    /// Whether `id` survives the exempted-refile-id filter: an id
+    /// that does not parse cannot be the exempted one — it blocks,
+    /// rather than being skipped on a failed comparison.
+    fn id_is_not_excepted(id: &str, except: Option<u64>) -> bool {
+        match except {
+            None => true,
+            Some(n) => id.parse::<u64>() != Ok(n),
+        }
+    }
+
+    /// Drop the exempted refile id from a list of open request ids.
+    fn without_except(ids: Vec<String>, except: Option<u64>) -> Vec<String> {
+        ids.into_iter()
+            .filter(|id| Self::id_is_not_excepted(id, except))
+            .collect()
+    }
+
+    /// Refuse when any of `ids` — open requests, minus the exempted
+    /// refile id — already targets `what`: the one dedup refusal,
+    /// with the except-filter and the "not filing a duplicate"
+    /// wording shared. `display` renders the blocking list for the
+    /// refusal: the plain "{what} ({ids})" form, or the matched
+    /// family members for a multi-action filing, which names the
+    /// open request's target package instead of repeating the
+    /// filing target.
+    fn refuse_if_open(
+        &self,
+        ids: Vec<String>,
+        what: &str,
+        action_type: &str,
+        except: Option<u64>,
+        display: impl Fn(&[String]) -> String,
+    ) -> Result<(), GeectlError> {
+        let blocking = Self::without_except(ids, except);
+        if blocking.is_empty() {
+            self.debug.emit(&format!(
+                "decision: no open {action_type} request targets {what}; filing"
+            ));
+            return Ok(());
+        }
+        let display = display(&blocking);
+        self.debug.emit(&format!(
+            "decision: open {action_type} request(s) {} already target {what}; refusing to file",
+            blocking.join(", ")
+        ));
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "an open {action_type} request already targets {display}; not filing a duplicate"
+            ),
+        ))
+    }
+
+    /// Refuse when an open request already matches `target` exactly.
+    /// The search filters on the action type server-side; the parser
+    /// re-checks the type and narrows by shape (delete target shape,
+    /// incident release project) where the search cannot. `except`,
+    /// when set, is the request the refile flow is about to
+    /// supersede: it is open by definition and does not block.
+    /// `what` names the target in the refusal, e.g.
+    /// `home:alice:branches:foo/foo`. A declined request is closed
+    /// and does not block — only `new`/`review` requests are in the
+    /// search.
     fn check_no_open_action_request(
         &self,
         target: &ActionTarget<'_>,
@@ -6339,39 +6393,9 @@ impl<'a> SrFiling<'a> {
         except: Option<u64>,
     ) -> Result<(), GeectlError> {
         let open = self.obs.open_action_request_ids(target)?;
-        let blocking: Vec<&String> = open
-            .iter()
-            .filter(|id| match except {
-                None => true,
-                // An id that does not parse cannot be the exempted
-                // one: it blocks, rather than being skipped on a
-                // failed comparison.
-                Some(n) => id.parse::<u64>() != Ok(n),
-            })
-            .collect();
-        if !blocking.is_empty() {
-            let blocking = blocking
-                .iter()
-                .map(|id| id.as_str())
-                .collect::<Vec<&str>>()
-                .join(", ");
-            self.debug.emit(&format!(
-                "decision: open {} request(s) {blocking} already target {what}; refusing to file",
-                target.action_type
-            ));
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "an open {} request already targets {what} ({blocking}); not filing a duplicate",
-                    target.action_type
-                ),
-            ));
-        }
-        self.debug.emit(&format!(
-            "decision: no open {} request targets {what}; filing",
-            target.action_type
-        ));
-        Ok(())
+        self.refuse_if_open(open, what, target.action_type, except, |blocking| {
+            format!("{what} ({})", blocking.join(", "))
+        })
     }
 
     /// The [`check_no_open_action_request`] refusal over a
@@ -6398,44 +6422,25 @@ impl<'a> SrFiling<'a> {
                     ),
                 )
             })?;
-        let blocking: Vec<(String, Option<String>)> = open
-            .into_iter()
-            .filter(|(id, _)| match except {
-                None => true,
-                // An id that does not parse cannot be the exempted
-                // one: it blocks, rather than being skipped on a
-                // failed comparison.
-                Some(n) => id.parse::<u64>() != Ok(n),
-            })
-            .collect();
-        if !blocking.is_empty() {
-            let blocking = blocking
+        // The refusal names the matched family member — the open
+        // request's target package — not the filing target, so a
+        // filing refused on `foo.19707` says so instead of
+        // repeating `foo`. The display is resolved from the
+        // pre-fetched pairs by id, after the shared filter drops
+        // the exempted refile id.
+        let ids: Vec<String> = open.iter().map(|(id, _)| id.clone()).collect();
+        self.refuse_if_open(ids, what, target.action_type, except, |blocking| {
+            blocking
                 .iter()
-                .map(|(id, package)| match package {
-                    Some(package) => {
+                .map(|id| match open.iter().find(|(oid, _)| oid == id) {
+                    Some((_, Some(package))) => {
                         format!("{}/{} ({})", target.target_project, package, id)
                     }
-                    None => format!("{what} ({id})"),
+                    _ => format!("{what} ({id})"),
                 })
-                .collect::<Vec<String>>()
-                .join(", ");
-            self.debug.emit(&format!(
-                "decision: open {} request(s) {blocking} already target {what}; refusing to file",
-                target.action_type
-            ));
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "an open {} request already targets {blocking}; not filing a duplicate",
-                    target.action_type
-                ),
-            ));
-        }
-        self.debug.emit(&format!(
-            "decision: no open {} request targets {what}; filing",
-            target.action_type
-        ));
-        Ok(())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
     }
 
     /// The shared refile flow: file first, then supersede the old
