@@ -40,9 +40,9 @@
 //! server sent permissions, while admin and pull stay JSON-only.
 //! The JSON payload remains the complete record in every case.
 
-use crate::auth::{url_for_alias, Credentials, EnvGiteaAuth};
+use crate::auth::Credentials;
 use crate::cli_pull_request::payload_json;
-use crate::config::{self, DEFAULT_GITEA_URL};
+use crate::config::DEFAULT_GITEA_URL;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
@@ -1349,58 +1349,18 @@ pub(crate) fn gitea_client<'a>(
     instance: Option<&str>,
     live: bool,
 ) -> Result<GiteaClient<'a>, GeectlError> {
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    let effective = config::effective_config(&file_config)?;
-    // Unreachable by construction — effective_config always yields
-    // Some(gitea_url) — but kept as a defensive default rather than
-    // an unwrap: a config change must not turn into a panic here.
-    let base = effective
-        .config
-        .gitea_url
-        .as_deref()
-        .unwrap_or(DEFAULT_GITEA_URL);
-    // Both arguments are `base`: it is the effective URL
-    // (environment, then config file, then default), so the plain
-    // variables belong to it. A second URL must never be resolved
-    // here as its own default — resolve it with this `base` as
-    // `default_url` instead, or the default's token would be
-    // forwarded to that host.
-    // With `--instance` the flag selects the account: strictly the
-    // alias's own token variables, failing closed on an unknown
-    // alias or a missing token — the plain variables never apply
-    // here. Without it, the per-URL resolution: the matching
-    // alias's variables when one matches, else the plain variables.
-    // The alias is validated before the dry-run gate below: an
-    // unknown alias must fail as unknown-instance even when
-    // nothing is configured — otherwise the gate would match
-    // first and plan anonymously against a typoed alias.
-    if let Some(alias) = instance {
-        let _ = url_for_alias(&file_config.instances, alias)?;
-    }
-    // A dry run with no token configured for any scope plans with
-    // none instead: the planning client is unreachable otherwise,
-    // and the strict resolve would fail a plan on a credential
-    // it would throw away.
-    let credentials = match instance {
-        Some(_) if !live && !EnvGiteaAuth::gitea_has_any_token(&file_config.instances)? => {
-            Credentials::None
-        }
-        Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, &file_config.instances)?,
-        None => EnvGiteaAuth::credentials_for_url(base, base, &file_config.instances)?,
-    };
+    let (base, instances, credentials) = crate::cli_arms::resolve_gitea_for_plan(live, instance)?;
     // A dry-run plan reads to plan against and files nothing, so
     // it needs no token: with none configured, the planning client
     // reads public repositories unauthenticated. Live, a missing
     // token fails closed with the alias-aware guidance.
     let client = match credentials {
-        Credentials::None if !live => GiteaClient::with_base_planning(http, base)?,
+        Credentials::None if !live => GiteaClient::with_base_planning(http, &base)?,
         Credentials::None => {
-            let credentials =
-                require_credentials_for_url(credentials, base, base, &file_config.instances)?;
-            GiteaClient::with_base(http, base, credentials)?
+            let credentials = require_credentials_for_url(credentials, &base, &base, &instances)?;
+            GiteaClient::with_base(http, &base, credentials)?
         }
-        credentials => GiteaClient::with_base(http, base, credentials)?,
+        credentials => GiteaClient::with_base(http, &base, credentials)?,
     };
     Ok(client.with_debug(debug.clone()))
 }

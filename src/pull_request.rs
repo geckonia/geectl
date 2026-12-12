@@ -49,12 +49,10 @@ pub enum PullRequestBackend {
 
 impl PullRequestBackend {
     /// The lowercase spelling of this backend, as it appears in
-    /// `--backend` filters.
+    /// `--backend` filters: the one spelling in
+    /// [`crate::backend::Arm`].
     pub fn as_str(&self) -> &'static str {
-        match self {
-            PullRequestBackend::Obs => "obs",
-            PullRequestBackend::Gitea => "gitea",
-        }
+        crate::backend::Arm::from(*self).as_str()
     }
 }
 
@@ -64,14 +62,7 @@ impl FromStr for PullRequestBackend {
     /// Parse the lowercase spelling (`obs`, `gitea`). Anything else
     /// is an invalid input naming the backend.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        match input {
-            "obs" => Ok(PullRequestBackend::Obs),
-            "gitea" => Ok(PullRequestBackend::Gitea),
-            _ => Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("unknown pull-request backend: {input:?}"),
-            )),
-        }
+        crate::backend::parse_backend(input, "pull-request backend").map(PullRequestBackend::from)
     }
 }
 
@@ -1239,21 +1230,26 @@ pub struct PullRequestSearchResult {
     pub skipped_items: Vec<SkippedSearchItem>,
 }
 
-/// One global-search item skipped on a failed read-back: the
-/// reference the search answer carried, and the error that
-/// skipped it. The kind stays structured — the error is never
-/// reduced to a bare string — so a caller can tell a deleted
-/// pull request from a failure that should have aborted the
-/// search.
+/// One item skipped on a failed read-back: the reference the
+/// search answer carried, and the error that skipped it. The
+/// kind stays structured — the error is never reduced to a bare
+/// string — so a caller can tell a deleted item from a failure
+/// that should have aborted the search. One shape for the
+/// pull-request search and the memberships list, so the two
+/// surfaces' JSON cannot drift.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkippedSearchItem {
-    /// The skipped pull request.
-    pub reference: PullRequestRef,
+pub struct SkippedItem<R> {
+    /// The skipped reference.
+    pub reference: R,
     /// The kind of the error that skipped it.
     pub kind: ErrorKind,
     /// Why the read-back failed.
     pub error: String,
 }
+
+/// One global-search item skipped on a failed read-back: the
+/// skipped reference is a pull request.
+pub type SkippedSearchItem = SkippedItem<PullRequestRef>;
 
 /// What to file: a submit request or a Gitea pull request. The
 /// OBS arm carries the whole payload; the Gitea arm carries the

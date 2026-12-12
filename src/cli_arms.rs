@@ -19,15 +19,19 @@
 //! credentials resolves through it, with only the call site's
 //! discards predicate differing.
 
-use crate::auth::{Credentials, EnvGiteaAuth, EnvObsAuth};
+use crate::auth::{url_for_alias, Credentials, EnvGiteaAuth, EnvObsAuth};
 use crate::config::{self, DEFAULT_GITEA_URL, DEFAULT_OBS_URL};
 use crate::debug::Debug;
 use crate::error::GeectlError;
 use crate::gitea::GiteaClient;
 use crate::http::{Timeout, UreqClient};
 use crate::obs::ObsClient;
-use crate::person::PersonBackend;
-use crate::pull_request::PullRequestBackend;
+
+/// Re-exported from the library layer: the backend spelling and
+/// parse live in [`crate::backend`] so the library families can
+/// share them without importing the CLI layer; the CLI call sites
+/// keep spelling the path through here.
+pub use crate::backend::{parse_backend, unknown_value, Arm};
 
 /// The configured base URL, the config file's `[instances]`
 /// table, and the environment credentials resolution for the
@@ -136,6 +140,55 @@ fn gate_obs_credentials(
     }
 }
 
+/// The Gitea resolution for a plan: the configured base URL,
+/// the config file's `[instances]` table, and the environment
+/// token for the instance.
+pub type GiteaPlanResolution = (String, Vec<(String, String)>, Credentials);
+
+/// The absent-vs-misconfigured credential gate for Gitea, the
+/// mirror of [`resolve_obs_for_plan`]: the configured base URL,
+/// the config file's `[instances]` table, and the environment
+/// token for the instance — except that a dry-run plan with no
+/// token configured for any scope plans with none. A flagged
+/// instance stays strict whenever anything is configured
+/// anywhere — only nothing-configured-anywhere plans without
+/// one — and a half-configured, conflicting, or malformed set
+/// fails fast here with a `ConfigError`, in dry-run too. The
+/// alias is validated before the gate: an unknown alias must
+/// fail as unknown-instance even when nothing is configured —
+/// otherwise the gate would match first and plan anonymously
+/// against a typoed alias. The instances ride along so the
+/// caller's live-without-a-token refusal can name the alias's
+/// variables.
+pub fn resolve_gitea_for_plan(
+    live: bool,
+    instance: Option<&str>,
+) -> Result<GiteaPlanResolution, GeectlError> {
+    let (base, instances, resolve) = gitea_base_and_credentials(instance)?;
+    if let Some(alias) = instance {
+        let _ = url_for_alias(&instances, alias)?;
+    }
+    let credentials = gate_gitea_credentials(live, &instances, resolve)?;
+    Ok((base, instances, credentials))
+}
+
+/// The Gitea gate core: a dry-run plan with no token configured
+/// for any scope plans with none; anything set anywhere means
+/// the flagged alias's absence is a misconfiguration, and the
+/// strict resolve fails closed naming the alias's variables. A
+/// live run never takes the gate.
+fn gate_gitea_credentials(
+    live: bool,
+    instances: &[(String, String)],
+    resolve: Result<Credentials, GeectlError>,
+) -> Result<Credentials, GeectlError> {
+    if !live && !EnvGiteaAuth::gitea_has_any_token(instances)? {
+        Ok(Credentials::None)
+    } else {
+        resolve
+    }
+}
+
 /// The configured Gitea base URL, the config file's `[instances]`
 /// table, and the environment token resolution for it: the same
 /// unjudged shape as the OBS arm — the caller decides what a
@@ -156,47 +209,6 @@ pub fn gitea_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentia
         .to_string();
     let resolve = EnvGiteaAuth::credentials_for_call(&base, instance, &file_config.instances);
     Ok((base, file_config.instances, resolve))
-}
-
-/// One arm of an unscoped search, for the shared skipped-arm
-/// reason table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Arm {
-    /// OBS.
-    Obs,
-    /// Gitea.
-    Gitea,
-}
-
-impl Arm {
-    /// Why an unscoped search skipped this arm, for the payload
-    /// and the text note: the arm had no credentials configured.
-    pub fn skipped_reason(&self) -> &'static str {
-        match self {
-            Arm::Obs => "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            Arm::Gitea => {
-                "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
-            }
-        }
-    }
-}
-
-impl From<PullRequestBackend> for Arm {
-    fn from(backend: PullRequestBackend) -> Self {
-        match backend {
-            PullRequestBackend::Obs => Arm::Obs,
-            PullRequestBackend::Gitea => Arm::Gitea,
-        }
-    }
-}
-
-impl From<PersonBackend> for Arm {
-    fn from(backend: PersonBackend) -> Self {
-        match backend {
-            PersonBackend::Obs => Arm::Obs,
-            PersonBackend::Gitea => Arm::Gitea,
-        }
-    }
 }
 
 /// Build the OBS client from the effective config and the
@@ -313,8 +325,10 @@ mod tests {
     use super::*;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
-        basic_credentials, RestoreVar, TestTempDir, HOME_ENV_LOCK, OBS_ENV_LOCK,
+        basic_credentials, RestoreVar, TestTempDir, GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
     };
+    use crate::person::PersonBackend;
+    use crate::pull_request::PullRequestBackend;
 
     /// Clear every OBS credential variable the gate reads: the
     /// plain set and the `example` alias's set, so "nothing
@@ -333,6 +347,20 @@ mod tests {
             RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE"),
             RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE"),
             RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE"),
+        ]
+    }
+
+    /// Clear every Gitea token variable the gate reads: the
+    /// plain set and the `example` alias's set, so "nothing
+    /// configured anywhere" holds regardless of the ambient
+    /// environment.
+    fn clear_gitea_env() -> Vec<RestoreVar> {
+        vec![
+            RestoreVar::remove("GEECTL_GITEA_URL"),
+            RestoreVar::remove("GEECTL_GITEA_TOKEN"),
+            RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE"),
+            RestoreVar::remove("GEECTL_GITEA_TOKEN_EXAMPLE"),
+            RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE_EXAMPLE"),
         ]
     }
 
@@ -544,6 +572,117 @@ mod tests {
         );
         assert!(skipped_arm_reason(Arm::Obs).contains("OBS credentials"));
         assert!(skipped_arm_reason(Arm::Gitea).contains("Gitea token"));
+    }
+
+    #[test]
+    fn parse_backend_names_the_operation() {
+        // One spelling table, one error shape: the operation the
+        // backend was parsed for is named in the refusal.
+        assert_eq!(
+            parse_backend("obs", "pull-request backend").unwrap(),
+            Arm::Obs
+        );
+        assert_eq!(
+            parse_backend("gitea", "person-search backend").unwrap(),
+            Arm::Gitea
+        );
+        let err = parse_backend("foo", "pull-request backend").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("unknown pull-request backend: \"foo\""),
+            "{err}"
+        );
+        assert_eq!(Arm::Obs.as_str(), "obs");
+        assert_eq!(Arm::Gitea.as_str(), "gitea");
+    }
+
+    #[test]
+    fn resolve_gitea_for_plan_dry_run_without_any_token_plans_with_none() {
+        // A dry-run plan for a flagged instance with nothing
+        // configured anywhere plans without a token: the base is
+        // the configured URL, the credentials none.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("gitea-plan-none");
+        let _config = guard_example_config(&dir);
+        let _env = clear_gitea_env();
+        let (base, _, credentials) = resolve_gitea_for_plan(false, Some("example")).unwrap();
+        assert_eq!(base, DEFAULT_GITEA_URL);
+        assert!(matches!(credentials, Credentials::None));
+    }
+
+    #[test]
+    fn resolve_gitea_for_plan_dry_run_with_something_configured_stays_strict() {
+        // A plain token set anywhere means the flagged alias's
+        // absence is a misconfiguration, even for a dry-run plan:
+        // the strict failure propagates.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("gitea-stays-strict");
+        let _config = guard_example_config(&dir);
+        let _env = clear_gitea_env();
+        let _plain_token = RestoreVar::set("GEECTL_GITEA_TOKEN", "secret");
+        let err = resolve_gitea_for_plan(false, Some("example")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("GEECTL_GITEA_TOKEN_EXAMPLE"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resolve_gitea_for_plan_live_with_flagged_instance_and_nothing_configured_fails() {
+        // A live run never takes the gate: the flagged alias has
+        // no token, and nothing-configured-anywhere only excuses
+        // a dry-run plan.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("gitea-live-strict");
+        let _config = guard_example_config(&dir);
+        let _env = clear_gitea_env();
+        let err = resolve_gitea_for_plan(true, Some("example")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("GEECTL_GITEA_TOKEN_EXAMPLE"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resolve_gitea_for_plan_dry_run_resolves_the_flagged_alias_token() {
+        // The flagged alias's own token resolves, for a dry-run
+        // plan as for a live run.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("gitea-alias-token");
+        let _config = guard_example_config(&dir);
+        let _env = clear_gitea_env();
+        let _token = RestoreVar::set("GEECTL_GITEA_TOKEN_EXAMPLE", "secret");
+        let (base, _, credentials) = resolve_gitea_for_plan(false, Some("example")).unwrap();
+        assert_eq!(base, DEFAULT_GITEA_URL);
+        assert!(
+            matches!(credentials, Credentials::Bearer { ref token } if token == "secret"),
+            "{credentials:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_gitea_for_plan_unknown_alias_fails_before_the_gate() {
+        // An unknown alias fails as unknown-instance even when
+        // nothing is configured: the gate must not match first
+        // and plan anonymously against a typoed alias.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("gitea-unknown-alias");
+        let _config = guard_example_config(&dir);
+        let _env = clear_gitea_env();
+        let err = resolve_gitea_for_plan(false, Some("typo")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("unknown instance \"typo\""),
+            "{err}"
+        );
     }
 
     #[test]
