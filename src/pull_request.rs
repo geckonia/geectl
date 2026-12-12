@@ -10388,7 +10388,12 @@ please fix this</comment></comments>"#,
 
     #[test]
     fn submit_maintenance_obs_dry_run_files_nothing() {
-        let http = FakeHttp::new();
+        // The incident pre-create check runs on the dry-run path
+        // too: the search runs first and finds nothing open.
+        let http = FakeHttp::new().with_get(
+            &incident_search_url(),
+            "<collection matches=\"0\"></collection>",
+        );
         let obs = obs_client(&http);
         let submitted = act_client(Some(&obs), None)
             .submit_maintenance(
@@ -10397,7 +10402,7 @@ please fix this</comment></comments>"#,
             )
             .unwrap();
         assert!(submitted.is_none());
-        assert!(http.get_calls().is_empty());
+        assert_eq!(http.get_calls().len(), 1);
         assert!(http.post_calls().is_empty());
     }
 

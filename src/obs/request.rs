@@ -6296,6 +6296,10 @@ mod tests {
     #[test]
     fn forward_request_dry_run_resolves_the_hop_without_filing() {
         let http = FakeHttp::new()
+            .with_get(
+                &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -6357,6 +6361,10 @@ mod tests {
     #[test]
     fn forward_request_message_override_replaces_the_changes_entry() {
         let http = FakeHttp::new()
+            .with_get(
+                &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -6516,12 +6524,18 @@ mod tests {
     fn forward_request_dry_run_forwards_a_package_without_a_link_when_the_factory_devel_matches_without_a_maintenance_search(
     ) {
         // Factory is unmaintained, so the hop reads None and no
-        // credential-requiring search is issued for it (#445).
-        // No maintenance-search or hop-scoped search stub is
-        // registered: an unexpected GET fails the test loudly.
+        // maintenance search is issued for it (#445). The
+        // foreign-forward guard search runs on the dry-run path too
+        // and finds nothing open; no maintenance-search or sweep
+        // search stub is registered: an unexpected GET fails the
+        // test loudly.
         // The dry-run new-dependency check reads both specs; those
         // reads are registered below.
         let http = FakeHttp::new()
+            .with_get(
+                &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
                 FORWARD_DIR_URL,
@@ -6590,6 +6604,10 @@ mod tests {
         // proceeds, with the same dry-run plan as a meta-recorded
         // devel.
         let http = FakeHttp::new()
+            .with_get(
+                &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
                 FORWARD_DIR_URL,
@@ -6652,6 +6670,10 @@ mod tests {
         // devel — but the git index maps the package to the source:
         // the forward proceeds.
         let http = FakeHttp::new()
+            .with_get(
+                &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(
@@ -7075,6 +7097,10 @@ mod tests {
     #[test]
     fn forward_request_linkinfo_without_package_defaults_to_the_target_package() {
         let http = FakeHttp::new()
+            .with_get(
+                &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
                 FORWARD_DIR_URL,
@@ -7126,7 +7152,21 @@ mod tests {
 
     #[test]
     fn forward_request_dry_run_files_an_incident_for_a_maintained_target() {
+        // The incident pre-create check runs on the dry-run path
+        // too: the search runs first and finds nothing open.
+        let incident_search_url = {
+            let match_expr = "(state/@name='new' or state/@name='review') and action/@type='maintenance_incident' and action[source/@package='foo' and target/@project='openSUSE:Maintenance:1234']";
+            build_url(
+                "https://api.opensuse.org",
+                &["search", "request"],
+                &[("match", match_expr)],
+            )
+        };
         let http = FakeHttp::new()
+            .with_get(
+                &incident_search_url,
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(
                 FORWARD_DIR_URL,
@@ -7315,6 +7355,10 @@ mod tests {
     #[test]
     fn forward_package_dry_run_resolves_the_hop_without_filing() {
         let http = FakeHttp::new()
+            .with_get(
+                &guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
             .with_get(
