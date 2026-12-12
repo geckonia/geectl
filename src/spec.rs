@@ -55,8 +55,22 @@ pub struct SpecInfo {
     pub other_names: Vec<String>,
 }
 
+/// The line after a case-insensitive tag prefix, with leading
+/// whitespace skipped: RPM tag names are case-insensitive and an
+/// indented tag still counts — a lowercase or indented `Name:`
+/// tag used to parse as no name at all, and the rename fallback
+/// silently degraded to file-name matching.
+fn strip_tag_prefix<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let rest = line.trim_start();
+    let head = rest.get(..tag.len())?;
+    if !head.eq_ignore_ascii_case(tag) {
+        return None;
+    }
+    Some(&rest[tag.len()..])
+}
+
 fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(tag)?;
+    let rest = strip_tag_prefix(line, tag)?;
     let rest = rest.strip_prefix(':')?;
     Some(rest.trim())
 }
@@ -89,11 +103,10 @@ fn is_changelog_line(trimmed: &str) -> bool {
 
 /// The remainder of a `Version:` line, if this line is one: leading
 /// whitespace is skipped, like rpm tag parsing — an indented tag
-/// still counts.
+/// still counts — and the tag name matches case-insensitively,
+/// like every other tag here.
 fn version_line_value(line: &str) -> Option<&str> {
-    line.trim_start()
-        .strip_prefix("Version:")
-        .map(|rest| rest.trim())
+    strip_tag_prefix(line, "Version:").map(|rest| rest.trim())
 }
 
 /// Extract the Version field from a spec file: the first token of
@@ -332,7 +345,7 @@ fn is_endif_line(trimmed: &str) -> bool {
 
 /// `Source0:` / `Patch12:` forms: the tag plus digits, then `:`.
 fn numbered_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(tag)?;
+    let rest = strip_tag_prefix(line, tag)?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return None;
@@ -348,7 +361,7 @@ fn numbered_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 
 /// `Requires:` / `BuildRequires:`, with an optional `(qualifier)`.
 fn requires_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(tag)?;
+    let rest = strip_tag_prefix(line, tag)?;
     let rest = if let Some(rest) = rest.strip_prefix('(') {
         let (_, after) = rest.split_once(')')?;
         after
@@ -1003,6 +1016,26 @@ mod tests {
             Some("2.0"),
             &files
         ));
+    }
+
+    #[test]
+    fn parse_spec_reads_lowercase_and_indented_tags() {
+        // RPM tag names are case-insensitive and an indented tag
+        // still counts: a lowercase `name:` used to parse as no
+        // name at all, and the rename fallback silently degraded
+        // to file-name matching.
+        let info = parse_spec(
+            "name: foo\n  Version: 2.0\nlicense: GPL-3.0-only\nsource0: foo-2.0.tar.gz\npatch0: fix.patch\nrequires: bar\nbuildrequires: pkgconfig\n%changelog\n",
+        );
+        assert_eq!(info.name.as_deref(), Some("foo"));
+        assert_eq!(info.version.as_deref(), Some("2.0"));
+        assert_eq!(info.license.as_deref(), Some("GPL-3.0-only"));
+        assert_eq!(info.sources, ["foo-2.0.tar.gz"]);
+        assert_eq!(info.patches, ["fix.patch"]);
+        assert_eq!(info.requires, ["bar"]);
+        assert_eq!(info.build_requires, ["pkgconfig"]);
+        let indented = parse_spec("  Name: bar\nVersion: 1.0\n");
+        assert_eq!(indented.name.as_deref(), Some("bar"));
     }
 
     #[test]
