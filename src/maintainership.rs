@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::error::{ErrorKind, GeectlError};
+use crate::obs_name::RoleKind;
 
 /// The maintainers of one scope in a git project's
 /// `_maintainership.json`: the users and groups recorded for the
@@ -71,42 +72,48 @@ impl Maintainership {
         }
     }
 
+    /// The packages a user or a group maintains, sorted (the map
+    /// is ordered). A name maintaining nothing is `NotFound`,
+    /// never an empty list. `list` selects the membership list
+    /// the name must appear in; `kind` names the role for the
+    /// refusal.
+    fn packages_for(
+        &self,
+        name: &str,
+        kind: RoleKind,
+        list: fn(&MaintainerInfo) -> &[String],
+    ) -> Result<Vec<String>, GeectlError> {
+        let packages: Vec<String> = self
+            .packages
+            .iter()
+            .filter(|(_, info)| list(info).iter().any(|member| member == name))
+            .map(|(package, _)| package.clone())
+            .collect();
+        if packages.is_empty() {
+            let role = match kind {
+                RoleKind::Person => "user",
+                RoleKind::Group => "group",
+            };
+            return Err(GeectlError::new(
+                ErrorKind::NotFound,
+                format!("{role} {name:?} maintains no package in _maintainership.json"),
+            ));
+        }
+        Ok(packages)
+    }
+
     /// The packages a user maintains, sorted (the map is ordered).
     /// A user maintaining nothing is `NotFound`, never an empty
     /// list.
     pub fn packages_for_user(&self, user: &str) -> Result<Vec<String>, GeectlError> {
-        let packages: Vec<String> = self
-            .packages
-            .iter()
-            .filter(|(_, info)| info.users.iter().any(|name| name == user))
-            .map(|(package, _)| package.clone())
-            .collect();
-        if packages.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::NotFound,
-                format!("user {user:?} maintains no package in _maintainership.json"),
-            ));
-        }
-        Ok(packages)
+        self.packages_for(user, RoleKind::Person, |info| &info.users)
     }
 
     /// The packages a group maintains, sorted (the map is ordered).
     /// A group maintaining nothing is `NotFound`, never an empty
     /// list.
     pub fn packages_for_group(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        let packages: Vec<String> = self
-            .packages
-            .iter()
-            .filter(|(_, info)| info.groups.iter().any(|name| name == group))
-            .map(|(package, _)| package.clone())
-            .collect();
-        if packages.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::NotFound,
-                format!("group {group:?} maintains no package in _maintainership.json"),
-            ));
-        }
-        Ok(packages)
+        self.packages_for(group, RoleKind::Group, |info| &info.groups)
     }
 }
 

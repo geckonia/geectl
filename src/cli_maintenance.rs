@@ -424,15 +424,8 @@ enum BranchBackend {
 /// credential resolution, so an invalid flag fails as InvalidInput
 /// without credentials and without a network read.
 fn branch_backend(args: &BranchArgs) -> Result<BranchBackend, GeectlError> {
-    let backend: PullRequestBackend = args.backend.parse().map_err(|_| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "unknown maintenance backend: {:?} (expected \"obs\" or \"gitea\")",
-                args.backend
-            ),
-        )
-    })?;
+    let backend: PullRequestBackend =
+        crate::cli_arms::parse_backend(&args.backend, "maintenance backend")?.into();
     match backend {
         PullRequestBackend::Obs => {
             if args.release.is_some() {
