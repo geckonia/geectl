@@ -4150,8 +4150,13 @@ impl<'a> ObsClient<'a> {
                                     target: maintenance_project,
                                     release_project: target_project,
                                     new_id: filed.map(|filed| filed.id),
-                                    validator_findings: filing.validator_findings(),
-                                    validator_skipped: filing.validator_skipped(),
+                                    // The incident path runs no validator
+                                    // check, so the shared filing cells
+                                    // still hold the previous hop report:
+                                    // an incident hop carries empty vecs,
+                                    // never another hop findings.
+                                    validator_findings: Vec::new(),
+                                    validator_skipped: Vec::new(),
                                 })
                             })()
                         }
@@ -4553,8 +4558,9 @@ impl<'a> ObsClient<'a> {
                             target: maintenance_project,
                             release_project: target_project,
                             new_id: filed.map(|filed| filed.id),
-                            validator_findings: filing.validator_findings(),
-                            validator_skipped: filing.validator_skipped(),
+                            // The incident path runs no validator check: an incident hop carries empty vecs, never a report from a filing that never ran.
+                            validator_findings: Vec::new(),
+                            validator_skipped: Vec::new(),
                         })
                     }
                     None => {
@@ -6351,6 +6357,123 @@ mod tests {
         assert_eq!(validator_findings, &result.validator_findings);
         assert_eq!(validator_skipped, &result.validator_skipped);
     }
+
+    #[test]
+    fn forward_request_incident_hop_does_not_repeat_the_previous_hop_findings() {
+        // Two hops: the first forwards to Factory and warns that
+        // the source drops a copyright holder, the second files a
+        // maintenance incident for a maintained parent. The
+        // incident path runs no validator check, so the incident
+        // hop must carry empty vecs and the result must hold the
+        // first hop findings once, not duplicated onto the
+        // incident hop.
+        let search_url =
+            own_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let guard_url =
+            guard_search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo");
+        let leap_maintenance_url = "https://api.opensuse.org/search/project/id?match=maintenance%2Fmaintains%2F%40project%3D%27openSUSE%3ALeap%3A15.6%3AUpdate%27";
+        let dedup_match = "(state/@name=\u{27}new\u{27} or state/@name=\u{27}review\u{27}) and action/@type=\u{27}maintenance_incident\u{27} and action[source/@package=\u{27}bar\u{27} and target/@project=\u{27}openSUSE:Maintenance:1234\u{27}]";
+        let dedup_url = build_url(
+            "https://api.opensuse.org",
+            &["search", "request"],
+            &[("match", dedup_match)],
+        );
+        let request_xml = "<request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"bar\" /></action><state name=\"accepted\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /><description>Update foo to 2.0</description></request>";
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+        )
+        .with_get(FORWARD_SHOW_URL, request_xml)
+        .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
+        .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
+        .with_get(
+            FORWARD_FACTORY_SEARCH_URL,
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(&search_url, "<collection matches=\"0\"></collection>")
+        .with_get(&guard_url, "<collection matches=\"0\"></collection>")
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/bar?rev=latest",
+            "<directory><linkinfo project=\"openSUSE:Leap:15.6:Update\" package=\"bar\" /></directory>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Leap:15.6:Update/bar/_meta",
+            "<package name=\"bar\" project=\"openSUSE:Leap:15.6:Update\"><devel project=\"devel:languages:python\" package=\"bar\"/></package>",
+        )
+        .with_get(
+            leap_maintenance_url,
+            "<collection matches=\"1\"><project name=\"openSUSE:Maintenance:1234\"/></collection>",
+        )
+        .with_get(&dedup_url, "<collection matches=\"0\"></collection>")
+        .with_post_sequence(
+            FORWARD_CREATE_URL,
+            &[
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+                "<request id=\"1400002\" creator=\"scarabeus_iv\"></request>",
+            ],
+        );
+        let client = forward_client(&http);
+        let dry_run = DryRun::new(false);
+        let result = client
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
+            .unwrap();
+        assert_eq!(result.actions.len(), 2);
+        let ForwardActionResult::Forwarded {
+            validator_findings,
+            validator_skipped,
+            new_id,
+            ..
+        } = &result.actions[0]
+        else {
+            panic!("the first hop must forward, got {:?}", result.actions[0]);
+        };
+        assert_eq!(new_id.as_deref(), Some("1400001"));
+        assert_eq!(validator_findings.len(), 1);
+        assert_eq!(validator_findings[0].rule, "copyright-holder-removed");
+        assert_eq!(validator_skipped.len(), 3);
+        let ForwardActionResult::Incident {
+            source,
+            target,
+            release_project,
+            new_id,
+            validator_findings,
+            validator_skipped,
+            ..
+        } = &result.actions[1]
+        else {
+            panic!("the second hop must file an incident, got {:?}", result.actions[1]);
+        };
+        assert_eq!(source, "devel:languages:python/bar");
+        assert_eq!(target, "openSUSE:Maintenance:1234");
+        assert_eq!(release_project, "openSUSE:Leap:15.6:Update");
+        assert_eq!(new_id.as_deref(), Some("1400002"));
+        assert!(
+            validator_findings.is_empty(),
+            "the incident hop carries no findings: {validator_findings:?}"
+        );
+        assert!(
+            validator_skipped.is_empty(),
+            "the incident hop carries no skips: {validator_skipped:?}"
+        );
+        assert_eq!(result.validator_findings.len(), 1);
+        assert_eq!(result.validator_findings[0].rule, "copyright-holder-removed");
+        assert_eq!(result.validator_skipped.len(), 3);
+        assert_eq!(http.post_calls().len(), 2);
+    }
+
     #[test]
     fn forward_request_refuses_a_new_dep_missing_from_factory() {
         // The forwarded source adds `Requires: baz` over the
