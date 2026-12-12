@@ -1917,7 +1917,7 @@ fn file_request_json(
         "validator_findings": Value::Array(
             findings.iter().map(validator_finding_json).collect(),
         ),
-        "validator_skipped": validator_skipped_json(&skipped),
+        "validator_skipped": validator_skipped_json(skipped),
         "link_status": source_link_status_json(link_status),
     })
 }
