@@ -5,6 +5,8 @@
 //! the tags; a value is the rest of the line, trimmed, macros left
 //! as-is.
 
+use crate::text::has_suffix_ci;
+
 /// The parsed facts of one spec file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpecInfo {
@@ -762,7 +764,7 @@ pub(crate) fn resolves_via_obscpio(
     let base = value.rsplit('/').next().unwrap_or(value);
     let Some(suffix) = TARBALL_SUFFIXES
         .iter()
-        .find(|suffix| base.ends_with(*suffix))
+        .find(|suffix| has_suffix_ci(base, suffix))
     else {
         return false;
     };
@@ -984,6 +986,23 @@ mod tests {
         assert_eq!(same.version.as_deref(), Some("2.0"));
         assert_eq!(same.requires, ["qux", "quux"]);
         assert!(same.other_names.is_empty());
+    }
+
+    #[test]
+    fn resolves_via_obscpio_matches_the_tarball_suffix_case_insensitively() {
+        let files = vec!["_service".to_string(), "foo-2.0.obscpio".to_string()];
+        assert!(resolves_via_obscpio(
+            "https://example.com/foo-2.0.TAR.GZ",
+            Some("foo"),
+            Some("2.0"),
+            &files
+        ));
+        assert!(resolves_via_obscpio(
+            "https://example.com/foo-2.0.tar.gz",
+            Some("foo"),
+            Some("2.0"),
+            &files
+        ));
     }
 
     #[test]

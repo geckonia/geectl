@@ -1116,7 +1116,7 @@ impl SourceValidator for VersionDowngradeValidator {
             // make renamed specs unfilable.
             let Some(matched) = base_specs
                 .iter()
-                .find(|base| base.file == new_spec.file)
+                .find(|base| base.file.eq_ignore_ascii_case(&new_spec.file))
                 .or_else(|| {
                     new_spec.name.as_ref().and_then(|name| {
                         base_specs
@@ -1232,7 +1232,9 @@ impl SourceValidator for VersionDowngradeValidator {
 /// exactly when no comparison ran.
 fn specs_share_any(new_specs: &[SpecIdentity], base_specs: &[SpecIdentity]) -> bool {
     new_specs.iter().any(|new_spec| {
-        base_specs.iter().any(|base| base.file == new_spec.file)
+        base_specs
+            .iter()
+            .any(|base| base.file.eq_ignore_ascii_case(&new_spec.file))
             || new_spec.name.as_ref().is_some_and(|name| {
                 base_specs
                     .iter()
@@ -2285,6 +2287,20 @@ mod tests {
             "{}",
             findings[0].message
         );
+        assert!(VersionDowngradeValidator
+            .skipped(&new, Some(&base), release_ctx())
+            .is_empty());
+    }
+
+    #[test]
+    fn version_downgrade_pairs_specs_by_file_name_case_insensitively() {
+        // `FOO.SPEC` and `foo.spec` are the same spec file: the
+        // downgrade is caught, not hidden behind the case.
+        let new = EffectivePackage::new(vec![versioned_spec("FOO.SPEC", "1.0")]);
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "version-downgrade");
         assert!(VersionDowngradeValidator
             .skipped(&new, Some(&base), release_ctx())
             .is_empty());
