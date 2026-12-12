@@ -310,6 +310,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_staging_projects_unescapes_a_name_exactly_once() {
+        // The name arrives raw from `tag_attr` and is unescaped
+        // once here: `&amp;amp;` reads as `&amp;`, never `&`.
+        let body = "<staging_projects><staging_project name=\"A &amp;amp; B\" state=\"acceptable\"><staged_requests count=\"0\"/><untracked_requests count=\"0\"/><obsolete_requests count=\"0\"/></staging_project></staging_projects>";
+        let projects = parse_staging_projects(body).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "A &amp; B");
+    }
+
+    #[test]
     fn parse_staging_projects_empty_collection_is_an_empty_list() {
         assert_eq!(
             parse_staging_projects("<staging_projects/>").unwrap(),
