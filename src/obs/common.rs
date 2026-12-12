@@ -8,6 +8,7 @@ use crate::debug::format_body_preview;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
+use crate::obs_name::valid_obs_name;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
 use crate::url::UrlBuilder;
@@ -1049,6 +1050,31 @@ pub(crate) fn tag_attr(element: &str, name: &str) -> Option<String> {
     Some(raw.to_string())
 }
 
+/// Validate caller-supplied OBS names the way every `ObsClient` method
+/// opens: each name must pass `valid_obs_name`, or the call fails as
+/// `InvalidInput` naming the offending label and value. The one place
+/// the project/package prelude lives, so a change to the message or
+/// the validation lands everywhere at once. Server-provided names are
+/// not validated here: those fail as `ServerError` at the source (see
+/// the devel-record read).
+pub(crate) fn validate_obs_names(names: &[(&str, &str)]) -> Result<(), GeectlError> {
+    for (label, value) in names {
+        if !valid_obs_name(value) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS {label} name: {value:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The project/package pair every `ObsClient` method opens with, as
+/// one call: [`validate_obs_names`] over the pair.
+pub(crate) fn validate_project_package(project: &str, package: &str) -> Result<(), GeectlError> {
+    validate_obs_names(&[("project", project), ("package", package)])
+}
+
 /// The fail-closed error for a body that is not the `<{root}>` document
 /// it claims to be: the error carries a bounded preview of what was
 /// received, so the failure is diagnosable instead of a bare "not a
@@ -1389,6 +1415,22 @@ pub(crate) fn meta_envelope<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_project_package_rejects_an_invalid_name() {
+        // The shared prelude keeps the message and the kind: an
+        // invalid project or package fails as InvalidInput naming
+        // the offending label and value.
+        assert!(validate_project_package("home:alice", "foo").is_ok());
+        let err = validate_project_package("home/alice", "foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("invalid OBS project name"));
+        let err = validate_project_package("home:alice", "foo/bar").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("invalid OBS package name"));
+        assert!(validate_obs_names(&[("repository", "openSUSE:Factory")]).is_ok());
+        assert!(validate_obs_names(&[("repository", "bad/name")]).is_err());
+    }
 
     #[test]
     fn map_maintenance_permission_denied_names_update_fallback_on_auth_failed() {
