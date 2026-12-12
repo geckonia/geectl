@@ -10880,10 +10880,22 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
             // the stash: that is reported, not swallowed — the
             // agent would otherwise only see the conflict and
             // never know the stash entry is still there.
+            // A stash-list or pop-invocation failure strands the
+            // stash the same way a failed pop does: report it, and
+            // keep the rebase error - never let the stash failure
+            // replace the error this path exists to report.
             let mut pop_failed = false;
             if stashed {
-                if let Some(entry) = autostash_entries(wc)?.into_iter().next() {
-                    pop_failed = !pop_stash_entry(wc, &entry, false)?.0;
+                match autostash_entries(wc) {
+                    Ok(entries) => {
+                        if let Some(entry) = entries.first() {
+                            pop_failed = match pop_stash_entry(wc, entry, false) {
+                                Ok((ok, _)) => !ok,
+                                Err(_) => true,
+                            };
+                        }
+                    }
+                    Err(_) => pop_failed = true,
                 }
             }
             let still = unmerged_files(wc)?;
