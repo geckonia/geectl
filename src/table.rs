@@ -9,7 +9,7 @@
 //! cursor or break the row layout. JSON output is unaffected — it
 //! escapes structurally.
 
-use crate::debug::strip_terminal_controls_marked;
+use crate::debug::flatten_one_line;
 use crate::error::{ErrorKind, GeectlError};
 
 /// Render rows as a space-aligned table with a header row. Widths are
@@ -25,11 +25,7 @@ pub(crate) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> Result<Str
     // so one cell cannot break the row layout.
     let rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|row| {
-            row.iter()
-                .map(|cell| strip_terminal_controls_marked(cell).replace(['\n', '\t'], " "))
-                .collect()
-        })
+        .map(|row| row.iter().map(|cell| flatten_one_line(cell)).collect())
         .collect();
     let mut widths: Vec<usize> = headers
         .iter()
@@ -150,6 +146,13 @@ mod tests {
     #[test]
     fn render_table_flattens_newlines_and_tabs_in_cells() {
         let text = render_table(&["NAME"], &[vec!["a\nb\tc".to_string()]]).expect("table renders");
+        assert_eq!(text, "NAME\na b c");
+    }
+
+    #[test]
+    fn render_table_flattens_unicode_line_and_paragraph_separators_in_cells() {
+        let text = render_table(&["NAME"], &[vec!["a\u{2028}b\u{2029}c".to_string()]])
+            .expect("table renders");
         assert_eq!(text, "NAME\na b c");
     }
 

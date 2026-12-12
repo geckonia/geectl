@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use crate::debug::{strip_terminal_controls_marked, Debug};
+use crate::debug::{flatten_one_line, Debug};
 use crate::obs::types::{DevelGuardBypass, DryRun};
 
 /// The mutation result: the payload with `dry_run` (and the plan,
@@ -74,8 +74,7 @@ pub(crate) fn dry_run_for(live: bool, debug: &Debug) -> DryRun {
 /// then take 80 characters with an ellipsis.
 pub(crate) fn truncate_plan_text(text: &str) -> String {
     const PLAN_TEXT_LEN: usize = 80;
-    let one_line =
-        strip_terminal_controls_marked(text).replace(['\n', '\u{2028}', '\u{2029}'], " ");
+    let one_line = flatten_one_line(text);
     let shown: String = one_line.chars().take(PLAN_TEXT_LEN).collect();
     let more = if one_line.chars().count() > PLAN_TEXT_LEN {
         "…"
@@ -171,6 +170,8 @@ mod tests {
         // A newline in free text must not split one plan entry into
         // fake lines: it flattens to a space before truncating.
         assert_eq!(truncate_plan_text("first\nsecond"), "first second");
+        // A tab flattens the same way: a plan entry is one line.
+        assert_eq!(truncate_plan_text("a\tb"), "a b");
         // The Unicode line/paragraph separators flatten the same way.
         assert_eq!(truncate_plan_text("a\u{2028}b\u{2029}c"), "a b c");
         // Terminal controls are stripped (visibly marked, like
