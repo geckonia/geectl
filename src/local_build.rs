@@ -9843,14 +9843,6 @@ const KNOWN_ARCHITECTURES: &[&str] = &[
     "x86_64",
 ];
 
-/// The tarball suffixes a source directory may carry: the shared
-/// [`ARCHIVE_SUFFIXES`] list, re-exported under the name the gate
-/// and the `check source-files` probe read. The `check source-files`
-/// probe shares this list: a buildtime service generates any of
-/// these from a committed `.obscpio`, so a `Source:`/`Patch:`
-/// naming one resolves against the archive.
-pub(crate) use crate::changelog::changes::ARCHIVE_SUFFIXES as TARBALL_SUFFIXES;
-
 /// The `*.spec` files of a source directory, as `(name, raw
 /// content)` pairs: top-level regular files only, like
 /// `refuse_obscpio_and_tarball`, sorted by name so the validators

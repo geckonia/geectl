@@ -448,6 +448,37 @@ fn parse_token_list(body: &str) -> Result<Vec<TokenEntry>, GeectlError> {
     Ok(tokens)
 }
 
+/// A package's spec Version, as read from the server: the package
+/// is absent for this caller, or present with a Version (or none,
+/// when its spec carries no readable `Version:`). The two cases
+/// stay apart so a caller can tell a first submission (absent
+/// target) from a present package whose version cannot be verified.
+///
+/// Kept as the shared server-side version reader: its only
+/// non-test caller was the old server-read downgrade guard, and
+/// the registry validator reads versions from the effective
+/// package file set instead, so the guard is gone and this
+/// currently has no non-test caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum SpecVersion {
+    /// No such package: the read 404'd, and the package is not
+    /// merely hidden — with credentials the authenticated read
+    /// 404s only on a genuinely absent package, and without them
+    /// a hidden package reads as absent, the same fail-open the
+    /// forward check's tree read uses. The downgrade guard treats
+    /// that absence the same way: no version to compare against,
+    /// so filing proceeds.
+    Absent,
+    /// The package exists but carries no spec file at all, so
+    /// there is no `Version:` to read — distinct from a spec
+    /// that exists without one.
+    NoSpec,
+    /// The package exists; its spec's `Version:`, or `None` when
+    /// the spec carries none.
+    Present(Option<String>),
+}
+
 /// A package's `<linkinfo>` from an OBS directory listing: the link
 /// target, the revisions the link was expanded at, and the expansion
 /// error when the link is broken. All fields are optional: a
@@ -2642,6 +2673,7 @@ impl<'a> ObsClient<'a> {
     /// unreadable either way, not absent. Several spec files with
     /// none named after the package refuse, naming them, instead
     /// of guessing a file and comparing the wrong version.
+    #[allow(dead_code)]
     pub(crate) fn package_spec_version(
         &self,
         project: &str,
@@ -2667,6 +2699,7 @@ impl<'a> ObsClient<'a> {
     /// unreadable; several specs with none named after the
     /// package refuse,
     /// naming them, instead of guessing.
+    #[allow(dead_code)]
     fn spec_version_from_listing(
         &self,
         project: &str,
@@ -7846,6 +7879,143 @@ mod tests {
         let client = ObsClient::new(&http);
         let err = client.devel_version("foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn package_spec_version_reads_the_spec_authenticated() {
+        // With credentials the spec reads through the authenticated
+        // route, so a hidden package reads too.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+            "Name: foo\nVersion: 2.0\nRelease: 1\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .package_spec_version("devel:languages:python", "foo")
+                .unwrap(),
+            SpecVersion::Present(Some("2.0".to_string()))
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn package_spec_version_reads_the_spec_public_without_credentials() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/devel:languages:python/foo/foo.spec",
+            "Name: foo\nVersion: 2.0\nRelease: 1\n",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .package_spec_version("devel:languages:python", "foo")
+                .unwrap(),
+            SpecVersion::Present(Some("2.0".to_string()))
+        );
+    }
+
+    #[test]
+    fn package_spec_version_absent_when_the_package_is_not_there() {
+        // The spec read 404s and the expanded listing 404s too:
+        // the package does not exist for this caller.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .package_spec_version("devel:languages:python", "foo")
+                .unwrap(),
+            SpecVersion::Absent
+        );
+    }
+
+    #[test]
+    fn package_spec_version_falls_back_to_the_one_spec_in_the_listing() {
+        // The spec kept another name after a rename: the direct
+        // read 404s, and the expanded listing names the one spec
+        // the package carries.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/bar.spec",
+                "Name: bar\nVersion: 3.0\nRelease: 1\n",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .package_spec_version("devel:languages:python", "foo")
+                .unwrap(),
+            SpecVersion::Present(Some("3.0".to_string()))
+        );
+    }
+
+    #[test]
+    fn package_spec_version_no_spec_when_the_package_carries_none() {
+        // The package exists but carries no spec at all: present
+        // but unreadable, not absent — and distinct from a spec
+        // that exists without a `Version:`.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .package_spec_version("devel:languages:python", "foo")
+                .unwrap(),
+            SpecVersion::NoSpec
+        );
+    }
+
+    #[test]
+    fn package_spec_version_refuses_several_specs_with_no_name_match() {
+        // Several spec files, none named after the package: the
+        // Version is ambiguous, so the read refuses instead of
+        // guessing a file.
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"baz.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .package_spec_version("devel:languages:python", "foo")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("\"bar.spec\", \"baz.spec\""),
+            "{}",
+            err.context
+        );
     }
 
     #[test]

@@ -8286,7 +8286,8 @@ mod tests {
                 "a\u{2028}b\nc\td\u{2029}e".to_string(),
                 "x".to_string(),
             ]],
-        );
+        )
+        .expect("table renders");
         assert_eq!(text, "ID        STATE\na b c d e x");
     }
 

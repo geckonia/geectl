@@ -19640,7 +19640,7 @@ mod tests {
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert_eq!(
             filing
                 .refile_maintenance_incident(&incident_payload(), "1397357")
@@ -20624,7 +20624,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::new(&http);
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = plain_release_payload();
         assert_eq!(filing.file_release(&payload).unwrap(), None);
         assert!(http.get_calls().is_empty());
@@ -20886,7 +20886,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&search_url, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = ChangeDevelPayload::new(
             "devel:languages:python",
             "foo",
@@ -21176,7 +21176,7 @@ mod tests {
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert_eq!(
             filing
                 .file_delete_request(&delete_package_payload())
