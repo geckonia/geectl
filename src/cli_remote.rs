@@ -6326,7 +6326,7 @@ fn render_file_patch_sections(files: &[FilePatch]) -> String {
     for file in files {
         sections.push(format!(
             "file: {} ({})\n{}",
-            file.filename,
+            strip_terminal_controls_marked(&file.filename),
             file_patch_status(file.status),
             file.diff
         ));
@@ -8273,7 +8273,7 @@ fn render_project_diff(packages: &[PackageDiff]) -> String {
         for file in &package.files {
             text.push_str(&format!(
                 "\nfile: {} ({})\n{}",
-                file.filename,
+                strip_terminal_controls_marked(&file.filename),
                 file_patch_status(file.status),
                 file.diff
             ));
@@ -13648,6 +13648,38 @@ mod tests {
         assert!(text.contains("file: vim.spec (modified)"));
         assert!(text.contains("--- a/vim.spec"));
         assert_eq!(render_diff_packages(&[]), "no changes");
+    }
+
+    #[test]
+    fn diff_headers_strip_terminal_controls_from_file_names() {
+        // A file name is server-controlled, and `xml_unescape`
+        // decodes `&#27;` into a real ESC at parse: the diff header
+        // must strip it the way the tables do, or a crafted name
+        // moves the cursor. The diff body itself stays verbatim.
+        let files = vec![FilePatch {
+            filename: "a\u{1b}[31m.spec".to_string(),
+            status: FilePatchStatus::Modified,
+            diff: "--- a/x.spec\n+++ b/x.spec\n".to_string(),
+        }];
+        let text = render_diff_packages(&files);
+        assert!(!text.contains('\u{1b}'), "text: {text}");
+        assert!(
+            text.contains("file: a\u{2026}.spec (modified)"),
+            "text: {text}"
+        );
+        assert!(text.contains("--- a/x.spec"));
+        let packages = vec![PackageDiff {
+            name: "vim".to_string(),
+            status: PackageDiffStatus::Differs,
+            files,
+            requests: vec![],
+        }];
+        let text = render_project_diff(&packages);
+        assert!(!text.contains('\u{1b}'), "text: {text}");
+        assert!(
+            text.contains("file: a\u{2026}.spec (modified)"),
+            "text: {text}"
+        );
     }
 
     #[test]
