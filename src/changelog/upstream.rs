@@ -18,6 +18,7 @@
 //! an offline commit stays possible.
 
 use super::version::is_prerelease;
+use crate::changelog::spec::parse_spec;
 use crate::error::ErrorKind;
 use crate::http::HttpClient;
 use crate::url::percent_decode;
@@ -596,22 +597,14 @@ fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<St
     value
 }
 
-/// `(name, version, url, source0)` from raw spec text, with the
-/// spec's own macros expanded. First occurrence wins for the tags.
-fn spec_facts(
-    text: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+/// The spec's own `%define`/`%global` macros: first definition
+/// wins, a redefinition to a different value reads as undefined.
+/// The one macro scan in the tree — the validator never expands
+/// the spec's own macros, so it stays here, beside the one
+/// consumer that needs it.
+fn collect_defs(text: &str) -> std::collections::HashMap<String, Option<String>> {
     let mut defs: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
-    let mut name = None;
-    let mut version = None;
-    let mut url = None;
-    let mut src = None;
     for line in text.lines() {
         if let Some(rest) = line
             .strip_prefix("%global")
@@ -625,29 +618,31 @@ fn spec_facts(
                     *entry = None;
                 }
             }
-            continue;
-        }
-        let tag = |line: &str, tag: &str| -> Option<String> {
-            let head = line.get(..tag.len())?;
-            if !head.eq_ignore_ascii_case(tag) {
-                return None;
-            }
-            let rest = line[tag.len()..].strip_prefix(':')?;
-            rest.split_whitespace().next().map(str::to_string)
-        };
-        if name.is_none() {
-            name = tag(line, "Name");
-        }
-        if version.is_none() {
-            version = tag(line, "Version");
-        }
-        if url.is_none() {
-            url = tag(line, "URL");
-        }
-        if src.is_none() {
-            src = tag(line, "Source0").or_else(|| tag(line, "Source"));
         }
     }
+    defs
+}
+
+/// `(name, version, url, source0)` from raw spec text, with the
+/// spec's own macros expanded. The tags come from the shared
+/// [`parse_spec`] — first occurrence wins, up to `%changelog` —
+/// so a spec counts as versioned the same way here as in the
+/// validator; only the `%define`/`%global` scan stays here, since
+/// no other reader expands the spec's own macros.
+fn spec_facts(
+    text: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let spec = parse_spec(text);
+    let mut defs = collect_defs(text);
+    let mut name = spec.name;
+    let mut version = spec.version;
+    let mut url = spec.url;
+    let mut src = spec.source0;
     if let Some(value) = name.take() {
         let expanded = expand_macros(&value, &defs);
         defs.insert("name".to_string(), Some(expanded.clone()));
@@ -1268,12 +1263,13 @@ mod tests {
     }
 
     #[test]
-    fn spec_facts_reads_the_first_token_case_insensitively() {
-        // A trailing comment is not part of the value, and the tags
-        // match case-insensitively, like the script's `(\\S+)` and
-        // `re.I` tag regexes.
+    fn spec_facts_reads_the_first_token_and_stops_at_the_changelog() {
+        // The tags come from the shared `parse_spec` now: a
+        // trailing comment is not part of the value, a tag inside
+        // `%changelog` prose is not a tag, and a lowercase tag is
+        // not read — the same reading the validator applies.
         let (name, version, url, src) = spec_facts(
-            "name: thing\nversion: 1.2.3\nURL: https://github.com/someone/thing # home\nSource0: https://github.com/someone/thing/archive/v%{version}.tar.gz\n",
+            "Name: thing\nVersion: 1.2.3\nURL: https://github.com/someone/thing # home\nSource0: https://github.com/someone/thing/archive/v%{version}.tar.gz\n",
         );
         assert_eq!(name.as_deref(), Some("thing"));
         assert_eq!(version.as_deref(), Some("1.2.3"));
@@ -1282,6 +1278,13 @@ mod tests {
             src.as_deref(),
             Some("https://github.com/someone/thing/archive/v%{version}.tar.gz")
         );
+        let (name, version, _, _) =
+            spec_facts("Name: thing\n%changelog\n- Update to 2.0\n- Version: 9.9\n");
+        assert_eq!(name.as_deref(), Some("thing"));
+        assert_eq!(version, None);
+        let (name, version, _, _) = spec_facts("name: thing\nversion: 1.2.3\n");
+        assert_eq!(name, None);
+        assert_eq!(version, None);
     }
 
     #[test]
