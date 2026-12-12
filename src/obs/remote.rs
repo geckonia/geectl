@@ -891,6 +891,66 @@ fn staged_revision_ok(body: &str) -> bool {
     tag_attr(&after_tag[..end], "rev").as_deref() == Some("repository")
 }
 
+/// The first `<serviceinfo ...>` open tag in a directory body:
+/// the open tag's element text (up to the closing `>`) and the body
+/// after it. The tag name must end at whitespace, `/`, or `>` — a
+/// `<serviceinformation>` element is not a serviceinfo element — and
+/// an unterminated tag is malformed, not skippable. `None` when the
+/// body carries no serviceinfo element. One finder for both
+/// `<serviceinfo>` readers (the listing and the commit-filelist
+/// answer), so the boundary rule and the unterminated-tag rule live
+/// once.
+struct ServiceinfoTag<'a> {
+    element: &'a str,
+    after_open: &'a str,
+}
+
+fn find_serviceinfo<'a>(
+    body: &'a str,
+    malformed: &impl Fn() -> GeectlError,
+) -> Result<Option<ServiceinfoTag<'a>>, GeectlError> {
+    let mut rest = body;
+    while let Some(pos) = rest.find("<serviceinfo") {
+        let after_tag = &rest[pos + "<serviceinfo".len()..];
+        let Some(first) = after_tag.chars().next() else {
+            return Err(malformed());
+        };
+        if !(first.is_whitespace() || first == '/' || first == '>') {
+            rest = after_tag;
+            continue;
+        }
+        // The open tag ends at the first `>` outside a quoted
+        // attribute value: an unterminated serviceinfo is a malformed
+        // body, not a skippable element.
+        let Some(end) = find_tag_end(after_tag) else {
+            return Err(malformed());
+        };
+        return Ok(Some(ServiceinfoTag {
+            element: &after_tag[..end],
+            after_open: &after_tag[end + 1..],
+        }));
+    }
+    Ok(None)
+}
+
+/// Read the `code` of a `<serviceinfo>` open tag as a `ServiceCode`.
+/// An absent or unknown code is malformed, not a state to guess at:
+/// the commit path must not refresh the base mid-run on a code it
+/// does not know, and the listing read must not present one either.
+/// One code reader for both `<serviceinfo>` readers, so the
+/// running/failed/succeeded set lives once.
+fn serviceinfo_code(
+    element: &str,
+    malformed: &impl Fn() -> GeectlError,
+) -> Result<ServiceCode, GeectlError> {
+    match tag_attr(element, "code").as_deref() {
+        Some("running") => Ok(ServiceCode::Running),
+        Some("failed") => Ok(ServiceCode::Failed),
+        Some("succeeded") => Ok(ServiceCode::Succeeded),
+        _ => Err(malformed()),
+    }
+}
+
 /// Parse a `commitfilelist` answer (`<directory>` with `<entry name
 /// md5 hash .../>` children and an optional `<serviceinfo
 /// code="running">`). The body must be a `<directory>` document: a
@@ -971,15 +1031,11 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
     }
     // A running server-side service run is reported on the answer's
     // `<serviceinfo>`: the caller polls the directory until it
-    // settles before refreshing the base.
-    let service_running = match inner.find("<serviceinfo") {
-        Some(pos) => {
-            let after_tag = &inner[pos + "<serviceinfo".len()..];
-            let Some(end) = find_tag_end(after_tag) else {
-                return Err(malformed());
-            };
-            tag_attr(&after_tag[..end], "code").as_deref() == Some("running")
-        }
+    // settles before refreshing the base. The code reads through the
+    // shared serviceinfo reader, so an unknown code is malformed
+    // here exactly as in the listing read.
+    let service_running = match find_serviceinfo(inner, &malformed)? {
+        Some(tag) => serviceinfo_code(tag.element, &malformed)? == ServiceCode::Running,
         None => false,
     };
     Ok(CommitFilelistResponse {
@@ -1100,107 +1156,87 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
     // first `<serviceinfo>` wins (a listing carries at most one). An
     // unknown `code`, or an `xsrcmd5`/`lsrcmd5` that is not exactly
     // 32 hex digits, is a malformed listing, not a state to guess at.
-    let mut serviceinfo = None;
-    let mut rest = inner;
-    while let Some(pos) = rest.find("<serviceinfo") {
-        let after_tag = &rest[pos + "<serviceinfo".len()..];
-        // The tag name must end here: `<serviceinformation>` is not a
-        // serviceinfo element. The next character is whitespace, `/`,
-        // or `>`.
-        let Some(first) = after_tag.chars().next() else {
-            return Err(malformed());
-        };
-        if !(first.is_whitespace() || first == '/' || first == '>') {
-            rest = after_tag;
-            continue;
-        }
-        // The open tag ends at the first `>` outside a quoted
-        // attribute value: an unterminated serviceinfo is a malformed
-        // listing, not a skippable element.
-        let Some(end) = find_tag_end(after_tag) else {
-            return Err(malformed());
-        };
-        let element = &after_tag[..end];
-        let code = match tag_attr(element, "code").as_deref() {
-            Some("running") => ServiceCode::Running,
-            Some("failed") => ServiceCode::Failed,
-            Some("succeeded") => ServiceCode::Succeeded,
-            _ => return Err(malformed()),
-        };
-        // The md5s are checksums, not free text: a value that is
-        // not exactly 32 hex digits would reach the terminal
-        // verbatim through the state render and be presented as a
-        // checksum, so it is malformed, not a value to carry.
-        let xsrcmd5 = match tag_attr(element, "xsrcmd5").map(|value| xml_unescape(&value)) {
-            Some(value) if is_md5(&value) => Some(value),
-            Some(_) => return Err(malformed()),
-            None => None,
-        };
-        let lsrcmd5 = match tag_attr(element, "lsrcmd5").map(|value| xml_unescape(&value)) {
-            Some(value) if is_md5(&value) => Some(value),
-            Some(_) => return Err(malformed()),
-            None => None,
-        };
-        let error = if element.trim_end().ends_with('/') {
-            None
-        } else {
-            let after_open = &after_tag[end + 1..];
-            let Some(close_pos) = after_open.find("</serviceinfo>") else {
-                return Err(malformed());
+    // The element and its code read through the shared serviceinfo
+    // reader, the same one the commit-filelist answer uses.
+    let serviceinfo = match find_serviceinfo(inner, &malformed)? {
+        Some(tag) => {
+            let element = tag.element;
+            let code = serviceinfo_code(element, &malformed)?;
+            // The md5s are checksums, not free text: a value that is
+            // not exactly 32 hex digits would reach the terminal
+            // verbatim through the state render and be presented as a
+            // checksum, so it is malformed, not a value to carry.
+            let xsrcmd5 = match tag_attr(element, "xsrcmd5").map(|value| xml_unescape(&value)) {
+                Some(value) if is_md5(&value) => Some(value),
+                Some(_) => return Err(malformed()),
+                None => None,
             };
-            let inner_si = &after_open[..close_pos];
-            let error = element_text(inner_si, "error");
-            // An <error> element that never closes is a malformed listing, not a failure without text: element_text returns None for a self-closing <error/>, an unclosed one, and a blank paired one, so tell them apart. A self-closing tag (with or without a space before the slash) and a blank paired tag carry no text and are fine; a paired tag that never closes is not. The first <error> wins, as in element_text, so a second <error> behind a first no-text one is malformed: the server writes at most one, and an unclosed or text-carrying second one must not be silently dropped.
-            if error.is_none() {
-                let mut rest = inner_si;
-                let mut seen_error = false;
-                while let Some(pos) = rest.find("<error") {
-                    let after = &rest[pos + "<error".len()..];
-                    let Some(first) = after.chars().next() else {
-                        return Err(malformed());
-                    };
-                    if !(first.is_whitespace() || first == '/' || first == '>') {
-                        rest = after;
-                        continue;
+            let lsrcmd5 = match tag_attr(element, "lsrcmd5").map(|value| xml_unescape(&value)) {
+                Some(value) if is_md5(&value) => Some(value),
+                Some(_) => return Err(malformed()),
+                None => None,
+            };
+            let error = if element.trim_end().ends_with('/') {
+                None
+            } else {
+                let after_open = tag.after_open;
+                let Some(close_pos) = after_open.find("</serviceinfo>") else {
+                    return Err(malformed());
+                };
+                let inner_si = &after_open[..close_pos];
+                let error = element_text(inner_si, "error");
+                // An <error> element that never closes is a malformed listing, not a failure without text: element_text returns None for a self-closing <error/>, an unclosed one, and a blank paired one, so tell them apart. A self-closing tag (with or without a space before the slash) and a blank paired tag carry no text and are fine; a paired tag that never closes is not. The first <error> wins, as in element_text, so a second <error> behind a first no-text one is malformed: the server writes at most one, and an unclosed or text-carrying second one must not be silently dropped.
+                if error.is_none() {
+                    let mut rest = inner_si;
+                    let mut seen_error = false;
+                    while let Some(pos) = rest.find("<error") {
+                        let after = &rest[pos + "<error".len()..];
+                        let Some(first) = after.chars().next() else {
+                            return Err(malformed());
+                        };
+                        if !(first.is_whitespace() || first == '/' || first == '>') {
+                            rest = after;
+                            continue;
+                        }
+                        if seen_error {
+                            return Err(malformed());
+                        }
+                        seen_error = true;
+                        let Some(gt) = find_tag_end(after) else {
+                            return Err(malformed());
+                        };
+                        if after[..gt].trim_end().ends_with('/') {
+                            rest = &after[gt..];
+                            continue;
+                        }
+                        // A paired tag: only a blank inner reads as failure without text; a text-carrying one behind a None first read must not be silently dropped.
+                        let Some(close) = after[gt + 1..].find("</error>") else {
+                            return Err(malformed());
+                        };
+                        let inner = &after[gt + 1..gt + 1 + close];
+                        if !xml_content_blank(&xml_unescape(inner)) {
+                            return Err(malformed());
+                        }
+                        rest = &after[gt + 1 + close + "</error>".len()..];
                     }
-                    if seen_error {
-                        return Err(malformed());
-                    }
-                    seen_error = true;
-                    let Some(gt) = find_tag_end(after) else {
-                        return Err(malformed());
-                    };
-                    if after[..gt].trim_end().ends_with('/') {
-                        rest = &after[gt..];
-                        continue;
-                    }
-                    // A paired tag: only a blank inner reads as failure without text; a text-carrying one behind a None first read must not be silently dropped.
-                    let Some(close) = after[gt + 1..].find("</error>") else {
-                        return Err(malformed());
-                    };
-                    let inner = &after[gt + 1..gt + 1 + close];
-                    if !xml_content_blank(&xml_unescape(inner)) {
-                        return Err(malformed());
-                    }
-                    rest = &after[gt + 1 + close + "</error>".len()..];
                 }
-            }
-            error
-        };
-        serviceinfo = Some(ServiceState {
-            code,
-            xsrcmd5,
-            lsrcmd5,
-            // Terminal control characters are stripped from the error
-            // text: the listing is server data, and the error reaches
-            // the terminal through the state render and through the
-            // failure message a working-copy commit raises — strip at
-            // the parse, so every consumer sees clean text. Newlines
-            // survive: the error is multi-line.
-            error: error.map(|text| strip_terminal_controls(&text)),
-        });
-        break;
-    }
+                error
+            };
+            Some(ServiceState {
+                code,
+                xsrcmd5,
+                lsrcmd5,
+                // Terminal control characters are stripped from the error
+                // text: the listing is server data, and the error reaches
+                // the terminal through the state render and through the
+                // failure message a working-copy commit raises — strip at
+                // the parse, so every consumer sees clean text. Newlines
+                // survive: the error is multi-line.
+                error: error.map(|text| strip_terminal_controls(&text)),
+            })
+        }
+        None => None,
+    };
     Ok(DirectoryListing {
         entries,
         linkinfo,
@@ -14302,6 +14338,35 @@ mod tests {
     fn directory_listing_without_linkinfo_is_none() {
         let listing = parse_directory("<directory><entry name=\"foo.spec\"/></directory>").unwrap();
         assert_eq!(listing.linkinfo, None);
+    }
+
+    #[test]
+    fn commitfilelist_rejects_an_unknown_serviceinfo_code() {
+        // The commit-filelist answer and the listing read share one
+        // serviceinfo code reader: an unknown code is malformed in
+        // both, so the commit path never refreshes the base mid-run
+        // on a code it does not know.
+        assert!(parse_commitfilelist_response(
+            "<directory><serviceinfo code=\"queued\"/></directory>"
+        )
+        .is_err());
+        assert!(parse_directory("<directory><serviceinfo code=\"queued\"/></directory>").is_err());
+    }
+
+    #[test]
+    fn commitfilelist_ignores_a_serviceinformation_element() {
+        // The tag name must end at the serviceinfo element: a
+        // `<serviceinformation code="running">` is not a serviceinfo
+        // element in either reader.
+        let answer = parse_commitfilelist_response(
+            "<directory><serviceinformation code=\"running\"/></directory>",
+        )
+        .unwrap();
+        assert!(!answer.service_running);
+        let listing =
+            parse_directory("<directory><serviceinformation code=\"running\"/></directory>")
+                .unwrap();
+        assert_eq!(listing.serviceinfo, None);
     }
 
     #[test]
