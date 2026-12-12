@@ -2853,22 +2853,12 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<SpecVersion, GeectlError> {
-        let listing = if self.has_auth() {
-            match self.directory_listing_expanded(project, package) {
-                Ok((listing, _)) => listing,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Ok(SpecVersion::Absent);
-                }
-                Err(err) => return Err(err),
+        let listing = match self.directory_listing_expanded_routed(project, package, None) {
+            Ok(listing) => listing,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(SpecVersion::Absent);
             }
-        } else {
-            match self.directory_listing_expanded_rev(project, package, None) {
-                Ok(listing) => listing,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Ok(SpecVersion::Absent);
-                }
-                Err(err) => return Err(err),
-            }
+            Err(err) => return Err(err),
         };
         let specs: Vec<&str> = listing
             .entries
@@ -2945,24 +2935,13 @@ impl<'a> ObsClient<'a> {
         product: &str,
         package: &str,
     ) -> Result<Option<String>, GeectlError> {
-        let listing = if self.has_auth() {
-            match self.directory_listing_expanded(product, package) {
-                Ok((listing, _)) => listing,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.ensure_product_visible(product)?;
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
+        let listing = match self.directory_listing_expanded_routed(product, package, None) {
+            Ok(listing) => listing,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.ensure_product_visible(product)?;
+                return Ok(None);
             }
-        } else {
-            match self.directory_listing_expanded_rev(product, package, None) {
-                Ok(listing) => listing,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.ensure_product_visible(product)?;
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e),
         };
         let specs: Vec<&str> = listing
             .entries
@@ -3001,6 +2980,13 @@ impl<'a> ObsClient<'a> {
     /// decides for a public product; a 404 there is retried
     /// authenticated when credentials are held, so a hidden
     /// product reads as present instead of missing.
+    ///
+    /// The retry form is deliberate, not a missed routed read: a
+    /// public product confirms on the public route even when the
+    /// held credentials are stale, and the two 404s carry different
+    /// diagnoses - hidden from this caller without credentials,
+    /// deleted or renamed with them - which an upfront route
+    /// branch could not tell apart.
     fn ensure_product_visible(&self, product: &str) -> Result<(), GeectlError> {
         match self.project_meta(product) {
             Ok(_) => Ok(()),
@@ -3907,6 +3893,28 @@ impl<'a> ObsClient<'a> {
         Ok((listing, rev))
     }
 
+    /// List the expanded files of package `package` in project
+    /// `project` through the route the credentials allow: the
+    /// authenticated expanded listing when credentials are held,
+    /// the public expanded listing otherwise. The one place the
+    /// expanded-listing route split lives: `spec_version_from_listing`
+    /// and `renamed_spec_version` read through it, instead of each
+    /// spelling the split out. `rev` pins the public read only; the
+    /// authenticated read has no revision form.
+    pub(crate) fn directory_listing_expanded_routed(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<DirectoryListing, GeectlError> {
+        if self.has_auth() {
+            self.directory_listing_expanded(project, package)
+                .map(|(listing, _)| listing)
+        } else {
+            self.directory_listing_expanded_rev(project, package, rev)
+        }
+    }
+
     /// GET a public directory listing (`/public/source/...`) and
     /// parse it. A public read: no credentials. The path is the
     /// segments after `/public/source` (a project, or a
@@ -4036,6 +4044,20 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// The public-vs-authed route split, for the reads that build
+    /// their own URL instead of delegating to `cat_routed`: the
+    /// authenticated `/source` prefix with the client's credentials
+    /// when credentials are held, the public `/public/source`
+    /// prefix with no credentials otherwise. One place, so a new
+    /// read kind copies the rule instead of restating it.
+    fn source_route(&self) -> (&'static [&'static str], &Credentials) {
+        if self.has_auth() {
+            (&["source"], &self.credentials)
+        } else {
+            (&["public", "source"], &Credentials::None)
+        }
+    }
+
     /// Read file `file` of package `package` in project `project`
     /// as raw bytes (`GET /public/source/<project>/<package>/<file>`),
     /// optionally at revision `rev`. The byte twin of `cat`: same
@@ -4157,14 +4179,9 @@ impl<'a> ObsClient<'a> {
         // route otherwise — a hidden package's file 404s on the
         // public route, so a caller that must see a hidden package
         // holds credentials and reads authenticated.
-        let (segments, credentials) = if self.has_auth() {
-            (vec!["source", project, package, file], &self.credentials)
-        } else {
-            (
-                vec!["public", "source", project, package, file],
-                &Credentials::None,
-            )
-        };
+        let (prefix, credentials) = self.source_route();
+        let mut segments: Vec<&str> = prefix.to_vec();
+        segments.extend_from_slice(&[project, package, file]);
         let url = build_url(&self.base, &segments, &query);
         if file
             .get(file.len().saturating_sub(".changes".len())..)
@@ -4266,6 +4283,30 @@ impl<'a> ObsClient<'a> {
         }
         let url = build_url(&self.base, &["source", project, package, file], &query);
         self.http.get_to_file(&url, &self.credentials, dest)
+    }
+
+    /// Download file `file` of package `package` in project `project`
+    /// through the route the `expanded` flag selects: the
+    /// authenticated expanded download for a linked package's
+    /// effective file set, the public download otherwise. The one
+    /// place the download route split lives: `download_verified`
+    /// reads through it, instead of choosing between the two
+    /// download twins itself. Same validation and `?rev=` forms as
+    /// the twins. Returns the bytes written.
+    pub(crate) fn download_source_routed_to_file(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&RevisionSpec>,
+        dest: &Path,
+        expanded: bool,
+    ) -> Result<u64, GeectlError> {
+        if expanded {
+            self.download_source_expanded_to_file(project, package, file, rev, dest)
+        } else {
+            self.download_source_to_file(project, package, file, rev, dest)
+        }
     }
 
     /// GET a directory listing, optionally at revision `rev`
@@ -13515,6 +13556,52 @@ mod tests {
     }
 
     #[test]
+    fn directory_listing_expanded_routed_reads_the_authed_route_with_credentials() {
+        // The routed expanded listing takes the authenticated route
+        // when credentials are held: the same read the authed twin
+        // serves, through the one route split.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo?expand=1",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let listing = client
+            .directory_listing_expanded_routed("home:alice", "foo", None)
+            .unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "foo");
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn directory_listing_expanded_routed_reads_the_public_route_without_credentials() {
+        // Without credentials the same call takes the public route:
+        // one helper, two routes, decided by the credentials held.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo?expand=1",
+            "<directory name=\"foo\" rev=\"7\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let listing = client
+            .directory_listing_expanded_routed("openSUSE:Factory", "foo", None)
+            .unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?expand=1".to_string(),
+                false
+            )]
+        );
+    }
+
+    #[test]
     fn upload_file_without_credentials_fails_closed() {
         let http = FakeHttp::new().with_put(
             "https://api.opensuse.org/source/home:alice/foo/foo.spec",
@@ -15530,6 +15617,58 @@ mod tests {
         assert_eq!(
             http.get_to_file_calls(),
             vec![(url_rev.to_string(), true), (url_md5.to_string(), true)]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn download_source_routed_to_file_routes_on_the_expanded_flag() {
+        // The routed download takes the authenticated expanded route
+        // for a linked package and the public route otherwise: the
+        // one route split, decided by the flag, not by the caller.
+        let bytes: &[u8] = b"Name: bar\n";
+        let http = FakeHttp::new()
+            .with_get_to_file(
+                "https://api.opensuse.org/source/home:alice/foo-link/bar.spec?expand=1",
+                bytes,
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
+                bytes,
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let path = download_dest("routed-expanded");
+        let written = client
+            .download_source_routed_to_file("home:alice", "foo-link", "bar.spec", None, &path, true)
+            .unwrap();
+        assert_eq!(written, bytes.len() as u64);
+        let _ = std::fs::remove_file(&path);
+        let path = download_dest("routed-plain");
+        let written = client
+            .download_source_routed_to_file(
+                "openSUSE:Factory",
+                "foo",
+                "foo-1.0.tar.gz",
+                None,
+                &path,
+                false,
+            )
+            .unwrap();
+        assert_eq!(written, bytes.len() as u64);
+        assert_eq!(
+            http.get_to_file_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:alice/foo-link/bar.spec?expand=1"
+                        .to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz"
+                        .to_string(),
+                    false
+                ),
+            ]
         );
         let _ = std::fs::remove_file(&path);
     }
