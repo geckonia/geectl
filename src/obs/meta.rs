@@ -23,6 +23,7 @@ use crate::error::GeectlError;
 use crate::obs_name::{valid_obs_name, valid_role_name, RoleKind};
 use crate::plan::plan_bypass_suffix;
 use crate::spec::spec_tag;
+use crate::text::has_suffix_ci;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
 use crate::xml::skip_xml_prolog;
@@ -2145,7 +2146,7 @@ impl<'a> ObsClient<'a> {
             .entries
             .into_iter()
             .map(|file| file.name)
-            .filter(|name| name.ends_with(".spec"))
+            .filter(|name| has_suffix_ci(name, ".spec"))
             .collect();
         match specs.len() {
             1 => Ok(specs.into_iter().next().unwrap()),
@@ -5552,6 +5553,42 @@ mod tests {
         assert!(rendered.contains("<person userid=\"alice\" role=\"maintainer\"/>"));
         assert!(rendered.contains("<lock><enable/></lock>"));
         assert!(rendered.contains("<scmsync>https://github.com/openSUSE/foo.git</scmsync>"));
+    }
+
+    #[test]
+    fn update_package_meta_from_spec_discovers_an_uppercase_spec() {
+        // Spec discovery is case-insensitive, like the validators:
+        // a `FOO.SPEC`-only package resolves instead of erroring
+        // "no spec file".
+        const DIRECTORY_ONE_UPPER_SPEC: &str = "<directory name=\"foo\"><entry name=\"FOO.SPEC\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"FOO.CHANGES\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"567\" mtime=\"1700000001\"/></directory>";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                DIRECTORY_ONE_UPPER_SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/FOO.SPEC",
+                SPEC,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                PACKAGE_META,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = update_client(&http);
+        assert!(client
+            .update_package_meta_from_spec(
+                "home:scarabeus_iv",
+                "foo",
+                None,
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce
+            )
+            .is_ok());
+        assert_eq!(http.put_calls().len(), 1);
     }
 
     #[test]

@@ -57,6 +57,7 @@ use crate::plan::truncate_plan_text;
 use crate::pull_request_handle::{
     PullRequestRef, PullRequestStatus, PullRequestTarget, SubmittedProvenance,
 };
+use crate::text::has_suffix_ci;
 use crate::url::{build_url, normalize_repo_url, percent_decode};
 use crate::xml::XmlDoc;
 use fs2::FileExt;
@@ -6227,7 +6228,7 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
     let changed = index_file_list(wc)?;
     let mut staged_changes: Vec<String> = Vec::new();
     for name in changed {
-        if name.ends_with(".changes") && !name.contains('/') && index_has(wc, &name)? {
+        if has_suffix_ci(&name, ".changes") && !name.contains('/') && index_has(wc, &name)? {
             staged_changes.push(name);
         }
     }
@@ -6240,9 +6241,9 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
         if name.contains('/') {
             continue;
         }
-        let content = if name.ends_with(".changes") {
+        let content = if has_suffix_ci(name, ".changes") {
             normalize_changes_content(&index_content(wc, name)?)
-        } else if name.ends_with(".spec") {
+        } else if has_suffix_ci(name, ".spec") {
             String::from_utf8_lossy(&index_content(wc, name)?).into_owned()
         } else {
             String::new()
@@ -11489,6 +11490,46 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains("foo.changes:8: EntrySequence"),
+            "message: {message}"
+        );
+    }
+
+    #[test]
+    fn changelog_gate_collects_an_uppercase_changes_file() {
+        // The gate collects staged `.changes` files
+        // case-insensitively, like the validators: a staged
+        // `FOO.CHANGES` with a CET header in its added entry
+        // refuses the commit instead of passing unexamined.
+        let dir = TempDirGuard::new("changelog-gate-uppercase-changes");
+        init_repo(&dir.path);
+        write_file(
+            &dir.path,
+            "FOO.SPEC",
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         fix-crash.patch\n%changelog\n",
+        );
+        write_file(&dir.path, "foo-2.0.tar.gz", "binary");
+        write_file(&dir.path, "fix-crash.patch", "diff");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(
+            &dir.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("geectl base {REV1} {SRCMD5_1}"),
+            ],
+        );
+        record_obs(&dir.path, REV1, SRCMD5_1);
+        let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (CET_2012, OLD_BODY)]);
+        write_file(&dir.path, "FOO.CHANGES", &staged);
+        git_ok(&dir.path, &["add", "FOO.CHANGES"]);
+        let wc = open(&dir.path).unwrap();
+        let err = run_changelog_gate(&wc).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(message.contains("commit refused"), "message: {message}");
+        assert!(
+            message.contains("FOO.CHANGES:8: EntrySequence"),
             "message: {message}"
         );
     }

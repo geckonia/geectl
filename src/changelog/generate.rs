@@ -32,6 +32,7 @@ use crate::changelog::validate::{
 };
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
+use crate::text::has_suffix_ci;
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -404,13 +405,13 @@ pub fn generate(
         let old_sources: BTreeSet<&str> = target
             .files
             .keys()
-            .filter(|name| !name.ends_with(".spec") && !name.ends_with(".changes"))
+            .filter(|name| !has_suffix_ci(name, ".spec") && !has_suffix_ci(name, ".changes"))
             .map(String::as_str)
             .collect();
         let new_sources: BTreeSet<&str> = local
             .files
             .keys()
-            .filter(|name| !name.ends_with(".spec") && !name.ends_with(".changes"))
+            .filter(|name| !has_suffix_ci(name, ".spec") && !has_suffix_ci(name, ".changes"))
             .map(String::as_str)
             .collect();
         for file in new_sources.difference(&old_sources) {
@@ -808,6 +809,43 @@ mod tests {
         // The entry ends with a blank line, and the header is canonical.
         assert!(gen.entry.ends_with("\n\n"));
         assert!(gen.entry.starts_with(&"-".repeat(67)));
+    }
+
+    #[test]
+    fn generate_ignores_uppercase_spec_and_changes_as_sources() {
+        // G4 lists added/removed source files, but `.spec` and
+        // `.changes` files are not sources — matched
+        // case-insensitively, like the validators: renaming
+        // `foo.spec` to `FOO.SPEC` must not surface as an added
+        // source file, and a dropped `FOO.CHANGES` must not
+        // surface as a removed one.
+        let target = snapshot(&[("foo.spec", SPEC_V1), ("foo-1.0.tar.gz", "binary")]);
+        let local = snapshot(&[("FOO.SPEC", SPEC_V2), ("foo-2.0.tar.gz", "binary")]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(!gen.entry.contains("FOO.SPEC"), "entry: {}", gen.entry);
+        let target = snapshot(&[
+            ("FOO.SPEC", SPEC_V1),
+            ("FOO.CHANGES", "old changes"),
+            ("foo-1.0.tar.gz", "binary"),
+        ]);
+        let local = snapshot(&[("foo.spec", SPEC_V2), ("foo-2.0.tar.gz", "binary")]);
+        let gen = generate(
+            &local,
+            Some(&target),
+            "Jane Packager <jane@example.com>",
+            None,
+            &[],
+        )
+        .expect("generation runs");
+        assert!(!gen.entry.contains("FOO.SPEC"), "entry: {}", gen.entry);
+        assert!(!gen.entry.contains("FOO.CHANGES"), "entry: {}", gen.entry);
     }
 
     #[test]
