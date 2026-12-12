@@ -2158,13 +2158,12 @@ fn file_request_text(
         let link_suffix = match link_status {
             Some(SourceLinkStatus::LinksElsewhere { project, package }) => format!(
                 " (source links to {}/{}, not the target)",
-                strip_terminal_controls_marked(project),
-                strip_terminal_controls_marked(package)
+                flatten_one_line(project),
+                flatten_one_line(package)
             ),
-            Some(SourceLinkStatus::LinkBroken { error: Some(error) }) => format!(
-                " (source _link is broken: {})",
-                strip_terminal_controls_marked(error)
-            ),
+            Some(SourceLinkStatus::LinkBroken { error: Some(error) }) => {
+                format!(" (source _link is broken: {})", flatten_one_line(error))
+            }
             Some(SourceLinkStatus::LinkBroken { error: None }) => {
                 " (source carries a _link the server cannot resolve)".to_string()
             }
@@ -7213,6 +7212,43 @@ mod tests {
         assert!(
             !text.contains("\x1b"),
             "no raw escape reaches the output: {text}"
+        );
+    }
+
+    #[test]
+    fn file_request_text_flattens_newline_and_tab_in_the_link_suffix() {
+        let file = sample_file_args();
+        let cves = parse_cves(&file);
+        // A newline or tab in a server-controlled project or
+        // package name must not break the one-line filed text:
+        // the suffix flattens separators like the table cells do.
+        let status = SourceLinkStatus::LinksElsewhere {
+            project: "home:other\nINJECTED".to_string(),
+            package: "foo\tBAR".to_string(),
+        };
+        let text = file_request_text(
+            Some("123"),
+            None,
+            None,
+            &file,
+            &cves,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(&status),
+        );
+        assert!(
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .contains("source links to home:other INJECTED/foo BAR"),
+            "the suffix stays on one line: {text}"
+        );
+        assert!(
+            !text.contains("home:other\nINJECTED") && !text.contains("foo\tBAR"),
+            "no raw separator survives in the suffix: {text}"
         );
     }
 

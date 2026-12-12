@@ -30,7 +30,7 @@ use crate::pull_request::{
 use crate::spec::{parse_spec, SpecInfo};
 use crate::text::has_suffix_ci;
 use crate::validators::{
-    has_downloadable_url_sources, partition_findings, refuse_for_missing_podman, target_kind_for,
+    has_pending_url_downloads, partition_findings, refuse_for_missing_podman, target_kind_for,
     EffectivePackage, Finding, ListingCommitted, ValidationCtx, ValidatorRegistry, ValidatorReport,
 };
 use crate::xml::xml_escape;
@@ -5132,24 +5132,21 @@ impl<'a> SrFiling<'a> {
             Err(err) => return Err(err),
         };
         // The URL validator downloads through a constructed
-        // local-build vertical, with the committed md5s from the
-        // listing the view already read (expanded when linked).
-        // When podman is absent the downloads cannot run, so the
-        // ctx carries no downloader and the validator reports
+        // local-build vertical, with the committed md5s and file
+        // names from the listing the view already read (expanded
+        // when linked). The vertical is constructed only once a
+        // pure scan confirms a download is still pending — a
+        // broken config must not fail the whole filing when the
+        // scan would need no download, masking registry errors
+        // that must refuse first; when a download is pending and
+        // the construction fails, the failure becomes a
+        // source-url-mechanism finding on the run instead. When
+        // podman is absent the downloads cannot run, so the ctx
+        // carries no downloader and the validator reports
         // `skipped` instead of failing the mechanism; the
         // two-stage rule (§5) refuses registry errors first,
-        // otherwise a missing podman. A package with no URL
-        // source never constructs a vertical or probes podman.
-        let has_url_sources = has_downloadable_url_sources(&source_view);
-        let downloader_vertical = if has_url_sources {
-            Some(local_build_for_check(&self.debug, self.obs)?)
-        } else {
-            None
-        };
-        let podman_available = downloader_vertical
-            .as_ref()
-            .map(|vertical| vertical.podman_available())
-            .unwrap_or(true);
+        // otherwise a missing podman. A package with no pending
+        // download never constructs a vertical or probes podman.
         let md5s: HashMap<String, String> = source_listing
             .entries
             .iter()
@@ -5160,7 +5157,25 @@ impl<'a> SrFiling<'a> {
                     .map(|md5| (entry.name.clone(), md5.clone()))
             })
             .collect();
-        let committed = ListingCommitted::new(&md5s);
+        let names: HashSet<String> = source_listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        let committed = ListingCommitted::new(&md5s, &names);
+        let has_pending_downloads = has_pending_url_downloads(&source_view, &committed);
+        let (downloader_vertical, construction_error) = if has_pending_downloads {
+            match local_build_for_check(&self.debug, self.obs) {
+                Ok(vertical) => (Some(vertical), None),
+                Err(err) => (None, Some(err)),
+            }
+        } else {
+            (None, None)
+        };
+        let podman_available = downloader_vertical
+            .as_ref()
+            .map(|vertical| vertical.podman_available())
+            .unwrap_or(true);
         let downloader: Option<&(dyn UrlDownloader + Send + Sync)> = match &downloader_vertical {
             Some(vertical) if podman_available => Some(vertical),
             _ => None,
@@ -5170,8 +5185,14 @@ impl<'a> SrFiling<'a> {
             downloader,
             committed: Some(&committed),
         };
-        let (errors, warnings) =
+        let (mut errors, warnings) =
             partition_findings(registry.run(&source_view, target_view.as_ref(), ctx));
+        if let Some(err) = construction_error {
+            errors.push(Finding::error(
+                "source-url-mechanism",
+                format!("source-url check failed: {err}"),
+            ));
+        }
         if !errors.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -5185,7 +5206,7 @@ impl<'a> SrFiling<'a> {
                 ),
             ));
         }
-        if refuse_for_missing_podman(&errors, has_url_sources, podman_available) {
+        if refuse_for_missing_podman(&errors, has_pending_downloads, podman_available) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(

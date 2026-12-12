@@ -623,6 +623,11 @@ fn source_urls_remote(
         .iter()
         .filter_map(|entry| entry.md5.clone().map(|md5| (entry.name.clone(), md5)))
         .collect();
+    let names: HashSet<String> = listing
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
     let spec_names: Vec<String> = listing
         .entries
         .iter()
@@ -658,7 +663,7 @@ fn source_urls_remote(
             });
         }
     }
-    let committed = ListingCommitted::new(&committed);
+    let committed = ListingCommitted::new(&committed, &names);
     let reports = check_url_sources(downloader, &entries, &committed)?;
     finish_url_sources(
         &header,
@@ -1597,7 +1602,8 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let listing = ListingCommitted::new(&committed);
+        let names: std::collections::HashSet<String> = committed.keys().cloned().collect();
+        let listing = ListingCommitted::new(&committed, &names);
         let err = check_url_sources(&downloader, &entries, &listing).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InternalError);
         assert!(
@@ -1611,7 +1617,8 @@ mod tests {
         let mut committed = HashMap::new();
         committed.insert("_service".to_string(), "x".to_string());
         committed.insert("foo-2.0.obscpio".to_string(), "y".to_string());
-        let listing = ListingCommitted::new(&committed);
+        let names: std::collections::HashSet<String> = committed.keys().cloned().collect();
+        let listing = ListingCommitted::new(&committed, &names);
         assert!(resolves_via_obscpio_for_name("foo-2.0.TAR.GZ", &listing));
         assert!(resolves_via_obscpio_for_name("foo-2.0.tar.gz", &listing));
     }

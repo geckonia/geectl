@@ -99,7 +99,7 @@ use crate::spec::TARBALL_SUFFIXES;
 use crate::text::has_suffix_ci;
 use crate::url::encode_path_segment;
 use crate::validators::{
-    has_downloadable_url_sources, partition_findings, refuse_for_missing_podman, DirCommitted,
+    has_pending_url_downloads, partition_findings, refuse_for_missing_podman, DirCommitted,
     EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
 };
 use crate::working_copy::md5_of_file;
@@ -10335,12 +10335,13 @@ impl<'a> LocalBuild<'a> {
         // no downloader and the validator reports `skipped`
         // instead of failing the mechanism; the two-stage rule
         // (§5) refuses registry errors first, otherwise a missing
-        // podman. A package with no URL source never probes
-        // podman at all.
-        let has_url_sources = has_downloadable_url_sources(&new_view);
-        let podman_available = !has_url_sources || self.podman_available();
+        // podman. Podman is probed only when a pure scan confirms
+        // a download is still pending — a package whose URL
+        // sources are all pure-skipped never probes podman at all.
         let names: HashSet<String> = new_view.names().into_iter().map(str::to_string).collect();
         let committed = DirCommitted::new(source_dir, &names);
+        let has_pending_downloads = has_pending_url_downloads(&new_view, &committed);
+        let podman_available = !has_pending_downloads || self.podman_available();
         let ctx = ValidationCtx {
             downloader: if podman_available { Some(self) } else { None },
             committed: Some(&committed),
@@ -10361,7 +10362,7 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         }
-        if refuse_for_missing_podman(&errors, has_url_sources, podman_available) {
+        if refuse_for_missing_podman(&errors, has_pending_downloads, podman_available) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
