@@ -2829,6 +2829,39 @@ enum TargetDevelCheck {
     SkippedNonDevelTarget,
 }
 
+/// The inputs to the shared devel-record comparison
+/// ([`SrFiling::verify_recorded_devel`]): which record to read, what
+/// it must name, and how a mismatch reads. The two callers differ
+/// only in these inputs — the target record names the source, the
+/// Factory record names the target — so the comparison itself is
+/// spelled once.
+struct RecordedDevelCheck<'a> {
+    /// The project/package whose meta carries the record.
+    meta_project: &'a str,
+    meta_package: &'a str,
+    /// The project/package the record must name.
+    expected_project: &'a str,
+    expected_package: &'a str,
+    /// The filing source, "project/package", for refusal messages.
+    source: &'a str,
+    /// The filing target, "project/package", for refusal messages.
+    target: &'a str,
+    /// The "to {X}" of a meta-mismatch refusal: the target project
+    /// for the target record, the full target for the Factory record.
+    mismatch_target: &'a str,
+    /// What the record should have named, for refusal messages.
+    expected_desc: &'a str,
+    /// The remediation a meta mismatch carries, if any: the Factory
+    /// record names the change-devel command, the target record
+    /// carries none.
+    meta_mismatch_remediation: Option<String>,
+    /// Whether a missing record falls back to the git index: always
+    /// for the Factory record, only for a Factory target for the
+    /// target record — the index is keyed by Factory package, so a
+    /// non-Factory target never consults it.
+    consult_git_index: bool,
+}
+
 /// Expand `%{name}` / `%name` in a name from the spec's `Name:`.
 /// The same rule serves dep names and `%package -n` subpackage
 /// names, so a subpackage the spec names one way is recognised
@@ -4407,6 +4440,79 @@ impl<'a> SrFiling<'a> {
     /// non-Factory dry-run, which plans with a note instead: the
     /// read is only meaningful authenticated, and an anonymous
     /// 404 reads as "no record yet".
+    /// Read one package meta and compare its recorded devel against
+    /// the expected coordinates: the match / mismatch / no-record
+    /// arms both devel-record checks share. `missing_package` runs
+    /// when the meta read 404s: the target check probes the project
+    /// (a typo'd target project must fail fast), the Factory check
+    /// reads the missing package as a first submission. A missing
+    /// record falls back to the git index when the check consults
+    /// it: a git-backed devel package carries no `<devel>` in its
+    /// meta, only a line in the file.
+    fn verify_recorded_devel(
+        &self,
+        check: RecordedDevelCheck<'_>,
+        missing_package: impl FnOnce() -> Result<TargetDevelCheck, GeectlError>,
+    ) -> Result<TargetDevelCheck, GeectlError> {
+        let record_owner = format!("{}/{}", check.meta_project, check.meta_package);
+        match self
+            .obs
+            .package_meta_authenticated(check.meta_project, check.meta_package)
+        {
+            Err(err) if err.kind() == ErrorKind::NotFound => missing_package(),
+            Err(err) => Err(err),
+            Ok(meta) => match meta.devel {
+                Some((recorded_project, recorded_package))
+                    if recorded_project == check.expected_project
+                        && recorded_package == check.expected_package =>
+                {
+                    Ok(TargetDevelCheck::RecordedDevelMatches)
+                }
+                Some((recorded_project, recorded_package)) => Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to submit {} to {}: {record_owner} records devel {recorded_project}/{recorded_package}, not {}",
+                        check.source, check.mismatch_target, check.expected_desc
+                    ),
+                )
+                .with_remediation_opt(check.meta_mismatch_remediation)),
+                None => {
+                    // No devel in the meta: the git index answers
+                    // instead, when the check consults it — a
+                    // git-backed devel package carries no `<devel>`
+                    // in its meta, only a line in the file.
+                    if !check.consult_git_index {
+                        return Ok(TargetDevelCheck::NoRecordedDevel);
+                    }
+                    match self.obs.devel_packages_lookup(check.meta_package)? {
+                        Some((recorded_project, recorded_package))
+                            if recorded_project == check.expected_project
+                                && recorded_package == check.expected_package =>
+                        {
+                            Ok(TargetDevelCheck::RecordedDevelMatches)
+                        }
+                        Some((recorded_project, recorded_package)) => Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to submit {} to {}: {record_owner} records devel {recorded_project}/{recorded_package} in pkgs/_meta/devel_packages, not {}",
+                                check.source, check.target, check.expected_desc
+                            ),
+                        )
+                        .with_remediation(git_devel_remediation(
+                            &NoRecordedDevel::new(
+                                check.expected_project,
+                                check.expected_package,
+                                check.meta_project,
+                                check.meta_package,
+                            ),
+                        ))),
+                        None => Ok(TargetDevelCheck::NoRecordedDevel),
+                    }
+                }
+            },
+        }
+    }
+
     fn check_target(&self, payload: &SrPayload) -> Result<TargetDevelCheck, GeectlError> {
         let is_factory = payload.target_project == FACTORY_PROJECT;
         // A home/branch source is not a devel project: it can never
@@ -4449,11 +4555,20 @@ impl<'a> SrFiling<'a> {
         }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
-        match self
-            .obs
-            .package_meta_authenticated(&payload.target_project, &payload.target_package)
-        {
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+        self.verify_recorded_devel(
+            RecordedDevelCheck {
+                meta_project: &payload.target_project,
+                meta_package: &payload.target_package,
+                expected_project: &payload.source_project,
+                expected_package: &payload.source_package,
+                source: &source,
+                target: &target,
+                mismatch_target: &payload.target_project,
+                expected_desc: &source,
+                meta_mismatch_remediation: None,
+                consult_git_index: is_factory,
+            },
+            || {
                 // A 404 on the authenticated read means the package
                 // is missing — or the project is. A typo'd target
                 // project must fail fast instead of proceeding to
@@ -4463,71 +4578,17 @@ impl<'a> SrFiling<'a> {
                 // first submission proceeds.
                 match self.obs.project_meta_authenticated(&payload.target_project) {
                     Ok(_) => Ok(TargetDevelCheck::NoTargetPackage),
-                    Err(probe) if probe.kind() == ErrorKind::NotFound => Err(
-                        GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            format!(
-                                "refusing to submit {source} to {}: target project {} does not exist",
-                                payload.target_project, payload.target_project
-                            ),
+                    Err(probe) if probe.kind() == ErrorKind::NotFound => Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to submit {source} to {}: target project {} does not exist",
+                            payload.target_project, payload.target_project
                         ),
-                    ),
+                    )),
                     Err(probe) => Err(probe),
                 }
-            }
-            Err(err) => Err(err),
-            Ok(meta) => match meta.devel {
-                Some((recorded_project, recorded_package))
-                    if recorded_project == payload.source_project
-                        && recorded_package == payload.source_package =>
-                {
-                    Ok(TargetDevelCheck::RecordedDevelMatches)
-                }
-                Some((recorded_project, recorded_package)) => Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to submit {source} to {}: {target} records devel {recorded_project}/{recorded_package}, not {source}",
-                        payload.target_project
-                    ),
-                )),
-                None => {
-                    // No devel in the target meta: for a Factory
-                    // target the git index answers instead — a
-                    // git-backed devel package carries no `<devel>`
-                    // in its meta, only a line in the file. The
-                    // file is keyed by Factory package, so a
-                    // non-Factory target never consults it: a
-                    // same-named Factory package's record is not
-                    // this target's record.
-                    if !is_factory {
-                        return Ok(TargetDevelCheck::NoRecordedDevel);
-                    }
-                    match self.obs.devel_packages_lookup(&payload.target_package)? {
-                        Some((recorded_project, recorded_package))
-                            if recorded_project == payload.source_project
-                                && recorded_package == payload.source_package =>
-                        {
-                            Ok(TargetDevelCheck::RecordedDevelMatches)
-                        }
-                        Some((recorded_project, recorded_package)) => Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            format!(
-                                "refusing to submit {source} to {target}: {target} records devel {recorded_project}/{recorded_package} in pkgs/_meta/devel_packages, not {source}"
-                            ),
-                        )
-                        .with_remediation(git_devel_remediation(
-                            &NoRecordedDevel::new(
-                                &payload.source_project,
-                                &payload.source_package,
-                                &payload.target_project,
-                                &payload.target_package,
-                            ),
-                        ))),
-                        None => Ok(TargetDevelCheck::NoRecordedDevel),
-                    }
-                }
             },
-        }
+        )
     }
 
     /// Verify a non-Factory target against the Factory record:
@@ -4571,29 +4632,17 @@ impl<'a> SrFiling<'a> {
         }
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
-        match self
-            .obs
-            .package_meta_authenticated(FACTORY_PROJECT, &payload.target_package)
-        {
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                Ok(TargetDevelCheck::NoTargetPackage)
-            }
-            Err(err) => Err(err),
-            Ok(meta) => match meta.devel {
-                Some((recorded_project, recorded_package))
-                    if recorded_project == payload.target_project
-                        && recorded_package == payload.target_package =>
-                {
-                    Ok(TargetDevelCheck::RecordedDevelMatches)
-                }
-                Some((recorded_project, recorded_package)) => Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "refusing to submit {source} to {target}: openSUSE:Factory/{} records devel {recorded_project}/{recorded_package}, not {target}",
-                        payload.target_package
-                    ),
-                )
-                .with_remediation(change_devel_remediation(
+        self.verify_recorded_devel(
+            RecordedDevelCheck {
+                meta_project: FACTORY_PROJECT,
+                meta_package: &payload.target_package,
+                expected_project: &payload.target_project,
+                expected_package: &payload.target_package,
+                source: &source,
+                target: &target,
+                mismatch_target: &target,
+                expected_desc: &target,
+                meta_mismatch_remediation: Some(change_devel_remediation(
                     &NoRecordedDevel::new(
                         &payload.target_project,
                         &payload.target_package,
@@ -4601,39 +4650,11 @@ impl<'a> SrFiling<'a> {
                         &payload.target_package,
                     ),
                     "change the devel project:",
-                ))),
-                None => {
-                    // No devel in the Factory package's meta: the
-                    // git index answers instead — a git-backed
-                    // devel package carries no `<devel>` in its
-                    // meta, only a line in the file.
-                    match self.obs.devel_packages_lookup(&payload.target_package)? {
-                        Some((recorded_project, recorded_package))
-                            if recorded_project == payload.target_project
-                                && recorded_package == payload.target_package =>
-                        {
-                            Ok(TargetDevelCheck::RecordedDevelMatches)
-                        }
-                        Some((recorded_project, recorded_package)) => Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            format!(
-                                "refusing to submit {source} to {target}: openSUSE:Factory/{} records devel {recorded_project}/{recorded_package} in pkgs/_meta/devel_packages, not {target}",
-                                payload.target_package
-                            ),
-                        )
-                        .with_remediation(git_devel_remediation(
-                            &NoRecordedDevel::new(
-                                &payload.target_project,
-                                &payload.target_package,
-                                FACTORY_PROJECT,
-                                &payload.target_package,
-                            ),
-                        ))),
-                        None => Ok(TargetDevelCheck::NoRecordedDevel),
-                    }
-                }
+                )),
+                consult_git_index: true,
             },
-        }
+            || Ok(TargetDevelCheck::NoTargetPackage),
+        )
     }
 
     /// Refuse a version downgrade at file time: the filed Version
