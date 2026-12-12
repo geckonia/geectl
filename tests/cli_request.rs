@@ -13,9 +13,12 @@ use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[path = "common/mod.rs"]
+mod common;
+
+use common::geectl_isolated;
 
 /// Counter for temp dir names: the pid plus a nanosecond timestamp
 /// alone collide when two tests run in the same nanosecond, so each
@@ -47,24 +50,10 @@ impl Drop for TempDir {
     }
 }
 
-/// The geectl binary with an isolated environment: HOME and
-/// XDG_CONFIG_HOME point at the temp dir (so no real config is read
-/// or written), and every GEECTL_* variable is removed (so the
-/// developer's own environment cannot leak into the test).
-fn geectl_isolated(dir: &TempDir) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_geectl"));
-    cmd.env("HOME", &dir.0)
-        .env("XDG_CONFIG_HOME", &dir.0)
-        .env_remove("GEECTL_OBS_URL")
-        .env_remove("GEECTL_OBS_USERNAME")
-        .env_remove("GEECTL_OBS_PASSWORD")
-        .env_remove("GEECTL_OBS_PASSWORD_FILE")
-        .env_remove("GEECTL_GITEA_URL")
-        .env_remove("GEECTL_GITEA_TOKEN")
-        .env_remove("GEECTL_GITEA_TOKEN_FILE")
-        .env_remove("GEECTL_GITEA_SSH_KEY")
-        .env_remove("GEECTL_DEBUG");
-    cmd
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
 }
 
 /// The dry-run payload of a mutation carries a non-empty `plan`:
