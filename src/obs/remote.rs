@@ -7885,9 +7885,9 @@ mod tests {
     fn package_spec_version_reads_the_spec_authenticated() {
         // With credentials the spec reads through the authenticated
         // route, so a hidden package reads too.
-        let http = FakeHttp::new().with_get(
+        let http = FakeHttp::new().with_get_bytes(
             "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-            "Name: foo\nVersion: 2.0\nRelease: 1\n",
+            b"Name: foo\nVersion: 2.0\nRelease: 1\n",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
@@ -7897,7 +7897,7 @@ mod tests {
             SpecVersion::Present(Some("2.0".to_string()))
         );
         assert_eq!(
-            http.get_calls(),
+            http.get_bytes_calls(),
             vec![(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec".to_string(),
                 true
