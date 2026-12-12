@@ -1222,9 +1222,9 @@ pub(crate) fn is_md5(value: &str) -> bool {
 /// document) is an error, never an empty listing — a truncated 200
 /// body must not read as "no files". An `<entry>` without a `name`
 /// attribute, or with a `size`/`mtime` that is not a number, is a
-/// malformed listing, not a skippable entry. A `<serviceinfo>` whose
-/// `xsrcmd5`/`lsrcmd5` is not exactly 32 hex digits is a malformed
-/// listing too. Other children (`<devel
+/// malformed listing, not a skippable entry. An `<entry>` whose `md5`
+/// is not exactly 32 hex digits is a malformed listing too, as is a
+/// `<serviceinfo>` whose `xsrcmd5`/`lsrcmd5`. Other children (`<devel
 /// .../>` and the like) are ignored: this parser reads files and the
 /// link target only.
 pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlError> {
@@ -1338,7 +1338,15 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             Some(value) => Some(value.parse::<u64>().map_err(|_| malformed())?),
             None => None,
         };
-        let md5 = tag_attr(element, "md5").map(|value| xml_unescape(&value));
+        // The md5 is a checksum, not free text: a value that is
+        // not exactly 32 hex digits would reach the terminal
+        // verbatim through the binary note and be presented as a
+        // checksum, so it is malformed, not a value to carry.
+        let md5 = match tag_attr(element, "md5").map(|value| xml_unescape(&value)) {
+            Some(value) if is_md5(&value) => Some(value),
+            Some(_) => return Err(malformed()),
+            None => None,
+        };
         entries.push(SourceFile {
             name: xml_unescape(&name),
             size,
@@ -14884,6 +14892,27 @@ mod tests {
     }
 
     #[test]
+    fn directory_listing_rejects_non_hex_entry_md5() {
+        // An entry md5 reaches the terminal verbatim through the
+        // binary note: a non-hex value is a malformed listing,
+        // never a checksum to carry.
+        assert!(parse_directory(
+            "<directory name=\"foo\"><entry name=\"foo.bin\" md5=\"not-a-checksum\" size=\"123\" mtime=\"1700000000\"/></directory>"
+        )
+        .is_err());
+        // 31 hex digits: the length is part of the shape.
+        assert!(parse_directory(
+            "<directory name=\"foo\"><entry name=\"foo.bin\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"123\" mtime=\"1700000000\"/></directory>"
+        )
+        .is_err());
+        // An escape sequence in the md5 is not a checksum either.
+        assert!(parse_directory(
+            "<directory name=\"foo\"><entry name=\"foo.bin\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{1b}[2J\" size=\"123\" mtime=\"1700000000\"/></directory>"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn directory_listing_accepts_32_hex_srcmd5() {
         // Lowercase and uppercase hex both read, carried verbatim.
         let listing = parse_directory(
@@ -16640,8 +16669,8 @@ mod tests {
     }
 
     fn patch_client() -> FakeHttp {
-        let rev1 = "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"old.txt\" md5=\"oooooooooooooooooooooooooooooooo\"/></directory>";
-        let rev2 = "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"new.txt\" md5=\"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"/></directory>";
+        let rev1 = "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"old.txt\" md5=\"00000000000000000000000000000000\"/></directory>";
+        let rev2 = "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"new.txt\" md5=\"99999999999999999999999999999999\"/></directory>";
         FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
@@ -20424,27 +20453,27 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/public/source/old/common-one",
-                "<directory><entry name=\"a.spec\" md5=\"111\"/></directory>",
+                "<directory><entry name=\"a.spec\" md5=\"11111111111111111111111111111111\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/new/common-one",
-                "<directory><entry name=\"a.spec\" md5=\"111\"/></directory>",
+                "<directory><entry name=\"a.spec\" md5=\"11111111111111111111111111111111\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/old/common-two",
-                "<directory><entry name=\"foo.spec\" md5=\"aaa\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/new/common-two",
-                "<directory><entry name=\"foo.spec\" md5=\"bbb\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/old/common-three",
-                "<directory><entry name=\"c.spec\" md5=\"222\"/></directory>",
+                "<directory><entry name=\"c.spec\" md5=\"22222222222222222222222222222222\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/new/common-three",
-                "<directory><entry name=\"c.spec\" md5=\"222\"/></directory>",
+                "<directory><entry name=\"c.spec\" md5=\"22222222222222222222222222222222\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/old/common-two/foo.spec",
@@ -20568,11 +20597,11 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/public/source/old/old-pkg",
-                "<directory><entry name=\"foo.spec\" md5=\"aaa\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/new/new-pkg",
-                "<directory><entry name=\"foo.spec\" md5=\"bbb\"/><entry name=\"extra.txt\" md5=\"eee\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"extra.txt\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/old/old-pkg/foo.spec",
@@ -20620,11 +20649,11 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/public/source/old/pkg",
-                "<directory><entry name=\"_scmsync.obsinfo\" md5=\"aaa\"/><entry name=\"foo.spec\" md5=\"aaa\"/></directory>",
+                "<directory><entry name=\"_scmsync.obsinfo\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/public/source/new/pkg",
-                "<directory><entry name=\"_scmsync.obsinfo\" md5=\"bbb\"/><entry name=\"build.specials.obscpio\" md5=\"ccc\"/><entry name=\"foo.spec\" md5=\"bbb\"/></directory>",
+                "<directory><entry name=\"_scmsync.obsinfo\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"build.specials.obscpio\" md5=\"cccccccccccccccccccccccccccccccc\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>",
             )
             .with_get_bytes(
                 "https://api.opensuse.org/public/source/old/pkg/foo.spec",
@@ -20661,7 +20690,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/public/source/old/old-pkg",
-                "<directory><entry name=\"foo.spec\" md5=\"aaa\"/></directory>",
+                "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get_error(
                 "https://api.opensuse.org/public/source/new/new-pkg",

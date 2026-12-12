@@ -782,15 +782,15 @@ mod tests {
 "#;
 
     /// A directory listing with a `_service` entry, no serviceinfo.
-    const DIR_WITH_SERVICE: &str = r#"<directory name="foo"><entry name="_service" md5="aaa" size="1" mtime="1"/><entry name="foo.spec" md5="bbb" size="2" mtime="1"/></directory>"#;
+    const DIR_WITH_SERVICE: &str = r#"<directory name="foo"><entry name="_service" md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" size="1" mtime="1"/><entry name="foo.spec" md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" size="2" mtime="1"/></directory>"#;
 
     /// A directory listing with no `_service` entry and no
     /// serviceinfo.
-    const DIR_NO_SERVICE: &str = r#"<directory name="foo"><entry name="foo.spec" md5="bbb" size="2" mtime="1"/></directory>"#;
+    const DIR_NO_SERVICE: &str = r#"<directory name="foo"><entry name="foo.spec" md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" size="2" mtime="1"/></directory>"#;
 
     fn dir_with_serviceinfo(serviceinfo: &str) -> String {
         format!(
-            r#"<directory name="foo"><entry name="foo.spec" md5="bbb" size="2" mtime="1"/>{serviceinfo}</directory>"#
+            r#"<directory name="foo"><entry name="foo.spec" md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" size="2" mtime="1"/>{serviceinfo}</directory>"#
         )
     }
 
@@ -2250,7 +2250,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         // --debug-body, never by the operation itself.
         let (debug, lines) = Debug::captured(true, true);
         let http = fake_with(
-            "<directory name=\"foo\"><entry name=\"_service\" md5=\"aaa\" size=\"1\" mtime=\"1\"/><entry name=\"foo.spec\" md5=\"bbb\" size=\"2\" mtime=\"1\"/><serviceinfo code=\"failed\"><error>secret failure text</error></serviceinfo></directory>",
+            "<directory name=\"foo\"><entry name=\"_service\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1\" mtime=\"1\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"2\" mtime=\"1\"/><serviceinfo code=\"failed\"><error>secret failure text</error></serviceinfo></directory>",
             Some(SV_MIXED_ALL),
         );
         let client = ObsClient::new(&http).with_debug(debug);
