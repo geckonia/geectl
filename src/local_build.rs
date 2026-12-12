@@ -3002,15 +3002,7 @@ impl<'a> LocalBuild<'a> {
         timeout_secs: u64,
         deadline: std::time::Instant,
     ) -> Result<ImageInfo, GeectlError> {
-        let podman = which(&self.podman).ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ImageUnavailable,
-                format!(
-                    "podman {:?} not found on PATH; install podman to run local builds",
-                    self.podman.to_string_lossy()
-                ),
-            )
-        })?;
+        let podman = PodmanContainer::resolve_podman(&self.podman)?;
         let digest = self.podman_digest(&podman)?;
         let sidecar = self.read_image_sidecar();
         let refreshed = sidecar.refreshed.get(DEFAULT_IMAGE).copied().unwrap_or(0);
@@ -5002,10 +4994,207 @@ struct EngineOutcome {
 /// sleep budget. Unlike the engine's own podman mode, geectl owns
 /// this container by name, so a timeout kill stops the container
 /// instead of leaving it running.
-struct BuildContainer {
+/// The shared podman lifecycle both ephemeral containers rest
+/// on: a detached `sleep` container, exec bounded by a deadline
+/// that kills the container on timeout, stop on drop. The two
+/// containers differ only in their run arguments (root +
+/// `SYS_ADMIN`/`MKNOD` vs keep-id + dropped caps + memory/pids
+/// limits) and in the word their messages carry; the scaffolding
+/// — podman resolution, the detached run, the timeout-kill
+/// discipline, stop/kill/drop — lives here once, with
+/// `BuildContainer` and `ServiceContainer` as thin wrappers
+/// carrying only their differing run args.
+struct PodmanContainer {
     podman: PathBuf,
     name: String,
     workdir: PathBuf,
+    /// `"build"` or `"service"`: the word the timeout and start
+    /// messages carry.
+    kind: &'static str,
+}
+
+impl PodmanContainer {
+    fn new(podman: PathBuf, name: String, workdir: PathBuf, kind: &'static str) -> Self {
+        PodmanContainer {
+            podman,
+            name,
+            workdir,
+            kind,
+        }
+    }
+
+    /// The container name, for the raw commands a wrapper builds
+    /// itself (`podman exec <name> tar ...`).
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The resolved podman binary, for the raw commands a wrapper
+    /// builds itself.
+    fn podman(&self) -> &Path {
+        &self.podman
+    }
+
+    /// The `podman` binary, or the one refusal every container
+    /// start shares: podman is missing from PATH.
+    fn resolve_podman(podman: &Path) -> Result<PathBuf, GeectlError> {
+        which(podman).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ImageUnavailable,
+                format!(
+                    "podman {:?} not found on PATH; install podman to run local builds",
+                    podman.to_string_lossy()
+                ),
+            )
+        })
+    }
+
+    /// Run `podman run` with the caller's args and check the
+    /// result the shared way: a spawn failure is the start
+    /// refusal, a failed run is mapped by `on_failed_run` (the
+    /// build start reports it plainly, the service start reads a
+    /// cgroup-limit failure out of it first), and a run that
+    /// reports no container id is the shared empty-id refusal.
+    fn run_detached(
+        podman: &Path,
+        kind: &'static str,
+        argv: &[String],
+        on_failed_run: impl FnOnce(String) -> GeectlError,
+    ) -> Result<(), GeectlError> {
+        let mut cmd = Command::new(podman);
+        cmd.args(argv);
+        let output =
+            run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS)).map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::ImageUnavailable,
+                    format!("cannot start the {kind} container: {e}"),
+                )
+            })?;
+        if !output.status.success() {
+            let tail = last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n");
+            return Err(on_failed_run(tail));
+        }
+        if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ImageUnavailable,
+                "podman run started no container: empty container id",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run `argv` in the container, bounded by the deadline. The
+    /// argv form carries no shell. Every call sets the working
+    /// directory explicitly instead of relying on the create-time
+    /// value.
+    fn exec(
+        &self,
+        argv: &[String],
+        deadline: std::time::Instant,
+    ) -> Result<std::process::Output, GeectlError> {
+        let mut cmd = Command::new(&self.podman);
+        cmd.arg("exec")
+            .arg("-w")
+            .arg(&self.workdir)
+            .arg(&self.name)
+            .args(argv);
+        let what = argv.first().map(String::as_str).unwrap_or("");
+        self.run_podman(&mut cmd, None, deadline, what)
+    }
+
+    /// Run `argv` in the container with `stdin_bytes` fed to its
+    /// stdin, bounded by the deadline. `podman exec -i` keeps
+    /// stdin open: without it the exec'd process reads EOF at
+    /// once. A timeout kills the container, like `exec`.
+    fn exec_with_stdin(
+        &self,
+        argv: &[String],
+        stdin_bytes: &[u8],
+        deadline: std::time::Instant,
+    ) -> Result<std::process::Output, GeectlError> {
+        let mut cmd = Command::new(&self.podman);
+        cmd.arg("exec")
+            .arg("-i")
+            .arg("-w")
+            .arg(&self.workdir)
+            .arg(&self.name)
+            .args(argv);
+        let what = argv.first().map(String::as_str).unwrap_or("");
+        self.run_podman(&mut cmd, Some(stdin_bytes), deadline, what)
+    }
+
+    /// Run a `podman` command built by the caller, bounded by the
+    /// deadline, with `stdin_bytes` fed to its stdin when given.
+    /// A spent budget kills the container before the command
+    /// starts; a timed-out command kills the container and
+    /// reports `BuildTimeout` either way — so a timeout never
+    /// leaves the container running, and the message is the same
+    /// whichever phase the deadline lands in.
+    fn run_podman(
+        &self,
+        cmd: &mut Command,
+        stdin: Option<&[u8]>,
+        deadline: std::time::Instant,
+        what: &str,
+    ) -> Result<std::process::Output, GeectlError> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            self.kill();
+            return Err(GeectlError::new(
+                ErrorKind::BuildTimeout,
+                format!(
+                    "{} container budget exhausted before the command started; the {} container was killed",
+                    self.kind, self.kind
+                ),
+            ));
+        }
+        let budget_secs = remaining.as_secs();
+        let run = match stdin {
+            Some(bytes) => run_with_stdin(cmd, bytes, remaining),
+            None => run_with_timeout(cmd, remaining),
+        };
+        run.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                self.kill();
+                GeectlError::new(
+                    ErrorKind::BuildTimeout,
+                    format!(
+                        "{} container command timed out after {budget_secs}s: {what}; the {} container was killed",
+                        self.kind, self.kind
+                    ),
+                )
+            } else {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot run a command in the {} container: {e}", self.kind),
+                )
+            }
+        })
+    }
+
+    fn stop(&self) {
+        let mut cmd = Command::new(&self.podman);
+        cmd.args(["stop", "--time", "10", &self.name]);
+        let _ = run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS));
+    }
+
+    /// Kill the container at once: the run has already failed, so
+    /// nothing in the container has anything left to finish.
+    fn kill(&self) {
+        let mut cmd = Command::new(&self.podman);
+        cmd.args(["kill", &self.name]);
+        let _ = run_with_timeout(&mut cmd, Duration::from_secs(KILL_TIMEOUT_SECS));
+    }
+}
+
+impl Drop for PodmanContainer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct BuildContainer {
+    inner: PodmanContainer,
 }
 
 static BUILD_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -5311,15 +5500,7 @@ impl BuildContainer {
         // shape mounts no root: the engine builds in the
         // in-container root (see `engine_root`), and the results
         // are copied out to the host root.
-        let podman = which(&vertical.podman).ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ImageUnavailable,
-                format!(
-                    "podman {:?} not found on PATH; install podman to run local builds",
-                    vertical.podman.to_string_lossy()
-                ),
-            )
-        })?;
+        let podman = PodmanContainer::resolve_podman(&vertical.podman)?;
         let n = BUILD_CONTAINER_COUNTER.fetch_add(1, Ordering::SeqCst);
         let name = format!("geectl-build-{}-{n}", std::process::id());
         let sleep_secs = deadline
@@ -5337,50 +5518,42 @@ impl BuildContainer {
         // shape adds --privileged on top: the flag set the
         // engine's own privileged podman mode uses. The rootless
         // shape runs on the cap list alone.
-        let mut run_args: Vec<&str> = vec!["-d", "--rm", "--name", &name];
+        // Only the run args differ from the service start;
+        // the detached run and its failure discipline are shared.
+        let mut argv: Vec<String> = vec![
+            "run".to_string(),
+            "-d".to_string(),
+            "--rm".to_string(),
+            "--name".to_string(),
+            name.clone(),
+        ];
         if privileged {
-            run_args.push("--privileged");
+            argv.push("--privileged".to_string());
         }
-        run_args.extend(["--cap-add", "SYS_ADMIN", "--cap-add", "MKNOD"]);
-        let mut cmd = Command::new(&podman);
-        cmd.arg("run");
-        cmd.args(run_args);
-        for (src, target) in &mounts {
-            cmd.args(bind_mount_args(src, target, vertical.selinux_relabel)?);
-        }
-        cmd.args([
-            "-w",
-            &workdir.to_string_lossy(),
-            DEFAULT_IMAGE,
-            "sleep",
-            &sleep_secs.to_string(),
+        argv.extend([
+            "--cap-add".to_string(),
+            "SYS_ADMIN".to_string(),
+            "--cap-add".to_string(),
+            "MKNOD".to_string(),
         ]);
-        let output =
-            run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS)).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::ImageUnavailable,
-                    format!("cannot start the build container: {e}"),
-                )
-            })?;
-        if !output.status.success() {
-            return Err(GeectlError::new(
-                ErrorKind::ImageUnavailable,
-                format!(
-                    "cannot start the build container: {}",
-                    last_lines(&String::from_utf8_lossy(&output.stderr), 20).join("\n")
-                ),
-            ));
+        for (src, target) in &mounts {
+            argv.extend(bind_mount_args(src, target, vertical.selinux_relabel)?);
         }
-        if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
-            return Err(GeectlError::new(
+        argv.extend([
+            "-w".to_string(),
+            workdir.to_string_lossy().into_owned(),
+            DEFAULT_IMAGE.to_string(),
+            "sleep".to_string(),
+            sleep_secs.to_string(),
+        ]);
+        PodmanContainer::run_detached(&podman, "build", &argv, |tail| {
+            GeectlError::new(
                 ErrorKind::ImageUnavailable,
-                "podman run started no container: empty container id",
-            ));
-        }
+                format!("cannot start the build container: {tail}"),
+            )
+        })?;
         Ok(BuildContainer {
-            podman,
-            name,
-            workdir: workdir.to_path_buf(),
+            inner: PodmanContainer::new(podman, name, workdir.to_path_buf(), "build"),
         })
     }
 
@@ -5439,46 +5612,6 @@ impl BuildContainer {
         }
     }
 
-    /// Run a `podman` command built by the caller, bounded by the
-    /// deadline. A timeout kills the container, like `exec`: the
-    /// command's process ends with it instead of running on.
-    fn run_podman(
-        &self,
-        cmd: &mut Command,
-        deadline: std::time::Instant,
-        what: &str,
-    ) -> Result<std::process::Output, GeectlError> {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            // The build aborts on a spent budget: kill the
-            // container like a timed-out command does, so a
-            // timeout never leaves the container running — and
-            // say so, so the message is the same whichever phase
-            // the deadline lands in.
-            self.kill();
-            return Err(GeectlError::new(
-                ErrorKind::BuildTimeout,
-                "build container budget exhausted before the command started; the build container was killed",
-            ));
-        }
-        run_with_timeout(cmd, remaining).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                self.kill();
-                GeectlError::new(
-                    ErrorKind::BuildTimeout,
-                    format!(
-                        "build container command timed out: {what}; the build container was killed"
-                    ),
-                )
-            } else {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot run a command in the build container: {e}"),
-                )
-            }
-        })
-    }
-
     /// Run `argv` in the container, bounded by the deadline. The
     /// argv form carries no shell. Every call sets the working
     /// directory explicitly instead of relying on the create-time
@@ -5488,14 +5621,7 @@ impl BuildContainer {
         argv: &[String],
         deadline: std::time::Instant,
     ) -> Result<std::process::Output, GeectlError> {
-        let mut cmd = Command::new(&self.podman);
-        cmd.arg("exec")
-            .arg("-w")
-            .arg(&self.workdir)
-            .arg(&self.name)
-            .args(argv);
-        let what = argv.first().map(String::as_str).unwrap_or("");
-        self.run_podman(&mut cmd, deadline, what)
+        self.inner.exec(argv, deadline)
     }
 
     /// Run `argv` in the container with `stdin_bytes` fed to its
@@ -5508,56 +5634,7 @@ impl BuildContainer {
         stdin_bytes: &[u8],
         deadline: std::time::Instant,
     ) -> Result<std::process::Output, GeectlError> {
-        let mut cmd = Command::new(&self.podman);
-        cmd.arg("exec")
-            .arg("-i")
-            .arg("-w")
-            .arg(&self.workdir)
-            .arg(&self.name)
-            .args(argv);
-        let what = argv.first().map(String::as_str).unwrap_or("");
-        self.run_podman_with_stdin(&mut cmd, stdin_bytes, deadline, what)
-    }
-
-    /// The `run_podman` shape for a command with stdin: a timeout
-    /// kills the container and reports `BuildTimeout`, any other
-    /// spawn failure is an internal error.
-    fn run_podman_with_stdin(
-        &self,
-        cmd: &mut Command,
-        stdin_bytes: &[u8],
-        deadline: std::time::Instant,
-        what: &str,
-    ) -> Result<std::process::Output, GeectlError> {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            // The build aborts on a spent budget: kill the
-            // container like a timed-out command does, so a
-            // timeout never leaves the container running — and
-            // say so, so the message is the same whichever phase
-            // the deadline lands in.
-            self.kill();
-            return Err(GeectlError::new(
-                ErrorKind::BuildTimeout,
-                "build container budget exhausted before the command started; the build container was killed",
-            ));
-        }
-        run_with_stdin(cmd, stdin_bytes, remaining).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                self.kill();
-                GeectlError::new(
-                    ErrorKind::BuildTimeout,
-                    format!(
-                        "build container command timed out: {what}; the build container was killed"
-                    ),
-                )
-            } else {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot run a command in the build container: {e}"),
-                )
-            }
-        })
+        self.inner.exec_with_stdin(argv, stdin_bytes, deadline)
     }
 
     /// Copy a host path into the container (`podman cp`), bounded
@@ -5568,11 +5645,13 @@ impl BuildContainer {
         container_path: &Path,
         deadline: std::time::Instant,
     ) -> Result<(), GeectlError> {
-        let mut cmd = Command::new(&self.podman);
-        cmd.arg("cp")
-            .arg(host_path)
-            .arg(format!("{}:{}", self.name, container_path.display()));
-        let output = self.run_podman(&mut cmd, deadline, "cp")?;
+        let mut cmd = Command::new(self.inner.podman());
+        cmd.arg("cp").arg(host_path).arg(format!(
+            "{}:{}",
+            self.inner.name(),
+            container_path.display()
+        ));
+        let output = self.inner.run_podman(&mut cmd, None, deadline, "cp")?;
         if output.status.success() {
             return Ok(());
         }
@@ -5596,11 +5675,15 @@ impl BuildContainer {
         host_path: &Path,
         deadline: std::time::Instant,
     ) -> Result<(), GeectlError> {
-        let mut cmd = Command::new(&self.podman);
+        let mut cmd = Command::new(self.inner.podman());
         cmd.arg("cp")
-            .arg(format!("{}:{}", self.name, container_path.display()))
+            .arg(format!(
+                "{}:{}",
+                self.inner.name(),
+                container_path.display()
+            ))
             .arg(host_path);
-        let output = self.run_podman(&mut cmd, deadline, "cp")?;
+        let output = self.inner.run_podman(&mut cmd, None, deadline, "cp")?;
         if output.status.success() {
             return Ok(());
         }
@@ -5652,7 +5735,7 @@ impl BuildContainer {
             // other's file mid-patch.
             let staged = std::env::temp_dir().join(format!(
                 "geectl-engine-patch-{}-{}",
-                self.name,
+                self.inner.name(),
                 file.replace('/', "_")
             ));
             self.copy_out(Path::new(file), &staged, deadline)?;
@@ -5833,10 +5916,10 @@ impl BuildContainer {
                 "tar not found on PATH; cannot preserve the build root",
             )
         })?;
-        let mut create = Command::new(&self.podman);
+        let mut create = Command::new(self.inner.podman());
         create
             .arg("exec")
-            .arg(&self.name)
+            .arg(self.inner.name())
             .arg("tar")
             .arg("--exclude=.mount/proc")
             .arg("--exclude=.mount/sys")
@@ -5860,7 +5943,7 @@ impl BuildContainer {
             LocalBuild::make_tree_writable(&staging);
             let _ = fs::remove_dir_all(&staging);
             if e.kind() == std::io::ErrorKind::TimedOut {
-                self.kill();
+                self.inner.kill();
                 GeectlError::new(
                     ErrorKind::BuildTimeout,
                     "preserving the build root timed out; the build container was killed",
@@ -6087,26 +6170,6 @@ impl BuildContainer {
             let _ = fs::remove_dir_all(&backup);
         }
         Ok(())
-    }
-
-    fn stop(&self) {
-        let mut cmd = Command::new(&self.podman);
-        cmd.args(["stop", "--time", "10", &self.name]);
-        let _ = run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS));
-    }
-
-    /// Kill the container at once: the run has already failed, so
-    /// nothing in the container has anything left to finish.
-    fn kill(&self) {
-        let mut cmd = Command::new(&self.podman);
-        cmd.args(["kill", &self.name]);
-        let _ = run_with_timeout(&mut cmd, Duration::from_secs(KILL_TIMEOUT_SECS));
-    }
-}
-
-impl Drop for BuildContainer {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -10615,12 +10678,7 @@ const SERVICE_CONTAINER_PIDS_LIMIT: &str = "1024";
 /// instead (see `mount_source`): the `--mount` form splits on
 /// `,` with no escape, so the mount cannot carry the raw path.
 struct ServiceContainer {
-    podman: PathBuf,
-    name: String,
-    /// The container path the source mounts at and the commands
-    /// run from: `/work/<package>` when a package name resolves,
-    /// else the plain `/work`.
-    workdir: String,
+    inner: PodmanContainer,
 }
 
 static SERVICE_CONTAINER_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -10885,15 +10943,7 @@ impl ServiceContainer {
         // The container workdir resolves here, before `service_env`
         // is shadowed by the env-var list below.
         let workdir = service_workdir_path(source_dir, service_env);
-        let podman = which(&vertical.podman).ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::ImageUnavailable,
-                format!(
-                    "podman {:?} not found on PATH; install podman to run local builds",
-                    vertical.podman.to_string_lossy()
-                ),
-            )
-        })?;
+        let podman = PodmanContainer::resolve_podman(&vertical.podman)?;
         let n = SERVICE_CONTAINER_COUNTER.fetch_add(1, Ordering::SeqCst);
         let name = format!("geectl-service-{}-{n}", std::process::id());
         let osc_version = format!("OSC_VERSION={}", env!("CARGO_PKG_VERSION"));
@@ -10933,53 +10983,47 @@ impl ServiceContainer {
         // container reads the checkout on an SELinux-enforcing host.
         let mount_args =
             bind_mount_args(&mount_src, Path::new(&workdir), vertical.selinux_relabel)?;
-        let mut cmd = Command::new(&podman);
-        cmd.arg("run");
+        // Only the run args differ from the build start; the
+        // detached run and its failure discipline are shared, with
+        // the cgroup-limit read kept in the failure mapping.
+        let mut argv: Vec<String> = vec!["run".to_string()];
         if memory_available {
-            cmd.args([
-                "--memory",
-                SERVICE_CONTAINER_MEMORY,
-                "--memory-swap",
-                SERVICE_CONTAINER_MEMORY,
+            argv.extend([
+                "--memory".to_string(),
+                SERVICE_CONTAINER_MEMORY.to_string(),
+                "--memory-swap".to_string(),
+                SERVICE_CONTAINER_MEMORY.to_string(),
             ]);
         }
         for var in &service_env {
-            cmd.arg("-e").arg(var);
+            argv.push("-e".to_string());
+            argv.push(var.clone());
         }
-        cmd.args(mount_args);
-        cmd.args([
-            "-d",
-            "--rm",
-            "--name",
-            &name,
-            "--userns",
-            "keep-id",
-            "--cap-drop",
-            "ALL",
-            "--cap-add",
-            SERVICE_CONTAINER_CAPS,
-            "--security-opt",
-            "no-new-privileges",
-            "--pids-limit",
-            SERVICE_CONTAINER_PIDS_LIMIT,
-            "-e",
-            &osc_version,
-            "-w",
-            &workdir,
-            image,
-            "sleep",
-            &timeout_secs.to_string(),
+        argv.extend(mount_args);
+        argv.extend([
+            "-d".to_string(),
+            "--rm".to_string(),
+            "--name".to_string(),
+            name.clone(),
+            "--userns".to_string(),
+            "keep-id".to_string(),
+            "--cap-drop".to_string(),
+            "ALL".to_string(),
+            "--cap-add".to_string(),
+            SERVICE_CONTAINER_CAPS.to_string(),
+            "--security-opt".to_string(),
+            "no-new-privileges".to_string(),
+            "--pids-limit".to_string(),
+            SERVICE_CONTAINER_PIDS_LIMIT.to_string(),
+            "-e".to_string(),
+            osc_version.clone(),
+            "-w".to_string(),
+            workdir.clone(),
+            image.to_string(),
+            "sleep".to_string(),
+            timeout_secs.to_string(),
         ]);
-        let output =
-            run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS)).map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::ImageUnavailable,
-                    format!("cannot start the service container: {e}"),
-                )
-            })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail = last_lines(&stderr, 20).join("\n");
+        PodmanContainer::run_detached(&podman, "service", &argv, |tail| {
             // A container that dies applying a cgroup limit is a
             // host delegation problem, not an image problem: the
             // image resolves fine, the runtime cannot set the
@@ -10987,26 +11031,19 @@ impl ServiceContainer {
             // on an image, pull, or auth failure must stay the real
             // error.
             if is_cgroup_limit_failure(&tail) {
-                return Err(GeectlError::new(
+                GeectlError::new(
                     ErrorKind::CgroupUnavailable,
                     format!("cannot start the service container: {tail}"),
-                ));
+                )
+            } else {
+                GeectlError::new(
+                    ErrorKind::ImageUnavailable,
+                    format!("cannot start the service container: {tail}"),
+                )
             }
-            return Err(GeectlError::new(
-                ErrorKind::ImageUnavailable,
-                format!("cannot start the service container: {tail}"),
-            ));
-        }
-        if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::ImageUnavailable,
-                "podman run started no container: empty container id",
-            ));
-        }
+        })?;
         Ok(ServiceContainer {
-            podman,
-            name,
-            workdir,
+            inner: PodmanContainer::new(podman, name, PathBuf::from(workdir), "service"),
         })
     }
 
@@ -11014,7 +11051,12 @@ impl ServiceContainer {
     /// mount point of the source, `/work/<package>` when a package
     /// name resolved, else `/work`.
     fn workdir(&self) -> &str {
-        &self.workdir
+        // Built from a UTF-8 string in `start`, so this always
+        // succeeds.
+        self.inner
+            .workdir
+            .to_str()
+            .expect("service container workdir is UTF-8 by construction")
     }
 
     /// Run `argv` in the container, bounded by the deadline. The
@@ -11027,64 +11069,7 @@ impl ServiceContainer {
         argv: &[String],
         deadline: std::time::Instant,
     ) -> Result<std::process::Output, GeectlError> {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            // The service run aborts on a spent budget: kill the
-            // container like a timed-out command does, so the
-            // message is the same whichever phase the deadline
-            // lands in.
-            self.kill();
-            return Err(GeectlError::new(
-                ErrorKind::BuildTimeout,
-                "service container budget exhausted before the command started; the service container was killed",
-            ));
-        }
-        let budget_secs = remaining.as_secs();
-        let mut cmd = Command::new(&self.podman);
-        cmd.arg("exec")
-            .arg("-w")
-            .arg(&self.workdir)
-            .arg(&self.name)
-            .args(argv);
-        run_with_timeout(&mut cmd, remaining).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::TimedOut {
-                self.kill();
-                GeectlError::new(
-                    ErrorKind::BuildTimeout,
-                    format!(
-                        "service container command timed out after {budget_secs}s: {}; the service container was killed",
-                        argv.first().map(String::as_str).unwrap_or("")
-                    ),
-                )
-            } else {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot run a command in the service container: {e}"),
-                )
-            }
-        })
-    }
-
-    fn stop(&self) {
-        let mut cmd = Command::new(&self.podman);
-        cmd.args(["stop", "--time", "10", &self.name]);
-        let _ = run_with_timeout(&mut cmd, Duration::from_secs(PROBE_TIMEOUT_SECS));
-    }
-
-    /// Kill the container at once: the run has already failed,
-    /// so nothing in the container has anything left to finish.
-    /// SIGKILL to the container's init ends the pid namespace,
-    /// which ends the exec'd process with it.
-    fn kill(&self) {
-        let mut cmd = Command::new(&self.podman);
-        cmd.args(["kill", &self.name]);
-        let _ = run_with_timeout(&mut cmd, Duration::from_secs(KILL_TIMEOUT_SECS));
-    }
-}
-
-impl Drop for ServiceContainer {
-    fn drop(&mut self) {
-        self.stop();
+        self.inner.exec(argv, deadline)
     }
 }
 
@@ -14429,6 +14414,42 @@ exit 0
             assert!(
                 !log.lines().any(|l| l.starts_with("run ")),
                 "podman ran before the refusal: {log}"
+            );
+        }
+
+        #[test]
+        fn both_containers_share_the_spent_budget_refusal() {
+            // The timeout-kill discipline lives once in
+            // PodmanContainer now: a spent budget refuses the same
+            // way from either container, naming its own kind.
+            let dir = TempDir::new();
+            let (podman, _, _) = stub_podman(dir.path(), true);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let workdir = dir.path().join("workdir");
+            fs::create_dir_all(&workdir).unwrap();
+            let root = dir.path().join("root");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let build = BuildContainer::start(&vertical, &workdir, &root, false, deadline).unwrap();
+            let past = std::time::Instant::now() - Duration::from_secs(1);
+            let err = build.exec(&["true".to_string()], past).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildTimeout);
+            assert!(
+                err.context
+                    .contains("build container budget exhausted before the command started"),
+                "got: {}",
+                err.context
+            );
+            let service =
+                ServiceContainer::start(&vertical, &workdir, DEFAULT_IMAGE, 30, None).unwrap();
+            let err = service.exec(&["true".to_string()], past).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildTimeout);
+            assert!(
+                err.context
+                    .contains("service container budget exhausted before the command started"),
+                "got: {}",
+                err.context
             );
         }
 
