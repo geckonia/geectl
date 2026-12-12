@@ -5622,19 +5622,12 @@ fn is_red_code(code: &str) -> bool {
 /// A build code that is still in flight. The package codes use
 /// `scheduled`; a cell can also report `scheduling` while the
 /// scheduler has not assigned it yet, so it waits here too
-/// instead of judging red as an unknown code — the same waiting
-/// set [`WAITING_BUILD_CODES`] polls on.
+/// instead of judging red as an unknown code. One waiting set:
+/// this reads [`WAITING_BUILD_CODES`], the set the wait loop
+/// polls on, so the wait and the verdict can never list
+/// different in-flight codes.
 fn is_pending_code(code: &str) -> bool {
-    matches!(
-        code,
-        "scheduled"
-            | "scheduling"
-            | "building"
-            | "blocked"
-            | "finished"
-            | "signing"
-            | "dispatching"
-    )
+    WAITING_BUILD_CODES.contains(&code)
 }
 
 /// A pending state that counts as "still queued" for the
@@ -7103,6 +7096,29 @@ mod tests {
         // An empty body still fails closed, and says so.
         let err = parse_build_results("").unwrap_err();
         assert!(err.context.contains("<empty response>"), "{}", err.context);
+    }
+
+    #[test]
+    fn is_pending_code_reads_the_waiting_set() {
+        for code in WAITING_BUILD_CODES {
+            assert!(
+                is_pending_code(code),
+                "{code} is a waiting code, so it is pending"
+            );
+        }
+        for code in [
+            "succeeded",
+            "failed",
+            "unresolvable",
+            "broken",
+            "excluded",
+            "unknown",
+        ] {
+            assert!(
+                !is_pending_code(code),
+                "{code} is not a waiting code, so it is not pending"
+            );
+        }
     }
 
     #[test]
