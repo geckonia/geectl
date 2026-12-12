@@ -15,6 +15,38 @@ use crate::text::{decode_mixed, guessed_can_error, split_text_preamble, TextPrea
 /// The separator length `changelog` writes (67 dashes).
 pub const SEPARATOR_LEN: usize = 67;
 
+/// Release archive suffixes, longest first: the stem read strips
+/// the longest match, so a `.tar.gz` keeps its `.tar` out of the
+/// stem. The one list every archive read shares — the changelog
+/// validator/generator, the NEWS tarball lookup, and the local-build
+/// tarball gate / `check source-files` obscpio resolution — so a
+/// suffix added to one read and not the others can no longer
+/// silently diverge them.
+///
+/// `.zip` is deliberately not a tarball: `tar` cannot read it (so
+/// the NEWS lookup must not treat it as one) and the buildtime tar
+/// service cannot generate one from a committed `.obscpio` (so the
+/// obscpio resolution must not treat it as one either). It counts
+/// as an archive only in the changelog rename read, where
+/// `is_archive_file` adds it.
+pub(crate) const ARCHIVE_SUFFIXES: [&str; 15] = [
+    ".tar.lzma",
+    ".tar.bz2",
+    ".tar.zst",
+    ".tar.gz",
+    ".tar.xz",
+    ".tar.lz",
+    ".tar.z",
+    ".tbz2",
+    ".tzst",
+    ".tgz",
+    ".txz",
+    ".tbz",
+    ".tlz",
+    ".taz",
+    ".tar",
+];
+
 /// A parsed entry header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -484,6 +516,37 @@ mod tests {
             header.render().as_deref(),
             Some("Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>")
         );
+    }
+
+    #[test]
+    fn archive_suffixes_cover_every_tarball_spelling_but_not_zip() {
+        // The NEWS-missed suffixes and the gate-only short
+        // spellings are all in the one list now; `.zip` is an
+        // archive, not a tarball, and stays out of it.
+        for suffix in [
+            ".txz",
+            ".tbz2",
+            ".tar.lz",
+            ".tar.lzma",
+            ".tar.z",
+            ".tbz",
+            ".tlz",
+            ".taz",
+            ".tzst",
+        ] {
+            assert!(
+                ARCHIVE_SUFFIXES.contains(&suffix),
+                "shared list misses {suffix}"
+            );
+        }
+        assert!(!ARCHIVE_SUFFIXES.contains(&".zip"));
+        // Longest first, with the plain `.tar` last: the stem read
+        // strips the longest match, so `.tar` must never win over
+        // a `.tar.*` suffix.
+        assert_eq!(ARCHIVE_SUFFIXES.last(), Some(&".tar"));
+        for pair in ARCHIVE_SUFFIXES.windows(2) {
+            assert!(pair[0].len() >= pair[1].len());
+        }
     }
 
     #[test]

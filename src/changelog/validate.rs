@@ -25,6 +25,7 @@
 use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
     added_entry_spans, normalize_changes_content, parse_changes, ChangesFile, Entry,
+    ARCHIVE_SUFFIXES,
 };
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
@@ -1314,31 +1315,17 @@ pub(crate) fn mentions_signal_handling(text: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// Release archive suffixes, longest first: the stem read strips
-/// the longest match, so a `.tar.gz` keeps its `.tar` out of the
-/// stem. One list for both reads — a suffix added to one and not
-/// the other would silently diverge them.
-const ARCHIVE_SUFFIXES: [&str; 11] = [
-    ".tar.gz",
-    ".tar.bz2",
-    ".tar.xz",
-    ".tar.zst",
-    ".tar.lz",
-    ".tar.lzma",
-    ".tgz",
-    ".tbz2",
-    ".txz",
-    ".zip",
-    ".tar",
-];
-
 /// A release archive by extension: the tarballs and zips a version
-/// bump renames. The same set `generate` skips in G4.
+/// bump renames. The same set `generate` skips in G4. The tarball
+/// suffixes are the shared [`ARCHIVE_SUFFIXES`]; `.zip` is the one
+/// extra — an archive, not a tarball — so it is added here, not in
+/// the shared list.
 pub(crate) fn is_archive_file(name: &str) -> bool {
     let lower = name.to_lowercase();
     ARCHIVE_SUFFIXES
         .iter()
         .any(|suffix| lower.ends_with(suffix))
+        || lower.ends_with(".zip")
 }
 
 /// The archive filename minus its archive suffix: `foo-2.0` for
@@ -1350,6 +1337,9 @@ pub(crate) fn archive_stem(archive: &str) -> &str {
         if lower.ends_with(suffix) {
             return &archive[..archive.len() - suffix.len()];
         }
+    }
+    if lower.ends_with(".zip") {
+        return &archive[..archive.len() - ".zip".len()];
     }
     archive
 }
@@ -5246,6 +5236,28 @@ mod tests {
         let tags = license_tokens_in_tag("GPL-3.0-only AND LGPL-2.1-or-later");
         assert!(tags.contains("GPL-3.0"));
         assert!(tags.contains("LGPL-2.1"));
+    }
+
+    #[test]
+    fn archive_read_covers_the_gate_only_suffixes_and_zip() {
+        // Suffixes the precommit gate knew but the changelog list
+        // did not are archives now; `.zip` stays an archive too.
+        for name in [
+            "foo-2.0.tar.z",
+            "foo-2.0.tbz",
+            "foo-2.0.tlz",
+            "foo-2.0.taz",
+            "foo-2.0.tzst",
+            "foo-2.0.zip",
+        ] {
+            assert!(is_archive_file(name), "{name} is an archive");
+        }
+        assert_eq!(archive_stem("foo-2.0.tar.z"), "foo-2.0");
+        assert_eq!(archive_stem("foo-2.0.tbz"), "foo-2.0");
+        assert_eq!(archive_stem("foo-2.0.tzst"), "foo-2.0");
+        assert_eq!(archive_stem("foo-2.0.zip"), "foo-2.0");
+        assert!(!is_archive_file("foo-2.0.txt"));
+        assert_eq!(archive_stem("foo-2.0.txt"), "foo-2.0.txt");
     }
 
     #[test]

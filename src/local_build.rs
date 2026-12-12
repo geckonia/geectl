@@ -9696,28 +9696,13 @@ const KNOWN_ARCHITECTURES: &[&str] = &[
     "x86_64",
 ];
 
-/// The tarball suffixes a source directory may carry: a plain
-/// `.tar` and the compressed forms, including the short spellings.
-/// The `check source-files` probe shares this list: a buildtime
-/// service generates any of these from a committed `.obscpio`, so
-/// a `Source:`/`Patch:` naming one resolves against the archive.
-pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
-    ".tar",
-    ".tar.gz",
-    ".tar.bz2",
-    ".tar.xz",
-    ".tar.zst",
-    ".tar.lz",
-    ".tar.lzma",
-    ".tar.z",
-    ".tgz",
-    ".tbz",
-    ".tbz2",
-    ".tlz",
-    ".txz",
-    ".taz",
-    ".tzst",
-];
+/// The tarball suffixes a source directory may carry: the shared
+/// [`ARCHIVE_SUFFIXES`] list, re-exported under the name the gate
+/// and the `check source-files` probe read. The `check source-files`
+/// probe shares this list: a buildtime service generates any of
+/// these from a committed `.obscpio`, so a `Source:`/`Patch:`
+/// naming one resolves against the archive.
+pub(crate) use crate::changelog::changes::ARCHIVE_SUFFIXES as TARBALL_SUFFIXES;
 
 /// Refuse a source directory carrying both an `.obscpio` archive
 /// and a tarball: one source mechanism, not both. A `_service`
