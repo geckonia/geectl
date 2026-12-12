@@ -1333,6 +1333,17 @@ mod tests {
     }
 
     #[test]
+    fn detect_source_reads_a_lowercase_url_tag() {
+        // The regressed case: a `Url:` spec with a bare Source0:
+        // and no `_service` SCM names its upstream only through
+        // the URL, so the case-insensitive URL read must find it.
+        let spec = "Name: thing\nVersion: 1.2.3\nUrl: https://github.com/someone/thing\nSource0: thing-%{version}.tar.gz\n";
+        let found = detect_source(spec, None).expect("a source");
+        assert_eq!(found.kind, UpstreamKind::GitHub);
+        assert_eq!(found.name, "thing");
+    }
+
+    #[test]
     fn detect_source_reads_the_prefix_from_the_winning_candidate_only() {
         // Source0 wins and names GitHub bare: the URL's `v` scheme
         // must not leak onto it (over-filtered releases, false
