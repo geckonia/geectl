@@ -235,6 +235,7 @@ pub use self::payload::NoRecordedDevel;
 pub use self::payload::ReleasePayload;
 pub use self::payload::ScmHead;
 pub use self::payload::ScmHeadResolver;
+pub use self::payload::SourceLinkStatus;
 pub use self::payload::SourceUpdate;
 pub use self::payload::SrFiling;
 pub use self::payload::{ForwardLine, ForwardedDescription, SrPayload};

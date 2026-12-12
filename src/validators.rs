@@ -128,11 +128,12 @@ pub struct ValidationCtx {
     pub target_kind: Option<TargetKind>,
 }
 
-/// A check over a new file set against a base file set: the files
-/// are `(name, raw content)` pairs, the base is `None` for a
-/// first submission — no base to compare against. A validator
-/// reads only the files it cares about and returns one finding
-/// per problem, each with its severity.
+/// A check over a new effective package against a base one: the
+/// view carries the resolved file set — the expanded file set,
+/// link target resolved, spec contents decoded lossy — and the
+/// base is `None` for a first submission, no base to compare
+/// against. A validator reads only the files it cares about and
+/// returns one finding per problem, each with its severity.
 /// A validator is shared between the precommit gate and the SR
 /// filing check, and the gate runs across threads: it must be safe
 /// to share, so the trait carries `Send` + `Sync`. A validator
@@ -149,8 +150,8 @@ pub trait SourceValidator: Send + Sync {
     /// others ignore it.
     fn validate(
         &self,
-        new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx,
     ) -> Vec<Finding>;
 
@@ -162,8 +163,8 @@ pub trait SourceValidator: Send + Sync {
     /// is empty — most validators skip nothing.
     fn skipped(
         &self,
-        _new_files: &[(String, String)],
-        _base_files: Option<&[(String, String)]>,
+        _new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
         _ctx: ValidationCtx,
     ) -> Vec<String> {
         Vec::new()
@@ -174,6 +175,7 @@ pub trait SourceValidator: Send + Sync {
 /// every registered validator, in registration order, over the
 /// same new and base file sets. Adding a validator is one
 /// implementation plus one line in [`ValidatorRegistry::new`].
+#[derive(Clone)]
 pub struct ValidatorRegistry {
     validators: Vec<&'static dyn SourceValidator>,
 }
@@ -200,8 +202,8 @@ impl ValidatorRegistry {
     /// sets, in registration order, and collect the findings.
     pub fn run(
         &self,
-        new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx,
     ) -> Vec<Finding> {
         self.validators
@@ -216,8 +218,8 @@ impl ValidatorRegistry {
     /// surface them instead of passing silently.
     pub fn skipped(
         &self,
-        new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx,
     ) -> Vec<String> {
         self.validators
@@ -250,6 +252,116 @@ pub fn partition_findings(findings: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>
     (errors, warnings)
 }
 
+/// One resolved file set a validator reads: the effective package
+/// — the expanded file set, link target resolved, with the spec
+/// contents decoded lossy — so every validator reads the same
+/// view and none re-implements the listing, expansion, or
+/// decoding rules. The call sites build it (the filing check from
+/// the OBS reads, the precommit gate from the local directory
+/// plus the base revision); a validator never sees a raw listing.
+/// Files are `(name, content)` pairs, sorted by name; content
+/// rides only for `.spec` and `.changes` files, matched
+/// case-insensitively, and every other file is present by name
+/// only with empty content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectivePackage {
+    files: Vec<(String, String)>,
+}
+
+impl EffectivePackage {
+    /// The view over the given files, sorted by name so a run is
+    /// deterministic regardless of the listing order.
+    pub fn new(mut files: Vec<(String, String)>) -> Self {
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        EffectivePackage { files }
+    }
+
+    /// The files of the view, sorted by name.
+    pub fn files(&self) -> &[(String, String)] {
+        &self.files
+    }
+
+    /// The file names of the view, in order.
+    pub fn names(&self) -> Vec<&str> {
+        self.files.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Whether the view carries a `.spec` file, matched
+    /// case-insensitively: a `FOO.SPEC`-only package is a spec
+    /// package, not a spec-less one.
+    pub fn has_spec(&self) -> bool {
+        self.files
+            .iter()
+            .any(|(name, _)| has_suffix_ci(name, ".spec"))
+    }
+
+    /// Whether the view carries a `_service` file: the gate for
+    /// the buildtime-service rules — a committed `.obscpio`
+    /// resolves a `Source:` tarball only when a service runs, so
+    /// a spoofed archive with no `_service` never skips a check.
+    /// The gate lives on the view, not in each validator, so no
+    /// validator can forget it.
+    pub fn has_service_file(&self) -> bool {
+        self.files.iter().any(|(name, _)| name == "_service")
+    }
+
+    /// The `.spec` files of the view with their parsed identity:
+    /// the file name, the spec's own `Name:` tag, and its
+    /// `Version:`. The name mapping is what the version guard
+    /// matches on across a rename: a spec renamed to another
+    /// file still compares against the base spec carrying the
+    /// same `Name:`.
+    pub fn specs(&self) -> Vec<SpecIdentity> {
+        self.files
+            .iter()
+            .filter(|(name, _)| has_suffix_ci(name, ".spec"))
+            .map(|(name, content)| {
+                let parsed = parse_spec(content);
+                SpecIdentity {
+                    file: name.clone(),
+                    name: parsed.name,
+                    version: extract_spec_version(content),
+                }
+            })
+            .collect()
+    }
+}
+
+/// One `.spec` file of an effective package as the validators see
+/// it: the file name, the spec's own `Name:` tag, and its
+/// `Version:` — `None` when the spec carries no such tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecIdentity {
+    pub file: String,
+    pub name: Option<String>,
+    pub version: Option<String>,
+}
+
+/// One validator run's outcome, findings and skips together: a
+/// clean pass never hides a check that never ran, and a finding
+/// never rides without the skips beside it. The filing check
+/// clears and records the whole report at once, so a reused
+/// filing cannot report a previous filing's outcome on one side
+/// and the new filing's on the other.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidatorReport {
+    pub findings: Vec<Finding>,
+    pub skipped: Vec<String>,
+}
+
+impl ValidatorReport {
+    /// The empty report: no findings, no skips.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// The report of one run: the findings plus the rules the run
+    /// could not run.
+    pub fn new(findings: Vec<Finding>, skipped: Vec<String>) -> Self {
+        ValidatorReport { findings, skipped }
+    }
+}
+
 /// Warn when a spec drops a third-party `# Copyright` holder of
 /// its base revision: the first validator on the registry. Hand
 /// edits and template refreshes drop such lines, and nothing
@@ -269,8 +381,8 @@ impl SourceValidator for CopyrightHolderValidator {
 
     fn validate(
         &self,
-        new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         _ctx: ValidationCtx,
     ) -> Vec<Finding> {
         let Some(base_files) = base_files else {
@@ -320,8 +432,8 @@ impl SourceValidator for ChangelogValidator {
 
     fn validate(
         &self,
-        new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx,
     ) -> Vec<Finding> {
         Self::run_changelog(new_files, base_files, ctx)
@@ -339,8 +451,8 @@ impl SourceValidator for ChangelogValidator {
 
     fn skipped(
         &self,
-        new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx,
     ) -> Vec<String> {
         Self::run_changelog(new_files, base_files, ctx)
@@ -362,12 +474,12 @@ impl ChangelogValidator {
     /// runs once per call — pure in-memory work over the snapshots,
     /// no server reads.
     fn run_changelog(
-        new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx,
     ) -> ValidationReport {
-        let local = PackageSnapshot::from_pairs(new_files);
-        let target = base_files.map(PackageSnapshot::from_pairs);
+        let local = PackageSnapshot::from_pairs(new_files.files());
+        let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
         let options = ValidateOptions {
             downgrade_allowed: ctx.target_kind == Some(TargetKind::Tumbleweed),
             ..ValidateOptions::default()
@@ -419,13 +531,13 @@ impl SourceValidator for SourceFilesValidator {
 
     fn validate(
         &self,
-        new_files: &[(String, String)],
-        _base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
         _ctx: ValidationCtx,
     ) -> Vec<Finding> {
-        let file_names: Vec<String> = new_files.iter().map(|(name, _)| name.clone()).collect();
+        let file_names: Vec<String> = new_files.names().into_iter().map(str::to_string).collect();
         let mut entries: Vec<SourceEntry> = Vec::new();
-        for (name, content) in new_files {
+        for (name, content) in new_files.files() {
             if !has_suffix_ci(name, ".spec") {
                 continue;
             }
@@ -449,11 +561,7 @@ impl SourceValidator for SourceFilesValidator {
                 });
             }
         }
-        if entries.is_empty()
-            && !new_files
-                .iter()
-                .any(|(name, _)| has_suffix_ci(name, ".spec"))
-        {
+        if entries.is_empty() && !new_files.has_spec() {
             return Vec::new();
         }
         let mut findings = Vec::new();
@@ -462,7 +570,9 @@ impl SourceValidator for SourceFilesValidator {
         // Source: naming one version while another is committed
         // fails. A Source: naming the tarball a buildtime service
         // generates from a committed `.obscpio` resolves against
-        // that archive instead.
+        // that archive instead — but only when the view carries a
+        // `_service` file: without a service definition no tarball
+        // is generated, so a bare archive never resolves.
         for entry in &entries {
             let resolves = file_names.iter().any(|file| {
                 source_value_matches_expanded(
@@ -471,12 +581,13 @@ impl SourceValidator for SourceFilesValidator {
                     entry.name.as_deref(),
                     entry.version.as_deref(),
                 )
-            }) || resolves_via_obscpio(
-                &entry.value,
-                entry.name.as_deref(),
-                entry.version.as_deref(),
-                &file_names,
-            );
+            }) || (new_files.has_service_file()
+                && resolves_via_obscpio(
+                    &entry.value,
+                    entry.name.as_deref(),
+                    entry.version.as_deref(),
+                    &file_names,
+                ));
             if !resolves {
                 findings.push(Finding::error(
                     "source-entry-unresolved",
@@ -532,9 +643,9 @@ struct Holder {
 /// are all boilerplate — a line naming another holder alongside
 /// SUSE stays a third-party holder. Lines with no comparable name
 /// (a bare year, an empty holder) are skipped.
-fn holders_in(files: &[(String, String)]) -> Vec<Holder> {
+fn holders_in(files: &EffectivePackage) -> Vec<Holder> {
     let mut holders: Vec<Holder> = Vec::new();
-    for (name, content) in files {
+    for (name, content) in files.files() {
         if !has_suffix_ci(name, ".spec") {
             continue;
         }
@@ -961,10 +1072,13 @@ fn is_boilerplate_word(word: &str, extra: &[&str]) -> bool {
 /// refuses (no ordering exists); a filed version older than the
 /// target's refuses on a release target. A first submission has
 /// no base, so the rule is skipped and reported. Every spec the
-/// new and base sets share is compared, by name — the old guard
-/// read one spec through the API and refused when several specs
-/// left it guessing which to compare; the validator compares each
-/// shared spec, so there is nothing to guess.
+/// new and base sets share is compared: by file name first, then
+/// by the spec's own `Name:` tag, so a renamed spec still compares
+/// against the base spec carrying the same name. A new spec with
+/// no base counterpart is new or renamed, never a downgrade — but
+/// when the sets share nothing at all the rule says so loudly in
+/// `skipped` instead of passing silently: a rename must never
+/// hide a downgrade.
 pub struct VersionDowngradeValidator;
 
 impl SourceValidator for VersionDowngradeValidator {
@@ -974,8 +1088,8 @@ impl SourceValidator for VersionDowngradeValidator {
 
     fn validate(
         &self,
-        new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx,
     ) -> Vec<Finding> {
         // No target named, or no base: the rule cannot judge, so
@@ -990,22 +1104,35 @@ impl SourceValidator for VersionDowngradeValidator {
             return Vec::new();
         };
         let mut findings = Vec::new();
-        for (name, content) in new_files {
-            if !has_suffix_ci(name, ".spec") {
-                continue;
-            }
-            let Some((_, base_content)) =
-                base_files.iter().find(|(base_name, _)| base_name == name)
+        let new_specs = new_files.specs();
+        let base_specs = base_files.specs();
+        for new_spec in &new_specs {
+            // The base counterpart by file name first, then by the
+            // spec's own `Name:` tag: a renamed spec still compares
+            // against the base spec carrying the same name. No
+            // counterpart means the spec is new or renamed — the
+            // disjoint case is reported by `skipped`, not refused
+            // here: a rename is legitimate, and refusing it would
+            // make renamed specs unfilable.
+            let Some(matched) = base_specs
+                .iter()
+                .find(|base| base.file == new_spec.file)
+                .or_else(|| {
+                    new_spec.name.as_ref().and_then(|name| {
+                        base_specs
+                            .iter()
+                            .find(|base| base.name.as_deref() == Some(name.as_str()))
+                    })
+                })
             else {
-                // No base spec by this name: nothing to compare.
                 continue;
             };
-            let filed = extract_spec_version(content);
-            let Some(filed) = filed else {
+            let Some(filed) = &new_spec.version else {
                 findings.push(Finding::error(
                     "version-downgrade",
                     format!(
-                        "{name}: cannot read the Version of the new spec (it carries no Version:)"
+                        "{}: cannot read the Version of the new spec (it carries no Version:)",
+                        new_spec.file
                     ),
                 ));
                 continue;
@@ -1014,17 +1141,18 @@ impl SourceValidator for VersionDowngradeValidator {
                 findings.push(Finding::error(
                     "version-downgrade",
                     format!(
-                        "{name}: cannot compare versions: the filed Version {filed:?} contains a macro, so no ordering exists"
+                        "{}: cannot compare versions: the filed Version {filed:?} contains a macro, so no ordering exists",
+                        new_spec.file
                     ),
                 ));
                 continue;
             }
-            let current = extract_spec_version(base_content);
-            let Some(current) = current else {
+            let Some(current) = &matched.version else {
                 findings.push(Finding::error(
                     "version-downgrade",
                     format!(
-                        "{name}: cannot read the Version of the base spec (it carries no Version:)"
+                        "{}: cannot read the Version of the base spec (it carries no Version:)",
+                        new_spec.file
                     ),
                 ));
                 continue;
@@ -1033,16 +1161,18 @@ impl SourceValidator for VersionDowngradeValidator {
                 findings.push(Finding::error(
                     "version-downgrade",
                     format!(
-                        "{name}: cannot compare versions: the target Version {current:?} contains a macro, so no ordering exists"
+                        "{}: cannot compare versions: the target Version {current:?} contains a macro, so no ordering exists",
+                        new_spec.file
                     ),
                 ));
                 continue;
             }
-            if compare_versions(&filed, &current) == Ordering::Less {
+            if compare_versions(filed, current) == Ordering::Less {
                 findings.push(Finding::error(
                     "version-downgrade",
                     format!(
-                        "{name}: filed version {filed} is older than {current} in the target — a downgrade"
+                        "{}: filed version {filed} is older than {current} in the target — a downgrade",
+                        new_spec.file
                     ),
                 ));
             }
@@ -1052,8 +1182,8 @@ impl SourceValidator for VersionDowngradeValidator {
 
     fn skipped(
         &self,
-        _new_files: &[(String, String)],
-        base_files: Option<&[(String, String)]>,
+        new_files: &EffectivePackage,
+        base_files: Option<&EffectivePackage>,
         ctx: ValidationCtx,
     ) -> Vec<String> {
         if ctx.target_kind.is_none() {
@@ -1072,11 +1202,43 @@ impl SourceValidator for VersionDowngradeValidator {
                     .to_string(),
             ];
         }
-        if base_files.is_none() {
+        let Some(base_files) = base_files else {
             return vec!["skipped: version-downgrade: no base to compare against".to_string()];
+        };
+        let new_specs = new_files.specs();
+        if new_specs.is_empty() {
+            return Vec::new();
+        }
+        let base_specs = base_files.specs();
+        if base_specs.is_empty() {
+            return vec![
+                "skipped: version-downgrade: the base set carries no .spec file, so no version comparison ran"
+                    .to_string(),
+            ];
+        }
+        if !specs_share_any(&new_specs, &base_specs) {
+            return vec![
+                "skipped: version-downgrade: no shared spec between the new and base sets — the specs were renamed, so no version comparison ran"
+                    .to_string(),
+            ];
         }
         Vec::new()
     }
+}
+
+/// Whether the new and base spec sets share any spec: the same
+/// file name, or the same `Name:` tag — the same match the
+/// downgrade comparison uses, so the loud disjoint skip fires
+/// exactly when no comparison ran.
+fn specs_share_any(new_specs: &[SpecIdentity], base_specs: &[SpecIdentity]) -> bool {
+    new_specs.iter().any(|new_spec| {
+        base_specs.iter().any(|base| base.file == new_spec.file)
+            || new_spec.name.as_ref().is_some_and(|name| {
+                base_specs
+                    .iter()
+                    .any(|base| base.name.as_deref() == Some(name.as_str()))
+            })
+    })
 }
 
 #[cfg(test)]
@@ -1098,9 +1260,11 @@ mod tests {
     }
 
     /// The base and new file sets for one holder line each.
-    #[allow(clippy::type_complexity)]
-    fn pair(base: &str, new: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
-        (vec![spec_with(&[base])], vec![spec_with(&[new])])
+    fn pair(base: &str, new: &str) -> (EffectivePackage, EffectivePackage) {
+        (
+            EffectivePackage::new(vec![spec_with(&[base])]),
+            EffectivePackage::new(vec![spec_with(&[new])]),
+        )
     }
 
     #[test]
@@ -1116,8 +1280,8 @@ mod tests {
 
             fn validate(
                 &self,
-                _new_files: &[(String, String)],
-                _base_files: Option<&[(String, String)]>,
+                _new_files: &EffectivePackage,
+                _base_files: Option<&EffectivePackage>,
                 _ctx: ValidationCtx,
             ) -> Vec<Finding> {
                 vec![Finding::error("fake-rule", "fake problem".to_string())]
@@ -1158,18 +1322,17 @@ mod tests {
         "Name: foo\nVersion: 1.0\nLicense: GPL-3.0-only\nSource0: foo-1.0.tar.gz\n%changelog\n";
 
     /// The new and base file sets for a clean changelog submission.
-    #[allow(clippy::type_complexity)]
-    fn changelog_pair() -> (Vec<(String, String)>, Vec<(String, String)>) {
-        let new = vec![
+    fn changelog_pair() -> (EffectivePackage, EffectivePackage) {
+        let new = EffectivePackage::new(vec![
             ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
             ("foo.changes".to_string(), CHANGES_NEW.to_string()),
             ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
-        ];
-        let base = vec![
+        ]);
+        let base = EffectivePackage::new(vec![
             ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
             ("foo.changes".to_string(), CHANGES_BASE.to_string()),
             ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
-        ];
+        ]);
         (new, base)
     }
 
@@ -1233,8 +1396,10 @@ mod tests {
         // A stray file is the source-files validator's finding, not
         // this one's: the changelog validator reports nothing for
         // it, so the gate never names the same file twice.
-        let (mut new, base) = changelog_pair();
-        new.push(("stray.txt".to_string(), String::new()));
+        let (new, base) = changelog_pair();
+        let mut files = new.files().to_vec();
+        files.push(("stray.txt".to_string(), String::new()));
+        let new = EffectivePackage::new(files);
         let findings = ChangelogValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert!(
             findings
@@ -1247,7 +1412,7 @@ mod tests {
 
     /// A spec carrying the given `Source:`/`Patch:` lines, plus a
     /// file set of the given names.
-    fn source_pair(spec_lines: &[&str], files: &[&str]) -> Vec<(String, String)> {
+    fn source_pair(spec_lines: &[&str], files: &[&str]) -> EffectivePackage {
         let mut spec = String::from("Name: foo\nVersion: 1.0\n");
         for line in spec_lines {
             spec.push_str(line);
@@ -1257,7 +1422,7 @@ mod tests {
         for file in files {
             pairs.push((file.to_string(), String::new()));
         }
-        pairs
+        EffectivePackage::new(pairs)
     }
 
     #[test]
@@ -1341,7 +1506,7 @@ mod tests {
     fn source_files_validator_is_quiet_without_a_spec() {
         // No spec to parse: the validator invents no findings for
         // a package the call site skips before running the registry.
-        let new = vec![("stray.txt".to_string(), String::new())];
+        let new = EffectivePackage::new(vec![("stray.txt".to_string(), String::new())]);
         let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
         assert!(findings.is_empty(), "findings: {findings:?}");
     }
@@ -1535,7 +1700,7 @@ mod tests {
 
     #[test]
     fn copyright_holder_no_base_is_quiet() {
-        let new = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])]);
         assert!(CopyrightHolderValidator
             .validate(&new, None, ValidationCtx::default())
             .is_empty());
@@ -1543,11 +1708,11 @@ mod tests {
 
     #[test]
     fn copyright_holder_no_spec_files_is_quiet() {
-        let base = vec![(
+        let base = EffectivePackage::new(vec![(
             "foo.changes".to_string(),
             "# Copyright (c) 2024 Jane Doe".to_string(),
-        )];
-        let new = vec![("foo.changes".to_string(), "nothing".to_string())];
+        )]);
+        let new = EffectivePackage::new(vec![("foo.changes".to_string(), "nothing".to_string())]);
         assert!(CopyrightHolderValidator
             .validate(&new, Some(&base), ValidationCtx::default())
             .is_empty());
@@ -1557,11 +1722,11 @@ mod tests {
     fn copyright_holder_new_holder_is_not_a_drop() {
         // A holder added in the new spec warns nothing: only
         // drops are findings.
-        let base = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
-        let new = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])]);
+        let new = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2024 Jane Doe",
             "# Copyright (c) 2024 John Smith",
-        ])];
+        ])]);
         assert!(CopyrightHolderValidator
             .validate(&new, Some(&base), ValidationCtx::default())
             .is_empty());
@@ -1569,12 +1734,12 @@ mod tests {
 
     #[test]
     fn copyright_holder_multiple_drops_warn_once_each() {
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2024 Jane Doe",
             "# Copyright (c) 2024 John Smith",
             "# Copyright (c) 2024 SUSE LLC",
-        ])];
-        let new = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])]);
         let findings =
             CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert_eq!(findings.len(), 1);
@@ -1664,11 +1829,11 @@ mod tests {
     fn copyright_holder_continuation_drop_warns() {
         // A year-led continuation holder dropped with the main
         // line kept: spec-cleaner keeps it as its own copyright.
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 Foo Bar",
             "# 2022 Jane Doe",
-        ])];
-        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])]);
         let findings =
             CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert_eq!(findings.len(), 1);
@@ -1677,14 +1842,14 @@ mod tests {
 
     #[test]
     fn copyright_holder_continuation_kept_is_quiet() {
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 Foo Bar",
             "# 2022 Jane Doe",
-        ])];
-        let new = vec![spec_with(&[
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 Foo Bar",
             "# 2022 Jane Doe",
-        ])];
+        ])]);
         assert!(CopyrightHolderValidator
             .validate(&new, Some(&base), ValidationCtx::default())
             .is_empty());
@@ -1694,12 +1859,12 @@ mod tests {
     fn copyright_holder_continuation_year_list_and_range() {
         // `2018, 2020` and `2022 - 2024` continuations, from
         // spec-cleaner's continuation fixture.
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 Foo Bar",
             "# 2018, 2020 Jane Doe",
             "# 2022 - 2024 John Smith",
-        ])];
-        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])]);
         let findings =
             CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert_eq!(findings.len(), 2);
@@ -1711,11 +1876,11 @@ mod tests {
     fn copyright_holder_continuation_after_suse_line_counts() {
         // A SUSE line still counts as a copyright for continuation
         // purposes, like spec-cleaner's `_prev_was_copyright`.
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 SUSE LLC",
             "# 2022 Jane Doe",
-        ])];
-        let new = vec![spec_with(&["# Copyright (c) 2022 SUSE LLC"])];
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 SUSE LLC"])]);
         let findings =
             CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert_eq!(findings.len(), 1);
@@ -1726,12 +1891,12 @@ mod tests {
     fn copyright_holder_prose_continuation_is_not_a_holder() {
         // `was a good year` is prose: dropped, and it leaves the
         // block open so the following holder still counts.
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 Foo Bar",
             "# 2022 was a good year for this package",
             "# 2022 Jane Doe",
-        ])];
-        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])]);
         let findings =
             CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert_eq!(findings.len(), 1);
@@ -1742,8 +1907,8 @@ mod tests {
     fn copyright_holder_year_led_before_any_copyright_is_not_a_holder() {
         // A year-led line as the very first line is dropped, not
         // counted as the first line of a notice.
-        let base = vec![spec_with(&["# 2022 Jane Doe"])];
-        let new = vec![spec_with(&["# Copyright (c) 2024 SUSE LLC"])];
+        let base = EffectivePackage::new(vec![spec_with(&["# 2022 Jane Doe"])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2024 SUSE LLC"])]);
         assert!(CopyrightHolderValidator
             .validate(&new, Some(&base), ValidationCtx::default())
             .is_empty());
@@ -1753,12 +1918,12 @@ mod tests {
     fn copyright_holder_blank_line_ends_continuation_block() {
         // A blank line ends the copyright block: a year-led line
         // after it is no continuation.
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 Foo Bar",
             "",
             "# 2022 Jane Doe",
-        ])];
-        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])]);
         assert!(CopyrightHolderValidator
             .validate(&new, Some(&base), ValidationCtx::default())
             .is_empty());
@@ -1768,14 +1933,14 @@ mod tests {
     fn copyright_holder_continuation_holder_shapes() {
         // Numeric-initial, camelCase, uncased-script and accented
         // holders all count, from spec-cleaner's fixture.
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 Foo Bar",
             "# 2022 3M",
             "# 2022 openSUSE contributors",
             "# 2022 王小明",
             "# 2022 Čech",
-        ])];
-        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])]);
         let findings =
             CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
         assert_eq!(findings.len(), 4);
@@ -1784,11 +1949,11 @@ mod tests {
     #[test]
     fn copyright_holder_suse_continuation_is_not_a_holder() {
         // A SUSE continuation is a SUSE line, not a holder.
-        let base = vec![spec_with(&[
+        let base = EffectivePackage::new(vec![spec_with(&[
             "# Copyright (c) 2022 Foo Bar",
             "# 2022 SUSE LLC",
-        ])];
-        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        ])]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])]);
         assert!(CopyrightHolderValidator
             .validate(&new, Some(&base), ValidationCtx::default())
             .is_empty());
@@ -1875,8 +2040,8 @@ mod tests {
         // is not a holder: spec-cleaner only reads the header.
         let mut base_spec = spec_with(&["# Copyright (c) 2024 Jane Doe"]).1;
         base_spec.push_str("%description\n# Copyright (c) 2024 John Smith\n");
-        let base = vec![("foo.spec".to_string(), base_spec)];
-        let new = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
+        let base = EffectivePackage::new(vec![("foo.spec".to_string(), base_spec)]);
+        let new = EffectivePackage::new(vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])]);
         assert!(CopyrightHolderValidator
             .validate(&new, Some(&base), ValidationCtx::default())
             .is_empty());
@@ -1886,6 +2051,14 @@ mod tests {
         (
             name.to_string(),
             format!("Name: foo\nVersion: {version}\nRelease: 1\n"),
+        )
+    }
+
+    /// A spec file with the given file name, `Name:` tag, and version.
+    fn named_spec(file: &str, name: &str, version: &str) -> (String, String) {
+        (
+            file.to_string(),
+            format!("Name: {name}\nVersion: {version}\nRelease: 1\n"),
         )
     }
 
@@ -1918,8 +2091,8 @@ mod tests {
 
     #[test]
     fn version_downgrade_refuses_a_downgrade_on_a_release_target() {
-        let new = vec![versioned_spec("foo.spec", "1.0")];
-        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule, "version-downgrade");
@@ -1935,8 +2108,8 @@ mod tests {
 
     #[test]
     fn version_downgrade_allows_a_downgrade_on_tumbleweed() {
-        let new = vec![versioned_spec("foo.spec", "1.0")];
-        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
         assert!(VersionDowngradeValidator
             .validate(&new, Some(&base), tumbleweed_ctx())
             .is_empty());
@@ -1954,9 +2127,9 @@ mod tests {
 
     #[test]
     fn version_downgrade_allows_an_equal_and_newer_version() {
-        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
         for version in ["2.0", "2.1"] {
-            let new = vec![versioned_spec("foo.spec", version)];
+            let new = EffectivePackage::new(vec![versioned_spec("foo.spec", version)]);
             assert!(
                 VersionDowngradeValidator
                     .validate(&new, Some(&base), release_ctx())
@@ -1968,8 +2141,8 @@ mod tests {
 
     #[test]
     fn version_downgrade_refuses_a_macro_version() {
-        let base = vec![versioned_spec("foo.spec", "2.0")];
-        let new = vec![versioned_spec("foo.spec", "%{version}")];
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "%{version}")]);
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
         assert!(
@@ -1977,8 +2150,8 @@ mod tests {
             "{}",
             findings[0].message
         );
-        let new = vec![versioned_spec("foo.spec", "1.0")];
-        let base = vec![versioned_spec("foo.spec", "%{version}")];
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "%{version}")]);
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
         assert!(
@@ -1990,11 +2163,11 @@ mod tests {
 
     #[test]
     fn version_downgrade_refuses_a_spec_without_a_version() {
-        let base = vec![versioned_spec("foo.spec", "2.0")];
-        let new = vec![(
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
+        let new = EffectivePackage::new(vec![(
             "foo.spec".to_string(),
             "Name: foo\nRelease: 1\n".to_string(),
-        )];
+        )]);
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
         assert!(
@@ -2004,11 +2177,11 @@ mod tests {
             "{}",
             findings[0].message
         );
-        let new = vec![versioned_spec("foo.spec", "1.0")];
-        let base = vec![(
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
+        let base = EffectivePackage::new(vec![(
             "foo.spec".to_string(),
             "Name: foo\nRelease: 1\n".to_string(),
-        )];
+        )]);
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
         assert!(
@@ -2022,7 +2195,7 @@ mod tests {
 
     #[test]
     fn version_downgrade_skips_without_a_base_or_a_target() {
-        let new = vec![versioned_spec("foo.spec", "1.0")];
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
         assert!(VersionDowngradeValidator
             .validate(&new, None, release_ctx())
             .is_empty());
@@ -2041,7 +2214,7 @@ mod tests {
             vec!["skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there"
                 .to_string()]
         );
-        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
         assert!(VersionDowngradeValidator
             .validate(&new, Some(&base), ValidationCtx::default())
             .is_empty());
@@ -2054,14 +2227,14 @@ mod tests {
 
     #[test]
     fn version_downgrade_compares_each_shared_spec() {
-        let new = vec![
+        let new = EffectivePackage::new(vec![
             versioned_spec("foo.spec", "1.0"),
             versioned_spec("bar.spec", "3.0"),
-        ];
-        let base = vec![
+        ]);
+        let base = EffectivePackage::new(vec![
             versioned_spec("foo.spec", "2.0"),
             versioned_spec("bar.spec", "3.0"),
-        ];
+        ]);
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
         assert!(
@@ -2072,17 +2245,109 @@ mod tests {
     }
 
     #[test]
+    fn effective_package_discovers_specs_case_insensitively() {
+        let view = EffectivePackage::new(vec![(
+            "FOO.SPEC".to_string(),
+            "Name: foo\nVersion: 1.0\n".to_string(),
+        )]);
+        assert!(view.has_spec());
+        assert_eq!(view.specs().len(), 1);
+        assert_eq!(view.specs()[0].file, "FOO.SPEC");
+        assert_eq!(view.specs()[0].name.as_deref(), Some("foo"));
+        let empty = EffectivePackage::new(vec![("foo.changes".to_string(), String::new())]);
+        assert!(!empty.has_spec());
+        assert!(empty.specs().is_empty());
+    }
+
+    #[test]
+    fn effective_package_names_the_service_gate() {
+        let with_service = EffectivePackage::new(vec![
+            ("_service".to_string(), String::new()),
+            ("foo-1.0.obscpio".to_string(), String::new()),
+        ]);
+        assert!(with_service.has_service_file());
+        let without = EffectivePackage::new(vec![("foo-1.0.obscpio".to_string(), String::new())]);
+        assert!(!without.has_service_file());
+    }
+
+    #[test]
+    fn version_downgrade_compares_a_renamed_spec_by_name() {
+        // The spec file was renamed, but the `Name:` tag still
+        // matches the base spec: the downgrade is caught, not
+        // hidden behind the rename.
+        let new = EffectivePackage::new(vec![named_spec("bar.spec", "foo", "1.0")]);
+        let base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "version-downgrade");
+        assert!(
+            findings[0].message.starts_with("bar.spec:"),
+            "{}",
+            findings[0].message
+        );
+        assert!(VersionDowngradeValidator
+            .skipped(&new, Some(&base), release_ctx())
+            .is_empty());
+    }
+
+    #[test]
+    fn version_downgrade_reports_disjoint_spec_sets_loudly() {
+        // No shared file name and no shared `Name:` tag: nothing
+        // was compared, and the filing says so instead of passing
+        // silently.
+        let new = EffectivePackage::new(vec![named_spec("bar.spec", "bar", "1.0")]);
+        let base = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "2.0")]);
+        assert!(VersionDowngradeValidator
+            .validate(&new, Some(&base), release_ctx())
+            .is_empty());
+        assert_eq!(
+            VersionDowngradeValidator.skipped(&new, Some(&base), release_ctx()),
+            vec!["skipped: version-downgrade: no shared spec between the new and base sets — the specs were renamed, so no version comparison ran"
+                .to_string()]
+        );
+    }
+
+    #[test]
+    fn version_downgrade_reports_a_base_without_specs_loudly() {
+        let new = EffectivePackage::new(vec![named_spec("foo.spec", "foo", "1.0")]);
+        let base = EffectivePackage::new(vec![("foo.changes".to_string(), String::new())]);
+        assert!(VersionDowngradeValidator
+            .validate(&new, Some(&base), release_ctx())
+            .is_empty());
+        assert_eq!(
+            VersionDowngradeValidator.skipped(&new, Some(&base), release_ctx()),
+            vec!["skipped: version-downgrade: the base set carries no .spec file, so no version comparison ran"
+                .to_string()]
+        );
+    }
+
+    #[test]
+    fn validator_report_carries_findings_and_skips_together() {
+        let report = ValidatorReport::new(
+            vec![Finding::warning(
+                "copyright-holder-removed",
+                "dropped".to_string(),
+            )],
+            vec!["skipped: version-downgrade: no base to compare against".to_string()],
+        );
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(ValidatorReport::empty().findings.is_empty());
+        assert!(ValidatorReport::empty().skipped.is_empty());
+    }
+
+    #[test]
     fn version_downgrade_refuses_a_tilde_pre_release() {
-        let new = vec![versioned_spec("foo.spec", "1.0~rc1")];
-        let base = vec![versioned_spec("foo.spec", "1.0")];
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0~rc1")]);
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
         let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
         assert_eq!(findings.len(), 1);
     }
 
     #[test]
     fn registry_runs_the_downgrade_rule_with_a_release_target() {
-        let new = vec![versioned_spec("foo.spec", "1.0")];
-        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let new = EffectivePackage::new(vec![versioned_spec("foo.spec", "1.0")]);
+        let base = EffectivePackage::new(vec![versioned_spec("foo.spec", "2.0")]);
         let registry = ValidatorRegistry::new();
         let findings = registry.run(&new, Some(&base), release_ctx());
         assert!(

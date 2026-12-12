@@ -95,8 +95,11 @@ use crate::obs::ServiceDef;
 use crate::obs::ServiceParam;
 use crate::obs_name::valid_obs_name;
 use crate::spec::TARBALL_SUFFIXES;
+use crate::text::has_suffix_ci;
 use crate::url::encode_path_segment;
-use crate::validators::{partition_findings, ValidationCtx, ValidatorRegistry};
+use crate::validators::{
+    partition_findings, EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
+};
 use crate::working_copy::md5_of_file;
 
 /// The default build image: Tumbleweed `latest`. One image, one
@@ -10291,17 +10294,22 @@ impl<'a> LocalBuild<'a> {
         // package stands. Content rides only for `.spec` and
         // `.changes` files; every other file is present by name
         // only, and a source tarball is never read into memory.
-        let new_files: Vec<(String, String)> = PackageSnapshot::from_dir(source_dir)
-            .map_err(|e| {
-                GeectlError::new(
-                    ErrorKind::InternalError,
-                    format!("cannot read source directory {}: {e}", source_dir.display()),
-                )
-            })?
-            .files
-            .into_iter()
-            .collect();
-        if !new_files.iter().any(|(name, _)| name.ends_with(".spec")) {
+        // The view is the one the filing check reads: the same
+        // effective package, so the gate and the filing never
+        // disagree about what the package holds.
+        let new_view = EffectivePackage::new(
+            PackageSnapshot::from_dir(source_dir)
+                .map_err(|e| {
+                    GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!("cannot read source directory {}: {e}", source_dir.display()),
+                    )
+                })?
+                .files
+                .into_iter()
+                .collect(),
+        );
+        if !new_view.has_spec() {
             self.debug.emit(&format!(
                 "decision: no .spec file in {}; skipping the source-vs-base validators",
                 source_dir.display()
@@ -10312,15 +10320,15 @@ impl<'a> LocalBuild<'a> {
         // submission has no base, so the registry runs with no base
         // instead of skipping — the local-only rules still refuse,
         // the base-relative rules are skipped and reported.
-        let base_files = self.base_package_files(&project, &package)?;
-        if base_files.is_none() {
+        let base_view = self.base_package_files(&project, &package)?;
+        if base_view.is_none() {
             self.debug.emit(&format!(
                 "decision: no package {project}/{package} on the server; running the source-vs-base validators without a base (first submission)"
             ));
         }
         let (errors, warnings) = partition_findings(registry.run(
-            &new_files,
-            base_files.as_deref(),
+            &new_view,
+            base_view.as_ref(),
             ValidationCtx::default(),
         ));
         if !errors.is_empty() {
@@ -10336,33 +10344,62 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         }
+        // One report, findings and skips together: the record
+        // splits it at the boundary, like the filing check.
+        let report = ValidatorReport::new(
+            warnings,
+            registry.skipped(&new_view, base_view.as_ref(), ValidationCtx::default()),
+        );
         Ok((
-            warnings
+            report
+                .findings
                 .into_iter()
                 .map(|finding| finding.render())
                 .collect(),
-            registry.skipped(&new_files, base_files.as_deref(), ValidationCtx::default()),
+            report.skipped,
         ))
     }
 
-    /// The base revision's files of an OBS package, as `(name,
-    /// content)` pairs, or `None` when the package does not exist
-    /// on the server yet. Content rides only for `.spec` and
-    /// `.changes` files; every other file maps to `""` — present
-    /// by name only, which is all the file-reference checks need,
-    /// and a source tarball is never read over the API. Reads ride
-    /// the route the credentials allow. A listed file that cannot
-    /// be read fails the check — a file that disappears between
-    /// listing and read must not silently skip it.
+    /// The base revision's effective package of an OBS package,
+    /// or `None` when the package does not exist on the server
+    /// yet. Content rides only for `.spec` and `.changes` files
+    /// — matched case-insensitively, like the reads that decode
+    /// them, so a `FOO.SPEC` base is read, not skipped; every
+    /// other file maps to `""` — present by name only, which is
+    /// all the file-reference checks need, and a source tarball is
+    /// never read over the API. A linked package reads its
+    /// expanded file set, like the filing check: the plain listing
+    /// shows only the link delta, so the spec the package builds
+    /// from lives in the link target. Reads ride the route the
+    /// credentials allow. A listed file that cannot be read fails
+    /// the check — a file that disappears between listing and read
+    /// must not silently skip it.
     fn base_package_files(
         &self,
         project: &str,
         package: &str,
-    ) -> Result<Option<Vec<(String, String)>>, GeectlError> {
+    ) -> Result<Option<EffectivePackage>, GeectlError> {
         let listing = match self.obs_listing(project, package) {
             Ok(listing) => listing,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
+        };
+        // A link that does not resolve keeps the plain listing:
+        // the check runs on the delta instead of failing a gate
+        // for a broken link.
+        let (listing, expanded) = if listing.entries.iter().any(|entry| entry.name == "_link") {
+            match self.obs_listing_expanded(project, package) {
+                Ok(expanded) => (expanded, true),
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    self.debug.emit(&format!(
+                        "decision: link in {project}/{package} does not resolve; validating the link delta"
+                    ));
+                    (listing, false)
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            (listing, false)
         };
         let mut names: Vec<&str> = listing
             .entries
@@ -10372,14 +10409,18 @@ impl<'a> LocalBuild<'a> {
         names.sort_unstable();
         let mut files = Vec::new();
         for name in names {
-            let text = if name.ends_with(".spec") || name.ends_with(".changes") {
-                self.obs_file_text(project, package, name)?
+            let text = if has_suffix_ci(name, ".spec") || has_suffix_ci(name, ".changes") {
+                if expanded {
+                    self.obs.cat_expanded(project, package, name, None)?
+                } else {
+                    self.obs_file_text(project, package, name)?
+                }
             } else {
                 String::new()
             };
             files.push((name.to_string(), text));
         }
-        Ok(Some(files))
+        Ok(Some(EffectivePackage::new(files)))
     }
 
     /// Read one file of a package, on the route the credentials
@@ -10404,6 +10445,24 @@ impl<'a> LocalBuild<'a> {
             self.obs.authed_directory_listing(project, package, &[])
         } else {
             self.obs.directory_listing(project, package, None, false)
+        }
+    }
+
+    /// List a package's files with the link expanded, on the route
+    /// the credentials allow: the expanded form of
+    /// [`Self::obs_listing`], for the validator check — a linked
+    /// package shows the spec it builds from, not the link delta.
+    fn obs_listing_expanded(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<DirectoryListing, GeectlError> {
+        if self.obs.has_auth() {
+            self.obs
+                .authed_directory_listing(project, package, &[("expand", "1")])
+        } else {
+            self.obs
+                .directory_listing_expanded_rev(project, package, None)
         }
     }
 
@@ -28078,8 +28137,8 @@ exit 0
 
                 fn validate(
                     &self,
-                    _new_files: &[(String, String)],
-                    _base_files: Option<&[(String, String)]>,
+                    _new_files: &crate::validators::EffectivePackage,
+                    _base_files: Option<&crate::validators::EffectivePackage>,
                     _ctx: ValidationCtx,
                 ) -> Vec<Finding> {
                     vec![Finding::error("fake-rule", "fake problem".to_string())]
@@ -28138,18 +28197,18 @@ exit 0
 
                 fn validate(
                     &self,
-                    new_files: &[(String, String)],
-                    base_files: Option<&[(String, String)]>,
+                    new_files: &crate::validators::EffectivePackage,
+                    base_files: Option<&crate::validators::EffectivePackage>,
                     _ctx: ValidationCtx,
                 ) -> Vec<Finding> {
                     let mut seen = SEEN.lock().unwrap();
                     seen.extend(
-                        new_files.iter().map(|(name, content)| {
+                        new_files.files().iter().map(|(name, content)| {
                             ("new".to_string(), name.clone(), content.clone())
                         }),
                     );
                     if let Some(base_files) = base_files {
-                        seen.extend(base_files.iter().map(|(name, content)| {
+                        seen.extend(base_files.files().iter().map(|(name, content)| {
                             ("base".to_string(), name.clone(), content.clone())
                         }));
                     }

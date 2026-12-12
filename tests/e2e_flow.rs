@@ -92,6 +92,7 @@ use geectl::obs::{
 };
 use geectl::pull_request::{PullRequestClient, PullRequestRef, SubmitTarget};
 use geectl::url::sanitize_url_for_error;
+use geectl::validators::ValidatorRegistry;
 use geectl::working_copy;
 use geectl::working_copy::ServiceSkips;
 
@@ -1470,7 +1471,7 @@ fn file_and_accept_change_devel(
     target_project: &str,
 ) -> String {
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(client, &dry);
+    let filing = SrFiling::new(client, &dry, ValidatorRegistry::new());
     let payload = ChangeDevelPayload::new(
         devel_project,
         package,
@@ -2060,6 +2061,14 @@ fn e2e_flow_devel_to_factory_refuses_cleanup_and_keeps_devel() {
     // change.
     upload_spec_version(&client, &setup.devel_project, &setup.package, "2.0");
     let (description, changes_entry) = flow_description(&setup.package, "2.0");
+    // The submission must carry a `.changes` file differing from
+    // the target: the devel package carries only the bumped spec otherwise.
+    upload_changes(
+        &client,
+        &setup.devel_project,
+        &setup.package,
+        &changes_entry,
+    );
     let payload = SrPayload::new(
         &setup.devel_project,
         &setup.package,
@@ -2070,7 +2079,7 @@ fn e2e_flow_devel_to_factory_refuses_cleanup_and_keeps_devel() {
         &[],
     )
     .expect("e2e-flow Factory payload");
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let refused = filing
         .file(&payload)
         .expect_err("filing from devel with default cleanup must be refused");
@@ -2201,7 +2210,7 @@ fn e2e_flow_factory_leg_refuses_a_non_devel_source() {
     )
     .expect("e2e-flow Factory payload")
     .without_cleanup();
-    let refused = SrFiling::new(&client, &dry)
+    let refused = SrFiling::new(&client, &dry, ValidatorRegistry::new())
         .file(&payload)
         .expect_err("a Factory filing from a non-devel source must be refused");
     let message = format!("{refused}");
@@ -2452,13 +2461,20 @@ fn e2e_flow_git_checkout_submit_to_factory() {
     )
     .expect("checkout the devel package")
     .expect("checkout is live, not a dry run");
+    let (description, changes_entry) = flow_description(&setup.package, "2.0");
     std::fs::write(
         wc.root.join(&spec),
-        format!("Name: {}\nVersion: 2.0\n", setup.package),
+        format!("Name: {}\nVersion: 2.0\n\n%changelog\n", setup.package),
     )
     .expect("edit the spec");
+    // The submission must carry a `.changes` file differing from
+    // the target: the checkout carries only the bumped spec otherwise.
+    let changes = format!("{}.changes", setup.package);
+    std::fs::write(wc.root.join(&changes), &changes_entry).expect("write the changes file");
     working_copy::add(&wc, std::slice::from_ref(&spec), &DryRun::new(false))
         .expect("stage the edit");
+    working_copy::add(&wc, std::slice::from_ref(&changes), &DryRun::new(false))
+        .expect("stage the changes file");
     working_copy::commit(
         &mut wc,
         &client,
@@ -2473,7 +2489,6 @@ fn e2e_flow_git_checkout_submit_to_factory() {
     )
     .expect("commit the edit")
     .expect("commit is live, not a dry run");
-    let (description, changes_entry) = flow_description(&setup.package, "2.0");
     let output = live_geectl_both(&dir, Some(&base), None)
         .current_dir(&wc.root)
         .args([

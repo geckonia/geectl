@@ -4052,7 +4052,7 @@ impl<'a> ObsClient<'a> {
         id: &str,
         changes_entry: Option<&str>,
         allowed_missing_factory_deps: &[String],
-        validators: Option<&ValidatorRegistry>,
+        validators: &ValidatorRegistry,
         dry_run: &DryRun,
     ) -> Result<ForwardResult, GeectlError> {
         let request = self.show_request(id)?;
@@ -4072,8 +4072,7 @@ impl<'a> ObsClient<'a> {
         // refuses the whole forward, and must not leave earlier
         // actions filed.
         let hops = self.resolve_forward_hops(&request)?;
-        let filing = SrFiling::new(self, dry_run)
-            .with_validators(validators)
+        let filing = SrFiling::new(self, dry_run, validators.clone())
             .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
         let mut actions = Vec::new();
         let mut hops = hops.into_iter();
@@ -4428,7 +4427,7 @@ impl<'a> ObsClient<'a> {
         forward_line: Option<&ForwardLine>,
         changes_entry: &str,
         allowed_missing_factory_deps: &[String],
-        validators: Option<&ValidatorRegistry>,
+        validators: &ValidatorRegistry,
         dry_run: &DryRun,
     ) -> Result<ForwardActionResult, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
@@ -4463,8 +4462,7 @@ impl<'a> ObsClient<'a> {
             } => {
                 let source = format!("{source_project}/{source_package}");
                 let target = format!("{target_project}/{target_package}");
-                let filing = SrFiling::new(self, dry_run)
-                    .with_validators(validators)
+                let filing = SrFiling::new(self, dry_run, validators.clone())
                     .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
                 // The forwarded description is assembled here, from
                 // geectl's own line and the pull request's text, so
@@ -5907,7 +5905,8 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
         basic_credentials, payload, search_without_states, warnings_search_url,
-        with_filing_spec_versions, FakeHttp, FILING_CHANGES_BASE, FILING_CHANGES_NEW_DEP,
+        with_filing_spec_versions, FakeHttp, FILING_CHANGES_BASE, FILING_CHANGES_NEW,
+        FILING_CHANGES_NEW_DEP,
     };
 
     #[test]
@@ -6183,13 +6182,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request(
-                "1398492",
-                None,
-                &[],
-                Some(&ValidatorRegistry::new()),
-                &dry_run,
-            )
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(result.id, 1398492);
         assert_eq!(result.actions.len(), 1);
@@ -6274,7 +6267,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let text = err.to_string();
@@ -6347,7 +6340,7 @@ mod tests {
                 "1398492",
                 None,
                 &["baz".to_string()],
-                Some(&ValidatorRegistry::new()),
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -6392,28 +6385,37 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(result.actions.len(), 1);
         assert_eq!(
@@ -6457,24 +6459,33 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         client
@@ -6485,7 +6496,7 @@ mod tests {
 ",
                 ),
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -6524,7 +6535,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6580,13 +6591,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request(
-                "1398492",
-                None,
-                &[],
-                Some(&ValidatorRegistry::new()),
-                &dry_run,
-            )
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(result.id, 1398492);
         assert_eq!(
@@ -6635,28 +6640,37 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6717,28 +6731,37 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6780,28 +6803,37 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6838,7 +6870,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6867,7 +6899,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6901,7 +6933,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6933,7 +6965,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is broken"), "error: {err}");
@@ -6946,7 +6978,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is new"), "error: {err}");
@@ -6962,7 +6994,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(result.id, 1398492);
         assert!(result.actions.is_empty());
@@ -6996,7 +7028,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -7055,7 +7087,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -7128,13 +7160,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request(
-                "1398492",
-                None,
-                &[],
-                Some(&ValidatorRegistry::new()),
-                &dry_run,
-            )
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -7180,7 +7206,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is broken"), "error: {err}");
@@ -7209,28 +7235,37 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -7273,7 +7308,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -7307,7 +7342,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The refusal names the change-devel command that records
@@ -7359,7 +7394,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -7412,7 +7447,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                Some(&ValidatorRegistry::new()),
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -7464,24 +7499,33 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let action = client
@@ -7492,7 +7536,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -7551,7 +7595,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -7609,7 +7653,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -7670,7 +7714,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                Some(&ValidatorRegistry::new()),
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -7701,7 +7745,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap_err();
@@ -7728,7 +7772,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap_err();
@@ -7773,7 +7817,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -7833,7 +7877,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap_err();
@@ -7893,7 +7937,7 @@ mod tests {
                 None,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -7938,7 +7982,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -7984,7 +8028,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap();
@@ -8048,7 +8092,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -8082,7 +8126,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The refusal names the change-devel command that records
@@ -8146,7 +8190,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
-                None,
+                &ValidatorRegistry::new(),
                 &dry_run,
             )
             .unwrap_err();
@@ -8187,7 +8231,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let err = client
-            .forward_request("1398492", None, &[], None, &dry_run)
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -8280,13 +8324,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request(
-                "1398492",
-                None,
-                &[],
-                Some(&ValidatorRegistry::new()),
-                &dry_run,
-            )
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap();
         assert_eq!(result.actions.len(), 1);
         // The meta read carried the credentials, and no public
@@ -8373,13 +8411,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request(
-                "1398492",
-                None,
-                &[],
-                Some(&ValidatorRegistry::new()),
-                &dry_run,
-            )
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         let text = err.to_string();
@@ -8480,13 +8512,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request(
-                "1398492",
-                None,
-                &[],
-                Some(&ValidatorRegistry::new()),
-                &dry_run,
-            )
+            .forward_request("1398492", None, &[], &ValidatorRegistry::new(), &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         let text = err.to_string();
