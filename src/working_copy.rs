@@ -9105,6 +9105,7 @@ fn record_update_plan(
     match wc.backend {
         Backend::Obs => {
             refuse_on_rebase(wc)?;
+            refuse_unmerged(wc, "resolve them before updating")?;
             let spec = match rev {
                 Some(rev) => Some(RevisionSpec::parse(rev)?),
                 None => None,
@@ -9156,7 +9157,7 @@ fn record_update_plan(
                 None => None,
             };
             refuse_on_rebase(wc)?;
-            refuse_unmerged_for_update(wc)?;
+            refuse_unmerged(wc, "resolve them before updating")?;
             // A recorded pull request names the plan's target
             // without a network read: the base of the pull request
             // this checkout filed, if it is still open.
@@ -9239,17 +9240,20 @@ fn refuse_on_rebase(wc: &WorkingCopy) -> Result<(), GeectlError> {
     Ok(())
 }
 
-/// Refuse an update while files are unmerged: the rebase would
-/// stop in place on them, so live refuses before fetching — and
-/// the dry-run plan refuses the same way, so the plan never
-/// promises a rebase live would refuse.
-fn refuse_unmerged_for_update(wc: &WorkingCopy) -> Result<(), GeectlError> {
+/// Refuse while files are unmerged: one read of the unmerged
+/// set, one message shape, the remedy varying by caller — the
+/// commit paths name `resolve`, the update paths name updating.
+/// The update paths refuse before any server read: the rebase
+/// would stop in place on the unmerged files, so live refuses
+/// before fetching — and the dry-run plan refuses the same way,
+/// so the plan never promises a rebase live would refuse.
+fn refuse_unmerged(wc: &WorkingCopy, remedy: &str) -> Result<(), GeectlError> {
     let unmerged = unmerged_files(wc)?;
     if !unmerged.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::FileConflict,
             format!(
-                "unresolved conflicts remain in: {} — resolve them before updating",
+                "the working copy has unresolved conflicts in: {}; {remedy}",
                 unmerged.join(", ")
             ),
         ));
@@ -9539,16 +9543,7 @@ fn refuse_uncommitted(wc: &WorkingCopy) -> Result<(), GeectlError> {
 /// Refuse when files are unmerged: a commit must not send a tree
 /// with unresolved conflicts.
 fn refuse_on_conflicts(wc: &WorkingCopy) -> Result<(), GeectlError> {
-    let conflicts = unmerged_files(wc)?;
-    if !conflicts.is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::FileConflict,
-            format!(
-                "the working copy has unresolved conflicts in: {}; resolve them and run resolve first",
-                conflicts.join(", ")
-            ),
-        ));
-    }
+    refuse_unmerged(wc, "resolve them and run resolve first")?;
     refuse_on_rebase(wc)
 }
 
@@ -9743,6 +9738,7 @@ fn update_obs(
     rev: Option<&str>,
 ) -> Result<UpdateReport, GeectlError> {
     refuse_on_rebase(wc)?;
+    refuse_unmerged(wc, "resolve them before updating")?;
     let spec = match rev {
         Some(rev) => Some(RevisionSpec::parse(rev)?),
         None => None,
@@ -9965,7 +9961,7 @@ fn update_git(
     // pop conflicted, and `resolve` still has to adopt the parked
     // target once the files are resolved. Refuse before clearing,
     // so the parked target survives.
-    refuse_unmerged_for_update(wc)?;
+    refuse_unmerged(wc, "resolve them before updating")?;
     // A pending base or pin with no rebase in progress and no
     // unresolved conflicts is stale: the rebase it waited out was
     // finished or abandoned outside geectl, and a fresh update
@@ -15917,6 +15913,86 @@ mod tests {
                 rev: "2".to_string(),
                 srcmd5: SRCMD5_2.to_string()
             }
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn update_obs_refuses_unmerged_files_before_any_server_read() {
+        // The fix half of the shared unmerged refusal: an OBS
+        // update on a conflicted tree used to fetch the listing,
+        // download the files and build the new base tree before
+        // failing inside the rebase's stash push with a raw git
+        // error. It now refuses before any server read — no
+        // listing mock is registered, so a fetch would fail the
+        // test on an unmatched request.
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        git_ok(&wc.root, &["checkout", "-q", "-b", "other"]);
+        write_file(&wc.root, "foo.spec", "Name: other\n");
+        git_ok(&wc.root, &["add", "-A"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "other change"]);
+        git_ok(&wc.root, &["checkout", "-q", "-"]);
+        write_file(&wc.root, "foo.spec", "Name: main\n");
+        git_ok(&wc.root, &["add", "-A"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "main change"]);
+        let _ = git(&wc.root, "merge", &["other"], &[]);
+        assert!(!unmerged_files(&wc).unwrap().is_empty());
+        assert!(!rebase_in_progress(&wc).unwrap());
+        let err = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileConflict);
+        let message = err.to_string();
+        assert!(
+            message.contains("has unresolved conflicts in")
+                && message.contains("resolve them before updating"),
+            "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn update_obs_dry_run_refuses_unmerged_files() {
+        // The plan mirrors live: an OBS update plan on a
+        // conflicted tree refuses instead of promising an update
+        // live would refuse, before any server read.
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        git_ok(&wc.root, &["checkout", "-q", "-b", "other"]);
+        write_file(&wc.root, "foo.spec", "Name: other\n");
+        git_ok(&wc.root, &["add", "-A"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "other change"]);
+        git_ok(&wc.root, &["checkout", "-q", "-"]);
+        write_file(&wc.root, "foo.spec", "Name: main\n");
+        git_ok(&wc.root, &["add", "-A"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "main change"]);
+        let _ = git(&wc.root, "merge", &["other"], &[]);
+        assert!(!unmerged_files(&wc).unwrap().is_empty());
+        assert!(!rebase_in_progress(&wc).unwrap());
+        let err = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(true),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileConflict);
+        let message = err.to_string();
+        assert!(
+            message.contains("has unresolved conflicts in")
+                && message.contains("resolve them before updating"),
+            "message: {message}"
         );
         let _ = dir;
     }
@@ -29890,9 +29966,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
+        let message = err.to_string();
         assert!(
-            err.to_string().contains("unresolved conflicts remain in"),
-            "err: {err}"
+            message.contains("has unresolved conflicts in")
+                && message.contains("resolve them before updating"),
+            "err: {message}"
         );
         let _ = origin;
     }
