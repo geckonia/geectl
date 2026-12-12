@@ -28,7 +28,7 @@
 //! when they need credentials. How the other groups handle a
 //! half-configured pair is stated in `docs/cli.md`.
 
-use crate::debug::Debug;
+use crate::debug::{flatten_one_line, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     parse_gitea_repo, GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PrCreateOptions,
@@ -1047,7 +1047,9 @@ fn submit_payload(submitted: &Option<Submitted>, dry_run: &DryRun) -> Result<Val
             None => Value::Array(Vec::new()),
         },
         "validator_skipped": match submitted {
-            Some(submitted) => json!(submitted.validator_skipped),
+            Some(submitted) => {
+                crate::cli_request::validator_skipped_json(&submitted.validator_skipped)
+            }
             None => Value::Array(Vec::new()),
         },
         "freshness": match submitted {
@@ -1099,10 +1101,10 @@ fn submit_text(
                     text.push_str(&format!(" (supersedes {})", names.join(", ")));
                 }
                 for finding in &submitted.validator_findings {
-                    text.push_str(&format!("\n{}", finding.render()));
+                    text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
                 }
                 for skipped in &submitted.validator_skipped {
-                    text.push_str(&format!("\n{skipped}"));
+                    text.push_str(&format!("\n{}", flatten_one_line(skipped)));
                 }
                 text
             }
@@ -1909,6 +1911,57 @@ mod tests {
         assert_eq!(dry["reference"], Value::Null);
         assert_eq!(dry["freshness"], Value::Null);
         assert_eq!(dry["plan"], Value::Array(vec![]));
+    }
+
+    #[test]
+    fn submit_payload_strips_and_text_flattens_a_hostile_skipped_string() {
+        // A hostile finding and a hostile skip ride the submitted
+        // handle: the JSON strips them silently and the text
+        // flattens each to one line.
+        let submitted = Submitted {
+            reference: PullRequestRef::Obs(1402881),
+            superseded: vec![PullRequestRef::Obs(1402880)],
+            provenance: None,
+            freshness: None,
+            warnings: vec![],
+            validator_findings: vec![crate::validators::Finding::error(
+                "source-entry-unresolved",
+                "foo.spec: Source: a\tb\nc\u{1b}[31md\u{2028}e".to_string(),
+            )],
+            validator_skipped: vec![
+                "skipped: changelog: file foo\u{202e}\u{200b}bar.changes\ninjected"
+                    .to_string(),
+            ],
+        };
+        let target = MaintenanceTarget::Obs(
+            MaintenanceIncidentPayload::new(
+                "home:alice",
+                &["foo"],
+                "openSUSE:Maintenance:1234",
+                "Update foo",
+            )
+            .unwrap(),
+        );
+        let submitted = Some(submitted);
+        let dry_run = dry_run_for(true, &Debug::disabled());
+        let live = submit_payload(&submitted, &dry_run).expect("a filed payload must render");
+        let skipped = live["validator_skipped"][0].as_str().unwrap();
+        assert!(!skipped.contains("\u{202e}"), "bidi survives into JSON");
+        assert!(!skipped.contains("\u{200b}"), "zero-width survives into JSON");
+        assert!(skipped.contains("foobar.changes"), "readable tail survives");
+        let message = live["validator_findings"][0]["message"].as_str().unwrap();
+        assert!(!message.contains("\u{1b}"), "escape survives into JSON");
+        assert!(message.contains("foo.spec"), "readable head survives");
+        let text = submit_text(&target, &submitted, &dry_run);
+        assert!(text.contains("filed obs:1402881"), "live text names the filed handle");
+        assert!(
+            text.contains("error: source-entry-unresolved: foo.spec: Source: a b c\u{2026}d e"),
+            "live text carries the flattened finding"
+        );
+        assert!(
+            text.contains("skipped: changelog: file foo\u{2026}bar.changes injected"),
+            "live text carries the flattened skip"
+        );
     }
 
     #[test]

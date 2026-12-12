@@ -1917,7 +1917,7 @@ fn file_request_json(
         "validator_findings": Value::Array(
             findings.iter().map(validator_finding_json).collect(),
         ),
-        "validator_skipped": skipped,
+        "validator_skipped": validator_skipped_json(&skipped),
         "link_status": source_link_status_json(link_status),
     })
 }
@@ -1960,6 +1960,21 @@ pub(crate) fn validator_finding_json(finding: &Finding) -> Value {
         "rule": finding.rule,
         "message": strip_terminal_controls(&finding.message),
     })
+}
+
+/// The JSON for the rules the registry could not run: the skip
+/// strings, stripped of terminal controls like the finding
+/// messages beside them. The strings interpolate server-served
+/// values (a .changes file name, a spec Version), so bidi and
+/// zero-width characters must not survive serde into
+/// machine-readable output.
+pub(crate) fn validator_skipped_json(skipped: &[String]) -> Value {
+    Value::Array(
+        skipped
+            .iter()
+            .map(|skipped| Value::String(strip_terminal_controls(skipped)))
+            .collect(),
+    )
 }
 
 /// The JSON for one open submission: the handle, title, author,
@@ -2171,7 +2186,7 @@ fn file_request_text(
             text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
         }
         for skipped in skipped {
-            text.push_str(&format!("\n{skipped}"));
+            text.push_str(&format!("\n{}", flatten_one_line(skipped)));
         }
     }
     text
@@ -2766,7 +2781,7 @@ pub(crate) fn forward_json(result: &ForwardResult, dry_run: &DryRun) -> Value {
                 .map(validator_finding_json)
                 .collect(),
         ),
-        "validator_skipped": result.validator_skipped,
+        "validator_skipped": validator_skipped_json(&result.validator_skipped),
         "dry_run": dry_run.enabled(),
     });
     add_plan(&mut payload, dry_run);
@@ -2797,7 +2812,7 @@ pub(crate) fn forward_action_json(action: &ForwardActionResult, dry_run: &DryRun
             "validator_findings": Value::Array(
                 validator_findings.iter().map(validator_finding_json).collect(),
             ),
-            "validator_skipped": validator_skipped,
+            "validator_skipped": validator_skipped_json(validator_skipped),
         }),
         ForwardActionResult::Incident {
             source,
@@ -2816,7 +2831,7 @@ pub(crate) fn forward_action_json(action: &ForwardActionResult, dry_run: &DryRun
             "validator_findings": Value::Array(
                 validator_findings.iter().map(validator_finding_json).collect(),
             ),
-            "validator_skipped": validator_skipped,
+            "validator_skipped": validator_skipped_json(validator_skipped),
         }),
         ForwardActionResult::Skipped {
             source,
@@ -2890,7 +2905,7 @@ pub(crate) fn forward_text(result: &ForwardResult, dry_run: &DryRun) -> String {
                     text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
                 }
                 for skipped in validator_skipped {
-                    text.push_str(&format!("\n{skipped}"));
+                    text.push_str(&format!("\n{}", flatten_one_line(skipped)));
                 }
             }
         }
@@ -6454,6 +6469,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn forward_json_strips_and_text_flattens_a_hostile_skipped_string() {
+        // A skipped reason interpolates server-served values, so a
+        // hostile file name carries bidi and zero-width bytes into
+        // the string: the JSON strips them silently and the text
+        // flattens the string to one line.
+        let skipped =
+            "skipped: changelog: file foo\u{202e}\u{200b}bar.changes\ninjected".to_string();
+        let result = ForwardResult {
+            id: 1398492,
+            actions: vec![ForwardActionResult::Forwarded {
+                source: "devel:languages:python/foo".to_string(),
+                target: "openSUSE:Factory/foo".to_string(),
+                new_id: Some("1400001".to_string()),
+                validator_findings: vec![],
+                validator_skipped: vec![skipped.clone()],
+            }],
+            validator_findings: vec![],
+            validator_skipped: vec![skipped],
+        };
+        let dry_run = DryRun::new(false);
+        let value = forward_json(&result, &dry_run);
+        for slot in [
+            value["validator_skipped"][0].as_str().unwrap(),
+            value["actions"][0]["validator_skipped"][0]
+                .as_str()
+                .unwrap(),
+        ] {
+            assert!(!slot.contains("\u{202e}"), "bidi survives into JSON");
+            assert!(!slot.contains("\u{200b}"), "zero-width survives into JSON");
+            assert!(slot.contains("foobar.changes"), "readable tail survives");
+        }
+        let text = forward_text(&result, &dry_run);
+        assert!(
+            text.contains("skipped: changelog: file foo\u{2026}bar.changes injected"),
+            "live text carries the flattened skip"
+        );
+    }
+
+    #[test]
+    fn file_request_text_flattens_a_hostile_skipped_string() {
+        let file = sample_file_args();
+        let cves = parse_cves(&file);
+        let skipped = vec![
+            "skipped: changelog: file foo\u{202e}\u{200b}bar.changes\ninjected".to_string(),
+        ];
+        let text = file_request_text(
+            Some("123"), None, None, &file, &cves, None, &[], &[], &[], &skipped, None,
+        );
+        assert!(
+            text.contains("skipped: changelog: file foo\u{2026}bar.changes injected"),
+            "live text carries the flattened skip"
+        );
+    }
+
     fn file_args_for_target(source_project: &str, source_package: &str) -> FileArgs {
         FileArgs {
             source_project: source_project.to_string(),
@@ -6873,6 +6943,9 @@ mod tests {
             project: "openSUSE:Factory\u{202e}".to_string(),
             package: "foo\u{200b}".to_string(),
         };
+        let skipped = vec![
+            "skipped: changelog: file foo\u{202e}\u{200b}bar.changes".to_string(),
+        ];
         let value = file_request_json(
             Some("123"),
             None,
@@ -6882,7 +6955,7 @@ mod tests {
             &[],
             &[],
             &findings,
-            &[],
+            &skipped,
             Some(&status),
         );
         assert_eq!(
@@ -6891,6 +6964,10 @@ mod tests {
         );
         assert_eq!(value["link_status"]["project"], "openSUSE:Factory");
         assert_eq!(value["link_status"]["package"], "foo");
+        assert_eq!(
+            value["validator_skipped"][0],
+            "skipped: changelog: file foobar.changes"
+        );
         let serialized = value.to_string();
         assert!(
             !serialized.contains('\u{2026}'),
