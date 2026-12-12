@@ -16618,6 +16618,87 @@ mod tests {
     }
 
     #[test]
+    fn resolve_reports_a_stranded_stash_when_git_stash_list_fails() {
+        let http = gtxt_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        // Two local commits on g.txt: the first changes line 1,
+        // the second line 2.
+        write_file(&wc.root, "g.txt", "ONE\ntwo\nthree\n");
+        git_ok(&wc.root, &["add", "g.txt"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "first line"]);
+        write_file(&wc.root, "g.txt", "ONE\nTWO\nthree\n");
+        git_ok(&wc.root, &["add", "g.txt"]);
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "second line"]);
+        // Revision 2 changes line 1 too: the rebase stops on the
+        // first commit.
+        let report = update(
+            &mut wc,
+            &client,
+            Some("2"),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!report.updated);
+        assert_eq!(report.conflicts, vec!["g.txt".to_string()]);
+        // The resolution rewrites lines 1 and 2 and is staged by
+        // hand.
+        write_file(&wc.root, "g.txt", "RESOLVED1\nRESOLVED2\nthree\n");
+        git_ok(&wc.root, &["add", "g.txt"]);
+        // A stash entry whose commit object is corrupt: `git stash
+        // list` must read the object and fails, while `git stash
+        // push` never touches it and still succeeds. A corrupt
+        // refs/stash would not pin this arm: the push resolve()
+        // performs before the continue rewrites the ref, healing it.
+        write_file(
+            &wc.root,
+            "g.txt",
+            "RESOLVED1\nRESOLVED2\nthree\nthrowaway\n",
+        );
+        push_named_stash(&wc, true).unwrap();
+        let sha = git(&wc.root, "rev-parse", &["refs/stash"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let git_dir = git(&wc.root, "rev-parse", &["--absolute-git-dir"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let obj = Path::new(&git_dir)
+            .join("objects")
+            .join(&sha[..2])
+            .join(&sha[2..]);
+        std::fs::remove_file(&obj).unwrap();
+        std::fs::write(&obj, b"not a git object").unwrap();
+        // The agent then makes a further unstaged edit to the same
+        // file. The continue applies the second commit, whose
+        // line-2 change conflicts with the resolution — and the
+        // stash list that would restore the edit fails.
+        write_file(&wc.root, "g.txt", "RESOLVED1\nRESOLVED2\nthree\nextra\n");
+        let err = resolve(&mut wc, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InternalError);
+        let message = err.to_string();
+        assert!(
+            message.contains("git rebase --continue failed"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("could not be restored"),
+            "message: {message}"
+        );
+        assert!(message.contains("g.txt"), "message: {message}");
+        // The list failure is the corruption pin: without it the
+        // same message could come from the failed-pop arm instead.
+        assert!(git(&wc.root, "stash", &["list"], &[]).is_err());
+        // The stash ref still points at the pushed entry.
+        assert!(git(&wc.root, "rev-parse", &["refs/stash"], &[]).is_ok());
+        let _ = dir;
+    }
+
+    #[test]
     fn resolve_refuses_a_parked_target_head_never_contained() {
         // A rebase finished by hand onto a different target
         // strands the parked target: adopting it would record a
