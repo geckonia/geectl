@@ -883,9 +883,9 @@ struct SpecMeta {
 /// as well as `URL:` — `parse_spec` is case-sensitive by design,
 /// so routing the meta read through it would drop the URL of
 /// every `Url:` spec. What the scan shares with `parse_spec` is
-/// the `%changelog` stop: a tag inside changelog prose is not a
-/// tag. The `%description` body stays hand-rolled too, since it
-/// is not in `parse_spec`'s output.
+/// the `%changelog` stop and the `spec_tag` reader: a tag inside
+/// changelog prose is not a tag. The `%description` body stays
+/// hand-rolled too, since it is not in `parse_spec`'s output.
 fn parse_spec_meta(spec: &str) -> SpecMeta {
     let mut title = None;
     let mut url = None;
