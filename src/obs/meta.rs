@@ -934,6 +934,125 @@ fn is_bare_section(line: &str, section: &str) -> bool {
 }
 
 impl<'a> ObsClient<'a> {
+    /// The meta-write prelude, shared by the five meta-write entry
+    /// points: validate the names, check the meta names the target
+    /// it is for, run the opt-in devel-project guard before the
+    /// dry-run plan, and require credentials for the read. One
+    /// prelude, so a change to the order — the guard-before-plan
+    /// rule in particular — lands once instead of five times.
+    /// `meta` is the target the meta names, when the entry point
+    /// carries one; `spec` is the spec file name, when the entry
+    /// point names one (validated between the names and the guard);
+    /// `operation` is the devel-guard operation string;
+    /// `credentials_what` is the verb phrase in the credentials
+    /// refusal ("set package meta", "update package meta from
+    /// spec"). The project entry points have no devel guard and no
+    /// package, so they use [`ObsClient::check_project_meta_write_prelude`].
+    fn check_package_meta_write_prelude(
+        &self,
+        project: &str,
+        package: &str,
+        meta: Option<&PackageMeta>,
+        spec: Option<&str>,
+        operation: &str,
+        credentials_what: &str,
+        bypass: DevelGuardBypass,
+    ) -> Result<(), GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        if let Some(meta) = meta {
+            if meta.name != package || meta.project != project {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "package meta is for {:?}/{:?}, not {project:?}/{package:?}",
+                        meta.project, meta.name
+                    ),
+                ));
+            }
+        }
+        if let Some(spec) = spec {
+            if !valid_obs_filename(spec) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS file name: {spec:?}"),
+                ));
+            }
+        }
+        // The opt-in devel-project guard runs before the dry-run
+        // plan, so the plan refuses a write the live path would refuse.
+        refuse_devel_project_target(self, project, package, operation, bypass)?;
+        self.require_meta_write_credentials(credentials_what)
+    }
+
+    /// The project half of the meta-write prelude: validate the
+    /// project name, check the meta names it, and require
+    /// credentials for the read. The project writes carry no devel
+    /// guard, so the package helper's guard step does not apply.
+    fn check_project_meta_write_prelude(
+        &self,
+        project: &str,
+        meta: &ProjectMeta,
+    ) -> Result<(), GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        if meta.name != project {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("project meta is for {:?}, not {project:?}", meta.name),
+            ));
+        }
+        self.require_meta_write_credentials("set project meta")
+    }
+
+    /// Require credentials for a meta write's read: without them the
+    /// plan fails as a configuration error instead of printing a
+    /// write it cannot verify.
+    fn require_meta_write_credentials(&self, what: &str) -> Result<(), GeectlError> {
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "cannot {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read the spec and the current package meta, and apply the
+    /// spec's title/url/description onto the meta: the one
+    /// read-apply the dry-run detection branch and the live branch
+    /// of [`ObsClient::update_package_meta_from_spec`] share, so a
+    /// new spec field lands in both or neither. Returns the fetched
+    /// meta body with the updated meta.
+    fn read_spec_meta(
+        &self,
+        project: &str,
+        package: &str,
+        spec: &str,
+    ) -> Result<(String, PackageMeta), GeectlError> {
+        let text = self.authed_cat(project, package, spec)?;
+        let parsed = parse_spec_meta(&text);
+        let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
+        let mut meta = parse_package_meta(&body)?;
+        meta.title = parsed.title;
+        meta.url = parsed.url;
+        meta.description = parsed.description;
+        Ok((body, meta))
+    }
+
     /// Write the project meta of `project` (`PUT
     /// /source/<project>/_meta` with the meta edited in place):
     /// kind, title, description, URL, scmsync, devel, persons,
@@ -965,27 +1084,7 @@ impl<'a> ObsClient<'a> {
         meta: &ProjectMeta,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
-        if meta.name != project {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("project meta is for {:?}, not {project:?}", meta.name),
-            ));
-        }
-        // The read needs credentials, like the live write's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a write it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "cannot set project meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            ));
-        }
+        self.check_project_meta_write_prelude(project, meta)?;
         let url = build_url(&self.base, &["source", project, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         self.set_project_meta_from_body(project, meta, dry_run, &body)
@@ -1002,27 +1101,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         snapshot: &str,
     ) -> Result<(), GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
-        if meta.name != project {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("project meta is for {:?}, not {project:?}", meta.name),
-            ));
-        }
-        // The read needs credentials, like the live write's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a write it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "cannot set project meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            ));
-        }
+        self.check_project_meta_write_prelude(project, meta)?;
         self.set_project_meta_from_body(project, meta, dry_run, snapshot)
     }
 
@@ -1214,35 +1293,15 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
-        if meta.name != package || meta.project != project {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "package meta is for {:?}/{:?}, not {project:?}/{package:?}",
-                    meta.project, meta.name
-                ),
-            ));
-        }
-        // The opt-in devel-project guard runs before the dry-run
-        // plan, so the plan refuses a write the live path would refuse.
-        refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
-        // The read needs credentials, like the live write's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a write it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "cannot set package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            ));
-        }
+        self.check_package_meta_write_prelude(
+            project,
+            package,
+            Some(meta),
+            None,
+            "set-package-meta",
+            "set package meta",
+            bypass,
+        )?;
         let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
         self.set_package_meta_from_body(project, package, meta, dry_run, bypass, &body)
@@ -1261,35 +1320,15 @@ impl<'a> ObsClient<'a> {
         bypass: DevelGuardBypass,
         snapshot: &str,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
-        if meta.name != package || meta.project != project {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "package meta is for {:?}/{:?}, not {project:?}/{package:?}",
-                    meta.project, meta.name
-                ),
-            ));
-        }
-        // The opt-in devel-project guard runs before the dry-run
-        // plan, so the plan refuses a write the live path would refuse.
-        refuse_devel_project_target(self, project, package, "set-package-meta", bypass)?;
-        // The read needs credentials, like the live write's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a write it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "cannot set package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            ));
-        }
+        self.check_package_meta_write_prelude(
+            project,
+            package,
+            Some(meta),
+            None,
+            "set-package-meta",
+            "set package meta",
+            bypass,
+        )?;
         self.set_package_meta_from_body(project, package, meta, dry_run, bypass, snapshot)
     }
 
@@ -1651,40 +1690,15 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
         bypass: DevelGuardBypass,
     ) -> Result<(), GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
-        if let Some(spec) = spec {
-            if !valid_obs_filename(spec) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS file name: {spec:?}"),
-                ));
-            }
-        }
-        // The opt-in devel-project guard runs before the dry-run
-        // plan, so the plan refuses a write the live path would refuse.
-        refuse_devel_project_target(
-            self,
+        self.check_package_meta_write_prelude(
             project,
             package,
+            None,
+            spec,
             "update-package-meta-from-spec",
+            "update package meta from spec",
             bypass,
         )?;
-        // The reads need credentials, like the live path's reads:
-        // without them the plan fails as a configuration error
-        // instead of printing a write it cannot verify.
-        if !self.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "cannot update package meta from spec without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            ));
-        }
         // The spec name the plan names is the one the update reads —
         // a named spec or the auto-discovered one — so the plan says
         // which file the fields come from either way.
@@ -1700,14 +1714,7 @@ impl<'a> ObsClient<'a> {
         // says what the dry run in fact does. The comparison is
         // the write's own.
         if dry_run.enabled() {
-            let text = self.authed_cat(project, package, &spec)?;
-            let parsed = parse_spec_meta(&text);
-            let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
-            let body = self.http.get_with(&url, &self.credentials)?;
-            let mut meta = parse_package_meta(&body)?;
-            meta.title = parsed.title;
-            meta.url = parsed.url;
-            meta.description = parsed.description;
+            let (body, meta) = self.read_spec_meta(project, package, &spec)?;
             let (_, changed) = Self::edit_package_meta_doc(&body, project, package, &meta)?;
             if !changed {
                 dry_run.note(&format!(
@@ -1722,14 +1729,7 @@ impl<'a> ObsClient<'a> {
         )) {
             return Ok(());
         }
-        let text = self.authed_cat(project, package, &spec)?;
-        let parsed = parse_spec_meta(&text);
-        let url = build_url(&self.base, &["source", project, package, "_meta"], &[]);
-        let body = self.http.get_with(&url, &self.credentials)?;
-        let mut meta = parse_package_meta(&body)?;
-        meta.title = parsed.title;
-        meta.url = parsed.url;
-        meta.description = parsed.description;
+        let (body, meta) = self.read_spec_meta(project, package, &spec)?;
         self.write_package_meta(project, package, &body, &meta)
     }
 
