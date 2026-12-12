@@ -96,7 +96,7 @@ use crate::obs::ServiceParam;
 use crate::obs_name::valid_obs_name;
 use crate::spec::TARBALL_SUFFIXES;
 use crate::url::encode_path_segment;
-use crate::validators::{partition_findings, ValidatorRegistry};
+use crate::validators::{partition_findings, ValidationCtx, ValidatorRegistry};
 use crate::working_copy::md5_of_file;
 
 /// The default build image: Tumbleweed `latest`. One image, one
@@ -858,6 +858,11 @@ pub struct PrecommitRecord {
     /// instead of landing here.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// The rules the registry could not run over the file sets:
+    /// one rendered line per skipped rule. A clean pass never
+    /// hides them.
+    #[serde(default)]
+    pub skipped: Vec<String>,
     /// True for a dry run: nothing was touched.
     pub dry_run: bool,
 }
@@ -10107,13 +10112,13 @@ impl<'a> LocalBuild<'a> {
         };
         let source_dir = require_source_dir(source_dir)?;
         refuse_obscpio_and_tarball(&source_dir)?;
-        let warnings = match self.validators {
+        let (warnings, skipped) = match self.validators {
             Some(registry) => self.run_source_validators(&source_dir, project, registry)?,
             None => {
                 self.debug.emit(
                     "decision: no source-vs-base validator registry wired; skipping the check",
                 );
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         };
         let pre_checkin = self.run_precheckin(&source_dir, deadline, dry_run)?;
@@ -10122,6 +10127,7 @@ impl<'a> LocalBuild<'a> {
             pre_checkin,
             services_skipped,
             warnings,
+            skipped,
             dry_run,
         })
     }
@@ -10131,23 +10137,28 @@ impl<'a> LocalBuild<'a> {
     /// revision's, from the OBS package the checkout names. A
     /// checkout-less source directory carries no base to compare
     /// against, and a package with no spec on either side has
-    /// nothing to compare: both skip with a debug note. An error
-    /// finding refuses the gate; a warning finding is returned
-    /// for the record. A base read that fails for any reason
-    /// other than a missing package propagates: a failed read
-    /// must not silently skip the check.
+    /// nothing to compare: both skip with a debug note. A first
+    /// submission has no base either, but the registry still runs
+    /// over the new files with no base — the local-only rules
+    /// refuse, the base-relative rules are skipped and reported —
+    /// exactly like the filing check, which runs the registry
+    /// with no base when the target package does not exist. An
+    /// error finding refuses the gate; a warning finding is
+    /// returned for the record. A base read that fails for any
+    /// reason other than a missing package propagates: a failed
+    /// read must not silently skip the check.
     fn run_source_validators(
         &self,
         source_dir: &Path,
         project: Option<&str>,
         registry: &ValidatorRegistry,
-    ) -> Result<Vec<String>, GeectlError> {
+    ) -> Result<(Vec<String>, Vec<String>), GeectlError> {
         let context = resolve_service_context(source_dir, project)?;
         let (Some(project), Some(package)) = (context.project, context.package) else {
             self.debug.emit(
                 "decision: no checkout project and package for the source directory; skipping the source-vs-base validators",
             );
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         // The full package file set, not just the specs: the
         // validators compare specs, `.changes` files, and the file
@@ -10170,15 +10181,23 @@ impl<'a> LocalBuild<'a> {
                 "decision: no .spec file in {}; skipping the source-vs-base validators",
                 source_dir.display()
             ));
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
-        let Some(base_files) = self.base_package_files(&project, &package)? else {
+        // The package does not exist on the server yet: a first
+        // submission has no base, so the registry runs with no base
+        // instead of skipping — the local-only rules still refuse,
+        // the base-relative rules are skipped and reported.
+        let base_files = self.base_package_files(&project, &package)?;
+        if base_files.is_none() {
             self.debug.emit(&format!(
-                "decision: no package {project}/{package} on the server; skipping the source-vs-base validators (first submission)"
+                "decision: no package {project}/{package} on the server; running the source-vs-base validators without a base (first submission)"
             ));
-            return Ok(Vec::new());
-        };
-        let (errors, warnings) = partition_findings(registry.run(&new_files, Some(&base_files)));
+        }
+        let (errors, warnings) = partition_findings(registry.run(
+            &new_files,
+            base_files.as_deref(),
+            ValidationCtx::default(),
+        ));
         if !errors.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -10192,10 +10211,13 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         }
-        Ok(warnings
-            .into_iter()
-            .map(|finding| finding.render())
-            .collect())
+        Ok((
+            warnings
+                .into_iter()
+                .map(|finding| finding.render())
+                .collect(),
+            registry.skipped(&new_files, base_files.as_deref(), ValidationCtx::default()),
+        ))
     }
 
     /// The base revision's files of an OBS package, as `(name,
@@ -27889,9 +27911,12 @@ exit 0
         }
 
         #[test]
-        fn precommit_skips_the_copyright_check_for_a_first_submission() {
+        fn precommit_runs_the_registry_for_a_first_submission() {
             // The package does not exist on the server yet, so
-            // there is no base to compare against.
+            // there is no base to compare against: the registry
+            // still runs over the new files with no base — the
+            // local-only rules apply, the base-relative rules are
+            // skipped and reported, like the filing check.
             let dir = TempDir::new();
             let src = dir.path().join("source");
             fs::create_dir_all(&src).unwrap();
@@ -27902,7 +27927,7 @@ exit 0
             .unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: alpha.out\n",
             )
             .unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");
@@ -27918,6 +27943,14 @@ exit 0
                 .precommit(&src, Some("home:alice"), 3600, false)
                 .unwrap();
             assert!(record.warnings.is_empty());
+            assert!(
+                record
+                    .skipped
+                    .iter()
+                    .any(|line| line.starts_with("skipped: EntryAuthorMatchesSubmitter: ")),
+                "record carries the skipped lookup rule: {:?}",
+                record.skipped
+            );
         }
 
         #[test]
@@ -27925,7 +27958,7 @@ exit 0
             // An error finding refuses the gate: a fake validator
             // that always errors, run through the same seam the
             // gate uses.
-            use crate::validators::{Finding, SourceValidator};
+            use crate::validators::{Finding, SourceValidator, ValidationCtx};
             struct ErrorValidator;
             impl SourceValidator for ErrorValidator {
                 fn name(&self) -> &'static str {
@@ -27936,6 +27969,7 @@ exit 0
                     &self,
                     _new_files: &[(String, String)],
                     _base_files: Option<&[(String, String)]>,
+                    _ctx: ValidationCtx,
                 ) -> Vec<Finding> {
                     vec![Finding::error("fake-rule", "fake problem".to_string())]
                 }
@@ -27982,7 +28016,7 @@ exit 0
             // content, never read into memory. A base read that
             // fetched a tarball would fail the fake, so the test
             // also pins that no tarball is ever read.
-            use crate::validators::{Finding, SourceValidator};
+            use crate::validators::{Finding, SourceValidator, ValidationCtx};
             struct RecordingValidator;
             static SEEN: std::sync::Mutex<Vec<(String, String, String)>> =
                 std::sync::Mutex::new(Vec::new());
@@ -27995,6 +28029,7 @@ exit 0
                     &self,
                     new_files: &[(String, String)],
                     base_files: Option<&[(String, String)]>,
+                    _ctx: ValidationCtx,
                 ) -> Vec<Finding> {
                     let mut seen = SEEN.lock().unwrap();
                     seen.extend(

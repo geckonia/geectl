@@ -690,13 +690,19 @@ pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
 /// same macro rules — the version pin still applies, so a drifted
 /// archive does not resolve. The generated tarball carries one of
 /// the shared [`TARBALL_SUFFIXES`], so every suffix a buildtime
-/// service can produce resolves.
+/// service can produce resolves. The archive resolves only when the
+/// package carries a `_service` file: without a service definition
+/// a committed `.obscpio` names no generated tarball, and a bare
+/// stem match would let a spoofed archive stand in for one.
 pub(crate) fn resolves_via_obscpio(
     value: &str,
     name: Option<&str>,
     version: Option<&str>,
     files: &[String],
 ) -> bool {
+    if !files.iter().any(|file| file == "_service") {
+        return false;
+    }
     let base = value.rsplit('/').next().unwrap_or(value);
     let Some(suffix) = TARBALL_SUFFIXES
         .iter()

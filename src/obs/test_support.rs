@@ -939,17 +939,20 @@ impl HttpClient for FakeHttp {
                 format!("canned GET error for {url}"),
             ));
         }
-        self.get_bytes
-            .lock()
-            .unwrap()
-            .get(url)
-            .cloned()
-            .ok_or_else(|| {
-                GeectlError::new(
-                    ErrorKind::NetworkError,
-                    format!("no canned GET bytes response for {url}"),
-                )
-            })
+        if let Some(bytes) = self.get_bytes.lock().unwrap().get(url).cloned() {
+            return Ok(bytes);
+        }
+        // A canned string body is the same response: the byte read
+        // returns its bytes, so a test that cans a `.spec` or
+        // `.changes` read as text keeps working now that the file
+        // reads decode from bytes. Explicit byte cans win.
+        if let Some(body) = self.gets.lock().unwrap().get(url).cloned() {
+            return Ok(body.into_bytes());
+        }
+        Err(GeectlError::new(
+            ErrorKind::NetworkError,
+            format!("no canned GET bytes response for {url}"),
+        ))
     }
 
     fn get_to_file(
