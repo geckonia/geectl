@@ -50,25 +50,23 @@
 
 use crate::auth::{Credentials, EnvObsAuth};
 use crate::changelog::files::needs_no_source_line;
-use crate::changelog::spec::{
-    expand_source_value, has_unresolved_macro, parse_spec, resolves_via_obscpio,
-    source_value_matches_expanded, TARBALL_SUFFIXES,
-};
+use crate::changelog::spec::{parse_spec, resolves_via_obscpio, source_value_matches_expanded};
 use crate::cli_remote::obs_endpoint;
-use crate::config;
 use crate::debug::Debug;
 use crate::download::contained_dest;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
-use crate::local_build::{LocalBuild, ServiceUrlOutcome, UrlDownloader};
+use crate::local_build::{local_build_for_check, UrlDownloader};
 use crate::obs::ObsClient;
 use crate::obs::RevisionSpec;
 use crate::rpm::{
     count_shared_paths, find_install_conflicts, read_rpm, render_conflict, InstallConflict, RpmFile,
 };
 use crate::text::has_suffix_ci;
-use crate::validators::CommittedFiles;
-use crate::working_copy::md5_of_file;
+use crate::validators::{
+    check_url_sources, DirCommitted, ListingCommitted, SourceEntry, UrlSourceReport,
+    UrlSourceStatus,
+};
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -190,20 +188,6 @@ pub fn run_check(
     }
 }
 
-/// The local-build vertical for `check source-urls`, built the way
-/// the `local-build` leaves build it: the config file when present,
-/// the defaults when absent.
-fn local_build_for_check<'a>(
-    debug: &Debug,
-    client: &'a ObsClient<'a>,
-) -> Result<LocalBuild<'a>, GeectlError> {
-    let path = config::config_path()?;
-    let file_config = config::load_config_at(&path)?;
-    let effective = config::effective_config(&file_config)?;
-    LocalBuild::from_config(client, &effective.config)
-        .map(|vertical| vertical.with_debug(debug.clone()))
-}
-
 /// One header line echoing the query coordinates (design rule 1):
 /// the required positionals, in the order project, package,
 /// other-package, repository, arch.
@@ -321,18 +305,6 @@ fn install_conflicts(
             conflict_message(package, other_package, &conflicts),
         ))
     }
-}
-
-/// One `Source:`/`Patch:` entry of one spec: the spec file, the
-/// tag, the value as written, and the spec's own `Name:`/`Version:`
-/// for pinning the value's macros.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SourceEntry {
-    spec: String,
-    kind: &'static str,
-    value: String,
-    name: Option<String>,
-    version: Option<String>,
 }
 
 /// A `Source:`/`Patch:` entry with no committed file behind it.
@@ -540,244 +512,6 @@ fn source_files(
     }
 }
 
-/// One URL `Source:` and its check outcome.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UrlSourceReport {
-    /// The `Source:` value as the spec wrote it.
-    source: String,
-    /// The expanded download URL (macros pinned, `#/` rename split
-    /// off).
-    url: String,
-    /// The committed file the download is compared with.
-    file: String,
-    /// The outcome for this source.
-    status: UrlSourceStatus,
-    /// Why a source is `skipped`, when it is.
-    reason: Option<String>,
-    /// The mismatch detail for a `differs` source (both md5s).
-    detail: Option<String>,
-}
-
-/// The outcome for one URL `Source:`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UrlSourceStatus {
-    /// The download's md5 matches the committed file.
-    Match,
-    /// The download's md5 differs from the committed file.
-    Differs,
-    /// The download failed: DNS, connect, HTTP error, or timeout.
-    Unreachable,
-    /// Not compared: service-generated, no committed file,
-    /// unresolved macro, or past the size cap.
-    Skipped,
-}
-
-impl UrlSourceStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            UrlSourceStatus::Match => "match",
-            UrlSourceStatus::Differs => "differs",
-            UrlSourceStatus::Unreachable => "unreachable",
-            UrlSourceStatus::Skipped => "skipped",
-        }
-    }
-}
-
-/// Split a `Source:` URL value at the `#/` rename: the download URL
-/// and the committed file name it lands as. Without a rename the
-/// file name is the URL path's last segment, without any query
-/// string or `#fragment` — a fragment is metadata, not part of the
-/// file name, and keeping it makes the name never match the
-/// committed file.
-fn split_url_rename(value: &str) -> (&str, &str) {
-    if let Some((url, local)) = value.split_once("#/") {
-        return (url, local);
-    }
-    let without_fragment = value.split('#').next().unwrap_or(value);
-    let path = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment);
-    let local = path.rsplit('/').next().unwrap_or(path);
-    (value, local)
-}
-
-/// Committed md5s from a remote listing: every md5 is already in
-/// hand, so both lookups are map reads.
-struct ListingCommitted<'a> {
-    md5s: &'a HashMap<String, String>,
-}
-
-impl CommittedFiles for ListingCommitted<'_> {
-    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
-        Ok(self.md5s.get(name).cloned())
-    }
-
-    fn contains(&self, name: &str) -> bool {
-        self.md5s.contains_key(name)
-    }
-}
-
-/// Committed files on disk: the md5 is hashed on first use, and
-/// presence is the directory listing.
-struct DirCommitted<'a> {
-    dir: &'a Path,
-    names: &'a HashSet<String>,
-}
-
-impl CommittedFiles for DirCommitted<'_> {
-    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
-        if !self.names.contains(name) {
-            return Ok(None);
-        }
-        Ok(Some(md5_of_file(&self.dir.join(name))?))
-    }
-
-    fn contains(&self, name: &str) -> bool {
-        self.names.contains(name)
-    }
-}
-
-fn resolves_via_obscpio_for_name(local: &str, committed: &dyn CommittedFiles) -> bool {
-    if !committed.contains("_service") {
-        return false;
-    }
-    let Some(suffix) = TARBALL_SUFFIXES
-        .iter()
-        .find(|suffix| has_suffix_ci(local, suffix))
-    else {
-        return false;
-    };
-    let stem = &local[..local.len() - suffix.len()];
-    committed.contains(&format!("{stem}.obscpio"))
-}
-
-/// Check every URL `Source:` in `entries` against `committed`:
-/// expand `%{name}`/`%{version}`, apply the `#/` rename,
-/// download the downloadable ones in one container run, and
-/// compare hashes. A plain file name carries no scheme and is not
-/// a URL source; a value with a scheme that is not http(s) is
-/// one, and is reported as skipped with the reason instead of
-/// silently dropped. Returns the per-source report, in spec order.
-fn check_url_sources(
-    downloader: &dyn UrlDownloader,
-    entries: &[SourceEntry],
-    committed: &dyn CommittedFiles,
-) -> Result<Vec<UrlSourceReport>, GeectlError> {
-    let mut reports: Vec<UrlSourceReport> = Vec::new();
-    let mut pending: Vec<(usize, String, String)> = Vec::new();
-    for entry in entries {
-        let expanded = expand_source_value(
-            &entry.value,
-            entry.name.as_deref(),
-            entry.version.as_deref(),
-        );
-        // The scheme compares case-insensitively: an
-        // `HTTP://` Source: URL downloads like an `http://` one,
-        // instead of reporting as a skipped non-http(s) URL.
-        let lower = expanded.to_ascii_lowercase();
-        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-            // A URL the downloader cannot fetch is still a URL
-            // source: report it as skipped, so a package whose only
-            // URL source is ftp:// says so instead of reporting
-            // zero sources checked. A plain file name is not a URL
-            // source and stays unreported.
-            if expanded.contains("://") {
-                let (url, local) = split_url_rename(&expanded);
-                reports.push(UrlSourceReport {
-                    source: entry.value.clone(),
-                    url: url.to_string(),
-                    file: local.to_string(),
-                    status: UrlSourceStatus::Skipped,
-                    reason: Some("non-http(s) URL".to_string()),
-                    detail: None,
-                });
-            }
-            continue;
-        }
-        let (url, local) = split_url_rename(&expanded);
-        let mut report = UrlSourceReport {
-            source: entry.value.clone(),
-            url: url.to_string(),
-            file: local.to_string(),
-            status: UrlSourceStatus::Skipped,
-            reason: None,
-            detail: None,
-        };
-        if has_unresolved_macro(
-            &entry.value,
-            entry.name.as_deref(),
-            entry.version.as_deref(),
-        ) {
-            report.reason = Some("unresolved macro".to_string());
-        } else if let Some(expected) = committed.md5(local)? {
-            pending.push((reports.len(), url.to_string(), expected.clone()));
-        } else if resolves_via_obscpio_for_name(local, committed) {
-            report.reason = Some("service-generated".to_string());
-        } else {
-            report.reason = Some("no committed file".to_string());
-        }
-        reports.push(report);
-    }
-    if !pending.is_empty() {
-        // One download per distinct URL: two specs naming the same
-        // Source: URL share the bytes, so the second costs no
-        // second container download. Each pending entry still
-        // compares the one download against its own committed file.
-        let mut urls: Vec<String> = Vec::new();
-        for (_, url, _) in &pending {
-            if !urls.contains(url) {
-                urls.push(url.clone());
-            }
-        }
-        let temp = tempfile::tempdir().map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("cannot create the source-urls download directory: {e}"),
-            )
-        })?;
-        let outcomes = downloader.download_urls(temp.path(), &urls)?;
-        if outcomes.len() != urls.len() {
-            return Err(GeectlError::new(
-                ErrorKind::InternalError,
-                format!(
-                    "the downloader returned {} outcome(s) for {} URL(s)",
-                    outcomes.len(),
-                    urls.len()
-                ),
-            ));
-        }
-        let by_url: HashMap<&str, &ServiceUrlOutcome> = urls
-            .iter()
-            .map(String::as_str)
-            .zip(outcomes.iter())
-            .collect();
-        for (index, url, expected) in pending {
-            let outcome = by_url[url.as_str()];
-            let (status, detail, reason) = match outcome {
-                ServiceUrlOutcome::Downloaded { md5, .. } if md5 == &expected => {
-                    (UrlSourceStatus::Match, None, None)
-                }
-                ServiceUrlOutcome::Downloaded { md5, .. } => (
-                    UrlSourceStatus::Differs,
-                    Some(format!("downloaded md5 {md5}, committed md5 {expected}")),
-                    None,
-                ),
-                ServiceUrlOutcome::Unreachable => (UrlSourceStatus::Unreachable, None, None),
-                ServiceUrlOutcome::TooLarge => (
-                    UrlSourceStatus::Skipped,
-                    None,
-                    Some("exceeds size cap".to_string()),
-                ),
-            };
-            reports[index].status = status;
-            reports[index].detail = detail;
-            reports[index].reason = reason;
-        }
-    }
-    Ok(reports)
-}
-
 /// One URL source's JSON object: the coordinates, the outcome, and
 /// the reason or detail when the outcome carries one.
 fn url_source_json(report: &UrlSourceReport) -> Value {
@@ -924,7 +658,7 @@ fn source_urls_remote(
             });
         }
     }
-    let committed = ListingCommitted { md5s: &committed };
+    let committed = ListingCommitted::new(&committed);
     let reports = check_url_sources(downloader, &entries, &committed)?;
     finish_url_sources(
         &header,
@@ -989,10 +723,7 @@ fn source_urls_dir(
     // references are ever hashed. Presence is the directory
     // listing, which never reads a file.
     let names_set: HashSet<String> = names.iter().cloned().collect();
-    let committed = DirCommitted {
-        dir,
-        names: &names_set,
-    };
+    let committed = DirCommitted::new(dir, &names_set);
     let mut entries: Vec<SourceEntry> = Vec::new();
     for spec_name in &spec_names {
         // The spec reads lossy, like the gate's
@@ -1144,10 +875,12 @@ fn package_file_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_build::ServiceUrlOutcome;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::obs::ObsClient;
     use crate::rpm::build_rpm_with_flags;
     use crate::rpm::RpmFile;
+    use crate::validators::{resolves_via_obscpio_for_name, split_url_rename};
     use clap::{FromArgMatches, Subcommand};
 
     /// The clap `Command` for the `check` group, built from the
@@ -1864,7 +1597,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let listing = ListingCommitted { md5s: &committed };
+        let listing = ListingCommitted::new(&committed);
         let err = check_url_sources(&downloader, &entries, &listing).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InternalError);
         assert!(
@@ -1878,7 +1611,7 @@ mod tests {
         let mut committed = HashMap::new();
         committed.insert("_service".to_string(), "x".to_string());
         committed.insert("foo-2.0.obscpio".to_string(), "y".to_string());
-        let listing = ListingCommitted { md5s: &committed };
+        let listing = ListingCommitted::new(&committed);
         assert!(resolves_via_obscpio_for_name("foo-2.0.TAR.GZ", &listing));
         assert!(resolves_via_obscpio_for_name("foo-2.0.tar.gz", &listing));
     }

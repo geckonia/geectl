@@ -82,7 +82,7 @@ use sha2::{Digest, Sha256};
 use crate::auth::{split_api_url, Credentials};
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::debug::{flatten_one_line, strip_terminal_controls_marked, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
@@ -11246,6 +11246,21 @@ pub enum ServiceUrlOutcome {
     Unreachable,
     /// The download passed the size cap.
     TooLarge,
+}
+
+/// The local-build vertical for `check source-urls` and the
+/// submission-path URL check, built the way the `local-build`
+/// leaves build it: the config file when present, the defaults
+/// when absent.
+pub(crate) fn local_build_for_check<'a>(
+    debug: &Debug,
+    client: &'a ObsClient<'a>,
+) -> Result<LocalBuild<'a>, GeectlError> {
+    let path = config::config_path()?;
+    let file_config = config::load_config_at(&path)?;
+    let effective = config::effective_config(&file_config)?;
+    LocalBuild::from_config(client, &effective.config)
+        .map(|vertical| vertical.with_debug(debug.clone()))
 }
 
 /// Downloads URL sources inside the local-build service container.
