@@ -6095,6 +6095,7 @@ fn stage_gate_changes(wc: &WorkingCopy, before: &GateSnapshot) -> Result<Vec<Str
 /// — must not slip into the sends unnoticed: the snapshot is
 /// re-verified before each send, and a file whose hash moved
 /// refuses loudly instead of landing stale.
+#[derive(Debug)]
 struct CommitSnapshot {
     index: std::collections::HashMap<String, String>,
     worktree: Vec<(String, Option<String>)>,
@@ -6316,6 +6317,72 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
             lines.join("\n")
         ),
     ))
+}
+
+/// The post-gate outputs of the shared commit gate pipeline:
+/// the staged set after the service gate staged its changes,
+/// and the snapshot of the commit's inputs on that final state.
+#[derive(Debug)]
+struct GateOutputs {
+    staged_files: Vec<String>,
+    commit_snapshot: CommitSnapshot,
+}
+
+/// The commit gate pipeline, shared by both backends: snapshot
+/// the gate inputs, run the service gate, stage what it changed,
+/// re-read the staged set, refuse a swept-in unstaged edit, run
+/// the changelog gate, snapshot the commit inputs. One order for
+/// both backends — the post-gate clean-worktree refusal precedes
+/// the changelog gate, so a commit that both sweeps an unstaged
+/// edit and violates the changelog gate fails with the refusal
+/// on either backend. The staged set is read by the caller: the
+/// OBS path reads its commit entries (changed files against the
+/// base, service-generated files skipped), the git path reads
+/// `git diff --cached` against HEAD — the two reads answer
+/// different questions, so they stay per-backend and only the
+/// pipeline around them is shared.
+fn run_commit_gates(
+    wc: &WorkingCopy,
+    client: &ObsClient,
+    config: &Config,
+    skips: ServiceSkips,
+    require_clean_worktree: bool,
+    mut read_staged: impl FnMut(&WorkingCopy) -> Result<Vec<String>, GeectlError>,
+) -> Result<GateOutputs, GeectlError> {
+    // The worktree state before the service gate runs, when the
+    // opt-in flag is set: the post-gate check compares the staged
+    // set against it, so a gate-staged unstaged edit refuses
+    // before the snapshot instead of being sent.
+    let pre_gate_state = if require_clean_worktree {
+        Some(worktree_state(wc)?)
+    } else {
+        None
+    };
+    let snapshot = snapshot_gate_inputs(wc)?;
+    if !skips.local {
+        run_service_gate(client, config, &wc.root)?;
+    }
+    stage_gate_changes(wc, &snapshot)?;
+    let staged_files = read_staged(wc)?;
+    // The gate may have staged an unstaged edit whole: refuse
+    // before the changelog gate and the snapshot, so nothing is
+    // sent.
+    if let Some(pre_gate) = &pre_gate_state {
+        refuse_when_worktree_not_clean_after_gate(wc, pre_gate, &staged_files)?;
+    }
+    // The changelog gate runs on the final staged state — after
+    // the service gate staged its outputs — and before anything
+    // is filed.
+    run_changelog_gate(wc)?;
+    // The commit's inputs are snapshotted after staging, on the
+    // final staged state: any edit past this point — worktree, or
+    // re-staged — refuses before the next send instead of landing
+    // stale.
+    let commit_snapshot = snapshot_commit_inputs(wc, &staged_files)?;
+    Ok(GateOutputs {
+        staged_files,
+        commit_snapshot,
+    })
 }
 
 /// The pre-push gate: the git sanity checks for a git-backed
@@ -7678,42 +7745,25 @@ fn commit_obs(
             "there is nothing to commit: the index matches the base",
         ));
     }
-    // The worktree state before the service gate runs, when the
-    // opt-in flag is set: the post-gate check compares the staged
-    // set against it, so a gate-staged unstaged edit refuses
-    // before the snapshot instead of being sent.
-    let pre_gate_state = if require_clean_worktree {
-        Some(worktree_state(wc)?)
-    } else {
-        None
-    };
-    let snapshot = snapshot_gate_inputs(wc)?;
-    if !skips.local {
-        run_service_gate(client, config, &wc.root)?;
-    }
-    stage_gate_changes(wc, &snapshot)?;
-    let (mut entries, committed_files) = build_commit_entries(wc)?;
+    // One gate pipeline for both backends (see run_commit_gates).
+    // The post-gate rebuild is the entries the commit sends, so
+    // the reader keeps them instead of rebuilding them after the
+    // pipeline returns.
+    let mut entries = None;
+    let gates = run_commit_gates(wc, client, config, skips, require_clean_worktree, |wc| {
+        let (built, files) = build_commit_entries(wc)?;
+        entries = Some(built);
+        Ok(files)
+    })?;
+    let committed_files = gates.staged_files;
     if committed_files.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::NothingToCommit,
             "there is nothing to commit: the index matches the base",
         ));
     }
-    // The gate may have staged an unstaged edit whole: refuse
-    // before the changelog gate and the snapshot, so nothing is
-    // sent.
-    if let Some(pre_gate) = &pre_gate_state {
-        refuse_when_worktree_not_clean_after_gate(wc, pre_gate, &committed_files)?;
-    }
-    // The changelog gate runs on the final staged state — after
-    // the service gate staged its outputs — and before anything
-    // is filed.
-    run_changelog_gate(wc)?;
-    // The commit's inputs are snapshotted after staging, on the
-    // final staged state: any edit past this point — worktree, or
-    // re-staged — refuses before the next send instead of landing
-    // stale.
-    let snapshot = snapshot_commit_inputs(wc, &committed_files)?;
+    let mut entries = entries.expect("the gate reader always builds the entries");
+    let snapshot = gates.commit_snapshot;
     let keeplink = index_has(wc, "_link")?;
     // One validate pass: learn what the server lacks and any sha256
     // challenges. A validate pass with a complete file list commits
@@ -8517,52 +8567,32 @@ fn commit_git(
             "there is nothing to commit: no local commits ahead of the base",
         ));
     }
-    // The worktree state before the service gate runs, when the
-    // opt-in flag is set: the post-gate check compares the staged
-    // set against it, so a gate-staged unstaged edit refuses
-    // before the snapshot instead of being sent.
-    let pre_gate_state = if require_clean_worktree {
-        Some(worktree_state(wc)?)
-    } else {
-        None
-    };
-    let snapshot = snapshot_gate_inputs(wc)?;
-    if !skips.local {
-        run_service_gate(client, config, &wc.root)?;
-    }
-    stage_gate_changes(wc, &snapshot)?;
-    // The changelog gate runs on the final staged state — after
-    // the service gate staged its outputs — and before the
-    // staged changes become a commit.
-    run_changelog_gate(wc)?;
-    // Staged changes become one synthesized commit. Unstaged
-    // worktree changes are not sent: the commit sends the index
-    // state plus the local commits, never the worktree.
-    let staged = git(
-        &wc.root,
-        "diff",
-        &[
-            "--cached",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-color",
-            "--no-textconv",
-            "--name-only",
-            "-z",
-            "HEAD",
-        ],
-        &[],
-    )?;
-    // The gate may have staged an unstaged edit whole: refuse
-    // before the snapshot, so the synthesized commit never
-    // contains it.
-    if let Some(pre_gate) = &pre_gate_state {
-        refuse_when_worktree_not_clean_after_gate(wc, pre_gate, &split_nul(&staged))?;
-    }
-    // The commit's inputs are snapshotted after staging, on the
-    // final staged state: any edit past this point refuses before
-    // the synthesized commit instead of landing in it.
-    let snapshot = snapshot_commit_inputs(wc, &split_nul(&staged))?;
+    // One gate pipeline for both backends (see run_commit_gates):
+    // the post-gate refusal now precedes the changelog gate here
+    // too, where it used to follow it. Staged changes become one
+    // synthesized commit. Unstaged worktree changes are not sent:
+    // the commit sends the index state plus the local commits,
+    // never the worktree.
+    let gates = run_commit_gates(wc, client, config, skips, require_clean_worktree, |wc| {
+        let staged = git(
+            &wc.root,
+            "diff",
+            &[
+                "--cached",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-color",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+                "HEAD",
+            ],
+            &[],
+        )?;
+        Ok(split_nul(&staged))
+    })?;
+    let staged = gates.staged_files;
+    let snapshot = gates.commit_snapshot;
     // The commit, the gate, and the push run under the
     // checkout's commit lock: without it a concurrent commit
     // could land between the gate and the push and be sent
@@ -8575,7 +8605,7 @@ fn commit_git(
         // inputs are still the snapshotted ones, under the lock,
         // before the commit exists.
         refuse_when_commit_inputs_moved(wc, &snapshot)?;
-        if !split_nul(&staged).is_empty() {
+        if !staged.is_empty() {
             git(
                 &wc.root,
                 "commit",
@@ -17893,6 +17923,44 @@ mod tests {
         assert!(worktree_state(&wc).unwrap().unstaged.is_empty());
         let sent = index_file_list(&wc).unwrap();
         let err = refuse_when_worktree_not_clean_after_gate(&wc, &pre_gate, &sent).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("--require-clean-worktree") && message.contains("foo.spec"),
+            "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_gates_refuse_a_swept_edit_before_the_changelog_gate() {
+        // The shared pipeline order, pinned: a commit that both
+        // sweeps an unstaged edit and violates the changelog gate
+        // fails with the post-gate refusal on either backend. The
+        // git path used to run the changelog gate first, so this
+        // tree failed with ValidationFailed there and InvalidInput
+        // on the OBS path; one pipeline, one error.
+        let dir = TempDirGuard::new("gate-order-refusal-first");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "foo.changes", &violating_changes());
+        git_ok(&dir.path, &["add", "foo.changes"]);
+        // An unstaged edit the gate stages whole: stage_gate_changes
+        // stages it from the snapshot, exactly what a service
+        // rewrite does.
+        write_file(&dir.path, "foo.spec", "Name: preexisting\n");
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = run_commit_gates(
+            &wc,
+            &client,
+            &Config::default(),
+            ServiceSkips::all(),
+            true,
+            index_file_list,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let message = err.to_string();
         assert!(
