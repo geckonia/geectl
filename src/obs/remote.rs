@@ -1224,7 +1224,8 @@ pub(crate) fn is_md5(value: &str) -> bool {
 /// attribute, or with a `size`/`mtime` that is not a number, is a
 /// malformed listing, not a skippable entry. An `<entry>` whose `md5`
 /// is not exactly 32 hex digits is a malformed listing too, as is a
-/// `<serviceinfo>` whose `xsrcmd5`/`lsrcmd5`. Other children (`<devel
+/// `<serviceinfo>` whose `xsrcmd5`/`lsrcmd5` is not exactly 32 hex
+/// digits. Other children (`<devel
 /// .../>` and the like) are ignored: this parser reads files and the
 /// link target only.
 pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlError> {
