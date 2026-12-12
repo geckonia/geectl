@@ -162,6 +162,16 @@ pub const RETRY_POLICY: RetryPolicy = RetryPolicy {
     backoff_base: Duration::from_secs(1),
 };
 
+impl RetryPolicy {
+    /// The backoff before retrying attempt `attempt` (0-based):
+    /// the base doubled per attempt — 1s, 2s, 4s, 8s with the
+    /// default policy. One home for the computation, so the loop
+    /// and its debug lines cannot disagree about the wait.
+    pub fn backoff_for(&self, attempt: u32) -> Duration {
+        self.backoff_base * 2u32.pow(attempt)
+    }
+}
+
 /// True when the method may be retried (see the retry policy
 /// in the module docs).
 pub fn is_retryable_method(method: &str) -> bool {
@@ -711,6 +721,391 @@ impl UreqClient {
         }
     }
 
+    /// One attempt executor for retryable methods (GET, PUT):
+    /// the retry loop both methods share, parameterized by what
+    /// differs between them. `make_request` builds and sends one
+    /// attempt — a fresh request per attempt, the builder is
+    /// consumed by the send — returning the send outcome, or a
+    /// setup failure (authentication) that fails at once, without
+    /// retry. `read_body` reads the response body of a successful
+    /// attempt; `retry_body_error` decides whether a body-read
+    /// failure retries (a transport failure on a download) or
+    /// fails at once (a response that never decoded).
+    /// `io_error_kind` is the kind a lost response carries: a
+    /// network error for a read, a server error for a PUT, whose
+    /// probe settles it. `retry_timeouts` selects whether a
+    /// timed-out attempt retries: a download restarts from
+    /// scratch, an in-memory read does not — the attempt already
+    /// consumed the timeout budget. `emit_debug_attempts` selects
+    /// the debug channel's per-attempt lines: text reads emit
+    /// them, binary downloads do not.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_retries<T>(
+        &self,
+        method: &str,
+        url: &str,
+        credentials: &Credentials,
+        emit_debug_attempts: bool,
+        retry_timeouts: bool,
+        io_error_kind: ErrorKind,
+        retry_body_error: impl Fn(&GeectlError) -> bool,
+        mut make_request: impl FnMut() -> Result<
+            Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+            GeectlError,
+        >,
+        mut read_body: impl FnMut(ureq::Body, u32) -> Result<T, GeectlError>,
+    ) -> Result<T, GeectlError> {
+        // Credentials never travel over cleartext http, except to a
+        // loopback host (see require_credentials_transport).
+        require_credentials_transport(url, credentials)?;
+        let mut last_error: Option<GeectlError> = None;
+        let mut last_desc = String::new();
+        for attempt in 0..=RETRY_POLICY.max_retries {
+            let started = std::time::Instant::now();
+            let result = make_request()?;
+            match result {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if resp.status().is_redirection() {
+                        let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
+                        if emit_debug_attempts {
+                            self.debug_attempt(
+                                method,
+                                url,
+                                &status.to_string(),
+                                started.elapsed(),
+                                attempt + 1,
+                                None,
+                            );
+                        }
+                        return Err(redirect_error(status, location));
+                    }
+                    if resp.status().is_success() {
+                        if emit_debug_attempts {
+                            self.debug_attempt(
+                                method,
+                                url,
+                                &status.to_string(),
+                                started.elapsed(),
+                                attempt + 1,
+                                None,
+                            );
+                        }
+                        // The body is read inside the retry loop, not
+                        // after it: a read that drops mid-body retries
+                        // like a failed call, within the same budget —
+                        // a severed transfer retried, so it never
+                        // failed outright. A read that times out
+                        // returns at once on an in-memory read: the
+                        // read already consumed the timeout budget,
+                        // and retrying it multiplies the documented
+                        // total into a multi-minute stall. A
+                        // download retries it instead (see
+                        // `retry_timeouts`). Only a transport failure
+                        // retries unconditionally.
+                        match read_body(resp.into_body(), attempt) {
+                            Ok(body) => return Ok(body),
+                            Err(e) if retry_body_error(&e) => {
+                                if emit_debug_attempts {
+                                    let backoff = RETRY_POLICY.backoff_for(attempt);
+                                    self.debug_attempt(
+                                        method,
+                                        url,
+                                        if e.kind() == ErrorKind::Timeout {
+                                            "timeout"
+                                        } else {
+                                            "network error"
+                                        },
+                                        started.elapsed(),
+                                        attempt + 1,
+                                        Some((backoff, "body read failed")),
+                                    );
+                                }
+                                last_desc = if e.kind() == ErrorKind::Timeout {
+                                    "timeout".to_string()
+                                } else {
+                                    "network error".to_string()
+                                };
+                                last_error = Some(e);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        // A non-2xx status arrives as a response (see
+                        // http_status_as_error(false) in with_auth): map
+                        // it with its body. The error body is read once,
+                        // outside the retry loop: a transient status
+                        // retries the whole request, not the error-body
+                        // read.
+                        let body = read_error_body(resp.into_body().into_reader());
+                        let safe_url = sanitize_url_for_error(url);
+                        match status_action_with_body(status, &safe_url, &body) {
+                            StatusAction::Return(err) => {
+                                if emit_debug_attempts {
+                                    self.debug_attempt(
+                                        method,
+                                        url,
+                                        &status.to_string(),
+                                        started.elapsed(),
+                                        attempt + 1,
+                                        None,
+                                    );
+                                }
+                                return Err(err);
+                            }
+                            StatusAction::Retry(err) => {
+                                let outcome =
+                                    retry_outcome(status, status_summary(&body).as_deref());
+                                if emit_debug_attempts {
+                                    let backoff = RETRY_POLICY.backoff_for(attempt);
+                                    self.debug_attempt(
+                                        method,
+                                        url,
+                                        &outcome,
+                                        started.elapsed(),
+                                        attempt + 1,
+                                        Some((backoff, &format!("transient status {status}"))),
+                                    );
+                                }
+                                last_desc = outcome;
+                                last_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Err(ureq::Error::Tls(msg)) => {
+                    // TLS failures are never retried: retrying a failed
+                    // handshake or an untrusted certificate cannot
+                    // succeed, and it would hammer a server that
+                    // already refused us.
+                    if emit_debug_attempts {
+                        self.debug_attempt(
+                            method,
+                            url,
+                            "TLS error",
+                            started.elapsed(),
+                            attempt + 1,
+                            None,
+                        );
+                    }
+                    return Err(GeectlError::new(
+                        ErrorKind::TlsError,
+                        format!("TLS error: {msg}"),
+                    ));
+                }
+                Err(ureq::Error::Rustls(e)) => {
+                    if emit_debug_attempts {
+                        self.debug_attempt(
+                            method,
+                            url,
+                            "TLS error",
+                            started.elapsed(),
+                            attempt + 1,
+                            None,
+                        );
+                    }
+                    return Err(GeectlError::new(
+                        ErrorKind::TlsError,
+                        format!("TLS error: {e}"),
+                    ));
+                }
+                Err(ureq::Error::Pem(e)) => {
+                    if emit_debug_attempts {
+                        self.debug_attempt(
+                            method,
+                            url,
+                            "TLS error",
+                            started.elapsed(),
+                            attempt + 1,
+                            None,
+                        );
+                    }
+                    return Err(GeectlError::new(
+                        ErrorKind::TlsError,
+                        format!("TLS error: {e}"),
+                    ));
+                }
+                Err(ureq::Error::Timeout(_)) => {
+                    // A timeout is terminal for an in-memory read:
+                    // the attempt already consumed the timeout
+                    // budget, and retrying it multiplies the
+                    // documented total into a multi-minute stall.
+                    // A download retries it instead: a stalled
+                    // transfer restarts from scratch.
+                    let err = GeectlError::new(
+                        ErrorKind::Timeout,
+                        format!("request to {} timed out", sanitize_url_for_error(url)),
+                    );
+                    if emit_debug_attempts {
+                        let backoff = RETRY_POLICY.backoff_for(attempt);
+                        self.debug_attempt(
+                            method,
+                            url,
+                            "timeout",
+                            started.elapsed(),
+                            attempt + 1,
+                            if retry_timeouts {
+                                Some((backoff, "timeout"))
+                            } else {
+                                None
+                            },
+                        );
+                    }
+                    if !retry_timeouts {
+                        return Err(err);
+                    }
+                    last_desc = "timeout".to_string();
+                    last_error = Some(err);
+                }
+                Err(ureq::Error::Io(e)) => {
+                    if emit_debug_attempts {
+                        let backoff = RETRY_POLICY.backoff_for(attempt);
+                        self.debug_attempt(
+                            method,
+                            url,
+                            "network error",
+                            started.elapsed(),
+                            attempt + 1,
+                            Some((backoff, "network error")),
+                        );
+                    }
+                    last_desc = "network error".to_string();
+                    last_error = Some(GeectlError::new(io_error_kind, e.to_string()));
+                }
+                Err(e) => {
+                    let (kind, label) = ureq_other_error(&e);
+                    if emit_debug_attempts {
+                        let backoff = RETRY_POLICY.backoff_for(attempt);
+                        self.debug_attempt(
+                            method,
+                            url,
+                            label,
+                            started.elapsed(),
+                            attempt + 1,
+                            Some((backoff, label)),
+                        );
+                    }
+                    last_desc = label.to_string();
+                    last_error = Some(GeectlError::new(kind, e.to_string()));
+                }
+            }
+            // Only idempotent methods retry. This function only ever
+            // issues retryable methods, so the gate is a
+            // debug_assert: it documents the policy and fails a debug
+            // build if the method ever changes, without dead code in
+            // release. A future method must gate on its real method.
+            debug_assert!(
+                is_retryable_method(method),
+                "{method} must stay retryable; a new method needs its own gate"
+            );
+            if attempt < RETRY_POLICY.max_retries {
+                std::thread::sleep(RETRY_POLICY.backoff_for(attempt));
+            }
+        }
+        if emit_debug_attempts && last_error.is_some() {
+            self.debug_exhausted(method, url, RETRY_POLICY.max_retries + 1, &last_desc);
+        }
+        Err(last_error.unwrap_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("{method} failed without an error"),
+            )
+        }))
+    }
+
+    /// One attempt of a non-retryable mutation (POST, PATCH,
+    /// DELETE): the single-attempt executor the three mutations
+    /// share. `send` builds and sends the one attempt — the
+    /// request is built inside it, so the transport check and the
+    /// non-retryable gate run before any authentication is
+    /// resolved, as they did when each mutation built its own
+    /// request. A transient failure (429, 5xx) is returned as an
+    /// error immediately, not retried: a Retry action is returned
+    /// as the error. A redirect is refused, like GET: automatic
+    /// redirects are disabled, so a 3xx is an error, not a body.
+    fn single_attempt(
+        &self,
+        method: &str,
+        non_retryable_reason: &str,
+        url: &str,
+        credentials: &Credentials,
+        send: impl FnOnce()
+            -> Result<Result<ureq::http::Response<ureq::Body>, ureq::Error>, GeectlError>,
+    ) -> Result<String, GeectlError> {
+        require_credentials_transport(url, credentials)?;
+        debug_assert!(
+            !is_retryable_method(method),
+            "{method} must stay non-retryable; {non_retryable_reason}"
+        );
+        // A single attempt: the method is never retried.
+        let started = std::time::Instant::now();
+        let result = send()?;
+        match result {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if resp.status().is_redirection() {
+                    let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
+                    self.debug_single_attempt(method, url, &status.to_string(), started.elapsed());
+                    return Err(redirect_error(status, location));
+                }
+                // Attempt line first (see read_response_body).
+                self.debug_single_attempt(method, url, &status.to_string(), started.elapsed());
+                if !resp.status().is_success() {
+                    // A non-2xx status arrives as a response (see
+                    // http_status_as_error(false) in with_auth): map
+                    // it with its body.
+                    let body = read_error_body(resp.into_body().into_reader());
+                    let safe_url = sanitize_url_for_error(url);
+                    // No retry: a Retry action is returned as the
+                    // error, immediately.
+                    return match status_action_with_body(status, &safe_url, &body) {
+                        StatusAction::Return(err) | StatusAction::Retry(err) => Err(err),
+                    };
+                }
+                let body = self.read_response_body(resp.into_body().into_reader(), method, url)?;
+                self.debug_body("response", method, url, &body);
+                Ok(body)
+            }
+            Err(ureq::Error::Tls(msg)) => {
+                self.debug_single_attempt(method, url, "TLS error", started.elapsed());
+                Err(GeectlError::new(
+                    ErrorKind::TlsError,
+                    format!("TLS error: {msg}"),
+                ))
+            }
+            Err(ureq::Error::Rustls(e)) => {
+                self.debug_single_attempt(method, url, "TLS error", started.elapsed());
+                Err(GeectlError::new(
+                    ErrorKind::TlsError,
+                    format!("TLS error: {e}"),
+                ))
+            }
+            Err(ureq::Error::Pem(e)) => {
+                self.debug_single_attempt(method, url, "TLS error", started.elapsed());
+                Err(GeectlError::new(
+                    ErrorKind::TlsError,
+                    format!("TLS error: {e}"),
+                ))
+            }
+            Err(ureq::Error::Timeout(_)) => {
+                self.debug_single_attempt(method, url, "timeout", started.elapsed());
+                Err(GeectlError::new(
+                    ErrorKind::Timeout,
+                    format!("request to {} timed out", sanitize_url_for_error(url)),
+                ))
+            }
+            Err(ureq::Error::Io(e)) => {
+                self.debug_single_attempt(method, url, "network error", started.elapsed());
+                Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
+            }
+            Err(e) => {
+                let (kind, label) = ureq_other_error(&e);
+                self.debug_single_attempt(method, url, label, started.elapsed());
+                Err(GeectlError::new(kind, e.to_string()))
+            }
+        }
+    }
+
     /// One GET, retried: the retry loop shared by `get_with` (text)
     /// and `get_bytes` (raw bytes). Only the body reader differs:
     /// text goes through the UTF-8 check, bytes do not. `accept` is
@@ -753,272 +1148,33 @@ impl UreqClient {
         extra_headers: &[(&str, &str)],
         emit_debug_attempts: bool,
         retry_timeouts: bool,
-        mut read_body: impl FnMut(ureq::Body, u32) -> Result<T, GeectlError>,
+        read_body: impl FnMut(ureq::Body, u32) -> Result<T, GeectlError>,
     ) -> Result<T, GeectlError> {
-        // Credentials never travel over cleartext http, except to a
-        // loopback host (see require_credentials_transport).
-        require_credentials_transport(url, credentials)?;
-        let mut last_error: Option<GeectlError> = None;
-        let mut last_desc = String::new();
-        for attempt in 0..=RETRY_POLICY.max_retries {
-            let started = std::time::Instant::now();
-            // Ask for XML when the caller wants it: the deployment
-            // serves the WebUI HTML page for a path that exists in
-            // both the API and WebUI route sets (the owner search
-            // proved it) unless the request asks for XML. A binary
-            // download sends no `Accept` header (see `get_bytes`).
-            let mut request = self.apply_auth(self.agent.get(url), credentials)?;
-            if let Some(accept) = accept {
-                request = request.header("Accept", accept);
-            }
-            for (name, value) in extra_headers {
-                request = request.header(*name, *value);
-            }
-            match request.call() {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if resp.status().is_redirection() {
-                        let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
-                        if emit_debug_attempts {
-                            self.debug_attempt(
-                                "GET",
-                                url,
-                                &status.to_string(),
-                                started.elapsed(),
-                                attempt + 1,
-                                None,
-                            );
-                        }
-                        return Err(redirect_error(status, location));
-                    }
-                    if resp.status().is_success() {
-                        if emit_debug_attempts {
-                            self.debug_attempt(
-                                "GET",
-                                url,
-                                &status.to_string(),
-                                started.elapsed(),
-                                attempt + 1,
-                                None,
-                            );
-                        }
-                        // The body is read inside the retry loop, not
-                        // after it: a read that drops mid-body retries
-                        // like a failed call, within the same budget —
-                        // a severed transfer retried, so it never
-                        // failed outright. A read that times out
-                        // returns at once on an in-memory read: the
-                        // read already consumed the timeout budget,
-                        // and retrying it multiplies the documented
-                        // total into a multi-minute stall. A
-                        // download retries it instead (see
-                        // `retry_timeouts`). Only a transport failure
-                        // retries unconditionally.
-                        match read_body(resp.into_body(), attempt) {
-                            Ok(body) => return Ok(body),
-                            Err(e) if is_retryable_body_error(&e, retry_timeouts) => {
-                                if emit_debug_attempts {
-                                    let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                                    self.debug_attempt(
-                                        "GET",
-                                        url,
-                                        if e.kind() == ErrorKind::Timeout {
-                                            "timeout"
-                                        } else {
-                                            "network error"
-                                        },
-                                        started.elapsed(),
-                                        attempt + 1,
-                                        Some((backoff, "body read failed")),
-                                    );
-                                }
-                                last_desc = if e.kind() == ErrorKind::Timeout {
-                                    "timeout".to_string()
-                                } else {
-                                    "network error".to_string()
-                                };
-                                last_error = Some(e);
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        // A non-2xx status arrives as a response (see
-                        // http_status_as_error(false) in with_auth): map
-                        // it with its body. The error body is read once,
-                        // outside the retry loop: a transient status
-                        // retries the whole request, not the error-body
-                        // read.
-                        let body = read_error_body(resp.into_body().into_reader());
-                        let safe_url = sanitize_url_for_error(url);
-                        match status_action_with_body(status, &safe_url, &body) {
-                            StatusAction::Return(err) => {
-                                if emit_debug_attempts {
-                                    self.debug_attempt(
-                                        "GET",
-                                        url,
-                                        &status.to_string(),
-                                        started.elapsed(),
-                                        attempt + 1,
-                                        None,
-                                    );
-                                }
-                                return Err(err);
-                            }
-                            StatusAction::Retry(err) => {
-                                let outcome =
-                                    retry_outcome(status, status_summary(&body).as_deref());
-                                if emit_debug_attempts {
-                                    let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                                    self.debug_attempt(
-                                        "GET",
-                                        url,
-                                        &outcome,
-                                        started.elapsed(),
-                                        attempt + 1,
-                                        Some((backoff, &format!("transient status {status}"))),
-                                    );
-                                }
-                                last_desc = outcome;
-                                last_error = Some(err);
-                            }
-                        }
-                    }
+        self.execute_with_retries(
+            "GET",
+            url,
+            credentials,
+            emit_debug_attempts,
+            retry_timeouts,
+            ErrorKind::NetworkError,
+            |e| is_retryable_body_error(e, retry_timeouts),
+            || {
+                // Ask for XML when the caller wants it: the deployment
+                // serves the WebUI HTML page for a path that exists in
+                // both the API and WebUI route sets (the owner search
+                // proved it) unless the request asks for XML. A binary
+                // download sends no `Accept` header (see `get_bytes`).
+                let mut request = self.apply_auth(self.agent.get(url), credentials)?;
+                if let Some(accept) = accept {
+                    request = request.header("Accept", accept);
                 }
-                Err(ureq::Error::Tls(msg)) => {
-                    // TLS failures are never retried: retrying a failed
-                    // handshake or an untrusted certificate cannot
-                    // succeed, and it would hammer a server that
-                    // already refused us.
-                    if emit_debug_attempts {
-                        self.debug_attempt(
-                            "GET",
-                            url,
-                            "TLS error",
-                            started.elapsed(),
-                            attempt + 1,
-                            None,
-                        );
-                    }
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {msg}"),
-                    ));
+                for (name, value) in extra_headers {
+                    request = request.header(*name, *value);
                 }
-                Err(ureq::Error::Rustls(e)) => {
-                    if emit_debug_attempts {
-                        self.debug_attempt(
-                            "GET",
-                            url,
-                            "TLS error",
-                            started.elapsed(),
-                            attempt + 1,
-                            None,
-                        );
-                    }
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {e}"),
-                    ));
-                }
-                Err(ureq::Error::Pem(e)) => {
-                    if emit_debug_attempts {
-                        self.debug_attempt(
-                            "GET",
-                            url,
-                            "TLS error",
-                            started.elapsed(),
-                            attempt + 1,
-                            None,
-                        );
-                    }
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {e}"),
-                    ));
-                }
-                Err(ureq::Error::Timeout(_)) => {
-                    // A timeout is terminal for an in-memory read:
-                    // the attempt already consumed the timeout
-                    // budget, and retrying it multiplies the
-                    // documented total into a multi-minute stall.
-                    // A download retries it instead: a stalled
-                    // transfer restarts from scratch.
-                    let err = GeectlError::new(
-                        ErrorKind::Timeout,
-                        format!("request to {} timed out", sanitize_url_for_error(url)),
-                    );
-                    if emit_debug_attempts {
-                        let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                        self.debug_attempt(
-                            "GET",
-                            url,
-                            "timeout",
-                            started.elapsed(),
-                            attempt + 1,
-                            if retry_timeouts {
-                                Some((backoff, "timeout"))
-                            } else {
-                                None
-                            },
-                        );
-                    }
-                    if !retry_timeouts {
-                        return Err(err);
-                    }
-                    last_desc = "timeout".to_string();
-                    last_error = Some(err);
-                }
-                Err(ureq::Error::Io(e)) => {
-                    if emit_debug_attempts {
-                        let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                        self.debug_attempt(
-                            "GET",
-                            url,
-                            "network error",
-                            started.elapsed(),
-                            attempt + 1,
-                            Some((backoff, "network error")),
-                        );
-                    }
-                    last_desc = "network error".to_string();
-                    last_error = Some(GeectlError::new(ErrorKind::NetworkError, e.to_string()));
-                }
-                Err(e) => {
-                    let (kind, label) = ureq_other_error(&e);
-                    if emit_debug_attempts {
-                        let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                        self.debug_attempt(
-                            "GET",
-                            url,
-                            label,
-                            started.elapsed(),
-                            attempt + 1,
-                            Some((backoff, label)),
-                        );
-                    }
-                    last_desc = label.to_string();
-                    last_error = Some(GeectlError::new(kind, e.to_string()));
-                }
-            }
-            // Only idempotent methods retry. This function only ever
-            // issues GET (which is retryable), so the gate is a
-            // debug_assert: it documents the policy and fails a debug
-            // build if the method ever changes, without dead code in
-            // release. A future method must gate on its real method.
-            debug_assert!(
-                is_retryable_method("GET"),
-                "GET must stay retryable; a new method needs its own gate"
-            );
-            if attempt < RETRY_POLICY.max_retries {
-                std::thread::sleep(RETRY_POLICY.backoff_base * 2u32.pow(attempt));
-            }
-        }
-        if emit_debug_attempts && last_error.is_some() {
-            self.debug_exhausted("GET", url, RETRY_POLICY.max_retries + 1, &last_desc);
-        }
-        Err(last_error.unwrap_or_else(|| {
-            GeectlError::new(ErrorKind::InternalError, "GET failed without an error")
-        }))
+                Ok(request.call())
+            },
+            read_body,
+        )
     }
 
     /// One mirror download attempt: a single GET with no retries,
@@ -1311,88 +1467,27 @@ impl UreqClient {
         content_type: &str,
         credentials: &Credentials,
     ) -> Result<String, GeectlError> {
-        require_credentials_transport(url, credentials)?;
-        debug_assert!(
-            !is_retryable_method("POST"),
-            "POST must stay non-retryable; a retried mutation can duplicate"
-        );
-        // Ask for XML, the same defence as GET: the owner search proved
-        // a dual-routed path serves the WebUI HTML page unless the request
-        // asks for XML. Mutations ask for XML too, as a preventive
-        // measure.
-        let request = self
-            .agent
-            .post(url)
-            .header("Content-Type", content_type)
-            .header("Accept", "application/xml");
-        let request = self.apply_auth(request, credentials)?;
-        // A single attempt: POST is never retried.
-        let started = std::time::Instant::now();
-        self.debug_body("request", "POST", url, body);
-        match request.send(body) {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                if resp.status().is_redirection() {
-                    let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
-                    self.debug_single_attempt("POST", url, &status.to_string(), started.elapsed());
-                    return Err(redirect_error(status, location));
-                }
-                // Attempt line first (see read_response_body).
-                self.debug_single_attempt("POST", url, &status.to_string(), started.elapsed());
-                if !resp.status().is_success() {
-                    // A non-2xx status arrives as a response (see
-                    // http_status_as_error(false) in with_auth): map
-                    // it with its body.
-                    let body = read_error_body(resp.into_body().into_reader());
-                    let safe_url = sanitize_url_for_error(url);
-                    // No retry for POST: a Retry action is returned
-                    // as the error, immediately.
-                    return match status_action_with_body(status, &safe_url, &body) {
-                        StatusAction::Return(err) | StatusAction::Retry(err) => Err(err),
-                    };
-                }
-                let body = self.read_response_body(resp.into_body().into_reader(), "POST", url)?;
-                self.debug_body("response", "POST", url, &body);
-                Ok(body)
-            }
-            Err(ureq::Error::Tls(msg)) => {
-                self.debug_single_attempt("POST", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {msg}"),
-                ))
-            }
-            Err(ureq::Error::Rustls(e)) => {
-                self.debug_single_attempt("POST", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {e}"),
-                ))
-            }
-            Err(ureq::Error::Pem(e)) => {
-                self.debug_single_attempt("POST", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {e}"),
-                ))
-            }
-            Err(ureq::Error::Timeout(_)) => {
-                self.debug_single_attempt("POST", url, "timeout", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::Timeout,
-                    format!("request to {} timed out", sanitize_url_for_error(url)),
-                ))
-            }
-            Err(ureq::Error::Io(e)) => {
-                self.debug_single_attempt("POST", url, "network error", started.elapsed());
-                Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
-            }
-            Err(e) => {
-                let (kind, label) = ureq_other_error(&e);
-                self.debug_single_attempt("POST", url, label, started.elapsed());
-                Err(GeectlError::new(kind, e.to_string()))
-            }
-        }
+        self.single_attempt(
+            "POST",
+            "a retried mutation can duplicate",
+            url,
+            credentials,
+            || {
+                // Ask for XML, the same defence as GET: the owner search proved
+                // a dual-routed path serves the WebUI HTML page unless the request
+                // asks for XML. Mutations ask for XML too, as a preventive
+                // measure.
+                let request = self
+                    .agent
+                    .post(url)
+                    .header("Content-Type", content_type)
+                    .header("Accept", "application/xml");
+                let request = self.apply_auth(request, credentials)?;
+                // A single attempt: POST is never retried.
+                self.debug_body("request", "POST", url, body);
+                Ok(request.send(body))
+            },
+        )
     }
 
     /// One PATCH attempt with the given content type. PATCH is never
@@ -1409,86 +1504,25 @@ impl UreqClient {
         content_type: &str,
         credentials: &Credentials,
     ) -> Result<String, GeectlError> {
-        require_credentials_transport(url, credentials)?;
-        debug_assert!(
-            !is_retryable_method("PATCH"),
-            "PATCH must stay non-retryable; a retried mutation can apply twice"
-        );
-        // Ask for XML, the same defence as POST: a dual-routed path
-        // serves the WebUI HTML page unless the request asks for XML.
-        let request = self
-            .agent
-            .patch(url)
-            .header("Content-Type", content_type)
-            .header("Accept", "application/xml");
-        let request = self.apply_auth(request, credentials)?;
-        // A single attempt: PATCH is never retried.
-        let started = std::time::Instant::now();
-        self.debug_body("request", "PATCH", url, body);
-        match request.send(body) {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                if resp.status().is_redirection() {
-                    let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
-                    self.debug_single_attempt("PATCH", url, &status.to_string(), started.elapsed());
-                    return Err(redirect_error(status, location));
-                }
-                // Attempt line first (see read_response_body).
-                self.debug_single_attempt("PATCH", url, &status.to_string(), started.elapsed());
-                if !resp.status().is_success() {
-                    // A non-2xx status arrives as a response (see
-                    // http_status_as_error(false) in with_auth): map
-                    // it with its body.
-                    let body = read_error_body(resp.into_body().into_reader());
-                    let safe_url = sanitize_url_for_error(url);
-                    // No retry for PATCH: a Retry action is returned
-                    // as the error, immediately.
-                    return match status_action_with_body(status, &safe_url, &body) {
-                        StatusAction::Return(err) | StatusAction::Retry(err) => Err(err),
-                    };
-                }
-                let body = self.read_response_body(resp.into_body().into_reader(), "PATCH", url)?;
-                self.debug_body("response", "PATCH", url, &body);
-                Ok(body)
-            }
-            Err(ureq::Error::Tls(msg)) => {
-                self.debug_single_attempt("PATCH", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {msg}"),
-                ))
-            }
-            Err(ureq::Error::Rustls(e)) => {
-                self.debug_single_attempt("PATCH", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {e}"),
-                ))
-            }
-            Err(ureq::Error::Pem(e)) => {
-                self.debug_single_attempt("PATCH", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {e}"),
-                ))
-            }
-            Err(ureq::Error::Timeout(_)) => {
-                self.debug_single_attempt("PATCH", url, "timeout", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::Timeout,
-                    format!("request to {} timed out", sanitize_url_for_error(url)),
-                ))
-            }
-            Err(ureq::Error::Io(e)) => {
-                self.debug_single_attempt("PATCH", url, "network error", started.elapsed());
-                Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
-            }
-            Err(e) => {
-                let (kind, label) = ureq_other_error(&e);
-                self.debug_single_attempt("PATCH", url, label, started.elapsed());
-                Err(GeectlError::new(kind, e.to_string()))
-            }
-        }
+        self.single_attempt(
+            "PATCH",
+            "a retried mutation can apply twice",
+            url,
+            credentials,
+            || {
+                // Ask for XML, the same defence as POST: a dual-routed path
+                // serves the WebUI HTML page unless the request asks for XML.
+                let request = self
+                    .agent
+                    .patch(url)
+                    .header("Content-Type", content_type)
+                    .header("Accept", "application/xml");
+                let request = self.apply_auth(request, credentials)?;
+                // A single attempt: PATCH is never retried.
+                self.debug_body("request", "PATCH", url, body);
+                Ok(request.send(body))
+            },
+        )
     }
 
     fn put_with_content_type_body(
@@ -1501,12 +1535,11 @@ impl UreqClient {
     ) -> Result<String, GeectlError> {
         // PUT is idempotent (re-PUTting the same `_meta` returns the
         // same 200; re-PUTting the same file stores the same bytes),
-        // so a transient failure retries like GET: the retry loop is
-        // the same shape as `get_with`, with the method changed. A
-        // lost response cannot leave a half-applied document behind —
-        // the `_meta` document and the file content are both applied
-        // atomically — so unlike DELETE there is no 404 ambiguity on
-        // retry. A file retry records a second revision with identical
+        // so a transient failure retries like GET. A lost response
+        // cannot leave a half-applied document behind — the `_meta`
+        // document and the file content are both applied atomically
+        // — so unlike DELETE there is no 404 ambiguity on retry. A
+        // file retry records a second revision with identical
         // content; the bytes on the server are the same either way.
         //
         // The loop is shared by the text and byte callers
@@ -1517,201 +1550,40 @@ impl UreqClient {
         // looks at the body: a text preview, or a byte-count marker
         // for binary. The response is always text (a revision
         // document), so the response handling is shared unchanged.
-        require_credentials_transport(url, credentials)?;
-        let mut last_error: Option<GeectlError> = None;
-        let mut last_desc = String::new();
-        for attempt in 0..=RETRY_POLICY.max_retries {
-            let started = std::time::Instant::now();
-            // Ask for XML, the same defence as GET: the owner search proved
-            // a dual-routed path serves the WebUI HTML page unless the request
-            // asks for XML. Mutations ask for XML too, as a preventive
-            // measure.
-            let request = self
-                .agent
-                .put(url)
-                .header("Content-Type", content_type)
-                .header("Accept", "application/xml");
-            let request = self.apply_auth(request, credentials)?;
-            debug_request_body(self);
-            match request.send(body) {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if resp.status().is_redirection() {
-                        let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
-                        self.debug_attempt(
-                            "PUT",
-                            url,
-                            &status.to_string(),
-                            started.elapsed(),
-                            attempt + 1,
-                            None,
-                        );
-                        return Err(redirect_error(status, location));
-                    }
-                    if resp.status().is_success() {
-                        // Attempt line first (see read_response_body).
-                        self.debug_attempt(
-                            "PUT",
-                            url,
-                            &status.to_string(),
-                            started.elapsed(),
-                            attempt + 1,
-                            None,
-                        );
-                        let body =
-                            self.read_response_body(resp.into_body().into_reader(), "PUT", url)?;
-                        self.debug_body("response", "PUT", url, &body);
-                        return Ok(body);
-                    }
-                    // A non-2xx status arrives as a response (see
-                    // http_status_as_error(false) in with_auth): map
-                    // it with its body.
-                    let body = read_error_body(resp.into_body().into_reader());
-                    let safe_url = sanitize_url_for_error(url);
-                    match status_action_with_body(status, &safe_url, &body) {
-                        StatusAction::Return(err) => {
-                            self.debug_attempt(
-                                "PUT",
-                                url,
-                                &status.to_string(),
-                                started.elapsed(),
-                                attempt + 1,
-                                None,
-                            );
-                            return Err(err);
-                        }
-                        StatusAction::Retry(err) => {
-                            let outcome = retry_outcome(status, status_summary(&body).as_deref());
-                            let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                            self.debug_attempt(
-                                "PUT",
-                                url,
-                                &outcome,
-                                started.elapsed(),
-                                attempt + 1,
-                                Some((backoff, &format!("transient status {status}"))),
-                            );
-                            last_desc = outcome;
-                            last_error = Some(err);
-                        }
-                    }
-                }
-                Err(ureq::Error::Tls(msg)) => {
-                    // TLS failures are never retried: retrying a failed
-                    // handshake or an untrusted certificate cannot
-                    // succeed, and it would hammer a server that
-                    // already refused us.
-                    self.debug_attempt(
-                        "PUT",
-                        url,
-                        "TLS error",
-                        started.elapsed(),
-                        attempt + 1,
-                        None,
-                    );
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {msg}"),
-                    ));
-                }
-                Err(ureq::Error::Rustls(e)) => {
-                    self.debug_attempt(
-                        "PUT",
-                        url,
-                        "TLS error",
-                        started.elapsed(),
-                        attempt + 1,
-                        None,
-                    );
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {e}"),
-                    ));
-                }
-                Err(ureq::Error::Pem(e)) => {
-                    self.debug_attempt(
-                        "PUT",
-                        url,
-                        "TLS error",
-                        started.elapsed(),
-                        attempt + 1,
-                        None,
-                    );
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {e}"),
-                    ));
-                }
-                Err(ureq::Error::Timeout(_)) => {
-                    let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                    self.debug_attempt(
-                        "PUT",
-                        url,
-                        "timeout",
-                        started.elapsed(),
-                        attempt + 1,
-                        Some((backoff, "timeout")),
-                    );
-                    last_desc = "timeout".to_string();
-                    last_error = Some(GeectlError::new(
-                        ErrorKind::Timeout,
-                        format!("request to {} timed out", sanitize_url_for_error(url)),
-                    ));
-                }
-                Err(ureq::Error::Io(e)) => {
-                    // A socket error after connect: ureq raises
-                    // connect failures as ConnectionFailed and DNS
-                    // failures as HostNotFound, so an Io error means
-                    // the request was sent and the outcome is
-                    // unknown — the PUT may have applied while its
-                    // response was lost. It carries the signal via
-                    // a server error, and the probe settles it.
-                    let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                    self.debug_attempt(
-                        "PUT",
-                        url,
-                        "network error",
-                        started.elapsed(),
-                        attempt + 1,
-                        Some((backoff, "network error")),
-                    );
-                    last_desc = "network error".to_string();
-                    last_error = Some(GeectlError::new(ErrorKind::ServerError, e.to_string()));
-                }
-                Err(e) => {
-                    let (kind, label) = ureq_other_error(&e);
-                    let backoff = RETRY_POLICY.backoff_base * 2u32.pow(attempt);
-                    self.debug_attempt(
-                        "PUT",
-                        url,
-                        label,
-                        started.elapsed(),
-                        attempt + 1,
-                        Some((backoff, label)),
-                    );
-                    last_desc = label.to_string();
-                    last_error = Some(GeectlError::new(kind, e.to_string()));
-                }
-            }
-            // Only idempotent methods retry. This function only ever
-            // issues PUT (which is retryable), so the gate is a
-            // debug_assert: it documents the policy and fails a debug
-            // build if the method ever changes, without dead code in
-            // release. A future method must gate on its real method.
-            debug_assert!(
-                is_retryable_method("PUT"),
-                "PUT must stay retryable; a new method needs its own gate"
-            );
-            if attempt < RETRY_POLICY.max_retries {
-                std::thread::sleep(RETRY_POLICY.backoff_base * 2u32.pow(attempt));
-            }
-        }
-        if last_error.is_some() {
-            self.debug_exhausted("PUT", url, RETRY_POLICY.max_retries + 1, &last_desc);
-        }
-        Err(last_error.unwrap_or_else(|| {
-            GeectlError::new(ErrorKind::InternalError, "PUT failed without an error")
-        }))
+        self.execute_with_retries(
+            "PUT",
+            url,
+            credentials,
+            true, // emit_debug_attempts: PUT always emits attempt lines
+            true, // retry_timeouts: PUT always retries a timeout
+            // A socket error after connect: ureq raises connect
+            // failures as ConnectionFailed and DNS failures as
+            // HostNotFound, so an Io error means the request was
+            // sent and the outcome is unknown — the PUT may have
+            // applied while its response was lost. It carries the
+            // signal via a server error, and the probe settles it.
+            ErrorKind::ServerError,
+            |_| false, // a body-read failure never retries: the read is terminal
+            || {
+                // Ask for XML, the same defence as GET: the owner search proved
+                // a dual-routed path serves the WebUI HTML page unless the request
+                // asks for XML. Mutations ask for XML too, as a preventive
+                // measure.
+                let request = self
+                    .agent
+                    .put(url)
+                    .header("Content-Type", content_type)
+                    .header("Accept", "application/xml");
+                let request = self.apply_auth(request, credentials)?;
+                debug_request_body(self);
+                Ok(request.send(body))
+            },
+            |resp_body, _attempt| {
+                let body = self.read_response_body(resp_body.into_reader(), "PUT", url)?;
+                self.debug_body("response", "PUT", url, &body);
+                Ok(body)
+            },
+        )
     }
 
     /// PUT a text body with an explicit content type: the text caller
@@ -1759,106 +1631,37 @@ impl UreqClient {
         body: Option<&str>,
         credentials: &Credentials,
     ) -> Result<String, GeectlError> {
-        require_credentials_transport(url, credentials)?;
-        // DELETE is single-attempt by design: gate on the retryable set like POST/PUT/GET.
-        debug_assert!(
-            !is_retryable_method("DELETE"),
-            "DELETE must stay non-retryable; a retried delete cannot tell a lost response from a delete that never ran"
-        );
-        // Ask for XML, the same defence as GET: the owner search proved
-        // a dual-routed path serves the WebUI HTML page unless the request
-        // asks for XML. Mutations ask for XML too, as a preventive
-        // measure.
-        let mut request = self.agent.delete(url).header("Accept", "application/xml");
-        if body.is_some() {
-            request = request.header("Content-Type", "application/json");
-        }
-        let request = self.apply_auth(request, credentials)?;
-        // A single attempt: DELETE is never retried.
-        let started = std::time::Instant::now();
-        // ureq types DELETE as bodyless, so a body-carrying
-        // DELETE goes through force_send_body, its escape hatch
-        // for exactly this shape.
-        let result = match body {
-            Some(body) => {
-                self.debug_body("request", "DELETE", url, body);
-                request.force_send_body().send(body)
-            }
-            None => request.call(),
-        };
-        match result {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                if resp.status().is_redirection() {
-                    let location = resp.headers().get("location").and_then(|v| v.to_str().ok());
-                    self.debug_single_attempt(
-                        "DELETE",
-                        url,
-                        &status.to_string(),
-                        started.elapsed(),
-                    );
-                    return Err(redirect_error(status, location));
+        // A timeout means "unknown, check the server state",
+        // never a false failure. The caller re-issues the delete
+        // itself once it has checked.
+        self.single_attempt(
+            "DELETE",
+            "a retried delete cannot tell a lost response from a delete that never ran",
+            url,
+            credentials,
+            || {
+                // Ask for XML, the same defence as GET: the owner search proved
+                // a dual-routed path serves the WebUI HTML page unless the request
+                // asks for XML. Mutations ask for XML too, as a preventive
+                // measure.
+                let mut request = self.agent.delete(url).header("Accept", "application/xml");
+                if body.is_some() {
+                    request = request.header("Content-Type", "application/json");
                 }
-                // Attempt line first (see read_response_body).
-                self.debug_single_attempt("DELETE", url, &status.to_string(), started.elapsed());
-                if !resp.status().is_success() {
-                    // A non-2xx status arrives as a response (see
-                    // http_status_as_error(false) in with_auth): map
-                    // it with its body.
-                    let body = read_error_body(resp.into_body().into_reader());
-                    let safe_url = sanitize_url_for_error(url);
-                    // No retry for DELETE: a Retry action is returned
-                    // as the error, immediately.
-                    return match status_action_with_body(status, &safe_url, &body) {
-                        StatusAction::Return(err) | StatusAction::Retry(err) => Err(err),
-                    };
-                }
-                let body =
-                    self.read_response_body(resp.into_body().into_reader(), "DELETE", url)?;
-                self.debug_body("response", "DELETE", url, &body);
-                Ok(body)
-            }
-            Err(ureq::Error::Tls(msg)) => {
-                self.debug_single_attempt("DELETE", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {msg}"),
-                ))
-            }
-            Err(ureq::Error::Rustls(e)) => {
-                self.debug_single_attempt("DELETE", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {e}"),
-                ))
-            }
-            Err(ureq::Error::Pem(e)) => {
-                self.debug_single_attempt("DELETE", url, "TLS error", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::TlsError,
-                    format!("TLS error: {e}"),
-                ))
-            }
-            Err(ureq::Error::Timeout(_)) => {
-                // A timeout means "unknown, check the server state",
-                // never a false failure. The caller re-issues the
-                // delete itself once it has checked.
-                self.debug_single_attempt("DELETE", url, "timeout", started.elapsed());
-                Err(GeectlError::new(
-                    ErrorKind::Timeout,
-                    format!("request to {} timed out", sanitize_url_for_error(url)),
-                ))
-            }
-            Err(ureq::Error::Io(e)) => {
-                self.debug_single_attempt("DELETE", url, "network error", started.elapsed());
-                Err(GeectlError::new(ErrorKind::NetworkError, e.to_string()))
-            }
-            Err(e) => {
-                let (kind, label) = ureq_other_error(&e);
-                self.debug_single_attempt("DELETE", url, label, started.elapsed());
-                Err(GeectlError::new(kind, e.to_string()))
-            }
-        }
+                let request = self.apply_auth(request, credentials)?;
+                // A single attempt: DELETE is never retried.
+                Ok(match body {
+                    Some(body) => {
+                        self.debug_body("request", "DELETE", url, body);
+                        // ureq types DELETE as bodyless, so a body-carrying
+                        // DELETE goes through force_send_body, its escape hatch
+                        // for exactly this shape.
+                        request.force_send_body().send(body)
+                    }
+                    None => request.call(),
+                })
+            },
+        )
     }
 }
 
@@ -2848,6 +2651,29 @@ mod tests {
         // by design: a retried delete cannot tell a lost response
         // from a delete that never ran.
         assert!(!is_retryable_method("DELETE"));
+    }
+
+    #[test]
+    fn backoff_for_doubles_per_attempt() {
+        // The one backoff home: the retry loop and its debug lines
+        // share it, so a drift here would show up as a wait the
+        // transcript does not promise.
+        assert_eq!(
+            RETRY_POLICY.backoff_for(0),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            RETRY_POLICY.backoff_for(1),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            RETRY_POLICY.backoff_for(2),
+            std::time::Duration::from_secs(4)
+        );
+        assert_eq!(
+            RETRY_POLICY.backoff_for(3),
+            std::time::Duration::from_secs(8)
+        );
     }
 
     #[test]
