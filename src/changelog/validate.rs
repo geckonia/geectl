@@ -258,6 +258,13 @@ pub struct ValidateOptions<'a> {
     /// instead of refusing. Default false — a release target, or
     /// an unknown one, refuses a downgrade as before.
     pub downgrade_allowed: bool,
+    /// The version validator owns the downgrade verdict on this
+    /// target (a known release target): the UpstreamReleases OLDER
+    /// finding is skipped with a reason instead of refusing, so
+    /// one downgrade is never refused twice. Default false — the
+    /// standalone leaf keeps refusing OLDER unless the caller
+    /// defers it.
+    pub downgrade_deferred: bool,
     /// Ignored: the EntryNeedsDetail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
     #[deprecated = "ignored; the EntryNeedsDetail rule reads `news_section` only"]
@@ -277,6 +284,7 @@ impl Default for ValidateOptions<'_> {
             releases: None,
             expected_author: None,
             downgrade_allowed: false,
+            downgrade_deferred: false,
             tarball_present: false,
             news_lookup_failed: false,
         }
@@ -633,6 +641,7 @@ pub fn validate(
                 target_parsed,
                 options.releases.as_ref(),
                 options.downgrade_allowed,
+                options.downgrade_deferred,
                 &mut report,
             );
         }
@@ -3497,6 +3506,7 @@ fn check_release_coverage(
     target_parsed: &Parsed,
     releases: Option<&UpstreamReleases>,
     downgrade_allowed: bool,
+    downgrade_deferred: bool,
     report: &mut ValidationReport,
 ) {
     // No early return on an empty target: a snapshot means the
@@ -3544,6 +3554,7 @@ fn check_release_coverage(
             new,
             releases,
             downgrade_allowed,
+            downgrade_deferred,
             report,
         );
     }
@@ -3570,6 +3581,7 @@ fn check_release_range(
     new: &str,
     releases: Option<&UpstreamReleases>,
     downgrade_allowed: bool,
+    downgrade_deferred: bool,
     report: &mut ValidationReport,
 ) {
     let old_key = VersionKey::new(old);
@@ -3591,6 +3603,15 @@ fn check_release_range(
                 rule: Rule::UpstreamReleases,
                 reason: format!(
                     "{new} here is older than {old} in the target, but a downgrade is allowed on this target"
+                ),
+            });
+            return;
+        }
+        if downgrade_deferred {
+            report.skipped.push(Skipped {
+                rule: Rule::UpstreamReleases,
+                reason: format!(
+                    "{new} here is older than {old} in the target, but the version validator refuses downgrades on this target"
                 ),
             });
             return;
@@ -4630,6 +4651,7 @@ mod tests {
                 releases: None,
                 expected_author: None,
                 downgrade_allowed: false,
+                downgrade_deferred: false,
                 tarball_present: true,
                 news_lookup_failed: true,
             },
@@ -8117,6 +8139,49 @@ mod tests {
                 .any(|s| s.rule == Rule::UpstreamReleases
                     && s.reason.contains("older than")
                     && s.reason.contains("allowed")),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn upstream_releases_older_skipped_when_the_downgrade_defers_to_the_version_validator() {
+        // The same downgrade, on a known release target where the
+        // version validator refuses it: no finding, and the rule is
+        // skipped with a reason naming the version validator —
+        // never passed silently, and never a second refusal of
+        // the same downgrade.
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.1")),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 1.1", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.2", "- Initial package"),
+            ),
+        ]);
+        let options = ValidateOptions {
+            downgrade_deferred: true,
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        assert!(
+            upstream_releases_findings(&report).is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::UpstreamReleases
+                    && s.reason.contains("older than")
+                    && s.reason.contains("version validator")),
             "skipped: {:?}",
             report.skipped
         );
