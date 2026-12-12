@@ -6464,7 +6464,9 @@ impl<'a> SrFiling<'a> {
     /// the old request exempted from the auto-supersede); `kind`
     /// names the request type in messages ("maintenance incident").
     /// The old id joins the filed request's superseded list last,
-    /// after any auto-superseded ids. If superseding fails after the
+    /// after any auto-superseded ids — unless a concurrent filing
+    /// already closed it, in which case it is skipped and joins
+    /// nothing. If superseding fails after the
     /// new request is filed, the error names the new id: the old
     /// request is still open and the new one unlinked, and the caller
     /// finishes the supersede manually. A half-done refile passing
@@ -6492,19 +6494,15 @@ impl<'a> SrFiling<'a> {
             ));
             return Ok(None);
         };
-        match self.obs.supersede_request(old_id, &filed.id) {
-            Ok(()) => {
-                filed.superseded.push(old_id.to_string());
-                Ok(Some(filed))
-            }
-            Err(err) => Err(GeectlError::new(
-                err.kind(),
-                format!(
-                    "filed {kind} request {} but could not supersede {old}: {}; the old request is still open — supersede it manually with the new id",
-                    filed.id, err.context
-                ),
-            )),
-        }
+        // The shared supersede: an old request a concurrent
+        // filing already closed is skipped, not failed — a
+        // maintenance refile converges the way a submit refile
+        // does — and a failure names the new id and the ids still
+        // open. An already-closed old id appends nothing: it was
+        // not superseded by this filing.
+        let superseded = self.supersede_all(&[old_id.to_string()], &filed.id, kind)?;
+        filed.superseded.extend(superseded);
+        Ok(Some(filed))
     }
 }
 
@@ -17586,6 +17584,59 @@ mod tests {
             posted[1].0,
             "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001"
         );
+    }
+
+    #[test]
+    fn refile_maintenance_incident_supersede_failure_on_an_already_closed_old_request_succeeds() {
+        // The old request closes between the refile validation and
+        // the supersede: the supersede fails, but the re-read proves
+        // it closed, so the shared supersede skips it and the refile
+        // succeeds — the way a submit refile converges — instead of
+        // failing spuriously on a request that is already gone. The
+        // old id joins nothing: it was not superseded by this filing.
+        let search_url = action_match_url(
+            "maintenance_incident",
+            &[
+                "source/@package='foo'",
+                "target/@project='openSUSE:Maintenance'",
+            ],
+        );
+        let open = incident_request_doc("1397357", "alice", "new");
+        let closed = incident_request_doc("1397357", "alice", "superseded");
+        let http = FakeHttp::new()
+            .with_get_sequence(
+                "https://api.opensuse.org/request/1397357?withhistory=1",
+                &[&open, &closed],
+            )
+            .with_get(
+                &search_url,
+                "<collection matches=\"1\"><request id=\"1397357\" creator=\"alice\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"alice\"></request>",
+            )
+            .with_post_error(
+                "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                ErrorKind::AuthFailed,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        assert_eq!(
+            filing
+                .refile_maintenance_incident(&incident_payload(), "1397357")
+                .unwrap(),
+            Some(FiledMaintenanceIncident {
+                id: "1400001".to_string(),
+                superseded: vec![],
+            })
+        );
+        // The validation read and the already-closed re-read, the
+        // pre-create and sweep search reads; the create and the
+        // failed supersede attempt.
+        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.post_calls().len(), 2);
     }
 
     #[test]
