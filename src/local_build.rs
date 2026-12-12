@@ -10719,33 +10719,44 @@ impl<'a> LocalBuild<'a> {
                 url.clone(),
             ];
             let output = container.exec(&argv, deadline)?;
-            outcomes.push(match output.status.code() {
-                Some(0) => {
-                    // The download is hashed streamed, never read
-                    // whole into memory: the cap is 1 GiB, and a
-                    // full read would hold all of it at once. The
-                    // size comes from the file metadata.
-                    let path = workdir.join(&dest);
-                    let size = fs::metadata(&path)
-                        .map_err(|e| {
-                            GeectlError::new(
-                                ErrorKind::InternalError,
-                                format!("cannot read the downloaded {url}: {e}"),
-                            )
-                        })?
-                        .len();
-                    if size > SOURCE_URL_MAX_BYTES {
-                        ServiceUrlOutcome::TooLarge
-                    } else {
-                        ServiceUrlOutcome::Downloaded {
-                            md5: md5_of_file(&path)?,
-                            size,
+            let outcome = (|| -> Result<ServiceUrlOutcome, GeectlError> {
+                match output.status.code() {
+                    Some(0) => {
+                        // The download is hashed streamed, never
+                        // read whole into memory: the cap is 1 GiB,
+                        // and a full read would hold all of it at
+                        // once. The size comes from the file metadata.
+                        let path = workdir.join(&dest);
+                        let size = fs::metadata(&path)
+                            .map_err(|e| {
+                                GeectlError::new(
+                                    ErrorKind::InternalError,
+                                    format!("cannot read the downloaded {url}: {e}"),
+                                )
+                            })?
+                            .len();
+                        if size > SOURCE_URL_MAX_BYTES {
+                            Ok(ServiceUrlOutcome::TooLarge)
+                        } else {
+                            Ok(ServiceUrlOutcome::Downloaded {
+                                md5: md5_of_file(&path)?,
+                                size,
+                            })
                         }
                     }
+                    Some(63) => Ok(ServiceUrlOutcome::TooLarge),
+                    _ => Ok(ServiceUrlOutcome::Unreachable),
                 }
-                Some(63) => ServiceUrlOutcome::TooLarge,
-                _ => ServiceUrlOutcome::Unreachable,
-            });
+            })();
+            // The bytes are hashed, never kept: a failed download
+            // leaves a partial file, and a too-large one the capped
+            // prefix — unlink whatever landed so the workdir does
+            // not accumulate one file per URL until tempdir drop.
+            // Best-effort: a missing file is the common case for a
+            // failed download, and a failed unlink must not fail a
+            // check whose outcome is already decided.
+            let _ = fs::remove_file(workdir.join(&dest));
+            outcomes.push(outcome?);
         }
         Ok(outcomes)
     }
@@ -27165,6 +27176,8 @@ exit 0
                     size: 16,
                 }]
             );
+            // The downloaded bytes are hashed, never kept.
+            assert!(!work.join("download-0").exists());
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(calls.contains("curl --version"));
             assert!(calls.contains(
@@ -27196,6 +27209,7 @@ exit 0
                     size: 16,
                 }]
             );
+            assert!(!work.join("download-0").exists());
             let calls = fs::read_to_string(&call_log).unwrap();
             assert!(calls.contains(
                 "setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive install --no-recommends curl"
@@ -27244,6 +27258,7 @@ exit 0
                 )
                 .unwrap();
             assert_eq!(outcomes, [ServiceUrlOutcome::Unreachable]);
+            assert!(!work.join("download-0").exists());
         }
 
         #[test]
@@ -27263,6 +27278,7 @@ exit 0
                 )
                 .unwrap();
             assert_eq!(outcomes, [ServiceUrlOutcome::TooLarge]);
+            assert!(!work.join("download-0").exists());
         }
 
         #[test]
