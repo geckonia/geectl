@@ -3868,8 +3868,9 @@ impl<'a> ObsClient<'a> {
     /// a revision number or a srcmd5 ([`RevisionSpec`]), passed
     /// verbatim; a git SHA is refused, never sent as `?rev=`. A
     /// missing file is an error, never an empty string. A `.changes`
-    /// file transcodes instead of failing on legacy bytes; any other
-    /// file stays strict.
+    /// file transcodes instead of failing on legacy bytes; a `.spec`
+    /// file lossy-decodes, like the plain read — the two reads agree
+    /// on the same bytes; any other file stays strict.
     pub(crate) fn cat_expanded(
         &self,
         project: &str,
@@ -14717,6 +14718,32 @@ mod tests {
     }
 
     #[test]
+    fn cat_expanded_reads_a_spec_lossily_like_cat() {
+        // The two reads agree on the same non-UTF8 `.spec` bytes:
+        // both lossy-decode, so the validators and the diffs read
+        // the same text the plain read does.
+        let bytes = b"Name: foo\n# bar\xff\n";
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            bytes,
+        );
+        let client = ObsClient::new(&http);
+        let plain = client
+            .cat("openSUSE:Factory", "foo", "foo.spec", None)
+            .unwrap();
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1",
+            bytes,
+        );
+        let client = ObsClient::new(&http);
+        let expanded = client
+            .cat_expanded("openSUSE:Factory", "foo", "foo.spec", None)
+            .unwrap();
+        assert_eq!(plain, "Name: foo\n# bar\u{fffd}\n");
+        assert_eq!(expanded, plain);
+    }
+
+    #[test]
     fn cat_at_revision_passes_rev() {
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=2",
@@ -16309,6 +16336,20 @@ mod tests {
         let client = ObsClient::new(&http);
         assert!(client.revision_patch("openSUSE:Factory", "foo", 0).is_err());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn diff_text_reads_a_non_utf8_spec_as_text() {
+        // A `.spec` with one non-UTF8 byte diffs as text, like the
+        // validators read it — it is never binary-marked. A
+        // `.changes` file transcodes legacy bytes; any other
+        // non-UTF-8 file is binary.
+        assert_eq!(
+            diff_text("foo.spec", b"Name: foo\n# bar\xff\n"),
+            Some("Name: foo\n# bar\u{fffd}\n".to_string())
+        );
+        assert!(diff_text("foo.changes", b"-\xa0legacy\n").is_some());
+        assert_eq!(diff_text("foo.tar.gz", &[0x00, 0xFF]), None);
     }
 
     #[test]
