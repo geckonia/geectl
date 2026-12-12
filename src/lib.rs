@@ -63,6 +63,7 @@
 //!   (Task Scheduler).
 
 pub mod auth;
+pub mod backend;
 pub mod branch_marker;
 pub mod changelog;
 pub mod checkout_record;

@@ -61,11 +61,12 @@
 //! Gitea arm answers the same question for repositories.
 
 use crate::auth::OBS_CREDENTIALS_HINT;
+use crate::backend::Arm;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaAccessMode, GiteaClient, GiteaRepository, GiteaTeam};
 use crate::obs::{validate_equality_search_term, ObsClient, PackageMatch, ProjectMatch};
 use crate::person::PersonBackend;
-use serde::Serialize;
+use crate::pull_request::SkippedItem;
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -96,8 +97,8 @@ impl MembershipKind {
     /// for repositories.
     pub fn source(&self) -> &'static str {
         match self {
-            MembershipKind::Project | MembershipKind::Package => "obs",
-            MembershipKind::Repository => "gitea",
+            MembershipKind::Project | MembershipKind::Package => Arm::Obs.as_str(),
+            MembershipKind::Repository => Arm::Gitea.as_str(),
         }
     }
 }
@@ -113,10 +114,7 @@ impl FromStr for MembershipKind {
             "project" => Ok(MembershipKind::Project),
             "package" => Ok(MembershipKind::Package),
             "repository" => Ok(MembershipKind::Repository),
-            _ => Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("unknown membership kind: {input:?}"),
-            )),
+            _ => Err(crate::backend::unknown_value("membership kind", input)),
         }
     }
 }
@@ -198,22 +196,11 @@ impl MembershipsByPerson {
     }
 }
 
-/// One list item skipped on a failed read-back: the reference the
-/// search answer carried, and the error that skipped it. The kind
-/// stays structured — the error is never reduced to a bare string
-/// — so a caller can tell a deleted item from a failure that
-/// should have aborted the list. The same shape as the
-/// pull-request search's skipped items.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SkippedMembership {
-    /// The skipped item: an OBS project name, an OBS
-    /// `project/package`, or a Gitea team or org reference.
-    pub reference: String,
-    /// The kind of the error that skipped it.
-    pub kind: ErrorKind,
-    /// Why the read-back failed.
-    pub error: String,
-}
+/// One list item skipped on a failed read-back: the same shape
+/// as the pull-request search's skipped items — the reference is
+/// an OBS project name, an OBS `project/package`, or a Gitea team
+/// or org reference, not a pull-request handle.
+pub type SkippedMembership = SkippedItem<String>;
 
 /// The result of a memberships list: the rows, the items skipped
 /// on failed read-backs, and how many rows matched before the

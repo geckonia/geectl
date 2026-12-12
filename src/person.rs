@@ -30,12 +30,10 @@ pub enum PersonBackend {
 
 impl PersonBackend {
     /// The lowercase spelling of this backend, as it appears in
-    /// `--backend` filters.
+    /// `--backend` filters: the one spelling in
+    /// [`crate::backend::Arm`].
     pub fn as_str(&self) -> &'static str {
-        match self {
-            PersonBackend::Obs => "obs",
-            PersonBackend::Gitea => "gitea",
-        }
+        crate::backend::Arm::from(*self).as_str()
     }
 }
 
@@ -45,14 +43,7 @@ impl FromStr for PersonBackend {
     /// Parse a `--backend` value; anything else is an invalid
     /// input naming the backend.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        match input {
-            "obs" => Ok(PersonBackend::Obs),
-            "gitea" => Ok(PersonBackend::Gitea),
-            _ => Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("unknown person-search backend: {input:?}"),
-            )),
-        }
+        crate::backend::parse_backend(input, "person-search backend").map(PersonBackend::from)
     }
 }
 
