@@ -30,6 +30,7 @@ use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec, OBS_API_BASE};
 use crate::plan::mutation_result;
 use crate::pull_request::{PullRequestClient, PullRequestRef, PullRequestTarget};
+use crate::table::with_header;
 use crate::working_copy::{
     self, Backend, Base, CheckoutProjectReport, CommitReport, MetaSync, PullReport, PushReport,
     StatusCode, UpdateReport, WorkingCopy,
@@ -308,10 +309,6 @@ fn status_name(code: StatusCode) -> &'static str {
         StatusCode::Conflicted => "conflicted",
         StatusCode::Renamed => "renamed",
     }
-}
-
-fn with_header(header: &str, text: String) -> String {
-    format!("{header}\n{text}")
 }
 
 /// Adopt the osc working copy at `dir` (the current directory

@@ -41,6 +41,7 @@ use crate::obs::{
     LinkRevision, ObsClient, PrjconfInjectResult, RevisionSpec,
 };
 use crate::plan::dry_run_for;
+use crate::table::render_table_array;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -630,34 +631,6 @@ fn finish(
         lines.extend(plan);
     }
     (payload, lines.join("\n"))
-}
-
-/// Render a header row plus one row per item, columns space-aligned to
-/// the widest value in the printed set. No truncation: a long value
-/// makes a wide line, and the JSON payload remains the complete
-/// record. No trailing spaces: the last column is never padded.
-fn render_table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String {
-    let mut widths: [usize; N] = header.map(|h| h.chars().count());
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(cell.chars().count());
-        }
-    }
-    let mut lines = vec![render_row(&header.map(str::to_string), &widths)];
-    for row in rows {
-        lines.push(render_row(row, &widths));
-    }
-    lines.join("\n")
-}
-
-fn render_row<const N: usize>(cells: &[String; N], widths: &[usize; N]) -> String {
-    let joined = cells
-        .iter()
-        .enumerate()
-        .map(|(i, cell)| format!("{:<width$}", cell, width = widths[i]))
-        .collect::<Vec<_>>()
-        .join(" ");
-    joined.trim_end().to_string()
 }
 
 fn branch(
@@ -1252,7 +1225,7 @@ fn set_link_rev_project(
                 .collect();
             format!(
                 "{header_line}\ndry_run: false\n{}",
-                render_table(["PACKAGE", "REVISION"], &rows)
+                render_table_array(["PACKAGE", "REVISION"], &rows)?
             )
         };
         Ok((payload, text))
@@ -2250,13 +2223,14 @@ mod tests {
 
     #[test]
     fn render_table_aligns_columns_without_trailing_spaces() {
-        let text = render_table(
+        let text = render_table_array(
             ["PACKAGE", "REVISION"],
             &[
                 ["foo".to_string(), "1".to_string()],
                 ["longer-name".to_string(), "-".to_string()],
             ],
-        );
+        )
+        .expect("table renders");
         assert_eq!(text, "PACKAGE     REVISION\nfoo         1\nlonger-name -");
         for line in text.lines() {
             assert_eq!(line, line.trim_end());
@@ -2401,7 +2375,7 @@ mod tests {
                 ]
             })
             .collect();
-        let text = render_table(["PACKAGE", "REVISION"], &rows);
+        let text = render_table_array(["PACKAGE", "REVISION"], &rows).expect("table renders");
         assert!(text.contains("foo"));
         assert!(text.contains("bar"));
         assert!(text.contains('1'));

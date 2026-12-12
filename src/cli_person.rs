@@ -45,7 +45,7 @@
 
 use crate::auth::Credentials;
 use crate::debug::{strip_terminal_controls_marked, Debug};
-use crate::error::{ErrorKind, GeectlError};
+use crate::error::GeectlError;
 use crate::gitea::{GiteaClient, GiteaUser};
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::membership::{
@@ -53,6 +53,7 @@ use crate::membership::{
 };
 use crate::obs::{ObsClient, ProjectMatch};
 use crate::person::{PersonBackend, PersonClient, PersonSearch, PersonSearchResult};
+use crate::table::{render_table, with_header};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -602,10 +603,6 @@ fn gitea_user_json(user: &GiteaUser) -> Value {
     })
 }
 
-fn with_header(header: &str, text: String) -> String {
-    format!("{header}\n{text}")
-}
-
 /// The search text: the coordinate header, then one table over
 /// both arms' results — SOURCE/KIND/NAME/DETAIL, OBS projects
 /// first then Gitea users. A scoped search shows only its arm's
@@ -682,53 +679,10 @@ fn user_detail(user: &GiteaUser) -> String {
     }
 }
 
-/// A table with a header and space-aligned columns. A row with the
-/// wrong cell count is an internal error: the table is built from
-/// library shapes, so a mismatch is a caller bug, and the CLI
-/// reports it instead of panicking — the same shape as the
-/// pull-request group's `render_table`.
-fn render_table(headers: &[&str], rows: &[Vec<String>]) -> Result<String, GeectlError> {
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect();
-    for row in rows {
-        if row.len() != headers.len() {
-            return Err(GeectlError::new(
-                ErrorKind::InternalError,
-                format!(
-                    "person search table row has {} cells, headers have {}",
-                    row.len(),
-                    headers.len()
-                ),
-            ));
-        }
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.chars().count());
-        }
-    }
-    let mut lines = vec![join_row(headers, &widths)];
-    for row in rows {
-        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
-        lines.push(join_row(&cells, &widths));
-    }
-    Ok(lines.join("\n"))
-}
-
-fn join_row(cells: &[&str], widths: &[usize]) -> String {
-    cells
-        .iter()
-        .enumerate()
-        .map(|(index, cell)| format!("{:<width$}", cell, width = widths[index]))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end()
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
     use crate::obs::test_support::{basic_credentials, FakeHttp};
     use crate::obs::ProjectMatch;
     use clap::Parser;

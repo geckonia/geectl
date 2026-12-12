@@ -948,6 +948,9 @@ impl<'a> ObsClient<'a> {
     /// refusal ("set package meta", "update package meta from
     /// spec"). The project entry points have no devel guard and no
     /// package, so they use [`ObsClient::check_project_meta_write_prelude`].
+    // The parameter list is the shared prelude's shape: one
+    // call carries every input the five entry points vary.
+    #[allow(clippy::too_many_arguments)]
     fn check_package_meta_write_prelude(
         &self,
         project: &str,
