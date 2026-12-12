@@ -234,16 +234,21 @@ pub fn obs_client_from<'a>(
 
 /// Run `f` with an OBS client for the configured instance. The
 /// client borrows the transport, so both live in this scope and
-/// the caller runs inside it. `plan` is the same predicate as
-/// [`obs_client_from`].
+/// the caller runs inside it. `live` is the call site's predicate,
+/// matching [`with_gitea`]: true on live runs, false on dry-run
+/// plans. The runner inverts it for [`obs_client_from`], whose
+/// `plan` is the opposite polarity (true discards credentials) —
+/// passing `live` here is correct wherever the call site already
+/// passes `live` to `with_gitea`, which is how the shared `plan`
+/// parameter invited getting the polarity backwards.
 pub fn with_obs<T>(
     debug: &Debug,
-    plan: bool,
+    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client_from(&http, debug, plan, instance)?;
+    let client = obs_client_from(&http, debug, !live, instance)?;
     f(&client)
 }
 
@@ -441,6 +446,36 @@ mod tests {
             Credentials::None
         ));
         assert!(gate_obs_credentials(false, &instances, strict_error()).is_err());
+    }
+
+    #[test]
+    fn with_obs_live_false_plans_without_credentials_and_live_true_fails_closed() {
+        // The runner's polarity: `live` matches `with_gitea`, and
+        // the runner inverts it for the plan gate — a dry-run plan
+        // builds without credentials, a live run fails closed
+        // without them. The inversion that passed `live` as `plan`
+        // gave live runs the discarding client and dry runs the
+        // strict one; this pins the runner, not the gate. The case
+        // must be a flagged instance: unflagged, the strict
+        // resolution yields none too, so the two polarities are
+        // indistinguishable at construction — only the flagged
+        // call fails the live side with the missing-alias error.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("with-obs-polarity");
+        let _config = guard_example_config(&dir);
+        let _env = clear_obs_env();
+        let debug = Debug::new(false, false);
+        let planned = with_obs(&debug, false, Some("example"), |_obs| Ok(42)).unwrap();
+        assert_eq!(planned, 42);
+        let ran = std::cell::Cell::new(false);
+        let err = with_obs(&debug, true, Some("example"), |_obs| {
+            ran.set(true);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!ran.get());
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
     }
 
     /// Point the config lookup at a fake home holding one
