@@ -59,6 +59,20 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest.trim())
 }
 
+/// The remainder of a `Tag:` line, matching the tag
+/// case-insensitively: rpm and osc read tags case-insensitively,
+/// and real specs spell the URL tag `Url:` as well as `URL:`.
+/// Only the URL read uses this - Name/Version/Source0 stay
+/// case-sensitive, as the validator requires.
+fn tag_value_ci<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let head = line.get(..tag.len())?;
+    if !head.eq_ignore_ascii_case(tag) {
+        return None;
+    }
+    let rest = line[tag.len()..].strip_prefix(':')?;
+    Some(rest.trim())
+}
+
 /// Whether this (already left-trimmed) line starts the `%changelog`
 /// section: the prose after it carries no tags.
 fn is_changelog_line(trimmed: &str) -> bool {
@@ -142,7 +156,7 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             }
         }
         if info.url.is_none() {
-            if let Some(value) = tag_value(line, "URL") {
+            if let Some(value) = tag_value_ci(line, "URL") {
                 if !value.is_empty() {
                     info.url = value.split_whitespace().next().map(str::to_string);
                 }
@@ -724,6 +738,10 @@ mod tests {
         // the first Source-ish line wins either way.
         let info = parse_spec("Name: foo\nSource: foo-1.0.tar.gz\nSource0: foo-1.0.zip\n");
         assert_eq!(info.source0.as_deref(), Some("foo-1.0.tar.gz"));
+        // `Url:` is a real spelling in specs: rpm and osc read
+        // tags case-insensitively, so the URL read does too.
+        let info = parse_spec("Name: foo\nUrl: https://example.com/foo\n");
+        assert_eq!(info.url.as_deref(), Some("https://example.com/foo"));
         // A tag inside `%changelog` prose is not a tag.
         let info =
             parse_spec("Name: foo\n%changelog\n- Update to 2.0\n- URL: https://example.com/evil\n");
