@@ -30,6 +30,7 @@ use crate::changelog::changes::{
 };
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
+use crate::text::has_suffix_ci;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One validation rule.
@@ -132,15 +133,17 @@ impl PackageSnapshot {
     /// validator registry passes them: the content rules mirror
     /// [`PackageSnapshot::from_dir`] — a `.changes` file is
     /// normalized, a `.spec` file keeps its text, every other file
-    /// is present by name only with empty content.
+    /// is present by name only with empty content. The suffixes
+    /// match case-insensitively, like the reads that decode them:
+    /// a `FOO.SPEC` is a spec file, not an empty one.
     pub fn from_pairs(files: &[(String, String)]) -> Self {
         PackageSnapshot {
             files: files
                 .iter()
                 .map(|(name, content)| {
-                    let content = if name.ends_with(".changes") {
+                    let content = if has_suffix_ci(name, ".changes") {
                         normalize_changes_content(content.as_bytes())
-                    } else if name.ends_with(".spec") {
+                    } else if has_suffix_ci(name, ".spec") {
                         content.clone()
                     } else {
                         String::new()
@@ -173,11 +176,12 @@ impl PackageSnapshot {
             // that normalization instead of a lossy re-decode: a
             // Latin-1 entry and its UTF-8 twin read as the same
             // entry. A `.spec` file is UTF-8 and keeps the lossy
-            // read.
-            let content = if name.ends_with(".changes") {
+            // read. The suffixes match case-insensitively, like the
+            // reads that decode them.
+            let content = if has_suffix_ci(&name, ".changes") {
                 let bytes = std::fs::read(&path)?;
                 normalize_changes_content(&bytes)
-            } else if name.ends_with(".spec") {
+            } else if has_suffix_ci(&name, ".spec") {
                 let bytes = std::fs::read(&path)?;
                 String::from_utf8_lossy(&bytes).into_owned()
             } else {
@@ -191,7 +195,7 @@ impl PackageSnapshot {
     pub fn spec_names(&self) -> Vec<&str> {
         self.files
             .keys()
-            .filter(|name| name.ends_with(".spec"))
+            .filter(|name| has_suffix_ci(name, ".spec"))
             .map(String::as_str)
             .collect()
     }
@@ -222,7 +226,7 @@ impl PackageSnapshot {
     pub fn changes_names(&self) -> Vec<&str> {
         self.files
             .keys()
-            .filter(|name| name.ends_with(".changes"))
+            .filter(|name| has_suffix_ci(name, ".changes"))
             .map(String::as_str)
             .collect()
     }
@@ -249,6 +253,11 @@ pub struct ValidateOptions<'a> {
     /// author check. `None` means no identity resolved — the rule
     /// is skipped with a reason, never passed silently.
     pub expected_author: Option<&'a str>,
+    /// A downgrade is allowed on this target (Tumbleweed): the
+    /// UpstreamReleases OLDER finding is skipped with a reason
+    /// instead of refusing. Default false — a release target, or
+    /// an unknown one, refuses a downgrade as before.
+    pub downgrade_allowed: bool,
     /// Ignored: the EntryNeedsDetail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
     #[deprecated = "ignored; the EntryNeedsDetail rule reads `news_section` only"]
@@ -267,6 +276,7 @@ impl Default for ValidateOptions<'_> {
             news_section: None,
             releases: None,
             expected_author: None,
+            downgrade_allowed: false,
             tarball_present: false,
             news_lookup_failed: false,
         }
@@ -291,7 +301,17 @@ fn parse_snapshot(snapshot: &PackageSnapshot) -> Parsed {
 }
 
 fn stem<'a>(file: &'a str, suffix: &str) -> &'a str {
-    file.strip_suffix(suffix).unwrap_or(file)
+    // The suffix match is case-insensitive: `spec_names` /
+    // `changes_names` already collect `FOO.SPEC` / `FOO.CHANGES`,
+    // so the stem of such a file must drop its suffix too —
+    // otherwise SpecHasChangesFile wants a literal
+    // `FOO.SPEC.changes` for a `FOO.SPEC` file.
+    if file.len() >= suffix.len() && file[file.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    {
+        &file[..file.len() - suffix.len()]
+    } else {
+        file
+    }
 }
 
 fn is_patch_file(name: &str) -> bool {
@@ -612,6 +632,7 @@ pub fn validate(
                 &parsed,
                 target_parsed,
                 options.releases.as_ref(),
+                options.downgrade_allowed,
                 &mut report,
             );
         }
@@ -870,7 +891,7 @@ pub(crate) fn scope_to_submission(
             // it touches any `.changes` file. ChangesFileBelongsToPackage is a spec-file
             // finding by rule even though its file is a `.changes`
             // name, so it is kept on the same terms.
-            return (!finding.file.ends_with(".changes")
+            return (!has_suffix_ci(finding.file.as_str(), ".changes")
                 || finding.rule == Rule::ChangesFileBelongsToPackage)
                 && any_touched;
         };
@@ -3475,6 +3496,7 @@ fn check_release_coverage(
     parsed: &Parsed,
     target_parsed: &Parsed,
     releases: Option<&UpstreamReleases>,
+    downgrade_allowed: bool,
     report: &mut ValidationReport,
 ) {
     // No early return on an empty target: a snapshot means the
@@ -3521,6 +3543,7 @@ fn check_release_coverage(
             old,
             new,
             releases,
+            downgrade_allowed,
             report,
         );
     }
@@ -3546,6 +3569,7 @@ fn check_release_range(
     old: &str,
     new: &str,
     releases: Option<&UpstreamReleases>,
+    downgrade_allowed: bool,
     report: &mut ValidationReport,
 ) {
     let old_key = VersionKey::new(old);
@@ -3558,7 +3582,19 @@ fn check_release_range(
         // The one finding for the pair — the repeats drop on this
         // path, as the new entries describe the older version, not
         // a second copy of it — and it needs no entries at all, so
-        // a separator-less `.changes` still reports it.
+        // a separator-less `.changes` still reports it. On a target
+        // that allows downgrades the finding is skipped with a
+        // reason instead: the version validator is the one place a
+        // downgrade refuses, and it stays quiet there.
+        if downgrade_allowed {
+            report.skipped.push(Skipped {
+                rule: Rule::UpstreamReleases,
+                reason: format!(
+                    "{new} here is older than {old} in the target, but a downgrade is allowed on this target"
+                ),
+            });
+            return;
+        }
         report.findings.push(Finding {
             rule: Rule::UpstreamReleases,
             file: name.to_string(),
@@ -4593,6 +4629,7 @@ mod tests {
                 news_section: None,
                 releases: None,
                 expected_author: None,
+                downgrade_allowed: false,
                 tarball_present: true,
                 news_lookup_failed: true,
             },
@@ -8041,6 +8078,47 @@ mod tests {
             upstream_releases_findings(&report).is_empty(),
             "findings: {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn upstream_releases_older_skipped_when_a_downgrade_is_allowed() {
+        // The same downgrade, on a target that allows it: no
+        // finding, and the rule is skipped with a reason naming
+        // the downgrade — never passed silently.
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.1")),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 1.1", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.2", "- Initial package"),
+            ),
+        ]);
+        let options = ValidateOptions {
+            downgrade_allowed: true,
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        assert!(
+            upstream_releases_findings(&report).is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::UpstreamReleases
+                    && s.reason.contains("older than")
+                    && s.reason.contains("allowed")),
+            "skipped: {:?}",
+            report.skipped
         );
     }
 

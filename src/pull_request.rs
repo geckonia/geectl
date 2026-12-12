@@ -30,6 +30,7 @@ pub use crate::pull_request_handle::{
     PullRequestEndpoint, PullRequestRef, PullRequestStatus, PullRequestTarget, SubmittedProvenance,
 };
 use crate::text::has_visible_content;
+use crate::validators::ValidatorRegistry;
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs,
     unverifiable_without_token, Backend, GitTargetVerification, GiteaAuth, WorkingCopy,
@@ -1453,6 +1454,11 @@ pub struct PullRequestClient<'a> {
     /// naming the build error instead of the generic missing-arm
     /// error — the actionable cause, not a shrug.
     gitea_client_error: Option<GeectlError>,
+    /// The source-vs-base validator registry the OBS-arm filings
+    /// run: `None` (the default) refuses a live filing — the check
+    /// is mandatory on the live path — and records the skip on a
+    /// dry-run plan instead. The CLI wires the built-in registry.
+    validators: Option<&'a ValidatorRegistry>,
 }
 
 impl<'a> PullRequestClient<'a> {
@@ -1468,6 +1474,7 @@ impl<'a> PullRequestClient<'a> {
             debug: Debug::disabled(),
             open_pr_reader: None,
             gitea_client_error: None,
+            validators: None,
         }
     }
 
@@ -1505,6 +1512,15 @@ impl<'a> PullRequestClient<'a> {
     /// the build error instead of the generic missing-arm error.
     pub fn with_gitea_client_error(mut self, err: Option<GeectlError>) -> Self {
         self.gitea_client_error = err;
+        self
+    }
+
+    /// Wire the source-vs-base validator registry the OBS-arm
+    /// filings run. `None` (the default) refuses a live filing
+    /// and records the skip on a dry-run plan — see
+    /// [`SrFiling::check_source_validators`].
+    pub fn with_validators(mut self, validators: Option<&'a ValidatorRegistry>) -> Self {
+        self.validators = validators;
         self
     }
 
@@ -2639,6 +2655,7 @@ impl<'a> PullRequestClient<'a> {
                         &id.to_string(),
                         options.forward_message,
                         options.allow_missing_factory_deps,
+                        self.validators,
                         dry_run,
                     )
                     .map(MergeForwardOutcome::Obs)
@@ -2783,6 +2800,7 @@ impl<'a> PullRequestClient<'a> {
                 Some(&inputs.forward_line),
                 &inputs.changes_entry,
                 allowed_missing_factory_deps,
+                self.validators,
                 &dry_run,
             )?;
         }
@@ -2824,6 +2842,7 @@ impl<'a> PullRequestClient<'a> {
                 Some(&inputs.forward_line),
                 &inputs.changes_entry,
                 allowed_missing_factory_deps,
+                self.validators,
                 &dry_run,
             ),
             None => Ok(ForwardActionResult::Skipped {
@@ -3173,6 +3192,7 @@ impl<'a> PullRequestClient<'a> {
                             .or_else(|| self.gitea.map(|gitea| gitea as &dyn OpenPrReader)),
                     )
                     .with_gitea_client_error(self.gitea_client_error.clone())
+                    .with_validators(self.validators)
                     .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
                 let filed = filing.file(payload)?;
                 let warnings = filing.open_submission_warnings();
@@ -9729,7 +9749,9 @@ please fix this</comment></comments>"#,
                 "<status code=\"ok\" />",
             );
         let obs = obs_client(&http);
+        let registry = ValidatorRegistry::new();
         let (submitted, _, warnings_skipped) = act_client(Some(&obs), None)
+            .with_validators(Some(&registry))
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .unwrap();
         let submitted = submitted.unwrap();
@@ -10421,7 +10443,9 @@ please fix this</comment></comments>"#,
         );
         let obs = obs_client(&http);
         let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let registry = ValidatorRegistry::new();
         let (submitted, warnings, warnings_skipped) = act_client(Some(&obs), Some(&gitea))
+            .with_validators(Some(&registry))
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .unwrap();
         assert!(submitted.is_some());
@@ -10483,7 +10507,9 @@ please fix this</comment></comments>"#,
         );
         let obs = obs_client(&http);
         let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let registry = ValidatorRegistry::new();
         let (submitted, warnings, warnings_skipped) = act_client(Some(&obs), Some(&gitea))
+            .with_validators(Some(&registry))
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .unwrap();
         assert!(submitted.is_some());
@@ -12149,7 +12175,9 @@ please fix this</comment></comments>"#,
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = obs_client(&http);
+        let registry = ValidatorRegistry::new();
         let outcome = act_client(Some(&obs), None)
+            .with_validators(Some(&registry))
             .submit_from_checkout(&wc, &obs_submit_filing(), None, None, &DryRun::new(false))
             .unwrap();
         assert_eq!(
@@ -12166,6 +12194,9 @@ please fix this</comment></comments>"#,
             panic!("an OBS checkout must resolve an OBS target");
         };
         assert_eq!(payload.target_project(), "home:devel");
+        // Five reads without the validator check, plus the two
+        // directory listings the source-vs-base check reads — the
+        // spec reads ride the byte route, not this ledger.
         assert_eq!(http.get_calls().len(), 7);
         assert_eq!(http.post_calls().len(), 1);
         assert!(outcome.warnings.is_empty());
@@ -12266,7 +12297,7 @@ please fix this</comment></comments>"#,
         )
         .with_get(
             "https://api.opensuse.org/source/home:alice/foo/foo.spec",
-            "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+            "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n%changelog\n",
         )
         .with_get_error(
             "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
@@ -12288,7 +12319,9 @@ please fix this</comment></comments>"#,
         let obs = obs_client(&http);
         let mut filing = obs_submit_filing();
         filing.allow_missing_factory_deps = vec!["baz".to_string()];
+        let registry = ValidatorRegistry::new();
         let outcome = act_client(Some(&obs), None)
+            .with_validators(Some(&registry))
             .submit_from_checkout(&wc, &filing, None, None, &DryRun::new(false))
             .unwrap();
         assert_eq!(

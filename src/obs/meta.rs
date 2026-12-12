@@ -5580,7 +5580,7 @@ mod tests {
             )
             .is_ok());
         assert_eq!(http.put_calls().len(), 1);
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 1);
     }
 
     #[test]
@@ -5651,7 +5651,7 @@ mod tests {
                 DevelGuardBypass::Enforce
             )
             .is_ok());
-        assert_eq!(http.get_calls().len(), 3);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.put_calls().is_empty());
         assert_eq!(
             dry.plan(),

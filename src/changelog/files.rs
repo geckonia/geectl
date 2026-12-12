@@ -12,16 +12,20 @@
 //! source-files` does not regress: those are build-side state no spec
 //! ever names.
 
+use crate::text::has_suffix_ci;
+
 /// Whether a file in a package directory needs no `Source:`/`Patch:`
 /// line: the exempt set the module doc lists. Everything else
-/// unreferenced is a stray file.
+/// unreferenced is a stray file. The `.spec`/`.changes` suffixes
+/// match case-insensitively, like the reads that decode them: a
+/// `FOO.SPEC` is a spec file, not a stray one.
 pub fn needs_no_source_line(file: &str) -> bool {
-    file.ends_with(".spec")
-        || file.ends_with(".changes")
+    has_suffix_ci(file, ".spec")
+        || has_suffix_ci(file, ".changes")
         || file.starts_with('_')
         || file.starts_with('.')
-        || file.ends_with(".spec.in")
-        || file.ends_with(".changes.in")
+        || has_suffix_ci(file, ".spec.in")
+        || has_suffix_ci(file, ".changes.in")
         || file.ends_with(".obscpio")
         || file.ends_with(".obsinfo")
         || file.ends_with(".dsc")

@@ -242,6 +242,14 @@ pub(crate) fn has_visible_content(text: &str) -> bool {
     })
 }
 
+/// Whether `file` ends with `suffix`, case-insensitively: file-type
+/// matching by suffix ignores case, so a `.CHANGES` upload is the
+/// same file as a `.changes` one.
+pub(crate) fn has_suffix_ci(file: &str, suffix: &str) -> bool {
+    file.get(file.len().saturating_sub(suffix.len())..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

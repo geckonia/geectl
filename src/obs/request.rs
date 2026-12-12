@@ -38,6 +38,7 @@ use crate::obs_name::valid_obs_name;
 use crate::plan::truncate_plan_text;
 use crate::text::has_visible_content;
 use crate::url::build_url;
+use crate::validators::ValidatorRegistry;
 use crate::xml::xml_escape;
 use crate::xml::xml_unescape;
 use std::fmt;
@@ -4042,12 +4043,16 @@ impl<'a> ObsClient<'a> {
     /// the link path) run in dry-run too — the plan cannot name
     /// the hops without them — so a forward dry-run needs
     /// credentials, unlike a filing dry-run that plans from
-    /// flags alone.
+    /// flags alone. The source-vs-base validator registry rides
+    /// `validators`: the forwarded filing runs the same check as
+    /// a direct filing — a forward without one refuses live, like
+    /// [`SrFiling::check_source_validators`].
     pub fn forward_request(
         &self,
         id: &str,
         changes_entry: Option<&str>,
         allowed_missing_factory_deps: &[String],
+        validators: Option<&ValidatorRegistry>,
         dry_run: &DryRun,
     ) -> Result<ForwardResult, GeectlError> {
         let request = self.show_request(id)?;
@@ -4068,6 +4073,7 @@ impl<'a> ObsClient<'a> {
         // actions filed.
         let hops = self.resolve_forward_hops(&request)?;
         let filing = SrFiling::new(self, dry_run)
+            .with_validators(validators)
             .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
         let mut actions = Vec::new();
         let mut hops = hops.into_iter();
@@ -4407,7 +4413,9 @@ impl<'a> ObsClient<'a> {
     /// cleanup, like the accept-coupled forward:
     /// accept must not delete the devel package. A single hop
     /// resolves before anything is filed, so a refusal files
-    /// nothing.
+    /// nothing. The source-vs-base validator registry rides
+    /// `validators`, like [`ObsClient::forward_request`]: the
+    /// forwarded filing runs the same check as a direct filing.
     ///
     /// In dry-run the hop is resolved and the plan printed, but
     /// nothing is filed; the filed id reads None.
@@ -4420,6 +4428,7 @@ impl<'a> ObsClient<'a> {
         forward_line: Option<&ForwardLine>,
         changes_entry: &str,
         allowed_missing_factory_deps: &[String],
+        validators: Option<&ValidatorRegistry>,
         dry_run: &DryRun,
     ) -> Result<ForwardActionResult, GeectlError> {
         for (label, value) in [("project", project), ("package", package)] {
@@ -4455,6 +4464,7 @@ impl<'a> ObsClient<'a> {
                 let source = format!("{source_project}/{source_package}");
                 let target = format!("{target_project}/{target_package}");
                 let filing = SrFiling::new(self, dry_run)
+                    .with_validators(validators)
                     .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
                 // The forwarded description is assembled here, from
                 // geectl's own line and the pull request's text, so
@@ -5897,7 +5907,7 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
         basic_credentials, payload, search_without_states, warnings_search_url,
-        with_filing_spec_versions, FakeHttp,
+        with_filing_spec_versions, FakeHttp, FILING_CHANGES_BASE, FILING_CHANGES_NEW_DEP,
     };
 
     #[test]
@@ -6173,7 +6183,13 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request(
+                "1398492",
+                None,
+                &[],
+                Some(&ValidatorRegistry::new()),
+                &dry_run,
+            )
             .unwrap();
         assert_eq!(result.id, 1398492);
         assert_eq!(result.actions.len(), 1);
@@ -6258,7 +6274,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let text = err.to_string();
@@ -6280,19 +6296,27 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n",
+                "Name: foo\nVersion: 2.0\nRequires: shared-dep\nRequires: baz\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW_DEP,
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: shared-dep\n",
+                "Name: foo\nVersion: 2.0\nRequires: shared-dep\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
@@ -6319,7 +6343,13 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &["baz".to_string()], &dry_run)
+            .forward_request(
+                "1398492",
+                None,
+                &["baz".to_string()],
+                Some(&ValidatorRegistry::new()),
+                &dry_run,
+            )
             .unwrap();
         // The allowed dep costs no Factory read: it is filtered
         // before probing.
@@ -6383,7 +6413,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(result.actions.len(), 1);
         assert_eq!(
@@ -6455,6 +6485,7 @@ mod tests {
 ",
                 ),
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap();
@@ -6493,7 +6524,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6549,7 +6580,13 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request(
+                "1398492",
+                None,
+                &[],
+                Some(&ValidatorRegistry::new()),
+                &dry_run,
+            )
             .unwrap();
         assert_eq!(result.id, 1398492);
         assert_eq!(
@@ -6619,7 +6656,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6701,7 +6738,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6764,7 +6801,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6801,7 +6838,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6830,7 +6867,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6864,7 +6901,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -6896,7 +6933,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is broken"), "error: {err}");
@@ -6909,7 +6946,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is new"), "error: {err}");
@@ -6925,7 +6962,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(result.id, 1398492);
         assert!(result.actions.is_empty());
@@ -6959,7 +6996,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -7018,7 +7055,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -7091,7 +7128,13 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request(
+                "1398492",
+                None,
+                &[],
+                Some(&ValidatorRegistry::new()),
+                &dry_run,
+            )
             .unwrap();
         assert_eq!(
             result.actions,
@@ -7137,7 +7180,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("is broken"), "error: {err}");
@@ -7187,7 +7230,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -7230,7 +7273,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap();
         assert_eq!(
             result.actions,
@@ -7264,7 +7307,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The refusal names the change-devel command that records
@@ -7316,7 +7359,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -7369,6 +7412,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                Some(&ValidatorRegistry::new()),
                 &dry_run,
             )
             .unwrap();
@@ -7448,6 +7492,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap();
@@ -7506,6 +7551,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap();
@@ -7563,6 +7609,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap();
@@ -7623,6 +7670,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                Some(&ValidatorRegistry::new()),
                 &dry_run,
             )
             .unwrap();
@@ -7653,6 +7701,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap_err();
@@ -7679,6 +7728,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap_err();
@@ -7723,6 +7773,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap();
@@ -7782,6 +7833,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap_err();
@@ -7841,6 +7893,7 @@ mod tests {
                 None,
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap();
@@ -7885,6 +7938,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap();
@@ -7930,6 +7984,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap();
@@ -7993,7 +8048,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -8027,7 +8082,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         // The refusal names the change-devel command that records
@@ -8091,6 +8146,7 @@ mod tests {
                 Some(&forward_package_line()),
                 FORWARD_PACKAGE_CHANGES_ENTRY,
                 &[],
+                None,
                 &dry_run,
             )
             .unwrap_err();
@@ -8131,7 +8187,7 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(true);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request("1398492", None, &[], None, &dry_run)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -8224,7 +8280,13 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let result = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request(
+                "1398492",
+                None,
+                &[],
+                Some(&ValidatorRegistry::new()),
+                &dry_run,
+            )
             .unwrap();
         assert_eq!(result.actions.len(), 1);
         // The meta read carried the credentials, and no public
@@ -8311,7 +8373,13 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request(
+                "1398492",
+                None,
+                &[],
+                Some(&ValidatorRegistry::new()),
+                &dry_run,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         let text = err.to_string();
@@ -8412,7 +8480,13 @@ mod tests {
         let client = forward_client(&http);
         let dry_run = DryRun::new(false);
         let err = client
-            .forward_request("1398492", None, &[], &dry_run)
+            .forward_request(
+                "1398492",
+                None,
+                &[],
+                Some(&ValidatorRegistry::new()),
+                &dry_run,
+            )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         let text = err.to_string();

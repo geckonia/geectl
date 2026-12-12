@@ -12332,7 +12332,7 @@ fn pull_request_submit_obs_dry_run_prints_plan() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
-        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
+        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, or open requests)"
     );
 }
 
@@ -12381,7 +12381,7 @@ fn pull_request_submit_obs_dry_run_without_credentials_plans() {
     );
     assert_eq!(
         value["plan"][1],
-        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
+        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, or open requests)"
     );
 }
 
@@ -12494,7 +12494,7 @@ fn pull_request_submit_obs_title_and_body_file_the_description() {
     assert_eq!(value["dry_run"], true);
     assert_eq!(
         value["plan"][0],
-        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, version downgrade, or open requests)"
+        "[dry-run] would: file submit request for foo to home:devel (unverified: dry-run does not check the scmsync target, source freshness, or open requests)"
     );
 }
 

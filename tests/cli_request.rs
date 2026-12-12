@@ -1185,6 +1185,26 @@ fn request_file_live_version_downgrade_refuses() {
             "/request?cmd=create&addrevision=1".to_string(),
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>".to_string(),
         ),
+        // The target package meta is served explicitly: the listing routes below match any URL under the package path, so without this the target devel check would read a directory body for its _meta and fail the filing as a server error. The recorded devel matches the source, so the check proceeds.
+        (
+            "/source/devel:languages:python/gsl/_meta".to_string(),
+            "<package name=\"gsl\" project=\"devel:languages:python\"><devel project=\"science\" package=\"gsl\"/></package>".to_string(),
+        ),
+        // The registry check reads the file sets from the
+        // package listings: without them the check skips as
+        // "no package" and the downgrade files. The listing
+        // routes come last so they never shadow the file reads
+        // above (route matching is first-needle-wins). Entry
+        // md5s are 32-hex: parse_directory rejects shorter ones.
+        // Neither listing carries a .changes file, so the refusal also carries a SubmissionCarriesEntry finding; the assertion below checks only the downgrade part.
+        (
+            "/source/science/gsl".to_string(),
+            "<directory><entry name=\"gsl.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeefdeadbeefdeadbeefdeadbeef\"/></directory>".to_string(),
+        ),
+        (
+            "/source/devel:languages:python/gsl".to_string(),
+            "<directory><entry name=\"gsl.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeefdeadbeefdeadbeefdeadbeef\"/></directory>".to_string(),
+        ),
     ]);
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -1203,7 +1223,7 @@ fn request_file_live_version_downgrade_refuses() {
         err["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("refusing to submit science/gsl to devel:languages:python/gsl: filed version 1.0 is older than 2.0 in the target \u{2014} a downgrade"),
+            .contains("version-downgrade: gsl.spec: filed version 1.0 is older than 2.0 in the target \u{2014} a downgrade"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -3453,7 +3473,10 @@ fn request_file_live_factory_target_without_recorded_devel_names_the_command() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "filed request 1400001 for devel:tools/foo to openSUSE:Factory/foo\nremediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
+        // The validator check runs on the live filing too: the
+        // source package has no listing on this server, so the
+        // check skips and the live text renders the skip.
+        "filed request 1400001 for devel:tools/foo to openSUSE:Factory/foo\nskipped: source-vs-base validators: no package devel:tools/foo\nremediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
     );
 }
 
