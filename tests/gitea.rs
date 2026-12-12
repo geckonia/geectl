@@ -51,11 +51,14 @@ use geectl::pull_request::{
 };
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
+
+#[path = "common/mod.rs"]
+mod common;
 
 /// Whether `url` points at a loopback host over plain HTTP.
 ///
@@ -349,6 +352,12 @@ impl Drop for TempDir {
     }
 }
 
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
 /// The geectl binary with the alias-only setup: HOME and
 /// XDG_CONFIG_HOME point at the temp dir (so no real config is read),
 /// the live URL is the config file's `gitea_url` named once in
@@ -362,29 +371,13 @@ fn geectl_alias_only(dir: &TempDir, token: &str) -> Command {
     cmd
 }
 
-/// A `geectl` invocation with an isolated HOME and no Gitea
+/// A `geectl` invocation with an isolated HOME and no ambient
 /// variables set: the caller sets exactly the variables the case
 /// needs, so ambient credentials can never leak into a hermetic
-/// test.
+/// test. The isolation itself is the shared
+/// [`common::geectl_isolated`] runner.
 fn geectl_hermetic(dir: &TempDir) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_geectl"));
-    cmd.env("HOME", &dir.0)
-        .env("XDG_CONFIG_HOME", &dir.0)
-        .env_remove("GEECTL_GITEA_URL")
-        .env_remove("GEECTL_GITEA_TOKEN")
-        .env_remove("GEECTL_GITEA_TOKEN_FILE")
-        .env_remove("GEECTL_GITEA_TOKEN_LIVE")
-        .env_remove("GEECTL_GITEA_TOKEN_FILE_LIVE")
-        .env_remove("GEECTL_GITEA_SSH_KEY")
-        .env_remove("GEECTL_DEBUG")
-        .env_remove("GEECTL_FORMAT")
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("https_proxy");
-    cmd
+    common::geectl_isolated(dir)
 }
 
 /// Real commands authenticate an alias-only setup: the live URL

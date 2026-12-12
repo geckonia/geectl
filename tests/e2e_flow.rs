@@ -95,6 +95,9 @@ use geectl::url::sanitize_url_for_error;
 use geectl::working_copy;
 use geectl::working_copy::ServiceSkips;
 
+#[path = "common/mod.rs"]
+mod common;
+
 /// The literal Factory project name. The Factory legs file against
 /// a project with exactly this name, so `check_target`'s
 /// exact-match rule and `check_new_factory_dependencies` run.
@@ -1242,48 +1245,23 @@ fn live_geectl_both(
     obs_base: Option<&str>,
     gitea_base: Option<&str>,
 ) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_geectl"));
-    cmd.env("HOME", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path());
-    match obs_base {
-        Some(base) => {
-            let (username, password) = match live_credentials() {
-                Credentials::Basic { username, password } => (username, password),
-                _ => unreachable!("live credentials are Basic"),
-            };
-            cmd.env("GEECTL_OBS_URL", base)
-                .env("GEECTL_OBS_USERNAME", username)
-                .env("GEECTL_OBS_PASSWORD", password)
-                .env_remove("GEECTL_OBS_PASSWORD_FILE");
-        }
-        None => {
-            cmd.env_remove("GEECTL_OBS_URL")
-                .env_remove("GEECTL_OBS_USERNAME")
-                .env_remove("GEECTL_OBS_PASSWORD")
-                .env_remove("GEECTL_OBS_PASSWORD_FILE");
-        }
+    // The shared isolated runner owns the removal list: every
+    // GEECTL_* variable and the proxy variables are removed
+    // first, then each arm sets only what the leg needs.
+    let mut cmd = common::geectl_isolated(dir.path());
+    if let Some(base) = obs_base {
+        let (username, password) = match live_credentials() {
+            Credentials::Basic { username, password } => (username, password),
+            _ => unreachable!("live credentials are Basic"),
+        };
+        cmd.env("GEECTL_OBS_URL", base)
+            .env("GEECTL_OBS_USERNAME", username)
+            .env("GEECTL_OBS_PASSWORD", password);
     }
-    match gitea_base {
-        Some(base) => {
-            cmd.env("GEECTL_GITEA_URL", base)
-                .env("GEECTL_GITEA_TOKEN", gitea_token())
-                .env_remove("GEECTL_GITEA_TOKEN_FILE");
-        }
-        None => {
-            cmd.env_remove("GEECTL_GITEA_URL")
-                .env_remove("GEECTL_GITEA_TOKEN")
-                .env_remove("GEECTL_GITEA_TOKEN_FILE");
-        }
+    if let Some(base) = gitea_base {
+        cmd.env("GEECTL_GITEA_URL", base)
+            .env("GEECTL_GITEA_TOKEN", gitea_token());
     }
-    cmd.env_remove("GEECTL_GITEA_SSH_KEY")
-        .env_remove("GEECTL_DEBUG")
-        .env_remove("GEECTL_FORMAT")
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("https_proxy");
     cmd
 }
 

@@ -8,6 +8,11 @@
 use geectl::changelog::changes::{parse_changes, parse_header};
 use std::process::Command;
 
+#[path = "common/mod.rs"]
+mod common;
+
+use common::geectl_isolated;
+
 fn geectl() -> Command {
     Command::new(env!("CARGO_BIN_EXE_geectl"))
 }
@@ -98,7 +103,7 @@ fn unknown_flag_fails_with_json_error_on_stderr() {
 // --- config show / config init integration tests (isolated env) ---
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Counter for temp dir names: the pid plus a nanosecond timestamp
@@ -131,28 +136,10 @@ impl Drop for TempDir {
     }
 }
 
-/// The geectl binary with an isolated environment: HOME and
-/// XDG_CONFIG_HOME point at the temp dir (so no real config is read
-/// or written), and every GEECTL_* variable is removed (so the
-/// developer's own environment cannot leak into the test).
-fn geectl_isolated(dir: &TempDir) -> Command {
-    let mut cmd = geectl();
-    cmd.env("HOME", &dir.0)
-        .env("XDG_CONFIG_HOME", &dir.0)
-        .env_remove("GEECTL_OBS_URL")
-        .env_remove("GEECTL_OBS_USERNAME")
-        .env_remove("GEECTL_OBS_PASSWORD")
-        .env_remove("GEECTL_OBS_PASSWORD_FILE")
-        .env_remove("GEECTL_OBS_APIKEY")
-        .env_remove("GEECTL_OBS_APIKEY_FILE")
-        .env_remove("GEECTL_GITEA_URL")
-        .env_remove("GEECTL_GITEA_TOKEN")
-        .env_remove("GEECTL_GITEA_TOKEN_FILE")
-        .env_remove("GEECTL_GITEA_SSH_KEY")
-        .env_remove("GEECTL_DEBUG")
-        .env_remove("GEECTL_DOTENV")
-        .env_remove("GEECTL_FORMAT");
-    cmd
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
 }
 
 #[test]
