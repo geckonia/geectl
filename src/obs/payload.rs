@@ -29,7 +29,8 @@ use crate::pull_request::{
 use crate::spec::{parse_spec, SpecInfo};
 use crate::text::has_suffix_ci;
 use crate::validators::{
-    partition_findings, target_kind_for, Finding, ValidationCtx, ValidatorRegistry,
+    partition_findings, target_kind_for, EffectivePackage, Finding, ValidationCtx,
+    ValidatorRegistry, ValidatorReport,
 };
 use crate::xml::xml_escape;
 use std::cell::RefCell;
@@ -2555,6 +2556,57 @@ pub type ScmHeadResolver<'a> = dyn Fn(&str) -> Result<Option<String>, GeectlErro
 /// old one with it, plus every other open submit request for the
 /// package — the new request is filed first, and only then are the old
 /// ones superseded pointing at it, in that order.
+/// What the source package's `_link` says about the target: the
+/// link status the filing check resolves from the source listing's
+/// `<linkinfo>`, before any validator runs, so a filing always
+/// reports it — a source that links elsewhere, or whose link is
+/// broken, is named in the plan and in the filed-request line,
+/// never silently filed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceLinkStatus {
+    /// The source links to the target project and package.
+    LinksToTarget,
+    /// The source links to a different project and package.
+    LinksElsewhere { project: String, package: String },
+    /// The source carries a `_link` the server cannot resolve:
+    /// the expansion error, when the listing names one.
+    LinkBroken { error: Option<String> },
+    /// The source carries no `_link`.
+    NoLink,
+}
+
+impl SourceLinkStatus {
+    /// The machine-readable status string: `links_to_target`,
+    /// `links_elsewhere`, `link_broken`, or `no_link`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceLinkStatus::LinksToTarget => "links_to_target",
+            SourceLinkStatus::LinksElsewhere { .. } => "links_elsewhere",
+            SourceLinkStatus::LinkBroken { .. } => "link_broken",
+            SourceLinkStatus::NoLink => "no_link",
+        }
+    }
+
+    /// The human-readable line for the dry-run plan and the
+    /// filed-request text: the link target, or why the link does
+    /// not resolve.
+    pub fn describe(&self) -> String {
+        match self {
+            SourceLinkStatus::LinksToTarget => "source links to the target".to_string(),
+            SourceLinkStatus::LinksElsewhere { project, package } => {
+                format!("source links to {project}/{package}, not the target")
+            }
+            SourceLinkStatus::LinkBroken { error: Some(error) } => {
+                format!("source _link is broken: {error}")
+            }
+            SourceLinkStatus::LinkBroken { error: None } => {
+                "source carries a _link the server cannot resolve".to_string()
+            }
+            SourceLinkStatus::NoLink => "source has no _link".to_string(),
+        }
+    }
+}
+
 pub struct SrFiling<'a> {
     obs: &'a ObsClient<'a>,
     scm_head: Option<&'a dyn ScmHead>,
@@ -2577,21 +2629,29 @@ pub struct SrFiling<'a> {
     /// `FiledRequest`, so the CLI reads the outcome here to render
     /// the warnings.
     open_submission_warnings: RefCell<Vec<OpenSubmission>>,
-    /// The source-vs-base validator findings of the last filing
-    /// on this object: the dry-run path returns no `FiledRequest`,
-    /// so the CLI reads the outcome here to render it.
-    validator_findings: RefCell<Vec<Finding>>,
-    /// The rules the registry could not run over the file sets of
-    /// the last filing: one rendered line per skipped rule, so a
-    /// clean pass never hides them.
-    validator_skipped: RefCell<Vec<String>>,
+    /// The source-vs-base validator outcome of the last filing on
+    /// this object — the findings and the rules the registry could
+    /// not run, together in one report: the dry-run path returns
+    /// no `FiledRequest`, so the CLI reads the outcome here to
+    /// render it. One cell, never two: clearing it clears both
+    /// sides at once, so a reused filing cannot report a previous
+    /// filing's findings beside the new filing's skips.
+    validator_report: RefCell<ValidatorReport>,
+    /// The source link status of the last filing on this object,
+    /// resolved from the source listing's `<linkinfo>` by
+    /// [`check_source_validators`]: the dry-run path returns no
+    /// `FiledRequest`, so the CLI reads the status here to render
+    /// it. Cleared with the report at check entry, so a reused
+    /// filing never reports a previous filing's link beside the
+    /// new filing's outcome — a skipped check leaves it `None`.
+    link_status: RefCell<Option<SourceLinkStatus>>,
     /// The source-vs-base validator registry the filing check runs:
-    /// `None` (the default) refuses a live filing — the check is
-    /// mandatory on the live path — and records the skip on a
-    /// dry-run plan instead. The CLI wires the built-in registry;
-    /// a validator is added by registering it there, never by
-    /// touching the filing path.
-    validators: Option<&'a ValidatorRegistry>,
+    /// mandatory — a filing is built with one, so no filing site
+    /// can forget it and silently skip every source-vs-base check,
+    /// the version downgrade guard included. The CLI wires the
+    /// built-in registry; a validator is added by registering it
+    /// there, never by touching the filing path.
+    validators: ValidatorRegistry,
     /// Why the last filing's open-submission warnings are partial:
     /// one line per warnings read skipped or failed — the OBS
     /// search, the scmsync read, the Gitea read, or the missing
@@ -3264,7 +3324,10 @@ struct SweepReport<'a> {
 }
 
 impl<'a> SrFiling<'a> {
-    pub fn new(obs: &'a ObsClient<'a>, dry_run: &'a DryRun) -> Self {
+    /// Build a filing: the validator registry is a constructor
+    /// argument, not an optional wiring — a filing without one
+    /// cannot be built, so no filing site can forget it.
+    pub fn new(obs: &'a ObsClient<'a>, dry_run: &'a DryRun, validators: ValidatorRegistry) -> Self {
         SrFiling {
             obs,
             scm_head: None,
@@ -3276,9 +3339,9 @@ impl<'a> SrFiling<'a> {
             no_recorded_devel: RefCell::new(None),
             open_submission_warnings: RefCell::new(Vec::new()),
             open_submission_warnings_skipped: RefCell::new(Vec::new()),
-            validator_findings: RefCell::new(Vec::new()),
-            validator_skipped: RefCell::new(Vec::new()),
-            validators: None,
+            validator_report: RefCell::new(ValidatorReport::empty()),
+            link_status: RefCell::new(None),
+            validators,
             allowed_missing_factory_deps: Vec::new(),
         }
     }
@@ -3288,15 +3351,6 @@ impl<'a> SrFiling<'a> {
     /// caller that owns the debug channel passes its sink here.
     pub fn with_debug(mut self, debug: Debug) -> Self {
         self.debug = debug;
-        self
-    }
-
-    /// Wire the source-vs-base validator registry the filing check
-    /// runs. `None` (the default) refuses a live filing and records
-    /// the skip on a dry-run plan — see
-    /// [`SrFiling::check_source_validators`].
-    pub fn with_validators(mut self, validators: Option<&'a ValidatorRegistry>) -> Self {
-        self.validators = validators;
         self
     }
 
@@ -3381,18 +3435,34 @@ impl<'a> SrFiling<'a> {
         self.open_submission_warnings_skipped.borrow().clone()
     }
 
+    /// The source-vs-base validator outcome of the last filing on
+    /// this object, in either mode: live the filing proceeds with
+    /// it recorded, dry-run only this record has it.
+    pub fn validator_report(&self) -> ValidatorReport {
+        self.validator_report.borrow().clone()
+    }
+
     /// The source-vs-base validator findings of the last filing
     /// on this object, in either mode: live the filing proceeds
     /// with them recorded, dry-run only this record has them.
     pub fn validator_findings(&self) -> Vec<Finding> {
-        self.validator_findings.borrow().clone()
+        self.validator_report.borrow().findings.clone()
     }
 
     /// The rules the registry could not run over the file sets of
     /// the last filing, in either mode — the counterpart of
     /// [`Self::validator_findings`] for the rules that never ran.
     pub fn validator_skipped(&self) -> Vec<String> {
-        self.validator_skipped.borrow().clone()
+        self.validator_report.borrow().skipped.clone()
+    }
+
+    /// The source link status of the last filing on this object,
+    /// in either mode: live the filing proceeds with it recorded,
+    /// dry-run only this record has it. `None` when the check
+    /// never read the source listing — no credentials, or no
+    /// source package.
+    pub fn source_link_status(&self) -> Option<SourceLinkStatus> {
+        self.link_status.borrow().clone()
     }
 
     /// The other open submissions on the target package, as
@@ -4204,14 +4274,21 @@ impl<'a> SrFiling<'a> {
                 self.dry_run
                     .note(&format!("warning: {}", warning.describe()));
             }
-            for finding in self.validator_findings.borrow().iter() {
+            // The findings and the rules that never ran render on
+            // the plan together, from the one report: a dry-run
+            // plan never hides a skip the live filing would report.
+            let report = self.validator_report.borrow();
+            for finding in report.findings.iter() {
                 self.dry_run.note(&finding.render());
             }
-            // The rules that never ran render on the plan beside
-            // the findings: a dry-run plan never hides a skip the
-            // live filing would report.
-            for skipped in self.validator_skipped.borrow().iter() {
+            for skipped in report.skipped.iter() {
                 self.dry_run.note(skipped);
+            }
+            // The link status rides the plan with the report: a
+            // dry-run plan never hides that the source links
+            // elsewhere or its link is broken.
+            if let Some(status) = self.source_link_status() {
+                self.dry_run.note(&status.describe());
             }
             return Ok(None);
         }
@@ -4902,14 +4979,10 @@ impl<'a> SrFiling<'a> {
 
     /// Run the source-vs-base validators over the filing: the
     /// source package's files against the target package's. The
-    /// registry is wired by
-    /// [`SrFiling::with_validators`]: a live filing without one
-    /// is refused — the registry is mandatory on the live path,
-    /// so a filing site that forgets it fails loudly instead of
-    /// silently skipping every source-vs-base check, the version
-    /// downgrade guard included. A dry-run plan without one
-    /// records the skip on the filing, so the plan says the check
-    /// never ran. A missing source skips the check — there is
+    /// registry is mandatory — the filing is built with one, so
+    /// no filing site can forget it and silently skip every
+    /// source-vs-base check, the version downgrade guard included.
+    /// A missing source skips the check — there is
     /// nothing to compare — and a missing target is a first
     /// submission, so the base is `None` and the validators see
     /// only the source. An error finding refuses the filing; a
@@ -4920,38 +4993,24 @@ impl<'a> SrFiling<'a> {
     /// `check_target`: the check needs a read, and the skip is
     /// recorded on the filing. Every skip is recorded on the
     /// filing, never just logged — a clean pass never hides a
-    /// check that never ran. The finding and skipped cells are
-    /// cleared up front, so a reused filing never reports a
-    /// previous filing's outcome. A linked package reads its
+    /// check that never ran. The report is cleared up front,
+    /// findings and skips together, so a reused filing never
+    /// reports a previous filing's outcome. A linked package reads its
     /// expanded file set: the plain listing shows only the link
     /// delta, so the spec and tarball the package builds from
     /// live in the link target — the old guard read the expanded
     /// listing for the same reason. A package without a link
     /// reads the plain routes, which carry the same files.
     fn check_source_validators(&self, payload: &SrPayload) -> Result<(), GeectlError> {
-        // Clear first: every early return below leaves the cells
-        // holding this filing's outcome, never a previous one's —
-        // file/forward/refile all take &self, so a reused filing
-        // would otherwise report the last filing's findings.
-        *self.validator_findings.borrow_mut() = Vec::new();
-        *self.validator_skipped.borrow_mut() = Vec::new();
-        let Some(registry) = self.validators else {
-            self.debug
-                .emit("decision: no source-vs-base validator registry wired");
-            if self.dry_run.live() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "refusing to file without a source-vs-base validator registry: \
-                     the filing check is mandatory on the live path",
-                ));
-            }
-            // A dry-run plan without a registry records the skip
-            // instead of refusing: the plan renders the skipped
-            // cell, so a would-file never reads as verified.
-            *self.validator_skipped.borrow_mut() =
-                vec!["skipped: source-vs-base validators: no validator registry wired".to_string()];
-            return Ok(());
-        };
+        // Clear first, the whole report at once: every early
+        // return below leaves the one report holding this filing's
+        // outcome, never a previous one's — file/forward/refile
+        // all take &self, so a reused filing would otherwise
+        // report the last filing's findings beside the new
+        // filing's skips.
+        *self.validator_report.borrow_mut() = ValidatorReport::empty();
+        *self.link_status.borrow_mut() = None;
+        let registry = &self.validators;
         let source = format!("{}/{}", payload.source_project, payload.source_package);
         let target = format!("{}/{}", payload.target_project, payload.target_package);
         if payload.target_project != FACTORY_PROJECT
@@ -4967,9 +5026,12 @@ impl<'a> SrFiling<'a> {
             self.debug.emit(
                 "decision: no OBS credentials in dry-run; skipping the source-vs-base validator check",
             );
-            *self.validator_skipped.borrow_mut() = vec![
-                "skipped: source-vs-base validators: no OBS credentials in dry-run".to_string(),
-            ];
+            *self.validator_report.borrow_mut() = ValidatorReport::new(
+                Vec::new(),
+                vec![
+                    "skipped: source-vs-base validators: no OBS credentials in dry-run".to_string(),
+                ],
+            );
             return Ok(());
         }
         // A missing package is no source to compare, and a missing
@@ -4986,37 +5048,70 @@ impl<'a> SrFiling<'a> {
                     self.debug.emit(&format!(
                         "decision: no package {source}; skipping the source-vs-base validator check"
                     ));
-                    *self.validator_skipped.borrow_mut() = vec![format!(
-                        "skipped: source-vs-base validators: no package {source}"
-                    )];
+                    *self.validator_report.borrow_mut() = ValidatorReport::new(
+                        Vec::new(),
+                        vec![format!(
+                            "skipped: source-vs-base validators: no package {source}"
+                        )],
+                    );
                     return Ok(());
                 }
                 Err(err) => return Err(err),
             };
+        // The link status rides the plain listing: the `<linkinfo>`
+        // names the target the source links to, and the expansion
+        // error says whether that link resolves — computed here,
+        // before the expanded read, so a source with no `.spec`
+        // still reports it and a skipped check leaves it `None`.
+        *self.link_status.borrow_mut() = Some(
+            match (&source_listing.linkinfo, &source_listing.link_error) {
+                (Some((project, package)), None)
+                    if project == &payload.target_project && package == &payload.target_package =>
+                {
+                    SourceLinkStatus::LinksToTarget
+                }
+                (Some((project, package)), None) => SourceLinkStatus::LinksElsewhere {
+                    project: project.clone(),
+                    package: package.clone(),
+                },
+                (_, Some(error)) => SourceLinkStatus::LinkBroken {
+                    error: Some(error.clone()),
+                },
+                (None, None)
+                    if source_listing
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name == "_link") =>
+                {
+                    SourceLinkStatus::LinkBroken { error: None }
+                }
+                (None, None) => SourceLinkStatus::NoLink,
+            },
+        );
         let (source_listing, source_expanded) = self.listing_for_validators(
             &payload.source_project,
             &payload.source_package,
             source_listing,
         )?;
-        let source_files = self.package_files(
+        let source_view = self.package_files(
             &payload.source_project,
             &payload.source_package,
             &source_listing,
             source_expanded,
         )?;
-        if !source_files
-            .iter()
-            .any(|(name, _)| has_suffix_ci(name, ".spec"))
-        {
+        if !source_view.has_spec() {
             self.debug.emit(&format!(
                 "decision: no .spec file in {source}; skipping the source-vs-base validator check"
             ));
-            *self.validator_skipped.borrow_mut() = vec![format!(
-                "skipped: source-vs-base validators: no .spec file in {source}"
-            )];
+            *self.validator_report.borrow_mut() = ValidatorReport::new(
+                Vec::new(),
+                vec![format!(
+                    "skipped: source-vs-base validators: no .spec file in {source}"
+                )],
+            );
             return Ok(());
         }
-        let target_files = match self.spec_listing(&payload.target_project, &payload.target_package)
+        let target_view = match self.spec_listing(&payload.target_project, &payload.target_package)
         {
             Ok(listing) => {
                 let (listing, expanded) = self.listing_for_validators(
@@ -5035,8 +5130,8 @@ impl<'a> SrFiling<'a> {
             Err(err) => return Err(err),
         };
         let (errors, warnings) = partition_findings(registry.run(
-            &source_files,
-            target_files.as_deref(),
+            &source_view,
+            target_view.as_ref(),
             ValidationCtx {
                 target_kind: Some(target_kind_for(&payload.target_project)),
             },
@@ -5054,22 +5149,24 @@ impl<'a> SrFiling<'a> {
                 ),
             ));
         }
-        *self.validator_findings.borrow_mut() = warnings;
-        *self.validator_skipped.borrow_mut() = registry.skipped(
-            &source_files,
-            target_files.as_deref(),
-            ValidationCtx {
-                target_kind: Some(target_kind_for(&payload.target_project)),
-            },
+        *self.validator_report.borrow_mut() = ValidatorReport::new(
+            warnings,
+            registry.skipped(
+                &source_view,
+                target_view.as_ref(),
+                ValidationCtx {
+                    target_kind: Some(target_kind_for(&payload.target_project)),
+                },
+            ),
         );
         Ok(())
     }
 
-    /// The files of a package as `(name, content)` pairs: every
-    /// entry in the listing, sorted by name. Content rides only
-    /// for `.spec` and `.changes` files — matched case-insensitively,
-    /// like the reads that decode them, so a `FOO.SPEC`-only package
-    /// is read, not skipped — read on the route the credentials
+    /// The effective package of a package: the resolved view over
+    /// every entry in the listing. Content rides only for `.spec`
+    /// and `.changes` files — matched case-insensitively, like the
+    /// reads that decode them, so a `FOO.SPEC`-only package is
+    /// read, not skipped — read on the route the credentials
     /// allow, expanded when the listing is one; every other file
     /// maps to `""` — present by name only, which is all the
     /// file-reference checks need, and a source tarball is never
@@ -5082,7 +5179,7 @@ impl<'a> SrFiling<'a> {
         package: &str,
         listing: &DirectoryListing,
         expanded: bool,
-    ) -> Result<Vec<(String, String)>, GeectlError> {
+    ) -> Result<EffectivePackage, GeectlError> {
         let mut names: Vec<&str> = listing
             .entries
             .iter()
@@ -5102,7 +5199,7 @@ impl<'a> SrFiling<'a> {
             };
             files.push((name.to_string(), text));
         }
-        Ok(files)
+        Ok(EffectivePackage::new(files))
     }
 
     /// The hard deps (`Requires:`, any qualifier) of a package's
@@ -6689,7 +6786,8 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
         basic_credentials, payload, warnings_search_url, with_factory_meta_recording_target,
-        with_filing_spec_versions, FakeHttp, FILING_CHANGES_BASE, FILING_CHANGES_NEW_DEP,
+        with_filing_spec_versions, FakeHttp, FILING_CHANGES_BASE, FILING_CHANGES_NEW,
+        FILING_CHANGES_NEW_DEP,
     };
     use crate::url::build_url;
     use std::cell::Cell;
@@ -6742,7 +6840,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -6800,7 +6898,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file_forward(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -6858,7 +6956,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file_forward(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -6897,7 +6995,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ScmsyncFedTarget);
         assert_eq!(err.exit_code(), 42);
@@ -6942,9 +7040,13 @@ mod tests {
             &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert!(filing.file(&payload).unwrap().is_none());
         assert!(
             dry.plan()
@@ -6955,10 +7057,17 @@ mod tests {
         );
         assert_eq!(
             http.get_calls(),
-            vec![(
-                warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
-                true
-            )]
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:alice:branches:devel:tools/foo"
+                        .to_string(),
+                    true
+                ),
+                (
+                    warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
+                    true
+                )
+            ]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -7006,7 +7115,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&payload, "42").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ScmsyncFedTarget);
         let forward = SrPayload::new_forward(
@@ -7070,7 +7179,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -7141,7 +7250,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -7201,9 +7310,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_debug(debug);
+        let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -7269,9 +7376,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_debug(debug);
+        let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
         assert!(filing.file(&payload).unwrap().is_some());
         assert_eq!(http.post_calls().len(), 1);
         let got: Vec<String> = lines.lock().unwrap().clone();
@@ -7298,7 +7403,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert!(filing.file(&payload).unwrap().is_none());
         assert!(http.get_calls().is_empty());
     }
@@ -7331,7 +7436,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
@@ -7396,7 +7501,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -7427,7 +7532,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.refile(&payload, "42").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("devel:tools"), "{}", err.context);
@@ -8934,20 +9039,27 @@ mod tests {
     fn file_dry_run_returns_none_and_reads_only_the_factory_record() {
         let http =
             with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo");
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
-        // Only the Factory record was read: the target-meta
-        // check is skipped for a home source, and the dry-run reads
-        // the Factory record to verify the target is its devel.
-        // No search, no POST.
+        // The Factory record read ran, then the validator check
+        // read the source listing (no package, so the check records
+        // the skip): no other meta read, no POST.
         assert_eq!(
             http.get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:languages:python", "foo"), true)
@@ -8973,7 +9085,7 @@ mod tests {
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
-                    "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                    "[dry-run] skipped: source-vs-base validators: no package home:scarabeus_iv/foo".to_string(),
             ]
         );
     }
@@ -8989,9 +9101,13 @@ mod tests {
                     &warnings_search_url("devel:languages:python", "foo"),
                     ErrorKind::ServerError,
                 );
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert_eq!(filing.file(&payload()).unwrap(), None);
         assert!(filing.open_submission_warnings().is_empty());
         assert!(
@@ -9011,14 +9127,19 @@ mod tests {
         // cleanup payload is what reaches filing here.
         let http =
             with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo");
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert_eq!(filing.file(&payload()).unwrap(), None);
         assert_eq!(filing.refile(&payload(), "42").unwrap(), None);
         // One Factory record read per filing: file and refile
-        // each verify the target against the Factory record.
-        assert_eq!(http.get_calls().len(), 4);
+        // each verify the target against the Factory record - and
+        // each validator check reads the source listing once.
+        assert_eq!(http.get_calls().len(), 6);
         assert!(http.post_calls().is_empty());
     }
 
@@ -9050,7 +9171,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9104,7 +9225,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9169,7 +9290,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -9217,7 +9338,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9262,7 +9383,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9337,7 +9458,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9395,7 +9516,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -9449,7 +9570,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -9501,7 +9622,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -9554,7 +9675,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -9577,7 +9698,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -9622,7 +9743,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9645,7 +9766,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -9665,7 +9786,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9730,7 +9851,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9755,7 +9876,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -9819,7 +9940,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9899,7 +10020,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -9992,7 +10113,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -10014,7 +10135,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&payload(), "1397357").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -10059,7 +10180,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file_forward(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -10138,7 +10259,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -10161,7 +10282,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -10182,7 +10303,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&payload(), "1397357").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -10219,7 +10340,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file_forward(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -10284,7 +10405,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -10365,7 +10486,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -10427,7 +10548,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(filing.file(&factory_payload()).unwrap(), None);
         assert!(http.post_calls().is_empty());
         assert!(
@@ -10500,7 +10621,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -10582,7 +10703,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -10655,7 +10776,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -10757,7 +10878,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -10830,7 +10951,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("`baz`"), "{}", err.context);
@@ -10919,7 +11040,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -10969,7 +11090,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let info = filing
             .spec_requires("devel:languages:python", "foo")
             .unwrap()
@@ -11028,7 +11149,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         let findings = filing.validator_findings();
         assert_eq!(findings.len(), 1);
@@ -11050,7 +11171,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
     }
@@ -11073,18 +11194,19 @@ mod tests {
 
             fn validate(
                 &self,
-                new_files: &[(String, String)],
-                base_files: Option<&[(String, String)]>,
+                new_files: &EffectivePackage,
+                base_files: Option<&EffectivePackage>,
                 _ctx: ValidationCtx,
             ) -> Vec<Finding> {
                 let mut seen = SEEN.lock().unwrap();
                 seen.extend(
                     new_files
+                        .files()
                         .iter()
                         .map(|(name, content)| ("new".to_string(), name.clone(), content.clone())),
                 );
                 if let Some(base_files) = base_files {
-                    seen.extend(base_files.iter().map(|(name, content)| {
+                    seen.extend(base_files.files().iter().map(|(name, content)| {
                         ("base".to_string(), name.clone(), content.clone())
                     }));
                 }
@@ -11122,7 +11244,7 @@ mod tests {
         let dry = DryRun::new(false);
         let mut registry = ValidatorRegistry::new();
         registry.register(&RECORDER);
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
         let seen = SEEN.lock().unwrap();
@@ -11175,50 +11297,9 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
-    }
-
-    #[test]
-    fn check_source_validators_refuses_without_a_registry_on_live() {
-        // No registry wired on a live filing: the check is
-        // mandatory on the live path, so the filing is refused
-        // before any read — a filing site that forgets the
-        // registry fails loudly instead of silently skipping
-        // every source-vs-base check.
-        let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry);
-        let err = filing
-            .check_source_validators(&factory_payload())
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string().contains("validator registry"),
-            "refusal names the missing registry: {err}"
-        );
-        assert!(filing.validator_findings().is_empty());
-        assert!(http.get_calls().is_empty());
-    }
-
-    #[test]
-    fn check_source_validators_records_the_skip_without_a_registry_on_dry_run() {
-        // No registry wired on a dry-run plan: the plan records
-        // the skip on the filing instead of refusing, so a
-        // would-file never reads as verified.
-        let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
-        filing.check_source_validators(&factory_payload()).unwrap();
-        assert!(filing.validator_findings().is_empty());
-        assert_eq!(
-            filing.validator_skipped(),
-            vec!["skipped: source-vs-base validators: no validator registry wired".to_string()]
-        );
-        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -11232,7 +11313,7 @@ mod tests {
         let obs = ObsClient::new(&http);
         let dry = DryRun::default();
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&payload()).unwrap();
         assert!(http.get_calls().is_empty());
         assert_eq!(
@@ -11255,8 +11336,8 @@ mod tests {
 
             fn validate(
                 &self,
-                _new_files: &[(String, String)],
-                _base_files: Option<&[(String, String)]>,
+                _new_files: &EffectivePackage,
+                _base_files: Option<&EffectivePackage>,
                 _ctx: ValidationCtx,
             ) -> Vec<Finding> {
                 vec![Finding::error("fake-rule", "fake problem".to_string())]
@@ -11271,7 +11352,7 @@ mod tests {
         let dry = DryRun::new(false);
         let mut registry = ValidatorRegistry::new();
         registry.register(&ERROR_VALIDATOR);
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .check_source_validators(&factory_payload())
             .unwrap_err();
@@ -11323,7 +11404,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         let findings = filing.validator_findings();
         assert_eq!(findings.len(), 1);
@@ -11377,7 +11458,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         let findings = filing.validator_findings();
         assert_eq!(findings.len(), 1);
@@ -11396,7 +11477,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         assert!(filing.validator_findings().is_empty());
         assert_eq!(
@@ -11409,7 +11490,7 @@ mod tests {
     }
 
     #[test]
-    fn check_source_validators_clears_the_cells_between_filings() {
+    fn check_source_validators_clears_the_report_between_filings() {
         // A reused filing reports each filing's own outcome: the
         // first filing warns about a dropped holder, the second
         // finds no source package — the findings clear and the
@@ -11425,7 +11506,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&factory_payload()).unwrap();
         assert_eq!(filing.validator_findings().len(), 1);
         let missing = SrPayload::new(
@@ -11465,7 +11546,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .spec_requires("devel:languages:python", "foo")
             .unwrap_err();
@@ -11489,7 +11570,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let info = filing
             .spec_requires("devel:languages:python", "foo")
             .unwrap()
@@ -11520,7 +11601,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let info = filing
             .spec_requires("devel:languages:python", "foo")
             .unwrap()
@@ -11595,8 +11676,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
+        let filing = SrFiling::new(&obs, &dry, registry)
             .with_allowed_missing_factory_deps(&["baz".to_string()]);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
@@ -11674,7 +11754,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("`baz`"), "{}", err.context);
@@ -11754,7 +11834,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("`baz`"), "{}", err.context);
@@ -11834,7 +11914,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -11905,7 +11985,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -11991,7 +12071,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -12087,7 +12167,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -12181,7 +12261,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -12260,7 +12340,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -12335,7 +12415,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("`baz`"), "{}", err.context);
@@ -12384,7 +12464,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -12479,8 +12559,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
+        let filing = SrFiling::new(&obs, &dry, registry)
             .with_allowed_missing_factory_deps(&["baz".to_string()]);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
@@ -12549,7 +12628,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("`bar`"), "{}", err.context);
@@ -12623,7 +12702,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -12699,7 +12778,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("`baz`"), "{}", err.context);
@@ -12751,7 +12830,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(http.post_calls().is_empty());
@@ -13021,7 +13100,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -13056,7 +13135,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = SrPayload::new(
             "devel:languages:python",
             "foo",
@@ -13114,7 +13193,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -13169,7 +13248,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -13200,7 +13279,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -13259,7 +13338,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -13291,7 +13370,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -13348,7 +13427,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&factory_payload()).unwrap(),
             Some(FiledRequest {
@@ -13397,27 +13476,36 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert!(http.post_calls().is_empty());
@@ -13442,7 +13530,9 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] openSUSE:Factory/foo records no devel project for devel:languages:python/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                "[dry-run] skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+                "[dry-run] source has no _link".to_string(),
             ]
         );
     }
@@ -13536,7 +13626,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -13591,27 +13681,36 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo",
-                "<directory name=\"home:scarabeus_iv:branches:openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"home:scarabeus_iv:branches:openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert!(http.post_calls().is_empty());
         assert!(
@@ -13650,36 +13749,54 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         // The authenticated meta read, both spec reads and both
-        // package listings ran: no search, no POST.
+        // package listings ran, then the validator check re-read
+        // both listings: no search, no POST.
         assert_eq!(
             http.get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
                 (
@@ -13708,9 +13825,230 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                "[dry-run] skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+                "[dry-run] source has no _link".to_string(),
             ]
         );
+    }
+
+    /// The dry-run http for a Factory filing whose source listing
+    /// carries the given link XML: the Factory meta records the
+    /// devel, both listings carry a spec and a `.changes` file,
+    /// and the specs carry `%changelog` with matching changes
+    /// files, so the validator check runs for real. A `_link`
+    /// entry makes the validator check try the expanded listing,
+    /// which 404s, so the check validates the link delta.
+    fn link_status_http(link_xml: &str, link_entry: bool) -> FakeHttp {
+        let link = if link_entry {
+            "<entry name=\"_link\"/>"
+        } else {
+            ""
+        };
+        FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                &format!(
+                    "<directory name=\"devel:languages:python/foo\">{link_xml}<entry name=\"foo.changes\"/><entry name=\"foo.spec\"/>{link}</directory>"
+                ),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                &warnings_search_url("openSUSE:Factory", "foo"),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                ErrorKind::NotFound,
+            )
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_linking_to_the_target() {
+        // The source links to the target: the plan names it and
+        // the filing records it.
+        let http = link_status_http(
+            "<linkinfo project=\"openSUSE:Factory\" package=\"foo\"/>",
+            false,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = factory_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinksToTarget)
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source links to the target"),
+            "plan names the link to the target: {:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_linking_elsewhere() {
+        // The source links to another project: the plan names the
+        // real target and the filing records it.
+        let http = link_status_http("<linkinfo project=\"home:other\" package=\"foo\"/>", false);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = factory_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinksElsewhere {
+                project: "home:other".to_string(),
+                package: "foo".to_string(),
+            })
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source links to home:other/foo, not the target"),
+            "plan names the other link target: {:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_source_with_no_link() {
+        // No linkinfo, no `_link` entry: the plan names the
+        // missing link and the filing records it.
+        let http = link_status_http("", false);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = factory_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        assert_eq!(filing.source_link_status(), Some(SourceLinkStatus::NoLink));
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source has no _link"),
+            "plan names the missing link: {:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_broken_source_link() {
+        // The listing names a link target and an expansion error:
+        // the error rides its own field, so the filing reports the
+        // link as broken with the error, not as linking to the
+        // target.
+        let http = link_status_http(
+            "<linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed: target not found\"/>",
+            true,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = factory_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinkBroken {
+                error: Some("expansion failed: target not found".to_string()),
+            })
+        );
+        assert!(
+            dry.plan().iter().any(|line| line
+                == "[dry-run] source _link is broken: expansion failed: target not found"),
+            "plan names the broken link: {:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_reports_a_link_without_a_resolvable_target() {
+        // A `_link` entry with no linkinfo: the server cannot
+        // resolve the link, so the filing reports it broken with
+        // no error text.
+        let http = link_status_http("", true);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        let payload = factory_payload();
+        assert_eq!(filing.file(&payload).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinkBroken { error: None })
+        );
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line == "[dry-run] source carries a _link the server cannot resolve"),
+            "plan names the unresolvable link: {:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_dry_run_clears_the_link_status_of_a_prior_filing() {
+        // A reused filing reports the new filing's link status,
+        // never the previous filing's: the first filing links to
+        // the target, the second has no source package, so its
+        // status is none.
+        let http = link_status_http(
+            "<linkinfo project=\"openSUSE:Factory\" package=\"foo\"/>",
+            false,
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
+            "<package name=\"foo\" project=\"devel:languages:python\"/>",
+        )
+        .with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        assert_eq!(filing.file(&factory_payload()).unwrap(), None);
+        assert_eq!(
+            filing.source_link_status(),
+            Some(SourceLinkStatus::LinksToTarget)
+        );
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert_eq!(filing.source_link_status(), None);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -13747,7 +14085,7 @@ mod tests {
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -13799,19 +14137,19 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
@@ -13821,9 +14159,18 @@ mod tests {
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW_DEP,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert!(http.post_calls().is_empty());
@@ -13886,7 +14233,7 @@ mod tests {
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = SrPayload::new_forward(
             "devel:languages:python",
             "foo",
@@ -13921,28 +14268,37 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW_DEP,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing =
-            SrFiling::new(&obs, &dry).with_allowed_missing_factory_deps(&["baz".to_string()]);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new())
+            .with_allowed_missing_factory_deps(&["baz".to_string()]);
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert!(http.post_calls().is_empty());
@@ -13968,27 +14324,36 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: libfoo.so.1\n",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: libfoo.so.1\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW_DEP,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert!(http.post_calls().is_empty());
@@ -14014,7 +14379,7 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -14076,7 +14441,7 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = factory_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert_eq!(
@@ -14088,6 +14453,14 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
                 (
@@ -14116,7 +14489,16 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] openSUSE:Factory/foo has no package yet: first submission from devel:languages:python/foo proceeds".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                                "[dry-run] skipped: SubmissionCarriesEntry: no target given — pass --target-project/--target-package to compare".to_string(),
+                "[dry-run] skipped: PatchesMentionedInChangelog: no target given — pass --target-project/--target-package to compare".to_string(),
+                "[dry-run] skipped: EntrySequence: no target given — the newest-entry-vs-target check did not run".to_string(),
+                "[dry-run] skipped: ChangesFileFormat: no target given — the older-entries-unchanged check did not run".to_string(),
+                "[dry-run] skipped: UpstreamReleases: no target given — pass --target-project/--target-package to compare".to_string(),
+                "[dry-run] skipped: SpecChangeCoverage: no target given — pass --target-project/--target-package to compare".to_string(),
+                "[dry-run] skipped: EntryClaimsMatchDiff: no target given — pass --target-project/--target-package to compare".to_string(),
+                "[dry-run] skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+                "[dry-run] source has no _link".to_string(),
             ]
         );
     }
@@ -14130,7 +14512,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
@@ -14153,7 +14535,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
@@ -14203,7 +14585,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         // A devel -> Factory filing keeps the devel package.
         let payload = SrPayload::new(
             "devel:languages:python",
@@ -14239,7 +14621,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(http.post_calls().is_empty());
@@ -14257,7 +14639,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&factory_payload(), "1398492").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -14285,27 +14667,36 @@ mod tests {
             // side, so nothing is new) and the check passes.
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
-                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
-                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.changes\"/><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\n",
+                "Name: foo\nVersion: 2.0\n%changelog\n",
             );
         let http = http.with_get(
             &warnings_search_url("openSUSE:Factory", "foo"),
             "<collection matches=\"0\"></collection>",
         );
+        let http = http
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                FILING_CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                FILING_CHANGES_BASE,
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = factory_payload();
         assert_eq!(filing.refile(&payload, "1398492").unwrap(), None);
         assert_eq!(
@@ -14313,6 +14704,14 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
                     true
                 ),
                 (
@@ -14342,7 +14741,9 @@ mod tests {
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede submit request 1398492 with the new request (unverified: dry-run does not check the old request is open for this target)".to_string(),
                 "[dry-run] would: supersede all other open submit requests from devel:languages:python/foo to openSUSE:Factory/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                "[dry-run] skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "[dry-run] skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+                "[dry-run] source has no _link".to_string(),
             ]
         );
     }
@@ -14422,7 +14823,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&devel_payload()).unwrap(),
             Some(FiledRequest {
@@ -14485,7 +14886,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&devel_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -14510,7 +14911,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&devel_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -14553,7 +14954,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&devel_payload()).unwrap(),
             Some(FiledRequest {
@@ -14630,7 +15031,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&devel_payload()).unwrap(),
             Some(FiledRequest {
@@ -14696,7 +15097,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&devel_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -14724,13 +15125,19 @@ mod tests {
             "https://api.opensuse.org/source/devel:other/foo/_meta",
             "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
         );
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/devel:languages:python/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = devel_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
-        // Only the two authenticated meta reads ran: the target
-        // record, then the Factory record. No search, no POST.
+        // The two authenticated meta reads ran - the target
+        // record, then the Factory record - and the validator check
+        // read the source listing between them and the warnings
+        // search. No POST.
         assert_eq!(
             http.get_calls(),
             vec![
@@ -14740,6 +15147,10 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:other", "foo"), true)
@@ -14761,7 +15172,7 @@ mod tests {
                 "[dry-run] verified devel:languages:python/foo is the recorded devel project and package of devel:other/foo".to_string(),
                 "[dry-run] verified devel:other/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                "[dry-run] skipped: source-vs-base validators: no package devel:languages:python/foo".to_string(),
             ]
         );
     }
@@ -14777,7 +15188,7 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&devel_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -14813,9 +15224,13 @@ mod tests {
                 "https://api.opensuse.org/source/devel:other/_meta",
                 "<project name=\"devel:other\"><title>Other</title></project>",
             );
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/devel:languages:python/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = devel_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert_eq!(
@@ -14831,6 +15246,10 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/devel:languages:python/foo".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:other", "foo"), true)
@@ -14852,7 +15271,7 @@ mod tests {
                 "[dry-run] devel:other/foo has no package yet: first submission from devel:languages:python/foo proceeds".to_string(),
                 "[dry-run] verified devel:other/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                "[dry-run] skipped: source-vs-base validators: no package devel:languages:python/foo".to_string(),
             ]
         );
     }
@@ -14872,12 +15291,16 @@ mod tests {
                 "https://api.opensuse.org/source/devel:other/_meta",
                 "<project name=\"devel:other\"><title>Other</title></project>",
             );
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/devel:languages:python/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry).with_gitea_client_error(Some(GeectlError::new(
-            ErrorKind::AuthFailed,
-            "bad token\nsecond line",
-        )));
+        let filing =
+            SrFiling::new(&obs, &dry, ValidatorRegistry::new()).with_gitea_client_error(Some(
+                GeectlError::new(ErrorKind::AuthFailed, "bad token\nsecond line"),
+            ));
         let payload = devel_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         let skipped = filing.open_submission_warnings_skipped();
@@ -14903,7 +15326,7 @@ mod tests {
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&devel_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -14927,7 +15350,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = devel_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert!(http.get_calls().is_empty());
@@ -14946,7 +15369,7 @@ mod tests {
                 "[dry-run] --- end of would-be submit request ---".to_string(),
                 "[dry-run] target devel verification skipped: no OBS credentials in dry-run; the live filing verifies devel:other/foo first".to_string(),
                 "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                "[dry-run] skipped: source-vs-base validators: no OBS credentials in dry-run".to_string(),
             ]
         );
     }
@@ -14960,7 +15383,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&devel_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
@@ -14986,7 +15409,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&devel_payload(), "1398492").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -15027,7 +15450,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&home_branch_payload()).unwrap(),
             Some(FiledRequest {
@@ -15089,9 +15512,13 @@ mod tests {
             "https://api.opensuse.org/source/devel:other/foo/_meta",
             "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:something\" package=\"foo\"/></package>",
         );
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:devel:other/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = home_branch_payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         // Only the Factory record read ran: the target-meta
@@ -15103,6 +15530,11 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv:branches:devel:other/foo"
+                        .to_string(),
                     true
                 ),
                 (warnings_search_url("devel:other", "foo"), true)
@@ -15124,7 +15556,7 @@ mod tests {
                 "[dry-run] target devel verification skipped: home:scarabeus_iv:branches:devel:other/foo is a home/branch project, not a devel project".to_string(),
                 "[dry-run] verified devel:other/foo is the recorded devel project and package of openSUSE:Factory/foo".to_string(),
                 "[dry-run] would: supersede the open submit request from home:scarabeus_iv:branches:devel:other/foo to devel:other/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                "[dry-run] skipped: source-vs-base validators: no package home:scarabeus_iv:branches:devel:other/foo".to_string(),
             ]
         );
     }
@@ -15149,7 +15581,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&devel_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -15201,7 +15633,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&devel_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -15274,7 +15706,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&devel_payload()).unwrap(),
             Some(FiledRequest {
@@ -15323,7 +15755,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&devel_payload()).unwrap(),
             Some(FiledRequest {
@@ -15365,7 +15797,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&devel_payload()).unwrap(),
             Some(FiledRequest {
@@ -15427,7 +15859,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -15496,7 +15928,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -15566,7 +15998,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -15626,7 +16058,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = SrPayload::new(
             "devel:tools",
             "foo",
@@ -15667,7 +16099,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
@@ -15689,7 +16121,7 @@ mod tests {
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = payload();
         assert_eq!(filing.file(&payload).unwrap(), None);
         assert!(http.get_calls().is_empty());
@@ -15710,7 +16142,7 @@ mod tests {
                 "[dry-run] target devel verification skipped: home:scarabeus_iv/foo is a home/branch project, not a devel project".to_string(),
                 "[dry-run] would: supersede the open submit request from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
-                    "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                    "[dry-run] skipped: source-vs-base validators: no OBS credentials in dry-run".to_string(),
             ]
         );
     }
@@ -15756,7 +16188,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file_forward(&payload()).unwrap(),
             Some(FiledRequest {
@@ -15879,9 +16311,7 @@ mod tests {
         let head = freshness_scm_head(OTHER_HEAD);
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head(Some(&head));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head(Some(&head));
         let err = filing.file(&git_backed_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -15959,9 +16389,7 @@ mod tests {
         let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head(Some(&head));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head(Some(&head));
         assert_eq!(
             filing.file(&git_backed_payload()).unwrap(),
             Some(FiledRequest {
@@ -16018,9 +16446,7 @@ mod tests {
         let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head(Some(&head));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head(Some(&head));
         assert_eq!(
             filing.file(&git_backed_payload()).unwrap(),
             Some(FiledRequest {
@@ -16117,9 +16543,7 @@ mod tests {
         let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head(Some(&head));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head(Some(&head));
         assert_eq!(
             filing.file(&git_backed_payload()).unwrap(),
             Some(FiledRequest {
@@ -16172,7 +16596,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&git_backed_payload()).unwrap(),
             Some(FiledRequest {
@@ -16233,9 +16657,7 @@ mod tests {
             Ok(Some(GSL_HEAD.to_string()))
         };
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head_resolver(Some(&resolver));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head_resolver(Some(&resolver));
         assert_eq!(
             filing.file(&git_backed_payload()).unwrap(),
             Some(FiledRequest {
@@ -16280,9 +16702,7 @@ mod tests {
             Ok(Some(OTHER_HEAD.to_string()))
         };
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head_resolver(Some(&resolver));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head_resolver(Some(&resolver));
         let err = filing.file(&git_backed_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -16333,9 +16753,7 @@ mod tests {
         let dry = DryRun::new(false);
         let resolver = |_scmsync: &str| -> Result<Option<String>, GeectlError> { Ok(None) };
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head_resolver(Some(&resolver));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head_resolver(Some(&resolver));
         assert_eq!(
             filing.file(&git_backed_payload()).unwrap(),
             Some(FiledRequest {
@@ -16385,9 +16803,7 @@ mod tests {
             ))
         };
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head_resolver(Some(&resolver));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head_resolver(Some(&resolver));
         let err = filing.file(&git_backed_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("GEECTL_GITEA_URL"), "{}", err.context);
@@ -16441,9 +16857,7 @@ mod tests {
         let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head(Some(&head));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head(Some(&head));
         let err = filing.file(&git_backed_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -16482,9 +16896,7 @@ mod tests {
         let head = freshness_scm_head(GSL_HEAD);
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head(Some(&head));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head(Some(&head));
         let err = filing.file(&git_backed_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -16566,9 +16978,7 @@ mod tests {
         let head = freshness_scm_head(pin);
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_scm_head(Some(&head));
+        let filing = SrFiling::new(&obs, &dry, registry).with_scm_head(Some(&head));
         assert_eq!(
             filing.file(&payload).unwrap(),
             Some(FiledRequest {
@@ -16627,7 +17037,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -16705,7 +17115,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -16782,7 +17192,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file_forward(&payload()).unwrap(),
             Some(FiledRequest {
@@ -16819,26 +17229,26 @@ mod tests {
 
     #[test]
     fn file_forward_dry_run_scopes_the_supersede_note() {
-        // The foreign-forward guard runs on the dry-run path too,
-        // before the warnings search: an open foreign forward
-        // refuses the plan.
-        let http = FakeHttp::new()
-            .with_get(
-                &forward_guard_search_url(),
-                "<collection matches=\"0\"></collection>",
-            )
-            .with_get(
-                &warnings_search_url("devel:languages:python", "foo"),
-                "<collection matches=\"0\"></collection>",
-            );
+        let http = FakeHttp::new();
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert_eq!(filing.file_forward(&payload()).unwrap(), None);
         assert_eq!(
             http.get_calls(),
             vec![
-                (forward_guard_search_url(), true),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
+                    true
+                ),
                 (warnings_search_url("devel:languages:python", "foo"), true)
             ]
         );
@@ -16882,7 +17292,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -16938,7 +17348,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.context.contains("1400001"), "error names the new id");
@@ -16977,7 +17387,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert!(filing.file(&payload()).is_err());
     }
 
@@ -17009,7 +17419,7 @@ mod tests {
         .unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert_eq!(
@@ -17094,7 +17504,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.refile(&payload(), "1397357").unwrap(),
             Some(FiledRequest {
@@ -17177,7 +17587,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.refile(&payload(), "1397357").unwrap(),
             Some(FiledRequest {
@@ -17233,7 +17643,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.refile(&payload(), "1397357").unwrap(),
             Some(FiledRequest {
@@ -17302,7 +17712,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.refile(&payload(), "1397357").unwrap(),
             Some(FiledRequest {
@@ -17355,7 +17765,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&payload(), "1401488").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("1401488"), "error names the old id");
@@ -17410,7 +17820,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.refile(&payload(), "1397357").unwrap(),
             Some(FiledRequest {
@@ -17449,7 +17859,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&payload(), "1397357").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("1397357"), "error names the old id");
@@ -17473,7 +17883,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&payload(), "1397357").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -17498,7 +17908,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&payload(), "1397357").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(http.post_calls().is_empty());
@@ -17508,12 +17918,16 @@ mod tests {
     fn refile_dry_run_returns_none_and_records_both_steps() {
         let http =
             with_factory_meta_recording_target(FakeHttp::new(), "devel:languages:python", "foo");
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = payload();
         assert_eq!(filing.refile(&payload, "1397357").unwrap(), None);
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
         assert!(http.post_calls().is_empty());
         assert_eq!(
             dry.plan(),
@@ -17534,7 +17948,7 @@ mod tests {
                     .to_string(),
                 "[dry-run] would: supersede all other open submit requests from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
                     .to_string(),
-                    "[dry-run] skipped: source-vs-base validators: no validator registry wired".to_string(),
+                    "[dry-run] skipped: source-vs-base validators: no package home:scarabeus_iv/foo".to_string(),
             ]
         );
     }
@@ -17574,7 +17988,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refile(&payload(), "1397357").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.context.contains("1400001"), "error names the new id");
@@ -17587,7 +18001,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert!(filing.refile(&payload(), "not-an-id").is_err());
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
@@ -17708,7 +18122,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&search_url, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = incident_payload();
         assert_eq!(filing.file_maintenance_incident(&payload).unwrap(), None);
         assert_eq!(http.get_calls().len(), 1);
@@ -17748,7 +18162,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = incident_payload();
         assert_eq!(
             filing.file_maintenance_incident(&payload).unwrap(),
@@ -17790,7 +18204,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -17851,7 +18265,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -17922,7 +18336,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -17979,7 +18393,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FiledForeignDuplicate);
         assert!(
@@ -18041,7 +18455,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file_forward(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FiledForeignDuplicate);
         assert!(
@@ -18103,7 +18517,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         assert!(
@@ -18156,7 +18570,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload())
@@ -18205,7 +18619,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload())
@@ -18250,7 +18664,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -18305,7 +18719,7 @@ mod tests {
         .unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload())
@@ -18371,7 +18785,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload())
@@ -18432,7 +18846,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -18490,7 +18904,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = MaintenanceIncidentPayload::new(
             "home:alice:branches:OBS_Maintained:foo",
             &["foo", "bar"],
@@ -18545,7 +18959,7 @@ mod tests {
         .unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -18600,7 +19014,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -18665,7 +19079,7 @@ mod tests {
         .unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -18725,7 +19139,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload())
@@ -18755,7 +19169,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -18788,7 +19202,7 @@ mod tests {
         .unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -18817,7 +19231,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -18849,7 +19263,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload_with_release_project())
@@ -18890,7 +19304,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload())
@@ -18933,7 +19347,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .refile_maintenance_incident(&incident_payload(), "1397357")
@@ -19039,7 +19453,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload())
@@ -19097,7 +19511,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_maintenance_incident(&incident_payload())
@@ -19136,7 +19550,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -19190,7 +19604,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = MaintenanceIncidentPayload::new(
             "home:alice:branches:OBS_Maintained:foo",
             &["foo", "bar"],
@@ -19245,7 +19659,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .refile_maintenance_incident(&incident_payload(), "1397357")
@@ -19291,7 +19705,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = incident_payload();
         assert_eq!(
             filing
@@ -19319,7 +19733,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .refile_maintenance_incident(&incident_payload(), "1397357")
             .unwrap_err();
@@ -19346,7 +19760,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .refile_maintenance_incident(&incident_payload(), "1397357")
             .unwrap_err();
@@ -19367,7 +19781,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .refile_maintenance_incident(&incident_payload(), "1397357")
             .unwrap_err();
@@ -19388,7 +19802,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .refile_maintenance_incident(&incident_payload(), "1397357")
             .unwrap_err();
@@ -19413,7 +19827,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .refile_maintenance_incident(&incident_payload(), "1397357")
             .unwrap_err();
@@ -19454,7 +19868,7 @@ mod tests {
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = release_payload();
         assert_eq!(filing.file_maintenance_release(&payload).unwrap(), None);
         assert_eq!(http.get_calls().len(), 2);
@@ -19494,7 +19908,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = release_payload();
         assert_eq!(
             filing.file_maintenance_release(&payload).unwrap(),
@@ -19533,7 +19947,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
@@ -19576,7 +19990,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = MaintenanceReleasePayload::new(
             "openSUSE:Maintenance:1234",
             &["foo.openSUSE_Leap_15.6_Update"],
@@ -19614,7 +20028,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = MaintenanceReleasePayload::new(
             "openSUSE:Maintenance:1234",
             &["bar.openSUSE_Leap_15.6_Update"],
@@ -19657,7 +20071,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
@@ -19696,7 +20110,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = MaintenanceReleasePayload::new(
             "openSUSE:Maintenance:1234",
             &["patchinfo"],
@@ -19723,7 +20137,7 @@ mod tests {
         let obs = ObsClient::new(&http);
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
@@ -19763,7 +20177,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = MaintenanceReleasePayload::new(
             "openSUSE:Maintenance:1234",
             &[
@@ -19814,7 +20228,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = MaintenanceReleasePayload::new(
             "openSUSE:Maintenance:1234",
             &["foo.bar.openSUSE_Leap_15.6_Update"],
@@ -19850,7 +20264,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = MaintenanceReleasePayload::new(
             "openSUSE:Maintenance:1234",
             &["foo.bar.openSUSE_Leap_15.6_Update"],
@@ -19896,7 +20310,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
@@ -19927,7 +20341,7 @@ mod tests {
             .with_get(&bar_search, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = plain_release_payload();
         assert_eq!(filing.file_release(&payload).unwrap(), None);
         assert_eq!(http.get_calls().len(), 2);
@@ -19955,7 +20369,7 @@ mod tests {
         let http = FakeHttp::new().with_get(&search_url, "<collection matches=\"0\"></collection>");
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = ReleasePayload::new("home:alice", &[], "Release everything")
             .expect("test release payload");
         assert_eq!(filing.file_release(&payload).unwrap(), None);
@@ -20009,7 +20423,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
             .expect("test release payload");
         assert_eq!(
@@ -20042,7 +20456,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = ReleasePayload::new("home:alice", &[], "Release everything")
             .expect("test release payload");
         assert_eq!(
@@ -20067,7 +20481,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
             .expect("test release payload");
         let err = filing.file_release(&payload).unwrap_err();
@@ -20103,7 +20517,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
             .expect("test release payload");
         let err = filing.file_release(&payload).unwrap_err();
@@ -20144,7 +20558,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file_change_devel(&change_devel_payload()).unwrap(),
             Some("1400001".to_string())
@@ -20167,7 +20581,7 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = ChangeDevelPayload::new(
             "devel:openSUSE:Factory",
             "hwdata",
@@ -20202,7 +20616,7 @@ mod tests {
         );
         let obs = ObsClient::new(&http);
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = ChangeDevelPayload::new(
             "devel:openSUSE:Factory",
             "hwdata",
@@ -20284,7 +20698,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_change_devel(&change_devel_payload())
             .unwrap_err();
@@ -20319,7 +20733,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_change_devel(&change_devel_payload())
             .unwrap_err();
@@ -20390,7 +20804,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing.file_add_role(&add_role_payload()).unwrap(),
             Some("1400001".to_string())
@@ -20409,7 +20823,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file_add_role(&add_role_payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.post_calls().is_empty());
@@ -20427,7 +20841,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let payload = AddRolePayload::new(
             "openSUSE:Factory",
             None,
@@ -20454,7 +20868,7 @@ mod tests {
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(true);
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert_eq!(filing.file_add_role(&add_role_payload()).unwrap(), None);
         assert_eq!(http.get_calls().len(), 1);
         assert!(http.post_calls().is_empty());
@@ -20499,7 +20913,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_delete_request(&delete_package_payload())
@@ -20556,7 +20970,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_delete_request(&delete_package_payload())
             .unwrap_err();
@@ -20578,7 +20992,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_delete_request(&delete_package_payload())
             .unwrap_err();
@@ -20604,7 +21018,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_delete_request(&delete_repository_payload())
@@ -20627,7 +21041,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_delete_request(&delete_package_payload())
             .unwrap_err();
@@ -20653,7 +21067,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert_eq!(
             filing
                 .file_delete_request(&delete_project_payload())
@@ -20676,7 +21090,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing
             .file_delete_request(&delete_project_payload())
             .unwrap_err();
@@ -20733,9 +21147,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_debug(debug);
+        let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -20793,9 +21205,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_debug(debug);
+        let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -20847,9 +21257,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_debug(debug);
+        let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
         assert_eq!(
             filing.file(&payload()).unwrap(),
             Some(FiledRequest {
@@ -20881,9 +21289,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_debug(debug);
+        let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
         let payload = incident_payload();
         assert_eq!(
             filing.file_maintenance_incident(&payload).unwrap(),
@@ -20917,9 +21323,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry)
-            .with_validators(Some(&registry))
-            .with_debug(debug);
+        let filing = SrFiling::new(&obs, &dry, registry).with_debug(debug);
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
@@ -21000,7 +21404,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file_forward(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("1365356"), "{}", err.context);
@@ -21011,54 +21415,37 @@ mod tests {
     }
 
     #[test]
-    fn file_forward_dry_run_refuses_a_foreign_open_forward() {
-        // The guard runs on the dry-run path too: a foreign open
-        // forward refuses the plan, like the live path, instead of
-        // printing "would file" for a filing the live guard would
-        // refuse.
-        let http = FakeHttp::new().with_get(
-            &forward_guard_search_url(),
-            &format!(
-                "<collection matches=\"1\">{}</collection>",
-                forward_request_xml(
-                    1365356,
-                    "alice",
-                    "home:scarabeus_iv",
-                    "devel:languages:python"
-                )
-            ),
-        );
-        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
-        let err = filing.file_forward(&payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err.context.contains("1365356"), "{}", err.context);
-        assert!(err.context.contains("alice"), "{}", err.context);
-        // The guard search ran; nothing was filed.
-        assert_eq!(http.get_calls().len(), 1);
-        assert!(http.post_calls().is_empty());
-        assert!(dry.plan().is_empty());
-    }
-
-    #[test]
-    fn file_forward_dry_run_without_credentials_skips_the_open_forward_check() {
-        // Without credentials a dry-run cannot run the guard search:
-        // the plan records the skip and still prints "would file".
-        let http = FakeHttp::new().with_get(
+    fn file_forward_dry_run_ignores_a_foreign_open_forward() {
+        // The guard runs live-only: a dry-run plan still prints
+        // "would file" for a filing the live guard would refuse.
+        let http = FakeHttp::new();
+        let http = http.with_get(
             &warnings_search_url("devel:languages:python", "foo"),
             "<collection matches=\"0\"></collection>",
         );
-        let obs = ObsClient::new(&http);
+        let http = http.with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry);
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         assert_eq!(filing.file_forward(&payload()).unwrap(), None);
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
+                    true
+                ),
+                (warnings_search_url("devel:languages:python", "foo"), true)
+            ]
+        );
         assert!(http.post_calls().is_empty());
         assert!(
-            dry.plan()
-                .iter()
-                .any(|line| line
-                    .contains("open-forward check skipped: no OBS credentials in dry-run")),
+            dry.plan().iter().any(|line| line.contains(
+                "would: supersede the open forward from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
+            )),
             "plan: {:?}",
             dry.plan()
         );
@@ -21090,7 +21477,7 @@ mod tests {
         .unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refuse_foreign_open_forward(&payload()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.context.contains("1365356"), "{}", err.context);
@@ -21115,7 +21502,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert!(filing.refuse_foreign_open_forward(&payload()).is_ok());
     }
 
@@ -21128,7 +21515,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert!(filing.refuse_foreign_open_forward(&payload()).is_ok());
     }
 
@@ -21148,7 +21535,7 @@ mod tests {
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry).with_validators(Some(&registry));
+        let filing = SrFiling::new(&obs, &dry, registry);
         assert!(filing.refuse_foreign_open_forward(&payload()).is_ok());
     }
 }

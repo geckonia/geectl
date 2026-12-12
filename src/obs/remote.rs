@@ -1063,6 +1063,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         return Ok(DirectoryListing {
             entries: Vec::new(),
             linkinfo: None,
+            link_error: None,
             serviceinfo: None,
             srcmd5,
         });
@@ -1115,6 +1116,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
         rest = &after_tag[end..];
     }
     let mut linkinfo = None;
+    let mut link_error = None;
     let mut rest = inner;
     while let Some(pos) = rest.find("<linkinfo") {
         let after_tag = &rest[pos + "<linkinfo".len()..];
@@ -1125,18 +1127,32 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             rest = after_tag;
             continue;
         }
+        // The tag end is scanned quote-aware: a `>` inside the
+        // free-form error text must not end the tag, or a broken
+        // link would read as unbroken.
         let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
-        if let (Some(project), Some(package)) =
-            (tag_attr(element, "project"), tag_attr(element, "package"))
-        {
-            // The first linkinfo wins: a listing carries at most one.
-            linkinfo = Some((xml_unescape(&project), xml_unescape(&package)));
-            break;
+        // A linkinfo can name its target and still carry an
+        // expansion error, so the error rides its own field. A
+        // linkinfo without a package points at the same package
+        // name in the parent project — the forward path defaults
+        // the missing package to the package the link lives in, so
+        // the listing does the same from its own `<directory
+        // name>`. A linkinfo without a project names no parent, so
+        // it carries no target.
+        link_error = tag_attr(element, "error").map(|value| xml_unescape(&value));
+        let project = tag_attr(element, "project").map(|value| xml_unescape(&value));
+        let package = tag_attr(element, "package").map(|value| xml_unescape(&value));
+        let own_package = tag_attr(open_tag, "name")
+            .map(|value| xml_unescape(&value))
+            .and_then(|name| name.split_once('/').map(|(_, package)| package.to_string()));
+        if let (Some(project), Some(package)) = (project, package.or(own_package)) {
+            linkinfo = Some((project, package));
         }
-        rest = &after_tag[end..];
+        // The first linkinfo wins: a listing carries at most one.
+        break;
     }
     // The service run state, when the listing carries one: the
     // first `<serviceinfo>` wins (a listing carries at most one). An
@@ -1226,6 +1242,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
     Ok(DirectoryListing {
         entries,
         linkinfo,
+        link_error,
         serviceinfo,
         srcmd5,
     })
@@ -14166,6 +14183,51 @@ mod tests {
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(listing.entries[0].name, "a>b.spec");
         assert_eq!(listing.entries[0].size, Some(123));
+    }
+
+    #[test]
+    fn directory_listing_parses_the_link_error_and_defaults_the_package() {
+        // The error rides its own field: a linkinfo can name its
+        // target and still carry an expansion error.
+        let listing = parse_directory(
+            "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(
+            listing.linkinfo,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(listing.link_error.as_deref(), Some("expansion failed"));
+        // A linkinfo without a package points at the same package
+        // in the parent project, from the `<directory name>`.
+        let listing = parse_directory(
+            "<directory name=\"home:Admin/foo\"><linkinfo project=\"openSUSE:Factory\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(
+            listing.linkinfo,
+            Some(("openSUSE:Factory".to_string(), "foo".to_string()))
+        );
+        assert_eq!(listing.link_error, None);
+        // A linkinfo without a project names no target, but its
+        // error still reads.
+        let listing = parse_directory(
+            "<directory name=\"home:Admin/foo\"><linkinfo error=\"no project\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(listing.linkinfo, None);
+        assert_eq!(listing.link_error.as_deref(), Some("no project"));
+        // A `>` inside the error text does not end the tag: the
+        // tag end is scanned quote-aware.
+        let listing = parse_directory(
+            "<directory name=\"home:Admin/foo\"><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"a > b\"/></directory>",
+        )
+        .unwrap();
+        assert_eq!(listing.link_error.as_deref(), Some("a > b"));
+        // No linkinfo at all: no target, no error.
+        let listing = parse_directory("<directory name=\"home:Admin/foo\"></directory>").unwrap();
+        assert_eq!(listing.linkinfo, None);
+        assert_eq!(listing.link_error, None);
     }
 
     #[test]

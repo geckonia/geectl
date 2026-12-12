@@ -1455,10 +1455,12 @@ pub struct PullRequestClient<'a> {
     /// error — the actionable cause, not a shrug.
     gitea_client_error: Option<GeectlError>,
     /// The source-vs-base validator registry the OBS-arm filings
-    /// run: `None` (the default) refuses a live filing — the check
-    /// is mandatory on the live path — and records the skip on a
-    /// dry-run plan instead. The CLI wires the built-in registry.
-    validators: Option<&'a ValidatorRegistry>,
+    /// run: the client owns it, and a filing without one refuses
+    /// instead of silently skipping every source-vs-base check —
+    /// the check is mandatory at filing, so the registry is wired
+    /// by the CLI on every filing client, never left to the filing
+    /// site. A client built for reads carries none.
+    validators: Option<ValidatorRegistry>,
 }
 
 impl<'a> PullRequestClient<'a> {
@@ -1516,12 +1518,25 @@ impl<'a> PullRequestClient<'a> {
     }
 
     /// Wire the source-vs-base validator registry the OBS-arm
-    /// filings run. `None` (the default) refuses a live filing
-    /// and records the skip on a dry-run plan — see
+    /// filings run: the filing check is mandatory, so a client
+    /// that files without one refuses instead of silently skipping
+    /// every source-vs-base check — see
     /// [`SrFiling::check_source_validators`].
-    pub fn with_validators(mut self, validators: Option<&'a ValidatorRegistry>) -> Self {
-        self.validators = validators;
+    pub fn with_validators(mut self, validators: ValidatorRegistry) -> Self {
+        self.validators = Some(validators);
         self
+    }
+
+    /// The validator registry for a filing: a client built for
+    /// reads carries none, and a filing from it refuses instead
+    /// of skipping the check.
+    fn validators_for_filing(&self) -> Result<&ValidatorRegistry, GeectlError> {
+        self.validators.as_ref().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                "cannot file a submission without a source-vs-base validator registry: wire one with with_validators",
+            )
+        })
     }
 
     /// The OBS backend client, when configured.
@@ -2655,7 +2670,7 @@ impl<'a> PullRequestClient<'a> {
                         &id.to_string(),
                         options.forward_message,
                         options.allow_missing_factory_deps,
-                        self.validators,
+                        self.validators_for_filing()?,
                         dry_run,
                     )
                     .map(MergeForwardOutcome::Obs)
@@ -2800,7 +2815,7 @@ impl<'a> PullRequestClient<'a> {
                 Some(&inputs.forward_line),
                 &inputs.changes_entry,
                 allowed_missing_factory_deps,
-                self.validators,
+                self.validators_for_filing()?,
                 &dry_run,
             )?;
         }
@@ -2842,7 +2857,7 @@ impl<'a> PullRequestClient<'a> {
                 Some(&inputs.forward_line),
                 &inputs.changes_entry,
                 allowed_missing_factory_deps,
-                self.validators,
+                self.validators_for_filing()?,
                 &dry_run,
             ),
             None => Ok(ForwardActionResult::Skipped {
@@ -3183,7 +3198,7 @@ impl<'a> PullRequestClient<'a> {
         match target {
             SubmitTarget::Obs(payload) => {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
-                let filing = SrFiling::new(obs, dry_run)
+                let filing = SrFiling::new(obs, dry_run, self.validators_for_filing()?.clone())
                     .with_debug(self.debug.clone())
                     .with_scm_head(self.gitea.map(|gitea| gitea as &dyn ScmHead))
                     .with_scm_head_resolver(self.scm_head_resolver)
@@ -3192,7 +3207,6 @@ impl<'a> PullRequestClient<'a> {
                             .or_else(|| self.gitea.map(|gitea| gitea as &dyn OpenPrReader)),
                     )
                     .with_gitea_client_error(self.gitea_client_error.clone())
-                    .with_validators(self.validators)
                     .with_allowed_missing_factory_deps(allowed_missing_factory_deps);
                 let filed = filing.file(payload)?;
                 let warnings = filing.open_submission_warnings();
@@ -3294,7 +3308,8 @@ impl<'a> PullRequestClient<'a> {
         match target {
             MaintenanceTarget::Obs(payload) => {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
-                let filing = SrFiling::new(obs, dry_run).with_debug(self.debug.clone());
+                let filing = SrFiling::new(obs, dry_run, ValidatorRegistry::new())
+                    .with_debug(self.debug.clone());
                 let filed = filing.file_maintenance_incident(payload)?;
                 let Some(filed) = filed else {
                     return Ok(None);
@@ -9686,22 +9701,33 @@ please fix this</comment></comments>"#,
     #[test]
     fn submit_obs_dry_run_files_nothing() {
         let http = FakeHttp::new().with_get("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>")
-        .with_get(&warnings_search_url("devel:languages:python", "foo"), "<collection matches=\"1\"><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>");
+        .with_get(&warnings_search_url("devel:languages:python", "foo"), "<collection matches=\"1\"><request id=\"1398493\" creator=\"someone_else\"><action type=\"submit\"><source project=\"home:other\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /></request></collection>")
+        .with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
         let obs = obs_client(&http);
         let dry_run = DryRun::new(true);
         let (submitted, warnings, _) = act_client(Some(&obs), None)
+            .with_validators(ValidatorRegistry::new())
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &dry_run)
             .unwrap();
         assert!(submitted.is_none());
         assert_eq!(warnings.len(), 1);
         // The devel-target check read the Factory meta and the
         // filing warnings search read the open requests; nothing
-        // was filed: no POST.
+        // was filed: no POST. The validator check reads the source
+        // listing between the Factory meta and the warnings search;
+        // the package is not canned, so the check records the skip.
         assert_eq!(
             http.get_calls(),
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
                     true
                 ),
                 (warnings_search_url("devel:languages:python", "foo"), true),
@@ -9751,7 +9777,7 @@ please fix this</comment></comments>"#,
         let obs = obs_client(&http);
         let registry = ValidatorRegistry::new();
         let (submitted, _, warnings_skipped) = act_client(Some(&obs), None)
-            .with_validators(Some(&registry))
+            .with_validators(registry)
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .unwrap();
         let submitted = submitted.unwrap();
@@ -10380,11 +10406,16 @@ please fix this</comment></comments>"#,
                     "https://src.opensuse.org/adamm/squid#factory",
                 ),
             )
-            .with_get_error(&open_prs_url("adamm", "squid"), ErrorKind::ServerError);
+            .with_get_error(&open_prs_url("adamm", "squid"), ErrorKind::ServerError)
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                ErrorKind::NotFound,
+            );
         let obs = obs_client(&http);
         let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
         let dry_run = DryRun::new(true);
         let (submitted, warnings, _) = act_client(Some(&obs), Some(&gitea))
+            .with_validators(ValidatorRegistry::new())
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &dry_run)
             .unwrap();
         assert!(submitted.is_none());
@@ -10445,7 +10476,7 @@ please fix this</comment></comments>"#,
         let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
         let registry = ValidatorRegistry::new();
         let (submitted, warnings, warnings_skipped) = act_client(Some(&obs), Some(&gitea))
-            .with_validators(Some(&registry))
+            .with_validators(registry)
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .unwrap();
         assert!(submitted.is_some());
@@ -10509,7 +10540,7 @@ please fix this</comment></comments>"#,
         let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
         let registry = ValidatorRegistry::new();
         let (submitted, warnings, warnings_skipped) = act_client(Some(&obs), Some(&gitea))
-            .with_validators(Some(&registry))
+            .with_validators(registry)
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .unwrap();
         assert!(submitted.is_some());
@@ -11407,6 +11438,7 @@ please fix this</comment></comments>"#,
             );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
+            .with_validators(ValidatorRegistry::new())
             .merge_with_forward(&obs_ref(), &merge_options(), &DryRun::new(false))
             .unwrap();
         assert_eq!(outcome.status, Some(PullRequestStatus::Merged));
@@ -11468,6 +11500,7 @@ please fix this</comment></comments>"#,
             );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
+            .with_validators(ValidatorRegistry::new())
             .merge_with_forward(&obs_ref(), &merge_options(), &DryRun::new(false))
             .unwrap();
         assert!(outcome.status.is_none());
@@ -12116,9 +12149,14 @@ please fix this</comment></comments>"#,
             .with_get(
                 &warnings_search_url("home:devel", "foo"),
                 "<collection matches=\"0\"></collection>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo",
+                ErrorKind::NotFound,
             );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
+            .with_validators(ValidatorRegistry::new())
             .submit_from_checkout(&wc, &obs_submit_filing(), None, None, &DryRun::new(true))
             .unwrap();
         assert_eq!(outcome.submitted, None);
@@ -12130,10 +12168,11 @@ please fix this</comment></comments>"#,
         assert_eq!(payload.target_project(), "home:devel");
         assert_eq!(payload.target_package(), "foo");
         assert!(http.post_calls().is_empty());
-        // The checkout listing read ran, then the filing warnings
-        // search read the open requests; the Factory-record arm is
-        // skipped for a home target.
-        assert_eq!(http.get_calls().len(), 2);
+        // The checkout listing read ran, then the validator check
+        // read the source listing, then the filing warnings search
+        // read the open requests; the Factory-record arm is skipped
+        // for a home target.
+        assert_eq!(http.get_calls().len(), 3);
     }
 
     #[test]
@@ -12177,7 +12216,7 @@ please fix this</comment></comments>"#,
         let obs = obs_client(&http);
         let registry = ValidatorRegistry::new();
         let outcome = act_client(Some(&obs), None)
-            .with_validators(Some(&registry))
+            .with_validators(registry)
             .submit_from_checkout(&wc, &obs_submit_filing(), None, None, &DryRun::new(false))
             .unwrap();
         assert_eq!(
@@ -12321,7 +12360,7 @@ please fix this</comment></comments>"#,
         filing.allow_missing_factory_deps = vec!["baz".to_string()];
         let registry = ValidatorRegistry::new();
         let outcome = act_client(Some(&obs), None)
-            .with_validators(Some(&registry))
+            .with_validators(registry)
             .submit_from_checkout(&wc, &filing, None, None, &DryRun::new(false))
             .unwrap();
         assert_eq!(

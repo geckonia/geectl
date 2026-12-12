@@ -1119,7 +1119,7 @@ fn submit(
                     .with_open_pr_reader(gitea.as_ref().map(|g| g as &dyn OpenPrReader))
                     .with_gitea_client_error(gitea_error)
                     .with_scm_head_resolver(if live { Some(&resolve_scm_head) } else { None })
-                    .with_validators(Some(&validators));
+                    .with_validators(validators);
                 let outcome = client.submit_from_checkout(&wc, &filing, None, None, &dry_run)?;
                 record_submitted_request(&wc.root, &outcome.submitted);
                 Ok((
@@ -1576,7 +1576,7 @@ fn merge_obs(
         let validators = ValidatorRegistry::new();
         let client = PullRequestClient::new(Some(obs), None)
             .with_debug(debug.clone())
-            .with_validators(Some(&validators));
+            .with_validators(validators);
         let outcome = client.merge_with_forward(
             &reference,
             &MergeOptions {
@@ -1683,7 +1683,7 @@ fn merge_gitea(
         let validators = ValidatorRegistry::new();
         let client = PullRequestClient::new(obs.as_ref(), Some(gitea))
             .with_debug(debug.clone())
-            .with_validators(Some(&validators));
+            .with_validators(validators);
         let outcome = client.merge_with_forward(
             &reference,
             &MergeOptions {

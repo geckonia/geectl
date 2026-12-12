@@ -465,8 +465,7 @@ fn submit_action(
 fn file_live_request(client: &ObsClient<'_>, version: &str) -> (String, String) {
     let (source_project, target_project, package) = setup_branch(client);
     let dry = DryRun::new(false);
-    let registry = ValidatorRegistry::new();
-    let filing = SrFiling::new(client, &dry).with_validators(Some(&registry));
+    let filing = SrFiling::new(client, &dry, ValidatorRegistry::new());
     let payload = live_payload(&source_project, &package, &target_project, version);
     let id = filing
         .file(&payload)
@@ -499,8 +498,7 @@ fn file_live_request_with_file(
             DevelGuardBypass::Enforce,
         )
         .expect("upload a file into the source branch on the live instance");
-    let registry = ValidatorRegistry::new();
-    let filing = SrFiling::new(client, &dry).with_validators(Some(&registry));
+    let filing = SrFiling::new(client, &dry, ValidatorRegistry::new());
     let payload = live_payload(&source_project, &package, &target_project, version);
     let id = filing
         .file(&payload)
@@ -791,8 +789,7 @@ fn live_filed_request_shows_up_on_server() {
     let client = live_client_authed(&base);
     let (source_project, target_project, package) = setup_branch(&client);
     let dry = DryRun::new(false);
-    let registry = ValidatorRegistry::new();
-    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = live_payload(&source_project, &package, &target_project, "2.0");
     let id = filing
         .file(&payload)
@@ -888,8 +885,7 @@ fn live_without_cleanup_from_branch_project_files_explicit_update() {
         )
         .expect("upload the .changes file to the branch on the live instance");
     let dry = DryRun::new(false);
-    let registry = ValidatorRegistry::new();
-    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = live_payload(&branch_project, &package, &origin_project, "2.0");
     let id = filing
         .file(&payload)
@@ -943,8 +939,7 @@ fn live_refile_supersedes_and_deletes_on_server() {
     let client = live_client_authed(&base);
     let (source_a, target_project, package) = setup_branch(&client);
     let dry = DryRun::new(false);
-    let registry = ValidatorRegistry::new();
-    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let id1 = filing
         .file(&live_payload(&source_a, &package, &target_project, "2.0"))
         .expect("file the first submit request on the live instance")
@@ -1029,8 +1024,7 @@ fn live_file_supersedes_only_the_same_hop_open_sr() {
     let client = live_client_authed(&base);
     let (source_a, target_project, package) = setup_branch(&client);
     let dry = DryRun::new(false);
-    let registry = ValidatorRegistry::new();
-    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let id1 = filing
         .file(&live_payload(&source_a, &package, &target_project, "2.0"))
         .expect("file the first submit request on the live instance")
@@ -1233,8 +1227,7 @@ fn live_accept_lands_target_package_on_server() {
     let client = live_client_authed(&base);
     let (source_project, target_project, package) = setup_branch(&client);
     let dry = DryRun::new(false);
-    let registry = ValidatorRegistry::new();
-    let filing = SrFiling::new(&client, &dry).with_validators(Some(&registry));
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = live_payload(&source_project, &package, &target_project, "2.0");
     let id = filing
         .file(&payload)
@@ -5106,6 +5099,12 @@ mod tests {
                 let text = String::from_utf8_lossy(&buf);
                 let body = if text.contains("/search/request") {
                     "<collection matches=\"0\"></collection>"
+                } else if text.contains("/source/home:geectl-live/foo HTTP/") {
+                    // The filing's validator check reads the source
+                    // listing: the stub has no package there, so it
+                    // answers an empty directory and the check records
+                    // the no-.spec skip instead of failing the parse.
+                    "<directory name=\"home:geectl-live/foo\"></directory>"
                 } else {
                     "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>"
                 };
@@ -5130,7 +5129,7 @@ mod tests {
         )
         .unwrap();
         let dry = DryRun::default();
-        let filing = SrFiling::new(&client, &dry);
+        let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
         let payload = SrPayload::new(
             "home:geectl-live",
             "foo",
@@ -5624,7 +5623,7 @@ fn live_change_devel_accept_sets_devel_on_server() {
     let target_project = create_source_branch(&client, &package);
     let devel_project = create_source_branch(&client, &package);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = ChangeDevelPayload::new(
         &devel_project,
         &package,
@@ -5785,7 +5784,7 @@ fn live_delete_accept_deletes_package_on_server() {
     let package = live_package();
     let project = create_source_branch(&client, &package);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = DeletePayload::new(
         &project,
         DeleteTarget::Package(package.clone()),
@@ -5940,7 +5939,7 @@ fn live_delete_with_accept_at_stores_timer_on_server() {
     let package = live_package();
     let project = create_source_branch(&client, &package);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = DeletePayload::new(
         &project,
         DeleteTarget::Package(package.clone()),
@@ -6099,7 +6098,7 @@ fn live_maintenance_incident_accept_creates_incident_on_server() {
     let client = live_client_authed(&base);
     let (source_project, target_project, release_project, package) = setup_incident(&client, &base);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let id = filing
         .file_maintenance_incident(&incident_payload(
             &source_project,
@@ -6152,7 +6151,7 @@ fn live_maintenance_incident_filed_and_dedup_on_server() {
     let client = live_client_authed(&base);
     let (source_project, target_project, release_project, package) = setup_incident(&client, &base);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = incident_payload(&source_project, &package, &target_project, &release_project);
     let id = filing
         .file_maintenance_incident(&payload)
@@ -6241,7 +6240,7 @@ fn live_maintenance_incident_refile_supersedes_on_server() {
     let client = live_client_authed(&base);
     let (source_a, target_project, release_project, package) = setup_incident(&client, &base);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let id1 = filing
         .file_maintenance_incident(&incident_payload(
             &source_a,
@@ -6348,7 +6347,7 @@ fn live_maintenance_incident_without_release_project_resolves_via_link_on_server
     // instance models a production one.
     set_project_attribute(&base, &target_project, "OBS", "MaintenanceProject");
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = MaintenanceIncidentPayload::new(
         &source_project,
         &[&package],
@@ -6412,7 +6411,7 @@ fn live_maintenance_incident_without_release_project_resolves_via_link_on_server
 fn setup_release(client: &ObsClient<'_>, base: &str) -> (String, String, String, String) {
     let (source_project, target_project, release_project, package) = setup_incident(client, base);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(client, &dry);
+    let filing = SrFiling::new(client, &dry, ValidatorRegistry::new());
     let id = filing
         .file_maintenance_incident(&incident_payload(
             &source_project,
@@ -6464,7 +6463,7 @@ fn live_maintenance_release_filed_and_dedup_on_server() {
     let (incident_project, incident_package, release_project, package) =
         setup_release(&client, &base);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = release_payload(&incident_project, &incident_package, &release_project);
     let id = filing
         .file_maintenance_release(&payload)
@@ -6527,7 +6526,7 @@ fn live_maintenance_release_accept_lands_package_on_server() {
     let (incident_project, incident_package, release_project, package) =
         setup_release(&client, &base);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let id = filing
         .file_maintenance_release(&release_payload(
             &incident_project,
@@ -6596,7 +6595,7 @@ fn live_file_release_filed_and_dedup_on_server() {
     let client = live_client_authed(&base);
     let (source_project, target_project, package) = setup_release_filing(&client, &base);
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = ReleasePayload::new(
         &source_project,
         &[&package],
@@ -6697,7 +6696,7 @@ fn live_file_release_project_level_expands_and_blocks_package_refile() {
         ),
     );
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let payload = ReleasePayload::new(&source_project, &[], "Release everything: live test")
         .expect("live project-level release payload");
     let id = filing
@@ -9358,7 +9357,7 @@ fn live_file_add_role_files_and_reads_back() {
     )
     .expect("build the add-role payload");
     let dry = DryRun::new(false);
-    let filing = SrFiling::new(&client, &dry);
+    let filing = SrFiling::new(&client, &dry, ValidatorRegistry::new());
     let id = filing
         .file_add_role(&payload)
         .expect("file the add-role request on the live instance")
@@ -9689,8 +9688,7 @@ fn live_working_copy_submit_files_a_request() {
         "2.0",
     ));
     let registry = ValidatorRegistry::new();
-    let pr_client =
-        PullRequestClient::new(Some(&client), None).with_validators(Some(&registry));
+    let pr_client = PullRequestClient::new(Some(&client), None).with_validators(registry);
     let (submitted, _, _) = pr_client
         .submit(&target, &[], &DryRun::new(false))
         .expect("submit from the working copy");
