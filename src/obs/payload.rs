@@ -5244,7 +5244,7 @@ impl<'a> SrFiling<'a> {
                     .entries
                     .iter()
                     .map(|entry| entry.name.as_str())
-                    .filter(|name| name.ends_with(".spec"))
+                    .filter(|name| has_suffix_ci(name, ".spec"))
                     .collect();
                 specs.sort_unstable();
                 // The listing advertised these specs: a read that
@@ -5313,7 +5313,7 @@ impl<'a> SrFiling<'a> {
             .entries
             .iter()
             .map(|entry| entry.name.as_str())
-            .filter(|name| name.ends_with(".spec") && !read.contains(name))
+            .filter(|name| has_suffix_ci(name, ".spec") && !read.contains(name))
             .collect();
         specs.sort_unstable();
         for spec in specs {
@@ -10725,6 +10725,70 @@ mod tests {
     }
 
     #[test]
+    fn new_dep_in_uppercase_spec_refuses() {
+        // The source carries only `FOO.SPEC`, adding `Requires:
+        // baz` over the target: the gate reads the uppercase
+        // spec, so the filing is refused for the missing dep —
+        // a case-sensitive filter would skip the check and file.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"FOO.SPEC\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/FOO.SPEC",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`baz`"), "{}", err.context);
+        assert!(
+            err.context.contains("--allow-missing-factory-dep baz"),
+            "refusal names the opt-out: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn new_deps_missing_from_factory_refuse() {
         // The source adds `Requires: baz` and `Requires: qux`:
         // neither is in Factory, so the filing is refused before
@@ -10962,6 +11026,70 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
         assert_eq!(http.get_calls().len(), 7);
+    }
+
+    #[test]
+    fn new_dep_in_uppercase_second_spec_refuses() {
+        // The source ships two specs: foo.spec carries only the
+        // old dep, BAR.SPEC adds `Requires: baz` — the union
+        // reads the uppercase second spec, so the filing is
+        // refused for the dep the first spec never names.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
+            .unwrap();
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"BAR.SPEC\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/BAR.SPEC",
+                "Name: bar\nVersion: 2.0\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let http = http.with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing.file(&factory_payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`baz`"), "{}", err.context);
+        assert!(
+            err.context.contains("--allow-missing-factory-dep baz"),
+            "refusal names the opt-out: {}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]

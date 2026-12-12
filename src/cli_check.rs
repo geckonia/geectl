@@ -66,6 +66,7 @@ use crate::obs::RevisionSpec;
 use crate::rpm::{
     count_shared_paths, find_install_conflicts, read_rpm, render_conflict, InstallConflict, RpmFile,
 };
+use crate::text::has_suffix_ci;
 use crate::working_copy::md5_of_file;
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -444,7 +445,7 @@ fn source_files(
         .collect();
     let spec_names: Vec<String> = files
         .iter()
-        .filter(|name| name.ends_with(".spec"))
+        .filter(|name| has_suffix_ci(name, ".spec"))
         .cloned()
         .collect();
     if spec_names.is_empty() {
@@ -615,7 +616,7 @@ fn resolves_via_obscpio_for_name(local: &str, committed: &HashMap<String, String
     }
     let Some(suffix) = TARBALL_SUFFIXES
         .iter()
-        .find(|suffix| local.ends_with(*suffix))
+        .find(|suffix| has_suffix_ci(local, suffix))
     else {
         return false;
     };
@@ -861,7 +862,7 @@ fn source_urls_remote(
         .entries
         .iter()
         .map(|entry| entry.name.clone())
-        .filter(|name| name.ends_with(".spec"))
+        .filter(|name| has_suffix_ci(name, ".spec"))
         .collect();
     if spec_names.is_empty() {
         return Err(GeectlError::new(
@@ -938,7 +939,7 @@ fn source_urls_dir(
     }
     let mut spec_names: Vec<String> = names
         .iter()
-        .filter(|name| name.ends_with(".spec"))
+        .filter(|name| has_suffix_ci(name, ".spec"))
         .cloned()
         .collect();
     // `read_dir` order is filesystem-dependent: sort so the
@@ -1829,6 +1830,15 @@ mod tests {
             err.to_string().contains("1 outcome(s) for 2 URL(s)"),
             "error names both counts: {err}"
         );
+    }
+
+    #[test]
+    fn resolves_via_obscpio_for_name_matches_the_tarball_suffix_case_insensitively() {
+        let mut committed = HashMap::new();
+        committed.insert("_service".to_string(), "x".to_string());
+        committed.insert("foo-2.0.obscpio".to_string(), "y".to_string());
+        assert!(resolves_via_obscpio_for_name("foo-2.0.TAR.GZ", &committed));
+        assert!(resolves_via_obscpio_for_name("foo-2.0.tar.gz", &committed));
     }
 
     #[test]

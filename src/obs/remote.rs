@@ -2761,7 +2761,7 @@ impl<'a> ObsClient<'a> {
             .entries
             .iter()
             .map(|entry| entry.name.as_str())
-            .filter(|name| name.ends_with(".spec"))
+            .filter(|name| has_suffix_ci(name, ".spec"))
             .collect();
         match specs.as_slice() {
             [] => Ok(None),
