@@ -26,7 +26,6 @@ use crate::changelog::changes::{
     normalize_changes_content_checked, parse_changes, separator_line, weekday_abbr, Header,
 };
 use crate::changelog::news::NewsSection;
-use crate::changelog::spec::parse_spec;
 use crate::changelog::validate::{
     archive_stem, is_archive_file, is_mechanical_bullet, mentions_signal_handling, PackageSnapshot,
 };
@@ -254,19 +253,13 @@ fn update_bullet_version(text: &str) -> Option<String> {
 
 /// Whether the local version is new relative to the baseline: the target spec when given, else the version the local `.changes` already documents.
 pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>) -> bool {
-    let spec_names = local.spec_names();
-    let local_spec = spec_names
-        .first()
-        .map(|name| parse_spec(&local.files[*name]));
+    let local_spec = local.first_spec();
     let Some(new_version) = local_spec.as_ref().and_then(|spec| spec.version.clone()) else {
         return false;
     };
     match target {
         Some(target) => {
-            let target_spec = target
-                .spec_names()
-                .first()
-                .map(|name| parse_spec(&target.files[*name]));
+            let target_spec = target.first_spec();
             let old_version = target_spec.as_ref().and_then(|spec| spec.version.clone());
             match old_version {
                 Some(old) => VersionKey::new(&old) != VersionKey::new(&new_version),
@@ -277,11 +270,7 @@ pub fn version_is_new(local: &PackageSnapshot, target: Option<&PackageSnapshot>)
             // No target: the baseline is the version the local `.changes` already documents, preferring the file matching the spec —
             // in a multibuild tree the alphabetically-first changes file may belong to another subpackage.
             let mut names = local.changes_names();
-            if let Some(stem) = spec_names
-                .first()
-                .and_then(|name| name.strip_suffix(".spec"))
-            {
-                let preferred = format!("{stem}.changes");
+            if let Some(preferred) = local.first_spec_changes_name() {
                 if let Some(pos) = names.iter().position(|name| *name == preferred.as_str()) {
                     let name = names.remove(pos);
                     names.insert(0, name);
@@ -323,16 +312,8 @@ pub fn generate(
     let mut bullets: Vec<String> = Vec::new();
     let mut slots = 0;
 
-    let spec_names = local.spec_names();
-    let local_spec = spec_names
-        .first()
-        .map(|name| parse_spec(&local.files[*name]));
-    let target_spec = target.and_then(|target| {
-        target
-            .spec_names()
-            .first()
-            .map(|name| parse_spec(&target.files[*name]))
-    });
+    let local_spec = local.first_spec();
+    let target_spec = target.and_then(|target| target.first_spec());
     let new_version = local_spec.as_ref().and_then(|spec| spec.version.clone());
     let version_changed = version_is_new(local, target);
     // Signal handling is fixed, never documented in `.changes`:
