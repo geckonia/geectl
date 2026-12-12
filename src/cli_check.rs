@@ -1969,6 +1969,25 @@ mod tests {
             downloader.seen.borrow().as_slice(),
             ["https://example.com/foo-2.0.tar.gz".to_string()]
         );
+        // The spec read rides `get_bytes`, not `get`: it is
+        // canned with `with_get`, which answers either route, so
+        // only the call log pins it.
+        let spec_url = "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7";
+        assert!(
+            http.get_bytes_calls()
+                .iter()
+                .any(|(called, _)| called == spec_url),
+            "the spec read rides get_bytes: {:?}",
+            http.get_bytes_calls()
+        );
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(called, _)| called == spec_url),
+            "the spec read must not ride get: {:?}",
+            http.get_calls()
+        );
     }
 
     #[test]
