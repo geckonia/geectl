@@ -981,7 +981,7 @@ pub(crate) fn parse_package_names(body: &str) -> Result<Vec<String>, GeectlError
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let tag = &after_tag[..end];
@@ -1006,7 +1006,7 @@ pub(crate) fn parse_revision(body: &str) -> Option<u64> {
     // The revision number is the `rev` attribute of this element, not
     // text after it — and it must be the `rev` attribute, not a longer
     // name that ends in it (`vrev="3"` is not `rev`).
-    let end = after_tag.find('>')?;
+    let end = find_tag_end(after_tag)?;
     let element = &after_tag[..end];
     let mut rest = element;
     while let Some(pos) = rest.find("rev=") {
@@ -1044,7 +1044,7 @@ fn staged_revision_ok(body: &str) -> bool {
     if !(first.is_whitespace() || first == '/' || first == '>') {
         return false;
     }
-    let Some(end) = after_tag.find('>') else {
+    let Some(end) = find_tag_end(after_tag) else {
         return false;
     };
     tag_attr(&after_tag[..end], "rev").as_deref() == Some("repository")
@@ -1172,7 +1172,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
             rest = &after_tag[first.len_utf8()..];
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
@@ -1193,7 +1193,7 @@ fn parse_commitfilelist_response(body: &str) -> Result<CommitFilelistResponse, G
     let service_running = match inner.find("<serviceinfo") {
         Some(pos) => {
             let after_tag = &inner[pos + "<serviceinfo".len()..];
-            let Some(end) = after_tag.find('>') else {
+            let Some(end) = find_tag_end(after_tag) else {
                 return Err(malformed());
             };
             tag_attr(&after_tag[..end], "code").as_deref() == Some("running")
@@ -1323,9 +1323,11 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             rest = after_tag;
             continue;
         }
-        // The element ends at the first `>`: an unterminated entry is
-        // a malformed listing, not a skippable element.
-        let Some(end) = after_tag.find('>') else {
+        // The element ends at the first `>` outside a quoted attribute
+        // value: a `>` inside a file name must not end the tag early.
+        // An unterminated entry is a malformed listing, not a
+        // skippable element.
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
@@ -1358,7 +1360,7 @@ pub(crate) fn parse_directory(body: &str) -> Result<DirectoryListing, GeectlErro
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
@@ -1564,7 +1566,7 @@ pub(crate) fn parse_history(body: &str) -> Result<Vec<HistoryEntry>, GeectlError
             rest = after_tag;
             continue;
         }
-        let Some(end) = after_tag.find('>') else {
+        let Some(end) = find_tag_end(after_tag) else {
             return Err(malformed());
         };
         let element = &after_tag[..end];
@@ -14837,6 +14839,20 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef")
         );
         assert!(listing.entries.is_empty());
+    }
+
+    #[test]
+    fn directory_listing_reads_an_entry_name_carrying_a_gt() {
+        // A `>` inside a quoted attribute value does not end the tag:
+        // a file named `a>b.spec` is legal in OBS, and the listing
+        // must read it instead of failing as malformed.
+        let listing = parse_directory(
+            "<directory name=\"foo\"><entry name=\"a>b.spec\" size=\"123\" mtime=\"1700000000\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>",
+        )
+        .unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "a>b.spec");
+        assert_eq!(listing.entries[0].size, Some(123));
     }
 
     #[test]
