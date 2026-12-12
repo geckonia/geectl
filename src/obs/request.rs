@@ -3980,6 +3980,25 @@ impl<'a> ObsClient<'a> {
         action
     }
 
+    /// Refuse unless `request` is accepted: only an accepted
+    /// request can be {verb}. The dry-run gating stays at the
+    /// caller: `forward_request` refuses regardless of mode, while
+    /// `cleanup_accepted_request` gates on live mode because in
+    /// dry-run the accept is only planned.
+    fn require_accepted(request: &Request, verb: &str) -> Result<(), GeectlError> {
+        if request.state.name != RequestState::Accepted {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "only an accepted request can be {verb}: request {} is {}",
+                    request.id,
+                    request.state.name.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Forward an accepted submit request to the next project of
     /// each submit action's target package: its link parent, or
     /// openSUSE:Factory when the target has no link and the
@@ -4032,16 +4051,7 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<ForwardResult, GeectlError> {
         let request = self.show_request(id)?;
-        if request.state.name != RequestState::Accepted {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "only an accepted request can be forwarded: request {} is {}",
-                    request.id,
-                    request.state.name.as_str()
-                ),
-            ));
-        }
+        Self::require_accepted(&request, "forwarded")?;
         let forward_line = ForwardLine::for_request(request.id, &request.creator);
         let forwarded_description = forward_line.with_body(&request.description);
         // An explicit override is authoritative: it is used as
@@ -4265,15 +4275,8 @@ impl<'a> ObsClient<'a> {
         dry_run: &DryRun,
     ) -> Result<AcceptCleanup, GeectlError> {
         let request = self.show_request(id)?;
-        if dry_run.live() && request.state.name != RequestState::Accepted {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "only an accepted request can be cleaned up: request {} is {}",
-                    request.id,
-                    request.state.name.as_str()
-                ),
-            ));
+        if dry_run.live() {
+            Self::require_accepted(&request, "cleaned up")?;
         }
         let mut seen: Vec<(String, String)> = Vec::new();
         let mut outcomes = Vec::new();
