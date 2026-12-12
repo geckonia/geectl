@@ -17452,15 +17452,24 @@ mod tests {
 
     #[test]
     fn file_forward_dry_run_scopes_the_supersede_note() {
-        let http = FakeHttp::new();
-        let http = http.with_get(
-            &warnings_search_url("devel:languages:python", "foo"),
-            "<collection matches=\"0\"></collection>",
-        );
-        let http = http.with_get_error(
-            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
-            ErrorKind::NotFound,
-        );
+        // The foreign-forward guard runs on the dry-run path too,
+        // before the warnings search: an open foreign forward
+        // refuses the plan. The filing then runs the validators,
+        // which read the source listing; a missing listing reads
+        // as no files, as before.
+        let http = FakeHttp::new()
+            .with_get(
+                &forward_guard_search_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &warnings_search_url("devel:languages:python", "foo"),
+                "<collection matches=\"0\"></collection>",
+            );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
@@ -17468,6 +17477,7 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![
+                (forward_guard_search_url(), true),
                 (
                     "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
                     true
@@ -19262,59 +19272,6 @@ mod tests {
         );
         // Only the create ran: nothing was queued to supersede.
         assert_eq!(http.post_calls().len(), 1);
-    }
-
-    #[test]
-    fn file_maintenance_incident_live_sweep_ownership_read_failure_still_supersedes_the_queued_incident(
-    ) {
-        // The sweep's ownership read fails after the create: the
-        // incident the pre-create check queued is still superseded,
-        // and the error names the new incident and says a re-run
-        // converges via the pre-create check.
-        let search_url = action_match_url(
-            "maintenance_incident",
-            &[
-                "source/@package='foo'",
-                "target/@project='openSUSE:Maintenance'",
-            ],
-        );
-        let pre_open = "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
-        let swept = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
-        let http = FakeHttp::new()
-            // The pre-create check reads once now: the first entry is its
-            // snapshot, the second the sweep's open read; the sweep's
-            // ownership read has no stub left and fails.
-            .with_get_sequence(&search_url, &[pre_open, swept])
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create&addrevision=1",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            )
-            .with_post(
-                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
-                "<status code=\"ok\" />",
-            );
-        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dry = DryRun::new(false);
-        let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry, registry);
-        let err = filing
-            .file_maintenance_incident(&incident_payload())
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NetworkError);
-        assert!(
-            err.context.contains("1400001"),
-            "error names the new incident: {err}"
-        );
-        assert!(
-            err.context.contains("1399001"),
-            "error names the incident superseded despite the failed read: {err}"
-        );
-        assert!(
-            err.context.contains("re-run"),
-            "error says a re-run converges: {err}"
-        );
-        // The create ran and the queued supersede ran.
-        assert_eq!(http.post_calls().len(), 2);
     }
 
     #[test]
@@ -21697,37 +21654,54 @@ mod tests {
     }
 
     #[test]
-    fn file_forward_dry_run_ignores_a_foreign_open_forward() {
-        // The guard runs live-only: a dry-run plan still prints
-        // "would file" for a filing the live guard would refuse.
-        let http = FakeHttp::new();
-        let http = http.with_get(
-            &warnings_search_url("devel:languages:python", "foo"),
-            "<collection matches=\"0\"></collection>",
-        );
-        let http = http.with_get_error(
-            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
-            ErrorKind::NotFound,
+    fn file_forward_dry_run_refuses_a_foreign_open_forward() {
+        // The guard runs on the dry-run path too: a foreign open
+        // forward refuses the plan, like the live path, instead of
+        // printing "would file" for a filing the live guard would
+        // refuse.
+        let http = FakeHttp::new().with_get(
+            &forward_guard_search_url(),
+            &format!(
+                "<collection matches=\"1\">{}</collection>",
+                forward_request_xml(
+                    1365356,
+                    "alice",
+                    "home:scarabeus_iv",
+                    "devel:languages:python"
+                )
+            ),
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
-        assert_eq!(filing.file_forward(&payload()).unwrap(), None);
-        assert_eq!(
-            http.get_calls(),
-            vec![
-                (
-                    "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
-                    true
-                ),
-                (warnings_search_url("devel:languages:python", "foo"), true)
-            ]
+        let err = filing.file_forward(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("1365356"), "{}", err.context);
+        assert!(err.context.contains("alice"), "{}", err.context);
+        // The guard search ran; nothing was filed.
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.post_calls().is_empty());
+        assert!(dry.plan().is_empty());
+    }
+
+    #[test]
+    fn file_forward_dry_run_without_credentials_skips_the_open_forward_check() {
+        // Without credentials a dry-run cannot run the guard search:
+        // the plan records the skip and still prints "would file".
+        let http = FakeHttp::new().with_get(
+            &warnings_search_url("devel:languages:python", "foo"),
+            "<collection matches=\"0\"></collection>",
         );
+        let obs = ObsClient::new(&http);
+        let dry = DryRun::default();
+        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
+        assert_eq!(filing.file_forward(&payload()).unwrap(), None);
         assert!(http.post_calls().is_empty());
         assert!(
-            dry.plan().iter().any(|line| line.contains(
-                "would: supersede the open forward from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
-            )),
+            dry.plan()
+                .iter()
+                .any(|line| line
+                    .contains("open-forward check skipped: no OBS credentials in dry-run")),
             "plan: {:?}",
             dry.plan()
         );

@@ -1266,8 +1266,9 @@ mod tests {
     fn spec_facts_reads_the_first_token_and_stops_at_the_changelog() {
         // The tags come from the shared `parse_spec` now: a
         // trailing comment is not part of the value, a tag inside
-        // `%changelog` prose is not a tag, and a lowercase tag is
-        // not read — the same reading the validator applies.
+        // `%changelog` prose is not a tag, and a lowercase tag
+        // reads like its capitalized form — RPM tag names are
+        // case-insensitive, the same reading the validator applies.
         let (name, version, url, src) = spec_facts(
             "Name: thing\nVersion: 1.2.3\nURL: https://github.com/someone/thing # home\nSource0: https://github.com/someone/thing/archive/v%{version}.tar.gz\n",
         );
@@ -1283,8 +1284,8 @@ mod tests {
         assert_eq!(name.as_deref(), Some("thing"));
         assert_eq!(version, None);
         let (name, version, _, _) = spec_facts("name: thing\nversion: 1.2.3\n");
-        assert_eq!(name, None);
-        assert_eq!(version, None);
+        assert_eq!(name.as_deref(), Some("thing"));
+        assert_eq!(version.as_deref(), Some("1.2.3"));
     }
 
     #[test]
