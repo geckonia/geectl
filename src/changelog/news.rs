@@ -9,6 +9,7 @@
 //! never read as good news (the caller reports EntryNeedsDetail as skipped with
 //! the reason, and `generate` notes the missing news).
 
+use crate::changelog::changes::ARCHIVE_SUFFIXES;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -58,13 +59,15 @@ pub struct NewsSection {
 /// value when it names a tarball on disk, else a tarball whose name
 /// carries the version, else the only tarball in the directory.
 pub fn find_tarball(dir: &Path, version: &str, source0: Option<&str>) -> Option<PathBuf> {
+    // The shared archive list: a `.txz` / `.tbz2` / `.tar.lz` /
+    // `.tar.lzma` source is a tarball here exactly as it is to the
+    // changelog generator and the precommit gate, so its NEWS is
+    // found. `.zip` is not in the list — `tar` cannot read it.
     let is_tarball = |name: &str| {
-        name.ends_with(".tar.gz")
-            || name.ends_with(".tgz")
-            || name.ends_with(".tar.xz")
-            || name.ends_with(".tar.bz2")
-            || name.ends_with(".tar.zst")
-            || name.ends_with(".tar")
+        let lower = name.to_lowercase();
+        ARCHIVE_SUFFIXES
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
     };
     let entries = std::fs::read_dir(dir).ok()?;
     let mut tarballs: Vec<PathBuf> = Vec::new();
@@ -399,6 +402,41 @@ fn is_version_heading(stripped: &str, version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_empty(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), []).expect("write fixture file");
+    }
+
+    #[test]
+    fn find_tarball_finds_the_previously_missed_suffixes() {
+        // `.txz` / `.tbz2` / `.tar.lz` / `.tar.lzma` were archives
+        // to the changelog generator and tarballs to the gate but
+        // invisible to the NEWS lookup, so their NEWS was lost.
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-tarball");
+        write_empty(&dir.0, "foo-2.0.txz");
+        write_empty(&dir.0, "foo-2.0.tbz2");
+        write_empty(&dir.0, "foo-2.0.tar.lz");
+        write_empty(&dir.0, "foo-2.0.tar.lzma");
+        for name in [
+            "foo-2.0.txz",
+            "foo-2.0.tbz2",
+            "foo-2.0.tar.lz",
+            "foo-2.0.tar.lzma",
+        ] {
+            let found = find_tarball(&dir.0, "2.0", Some(name)).expect("tarball found");
+            assert_eq!(found.file_name().unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn find_tarball_ignores_a_zip_it_cannot_read() {
+        // A `.zip` is an archive, not a tarball: `tar` cannot read
+        // it, so the lookup must not return it as the tarball.
+        let dir = crate::obs::test_support::TestTempDir::new("geectl-news-zip");
+        write_empty(&dir.0, "foo-2.0.zip");
+        assert!(find_tarball(&dir.0, "2.0", None).is_none());
+        assert!(find_tarball(&dir.0, "2.0", Some("foo-2.0.zip")).is_none());
+    }
 
     #[test]
     fn version_section_is_extracted_up_to_the_next_heading() {
