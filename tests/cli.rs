@@ -8871,6 +8871,94 @@ fn meta_set_obs_dry_run_with_flagged_instance_fails() {
 }
 
 #[test]
+fn meta_set_obs_dry_run_with_flagged_instance_fails_at_the_read_not_at_construction() {
+    // Pins the `meta set` call-site polarity (G3-N1): with the
+    // flagged instance and no credentials anywhere, the dry-run
+    // plan builds a credential-less client and fails at the merge
+    // read with `missing_obs_arm`. If the call site passed the
+    // inverted polarity, client construction itself would fail
+    // strict with the missing-alias error instead, so this test
+    // fails on a regression of either `meta set` call site.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "meta",
+            "set",
+            "--project",
+            "home:alice",
+            "--description",
+            "A project",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        stderr.contains("cannot set meta on an OBS project without OBS credentials"),
+        "dry-run meta set with a flagged instance must fail at the merge read, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("no credentials configured for instance"),
+        "dry-run meta set must not fail at client construction, got: {stderr}"
+    );
+}
+
+#[test]
+fn meta_set_from_file_dry_run_with_flagged_instance_fails_at_the_write_not_at_construction() {
+    // Pins the `meta set --from-file` call-site polarity (G3-N1):
+    // with the flagged instance and no credentials anywhere, the
+    // dry-run plan builds a credential-less client and fails at
+    // the write prelude, which refuses a credential-less write.
+    // If the call site passed the inverted polarity, client
+    // construction itself would fail strict with the missing-alias
+    // error instead, so this test fails on a regression of the
+    // from-file call site.
+    let dir = TempDir::new();
+    let file = dir.0.join("meta.json");
+    fs::write(
+        &file,
+        r#"{"name": "home:alice", "title": "Alice",
+        "description": "Whole description", "url": "https://example.org/whole",
+        "scmsync": null, "devel": null,
+        "persons": [], "groups": [], "repositories": []}"#,
+    )
+    .unwrap();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let out = geectl_isolated(&dir)
+        .args([
+            "--instance",
+            "example",
+            "meta",
+            "set",
+            "--project",
+            "home:alice",
+            "--from-file",
+            file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&out.stdout).is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        stderr.contains("cannot set project meta without OBS credentials"),
+        "dry-run meta set --from-file with a flagged instance must fail at the write prelude, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("no credentials configured for instance"),
+        "dry-run meta set --from-file must not fail at client construction, got: {stderr}"
+    );
+}
+
+#[test]
 fn meta_set_obs_dry_run_with_half_set_instance_credentials_fails_with_config_error() {
     // A half-set alias pair fails fast in dry-run too: the flagged
     // instance stays strict whenever anything is configured anywhere.
