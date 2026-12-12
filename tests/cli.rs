@@ -2396,7 +2396,7 @@ fn remote_list_packages_text_mode_renders_the_table() {
 #[test]
 fn remote_list_files_text_mode_opens_with_the_coordinate_header() {
     let addr = serve_once(
-        "<directory><entry name=\"vim.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeef\"/></directory>",
+        "<directory><entry name=\"vim.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeefdeadbeefdeadbeefdeadbeef\"/></directory>",
     );
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -2425,7 +2425,10 @@ fn remote_list_files_text_mode_opens_with_the_coordinate_header() {
     );
     assert!(stdout.contains("vim.spec"), "{stdout}");
     // The md5 stays JSON-only.
-    assert!(!stdout.contains("deadbeef"), "{stdout}");
+    assert!(
+        !stdout.contains("deadbeefdeadbeefdeadbeefdeadbeef"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -2435,7 +2438,7 @@ fn remote_list_files_rev_carries_rev_in_the_payload_and_keeps_the_text_table() {
     // half: the payload carries the parsed revision — a number as a
     // number, an md5 as a string — and the text stays the design
     // table under the coordinate header.
-    let body = "<directory><entry name=\"vim.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeef\"/></directory>";
+    let body = "<directory><entry name=\"vim.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeefdeadbeefdeadbeefdeadbeef\"/></directory>";
     let dir = TempDir::new();
     let addr = serve_once(body);
     let out = geectl_isolated(&dir)
@@ -2597,7 +2600,7 @@ fn remote_list_files_include_deleted_carries_flag_in_payload_and_keeps_the_text_
     // CLI half: the payload carries the flag, and the text stays the
     // design table under the coordinate header. The deleted listing
     // is a credentialed read, so the fixture calls carry credentials.
-    let body = "<directory><entry name=\"vim.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeef\"/></directory>";
+    let body = "<directory><entry name=\"vim.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeefdeadbeefdeadbeefdeadbeef\"/></directory>";
     let dir = TempDir::new();
     let addr = serve_once(body);
     let out = geectl_isolated(&dir)
@@ -2919,7 +2922,7 @@ fn remote_public_reads_fail_with_config_error() {
     let cases: &[(&[&str], &str, bool)] = &[
         (
             &["remote", "list-files", "openSUSE:Factory", "vim"],
-            "<directory><entry name=\"vim.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeef\"/></directory>",
+            "<directory><entry name=\"vim.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeefdeadbeefdeadbeefdeadbeef\"/></directory>",
             false,
         ),
         (
@@ -8513,7 +8516,7 @@ fn service_trigger_dry_run_reports_plan_without_credentials() {
         ),
         (
             "/public/source/P/K",
-            "<directory name=\"K\"><entry name=\"_service\" md5=\"aaa\" size=\"1\" mtime=\"1\"/></directory>",
+            "<directory name=\"K\"><entry name=\"_service\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1\" mtime=\"1\"/></directory>",
         ),
     ]);
     let out = geectl_isolated(&dir)
@@ -8576,7 +8579,7 @@ fn service_trigger_dry_run_with_absent_instance_alias_plans() {
         ),
         (
             "/public/source/P/K",
-            "<directory name=\"K\"><entry name=\"_service\" md5=\"aaa\" size=\"1\" mtime=\"1\"/></directory>",
+            "<directory name=\"K\"><entry name=\"_service\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1\" mtime=\"1\"/></directory>",
         ),
     ]);
     write_instances_config(&dir, &format!("[instances]\nexample = \"http://{addr}\"\n"));
