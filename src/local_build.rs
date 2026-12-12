@@ -55,6 +55,7 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
@@ -98,7 +99,8 @@ use crate::spec::TARBALL_SUFFIXES;
 use crate::text::has_suffix_ci;
 use crate::url::encode_path_segment;
 use crate::validators::{
-    partition_findings, EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
+    has_downloadable_url_sources, partition_findings, refuse_for_missing_podman, DirCommitted,
+    EffectivePackage, ValidationCtx, ValidatorRegistry, ValidatorReport,
 };
 use crate::working_copy::md5_of_file;
 
@@ -1136,6 +1138,14 @@ impl<'a> LocalBuild<'a> {
     pub fn with_podman(mut self, podman: PathBuf) -> Self {
         self.podman = podman;
         self
+    }
+
+    /// Whether the podman binary resolves on this host: the
+    /// submission-path URL check refuses without it, so the run
+    /// sites probe before building the ctx instead of failing
+    /// the downloads.
+    pub(crate) fn podman_available(&self) -> bool {
+        PodmanContainer::resolve_podman(&self.podman).is_ok()
     }
 
     /// Pin the memory-controller probe outcome (default: probe
@@ -10318,11 +10328,26 @@ impl<'a> LocalBuild<'a> {
                 "decision: no package {project}/{package} on the server; running the source-vs-base validators without a base (first submission)"
             ));
         }
-        let (errors, warnings) = partition_findings(registry.run(
-            &new_view,
-            base_view.as_ref(),
-            ValidationCtx::default(),
-        ));
+        // The URL validator downloads through this vertical, with
+        // the source directory as its committed side — the local
+        // files are what a download compares against. When podman
+        // is absent the downloads cannot run, so the ctx carries
+        // no downloader and the validator reports `skipped`
+        // instead of failing the mechanism; the two-stage rule
+        // (§5) refuses registry errors first, otherwise a missing
+        // podman. A package with no URL source never probes
+        // podman at all.
+        let has_url_sources = has_downloadable_url_sources(&new_view);
+        let podman_available = !has_url_sources || self.podman_available();
+        let names: HashSet<String> = new_view.names().into_iter().map(str::to_string).collect();
+        let committed = DirCommitted::new(source_dir, &names);
+        let ctx = ValidationCtx {
+            downloader: if podman_available { Some(self) } else { None },
+            committed: Some(&committed),
+            ..ValidationCtx::default()
+        };
+        let (errors, warnings) =
+            partition_findings(registry.run(&new_view, base_view.as_ref(), ctx));
         if !errors.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -10336,11 +10361,20 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         }
+        if refuse_for_missing_podman(&errors, has_url_sources, podman_available) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing the precommit gate for {project}/{package}: podman is required to verify URL Source: entries but the podman binary ({}) was not found",
+                    self.podman.display()
+                ),
+            ));
+        }
         // One report, findings and skips together: the record
         // splits it at the boundary, like the filing check.
         let report = ValidatorReport::new(
             warnings,
-            registry.skipped(&new_view, base_view.as_ref(), ValidationCtx::default()),
+            registry.skipped(&new_view, base_view.as_ref(), ctx),
         );
         // Flattened at the boundary: the strings reach the
         // terminal one per line, like the filing paths.
@@ -28150,6 +28184,200 @@ exit 0
                 "record carries the skipped lookup rule: {:?}",
                 record.skipped
             );
+        }
+
+        #[test]
+        fn precommit_records_a_service_generated_url_source_as_skipped() {
+            // The URL Source: names a tarball a buildtime service
+            // generates from a committed `.obscpio`: the pure scan
+            // skips it, so no download runs — a download would fail
+            // the gate here, the local tarball does not exist.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: https://example.com/foo-1.0.tar.xz\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            fs::write(src.join("foo-1.0.obscpio"), "").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman);
+            let (_warnings, skipped) = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap();
+            assert!(
+                skipped
+                    .iter()
+                    .any(|line| line == "skipped: source-urls: service-generated: foo-1.0.tar.xz"),
+                "skip line recorded: {skipped:?}"
+            );
+        }
+
+        #[test]
+        fn precommit_refuses_without_podman_when_url_sources_are_present() {
+            // Podman absent, a URL Source: present, the registry
+            // otherwise clean: the two-stage rule refuses naming
+            // podman — the URL check cannot run, so the gate does
+            // not pass a package it could not verify.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: https://example.com/foo-1.0.tar.gz\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "committed-bytes").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
+            let err = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("podman"),
+                "refusal names podman: {err}"
+            );
+        }
+
+        #[test]
+        fn precommit_refusal_names_the_registry_error_not_podman_when_podman_is_absent() {
+            // Podman absent, a URL Source: present, and a registry
+            // error: the two-stage rule refuses with the registry
+            // error first — the podman refusal never masks it.
+            use crate::validators::{Finding, SourceValidator, ValidationCtx};
+            struct ErrorValidator;
+            impl SourceValidator for ErrorValidator {
+                fn name(&self) -> &'static str {
+                    "fake-error"
+                }
+
+                fn validate(
+                    &self,
+                    _new_files: &crate::validators::EffectivePackage,
+                    _base_files: Option<&crate::validators::EffectivePackage>,
+                    _ctx: ValidationCtx<'_>,
+                ) -> Vec<Finding> {
+                    vec![Finding::error("fake-rule", "fake problem".to_string())]
+                }
+            }
+            static ERROR_VALIDATOR: ErrorValidator = ErrorValidator;
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: https://example.com/foo-1.0.tar.gz\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "committed-bytes").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let client = client_with(&http);
+            let mut registry = ValidatorRegistry::new();
+            registry.register(&ERROR_VALIDATOR);
+            let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
+            let err = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("fake-rule"),
+                "refusal names the registry error: {err}"
+            );
+            assert!(
+                !err.to_string().contains("podman"),
+                "refusal does not name podman: {err}"
+            );
+        }
+
+        #[test]
+        fn precommit_passes_without_podman_when_no_url_sources_exist() {
+            // Podman absent and no URL Source: anywhere: no probe
+            // runs, no downloader is needed, the gate passes.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            fs::write(src.join("foo-1.0.tar.xz"), "committed-bytes").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
+            let (warnings, _skipped) = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap();
+            assert!(warnings.is_empty());
         }
 
         #[test]
