@@ -59,18 +59,22 @@ fn tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest.trim())
 }
 
-/// The remainder of a `Tag:` line, matching the tag
-/// case-insensitively: rpm and osc read tags case-insensitively,
-/// and real specs spell the URL tag `Url:` as well as `URL:`.
-/// Only the URL read uses this - Name/Version/Source0 stay
-/// case-sensitive, as the validator requires.
-fn tag_value_ci<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+/// The value of a spec tag on `line` (`Summary: value`, whitespace
+/// allowed before the colon, case insensitive), or None when the
+/// line is not that tag. The tag must start the line, like osc's
+/// `^Summary` match. The one case-insensitive tag reader: `parse_spec`
+/// uses it for the URL read and `parse_spec_meta` for Summary/Url,
+/// so the two readers of the same tag agree about the same spec.
+/// `parse_spec`'s other reads stay case-sensitive, as the validator
+/// requires.
+pub(crate) fn spec_tag(line: &str, tag: &str) -> Option<String> {
     let head = line.get(..tag.len())?;
     if !head.eq_ignore_ascii_case(tag) {
         return None;
     }
-    let rest = line[tag.len()..].strip_prefix(':')?;
-    Some(rest.trim())
+    let rest = line[tag.len()..].trim_start();
+    let value = rest.strip_prefix(':')?;
+    Some(value.trim().to_string())
 }
 
 /// Whether this (already left-trimmed) line starts the `%changelog`
@@ -156,7 +160,7 @@ pub fn parse_spec(text: &str) -> SpecInfo {
             }
         }
         if info.url.is_none() {
-            if let Some(value) = tag_value_ci(line, "URL") {
+            if let Some(value) = spec_tag(line, "URL") {
                 if !value.is_empty() {
                     info.url = value.split_whitespace().next().map(str::to_string);
                 }
@@ -741,6 +745,10 @@ mod tests {
         // `Url:` is a real spelling in specs: rpm and osc read
         // tags case-insensitively, so the URL read does too.
         let info = parse_spec("Name: foo\nUrl: https://example.com/foo\n");
+        assert_eq!(info.url.as_deref(), Some("https://example.com/foo"));
+        // A space before the colon is a real spelling too: the
+        // case-insensitive read is whitespace-tolerant, like osc.
+        let info = parse_spec("Name: foo\nUrl : https://example.com/foo\n");
         assert_eq!(info.url.as_deref(), Some("https://example.com/foo"));
         // A tag inside `%changelog` prose is not a tag.
         let info =
