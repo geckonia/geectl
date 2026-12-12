@@ -45,10 +45,9 @@
 use crate::cli_remote::{read_package_meta_file, read_project_meta_file};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
-use crate::gitea::{parse_gitea_repo, GiteaClient};
-use crate::http::{Timeout, UreqClient};
+use crate::gitea::parse_gitea_repo;
 use crate::meta::{MetaClient, MetaFields, MetaTarget, SetMeta, WholeMeta};
-use crate::obs::{DevelGuardBypass, DryRun, ObsClient};
+use crate::obs::{DevelGuardBypass, DryRun};
 use crate::plan::{dry_run_skip_result_line, mutation_result, plan_bypass_suffix};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -162,7 +161,7 @@ pub fn run_meta(
                         ));
                     }
                 };
-                let set = with_obs(debug, live, instance, |obs| {
+                let set = crate::cli_arms::with_obs(debug, live, instance, |obs| {
                     let client = MetaClient::new(Some(obs), None);
                     client.set_whole_meta(
                         &target,
@@ -183,7 +182,7 @@ pub fn run_meta(
                 let field_list = fields.field_list();
                 let set = match &target {
                     MetaTarget::ObsProject { .. } | MetaTarget::ObsPackage { .. } => {
-                        with_obs(debug, live, instance, |obs| {
+                        crate::cli_arms::with_obs(debug, live, instance, |obs| {
                             let client = MetaClient::new(Some(obs), None);
                             client.set_meta(
                                 &target,
@@ -193,15 +192,17 @@ pub fn run_meta(
                             )
                         })?
                     }
-                    MetaTarget::GiteaRepo { .. } => with_gitea(debug, live, instance, |gitea| {
-                        let client = MetaClient::new(None, Some(gitea));
-                        client.set_meta(
-                            &target,
-                            &fields,
-                            &dry_run,
-                            DevelGuardBypass::from_flag(args.force),
-                        )
-                    })?,
+                    MetaTarget::GiteaRepo { .. } => {
+                        crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                            let client = MetaClient::new(None, Some(gitea));
+                            client.set_meta(
+                                &target,
+                                &fields,
+                                &dry_run,
+                                DevelGuardBypass::from_flag(args.force),
+                            )
+                        })?
+                    }
                 };
                 (set, field_list)
             };
@@ -244,45 +245,6 @@ fn set_meta_target(args: &SetMetaArgs) -> Result<MetaTarget, GeectlError> {
         ErrorKind::InvalidInput,
         "meta set needs --project or --repo",
     ))
-}
-
-/// Build the OBS client from the effective config and the
-/// environment credentials for the configured base URL (resolved
-/// for the URL from its instance alias — see
-/// `auth::resolve_obs_for_url`), wiring the debug sink
-/// through. The client borrows the transport, so both live in this
-/// scope and the caller runs inside it. Credentials resolve once
-/// per call through the shared absent-vs-misconfigured gate
-/// (`cli_arms::resolve_obs_for_plan`): a dry-run plan resolves to
-/// none when nothing is configured for any scope at all and prints
-/// without them, like the Gitea arm; a half-set or malformed set
-/// still fails fast here, in dry-run too. A live write without
-/// credentials fails closed in the library, naming them.
-fn with_obs<T>(
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-    f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
-) -> Result<T, GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, credentials) = crate::cli_arms::resolve_obs_for_plan(!live, instance)?;
-    let client =
-        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
-    f(&client)
-}
-
-/// Run `f` with a `GiteaClient` for the configured instance. The
-/// client borrows the transport, so both live in this scope and
-/// the caller runs inside it.
-fn with_gitea<T>(
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-    f: impl FnOnce(&GiteaClient) -> Result<T, GeectlError>,
-) -> Result<T, GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
-    f(&client)
 }
 
 /// The `meta set` result: the payload carries the backend, the
