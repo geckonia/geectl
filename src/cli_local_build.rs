@@ -1029,25 +1029,7 @@ fn render_build(record: &BuildRecord) -> String {
                 record.trusted_foreign_projects.join(", ")
             ));
         }
-        if record.eviction.ran {
-            lines.push(format!(
-                "eviction: ran, freed {} bytes ({} items)",
-                record.eviction.freed_bytes,
-                record.eviction.evicted.len()
-            ));
-            if record.eviction.shortfall_bytes > 0 {
-                lines.push(format!(
-                    "eviction shortfall: {} bytes",
-                    record.eviction.shortfall_bytes
-                ));
-            }
-        }
-        if !record.eviction.failures.is_empty() {
-            lines.push(format!(
-                "eviction failures: {}",
-                record.eviction.failures.join("; ")
-            ));
-        }
+        lines.extend(render_eviction_summary(&record.eviction, true));
         lines.join("\n")
     }
 }
@@ -1080,6 +1062,44 @@ fn render_wipe(outcome: &WipeOutcome) -> String {
     }
 }
 
+/// The eviction outcome lines the build record and the prune run
+/// share: the ran/plan line, the shortfall, and the failures. A
+/// shortfall only exists when the eviction ran — the only writes
+/// to it are the plan and apply paths — so it sits inside the ran
+/// arm; failures are reported either way, including the lock-skip
+/// run that never ran. Each caller keeps only its own extra lines:
+/// the build record's surrounding fields, the prune plan/item
+/// lines, and the prune not-ran line, which the build record does
+/// not render.
+fn render_eviction_summary(report: &EvictionReport, applied: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.ran {
+        if applied {
+            lines.push(format!(
+                "eviction: ran, freed {} bytes ({} items)",
+                report.freed_bytes,
+                report.evicted.len()
+            ));
+        } else {
+            lines.push(format!(
+                "eviction: plan, would free {} bytes ({} items)",
+                report.freed_bytes,
+                report.evicted.len()
+            ));
+        }
+        if report.shortfall_bytes > 0 {
+            lines.push(format!(
+                "eviction shortfall: {} bytes",
+                report.shortfall_bytes
+            ));
+        }
+    }
+    if !report.failures.is_empty() {
+        lines.push(format!("eviction failures: {}", report.failures.join("; ")));
+    }
+    lines
+}
+
 /// A prune run as text: the plan, or the performed eviction. The
 /// plan lists what would be evicted, in order, with bytes; the
 /// applied run lists what was evicted. A run that evicts nothing
@@ -1093,18 +1113,12 @@ fn render_prune(report: &EvictionReport, applied: bool) -> String {
         } else {
             lines.push("eviction: skipped, another eviction holds the lock".to_string());
         }
-    } else if applied {
-        lines.push(format!(
-            "eviction: ran, freed {} bytes ({} items)",
-            report.freed_bytes,
-            report.evicted.len()
-        ));
-    } else {
-        lines.push(format!(
-            "eviction: plan, would free {} bytes ({} items)",
-            report.freed_bytes,
-            report.evicted.len()
-        ));
+    }
+    let mut summary = render_eviction_summary(report, applied);
+    // The per-item lines sit between the ran/plan line and the
+    // shortfall/failures lines.
+    if report.ran {
+        lines.push(summary.remove(0));
     }
     for item in &report.evicted {
         lines.push(format!(
@@ -1112,15 +1126,7 @@ fn render_prune(report: &EvictionReport, applied: bool) -> String {
             item.kind, item.path, item.bytes, item.reason
         ));
     }
-    if report.shortfall_bytes > 0 {
-        lines.push(format!(
-            "eviction shortfall: {} bytes",
-            report.shortfall_bytes
-        ));
-    }
-    if !report.failures.is_empty() {
-        lines.push(format!("eviction failures: {}", report.failures.join("; ")));
-    }
+    lines.append(&mut summary);
     lines.join("\n")
 }
 
@@ -2004,6 +2010,39 @@ mod tests {
              eviction: sccache /cache/sccache/bar (3072 bytes, lru)\n\
              eviction shortfall: 512 bytes"
         );
+    }
+
+    #[test]
+    fn eviction_summary_shares_the_ran_shortfall_and_failure_lines() {
+        let report = eviction_report(
+            true,
+            4096,
+            vec![EvictedItem {
+                kind: "pkg".to_string(),
+                path: "/cache/pkg/foo.rpm".to_string(),
+                bytes: 1024,
+                reason: "lru".to_string(),
+            }],
+            512,
+            vec!["cannot remove /tmp/stuck: permission denied".to_string()],
+        );
+        assert_eq!(
+            render_eviction_summary(&report, true),
+            vec![
+                "eviction: ran, freed 4096 bytes (1 items)".to_string(),
+                "eviction shortfall: 512 bytes".to_string(),
+                "eviction failures: cannot remove /tmp/stuck: permission denied".to_string(),
+            ]
+        );
+        assert_eq!(
+            render_eviction_summary(&report, false),
+            vec![
+                "eviction: plan, would free 4096 bytes (1 items)".to_string(),
+                "eviction shortfall: 512 bytes".to_string(),
+                "eviction failures: cannot remove /tmp/stuck: permission denied".to_string(),
+            ]
+        );
+        assert!(render_eviction_summary(&EvictionReport::default(), true).is_empty());
     }
 
     #[test]

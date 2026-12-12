@@ -811,6 +811,53 @@ pub struct ServiceRunRecord {
     pub plan: Option<ServiceRunPlan>,
 }
 
+impl ServiceRunRecord {
+    /// An empty run: no services ran, no image resolved, no plan.
+    /// The empty-selection arm and the precommit run that carried
+    /// no services share it.
+    pub(crate) fn empty(mode: &str, project: Option<String>) -> Self {
+        ServiceRunRecord {
+            mode: mode.to_string(),
+            project,
+            ran: Vec::new(),
+            image_digest: None,
+            dry_run: false,
+            plan: None,
+        }
+    }
+
+    /// A planned run: a dry run that selected services, with the
+    /// invocation as its plan. The dry-run arms share it.
+    pub(crate) fn planned(mode: &str, project: Option<String>, plan: ServiceRunPlan) -> Self {
+        ServiceRunRecord {
+            mode: mode.to_string(),
+            project,
+            ran: Vec::new(),
+            image_digest: None,
+            dry_run: true,
+            plan: Some(plan),
+        }
+    }
+
+    /// A run that ran: the outcomes and the resolved image digest,
+    /// when podman answered.
+    pub(crate) fn ran(
+        mode: &str,
+        project: Option<String>,
+        ran: Vec<ServiceRunOutcome>,
+        image_digest: Option<String>,
+    ) -> Self {
+        ServiceRunRecord {
+            mode: mode.to_string(),
+            project,
+            ran,
+            image_digest,
+            dry_run: false,
+            plan: None,
+        }
+    }
+}
+
 /// The outcome of the `pre_checkin.sh` step of a precommit run:
 /// whether the script exists and ran, its exit code, and its
 /// captured output (capped, as in the engine run). A missing script
@@ -9973,20 +10020,20 @@ impl<'a> LocalBuild<'a> {
             } else {
                 run.ran.iter().map(|outcome| outcome.name.clone()).collect()
             };
-            let services = ServiceRunRecord {
-                mode: ServiceRunMode::Precommit.command_name().to_string(),
-                project: run.project.clone(),
-                ran: Vec::new(),
-                image_digest: None,
-                dry_run,
-                plan: if dry_run {
-                    Some(ServiceRunPlan {
+            let services = if dry_run {
+                ServiceRunRecord::planned(
+                    ServiceRunMode::Precommit.command_name(),
+                    run.project.clone(),
+                    ServiceRunPlan {
                         image: DEFAULT_IMAGE.to_string(),
                         services: Vec::new(),
-                    })
-                } else {
-                    None
-                },
+                    },
+                )
+            } else {
+                ServiceRunRecord::empty(
+                    ServiceRunMode::Precommit.command_name(),
+                    run.project.clone(),
+                )
             };
             (services, skipped)
         } else {
@@ -10173,14 +10220,11 @@ impl<'a> LocalBuild<'a> {
                     })
                     .collect(),
             };
-            return Ok(ServiceRunRecord {
-                mode: req.mode.command_name().to_string(),
-                project: context.project.clone(),
-                ran: Vec::new(),
-                image_digest: None,
-                dry_run: true,
-                plan: Some(plan),
-            });
+            return Ok(ServiceRunRecord::planned(
+                req.mode.command_name(),
+                context.project.clone(),
+                plan,
+            ));
         }
         // Stale generated files move aside before the run and are
         // deleted after it, whatever the outcome: a service that
@@ -10195,14 +10239,10 @@ impl<'a> LocalBuild<'a> {
                 req.mode.command_name()
             ));
             remove_stash(&stash, &self.debug);
-            return Ok(ServiceRunRecord {
-                mode: req.mode.command_name().to_string(),
-                project: context.project.clone(),
-                ran: Vec::new(),
-                image_digest: None,
-                dry_run: false,
-                plan: None,
-            });
+            return Ok(ServiceRunRecord::empty(
+                req.mode.command_name(),
+                context.project.clone(),
+            ));
         }
         mount_source(&self.cache_dir, &source_dir).inspect_err(|_| {
             remove_stash(&stash, &self.debug);
@@ -10316,14 +10356,12 @@ impl<'a> LocalBuild<'a> {
                 stderr,
             });
         }
-        Ok(ServiceRunRecord {
-            mode: req.mode.command_name().to_string(),
-            project: context.project.clone(),
+        Ok(ServiceRunRecord::ran(
+            req.mode.command_name(),
+            context.project.clone(),
             ran,
-            image_digest: image.digest.clone(),
-            dry_run: false,
-            plan: None,
-        })
+            image.digest.clone(),
+        ))
     }
 
     /// Run `pre_checkin.sh` in the container when the source
