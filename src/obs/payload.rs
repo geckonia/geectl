@@ -4191,63 +4191,20 @@ impl<'a> SrFiling<'a> {
         let mut foreign: Vec<String> = Vec::new();
         if policy.sweep {
             let target = Self::submit_hop_target(payload);
-            let pairs = match self.obs.open_action_request_ids_with_creators(&target) {
-                Ok(pairs) => pairs,
-                Err(err) => {
-                    return Err(self.sweep_read_failed(
-                        err,
-                        &supersede,
-                        &id,
-                        &foreign,
-                        &SweepReport {
-                            kind: "submit request",
-                            open_noun: "submit requests",
-                            advice: "re-run the filing and the pre-create check supersedes the older open submit request",
-                            action_type: "submit",
-                        },
-                    ));
-                }
-            };
-            // The new filing's numeric id, for the ordering rule
-            // below. Server-assigned ids increase, so a request
-            // created before this filing has a lower id; one that
-            // does not parse cannot be ordered and is never
-            // superseded here. The filer is the creator the create
-            // response named: the identity the sweep classifies
-            // against when the credentials carry no username of
-            // their own. (A submit filing under token credentials
-            // fails closed before any write — the pre-create
-            // own-read needs a username — so a username always
-            // exists here in practice; the fallback mirrors the
-            // incident sweep.)
-            let new_id = id.parse::<u64>().ok();
-            let username = self.obs.credentials().username().unwrap_or(filer.as_str());
-            for (oid, creator) in pairs {
-                // The new filing matches its own hop: never
-                // supersede it with itself, and never re-queue an
-                // id the pre-create read already queued — the
-                // refile old id rides there.
-                if oid == id || supersede.contains(&oid) {
-                    continue;
-                }
-                if creator.as_deref() == Some(username) {
-                    // Only an older own request is superseded: a
-                    // newer own request belongs to a concurrent
-                    // filing that is converging on it, and
-                    // superseding it here while that filing
-                    // supersedes this one would leave zero open
-                    // requests instead of one.
-                    if new_id.is_some_and(|n| oid.parse::<u64>().is_ok_and(|o| o < n)) {
-                        self.debug.emit(&format!(
-                            "decision: open submit request {oid} already targets {}/{}; superseding it with the new request",
-                            payload.target_project, payload.target_package
-                        ));
-                        supersede.push(oid);
-                    }
-                } else if !foreign.contains(&oid) {
-                    foreign.push(oid);
-                }
-            }
+            self.sweep_after_create(
+                &target,
+                &id,
+                &filer,
+                &mut supersede,
+                &mut foreign,
+                None,
+                &SweepReport {
+                    kind: "submit request",
+                    open_noun: "submit requests",
+                    advice: "re-run the filing and the pre-create check supersedes the older open submit request",
+                    action_type: "submit",
+                },
+            )?;
         }
         let superseded = self.supersede_all(&supersede, &id, "submit request")?;
         // A foreign request is re-verified still open at report
@@ -5181,6 +5138,87 @@ impl<'a> SrFiling<'a> {
     /// new id, the id that failed, and every id still open (the
     /// failed one plus the ones not yet attempted), so the caller
     /// finishes the supersede manually.
+    /// One post-create sweep for one search target: re-read the open
+    /// requests for the target once, with their creators, and
+    /// partition them — own ones older than the new filing queue for
+    /// supersede, foreign ones are reported, the new filing itself,
+    /// ids already queued, and the exempted refile id are skipped.
+    /// A read failure does not strand the queued supersedes: it runs
+    /// them and reports the failure with the caller's report. The
+    /// single with-creators read is the point: two reads can
+    /// disagree — a request that closes between them reads as
+    /// foreign in the difference. `filer` is the creator the create
+    /// response named: the identity the sweep classifies against
+    /// when the credentials carry no username of their own.
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_after_create(
+        &self,
+        target: &ActionTarget<'_>,
+        new_id: &str,
+        filer: &str,
+        queued: &mut Vec<String>,
+        foreign: &mut Vec<String>,
+        except: Option<u64>,
+        report: &SweepReport<'_>,
+    ) -> Result<(), GeectlError> {
+        let pairs = match self.obs.open_action_request_ids_with_creators(target) {
+            Ok(pairs) => pairs,
+            Err(err) => {
+                return Err(self.sweep_read_failed(err, queued, new_id, foreign, report));
+            }
+        };
+        // The new filing's numeric id, for the ordering rule below.
+        // Server-assigned ids increase, so a request created before
+        // this filing has a lower id; one that does not parse cannot
+        // be ordered and is never superseded here.
+        let new_numeric = new_id.parse::<u64>().ok();
+        let username = self.obs.credentials().username().unwrap_or(filer);
+        let mut older: Vec<String> = Vec::new();
+        for (oid, creator) in pairs {
+            // The new filing matches its own identity: never
+            // supersede it with itself, and never re-queue an id the
+            // pre-create read already queued — the refile old id
+            // rides there. An id that does not parse cannot be the
+            // exempted one: it is swept, rather than skipped on a
+            // failed comparison.
+            if oid == new_id || queued.contains(&oid) {
+                continue;
+            }
+            if let Some(n) = except {
+                if oid.parse::<u64>() == Ok(n) {
+                    continue;
+                }
+            }
+            if creator.as_deref() == Some(username) {
+                // Only an older own request is superseded: a newer
+                // own request belongs to a concurrent filing that is
+                // converging on it, and superseding it here while
+                // that filing supersedes this one would leave zero
+                // open requests instead of one.
+                if new_numeric.is_some_and(|n| oid.parse::<u64>().is_ok_and(|o| o < n)) {
+                    older.push(oid);
+                }
+            } else if !foreign.contains(&oid) {
+                foreign.push(oid);
+            }
+        }
+        if !older.is_empty() {
+            let what = match target.target_package {
+                Some(package) => format!("{}/{}", target.target_project, package),
+                None => target.target_project.to_string(),
+            };
+            self.debug.emit(&format!(
+                "decision: open {} request(s) {} already target {what}; superseding them with the new request",
+                report.action_type,
+                older.join(", ")
+            ));
+            for oid in older {
+                queued.push(oid);
+            }
+        }
+        Ok(())
+    }
+
     fn supersede_all(
         &self,
         ids: &[String],
@@ -5275,12 +5313,11 @@ impl<'a> SrFiling<'a> {
         GeectlError::new(err.kind(), message).with_status_opt(err.status())
     }
 
-    /// Re-verify each foreign id at report time: an incident that
-    /// left the open set between the sweep's `open` and `own` reads
-    /// is classified foreign by subtraction, but it is already
-    /// closed, so reporting it would name an id that is no longer
-    /// open. Only a re-read that proves it closed drops it — a
-    /// re-read failure keeps it, so a transport failure never
+    /// Re-verify each foreign id at report time: a request that
+    /// left the open set between the sweep's read and now is
+    /// already closed, so reporting it would name an id that is no
+    /// longer open. Only a re-read that proves it closed drops it —
+    /// a re-read failure keeps it, so a transport failure never
     /// silently drops a duplicate.
     fn foreign_still_open(&self, foreign: &[String]) -> Vec<String> {
         foreign
@@ -5368,34 +5405,6 @@ impl<'a> SrFiling<'a> {
         }
     }
 
-    /// The open maintenance-incident request ids for `target`,
-    /// minus the exempted refile id.
-    fn open_maintenance_incident_ids(
-        &self,
-        target: &ActionTarget<'_>,
-        except: Option<u64>,
-    ) -> Result<Vec<String>, GeectlError> {
-        let open = self.obs.open_action_request_ids(target)?;
-        Ok(Self::without_except(open, except))
-    }
-
-    /// The authenticated user's own open maintenance-incident
-    /// request ids for `target`, minus the exempted refile id.
-    /// The caller checks the username exists first: with token
-    /// credentials (no username) ownership cannot be checked, so
-    /// there is no own list to read.
-    fn own_maintenance_incident_ids(
-        &self,
-        target: &ActionTarget<'_>,
-        except: Option<u64>,
-        username: &str,
-    ) -> Result<Vec<String>, GeectlError> {
-        let own = self
-            .obs
-            .open_action_request_ids_for_creator(target, Some(username))?;
-        Ok(Self::without_except(own, except))
-    }
-
     /// The open maintenance-incident request ids for `target` with
     /// the creator each search response names, minus the exempted
     /// refile id — one search, so the open list and the ownership
@@ -5416,19 +5425,6 @@ impl<'a> SrFiling<'a> {
                 Some(n) => id.parse::<u64>() != Ok(n),
             })
             .collect())
-    }
-
-    /// Drop the exempted refile id from a list of open request
-    /// ids. An id that does not parse cannot be the exempted one:
-    /// it blocks, rather than being skipped on a failed
-    /// comparison.
-    fn without_except(ids: Vec<String>, except: Option<u64>) -> Vec<String> {
-        ids.into_iter()
-            .filter(|id| match except {
-                None => true,
-                Some(n) => id.parse::<u64>() != Ok(n),
-            })
-            .collect()
     }
 
     /// The pre-create check for a maintenance incident filing: the
@@ -5594,14 +5590,6 @@ impl<'a> SrFiling<'a> {
         }
         let xml = payload.to_xml();
         let (id, filer) = self.obs.create_request_with_add_revision(&xml)?;
-        // The new filing's numeric id, for the sweep's ordering
-        // rule below. Server-assigned ids increase, so an incident
-        // created before this filing has a lower id; one that does
-        // not parse cannot be ordered and is never superseded here.
-        // The filer is the creator the create response named: the
-        // identity the sweep classifies against when the credentials
-        // carry no username of their own.
-        let new_id = id.parse::<u64>().ok();
         // The post-create sweep: the pre-create check and the
         // create are not atomic — a concurrent filing for the same
         // identity can land between them, and the server runs no
@@ -5623,87 +5611,21 @@ impl<'a> SrFiling<'a> {
         let token = self.obs.credentials.username().is_none();
         for package in &payload.source_packages {
             let target = Self::maintenance_incident_target(payload, package);
-            let open = match self.open_maintenance_incident_ids(&target, except) {
-                Ok(open) => open,
-                Err(err) => {
-                    let advice = incident_sweep_advice(&target, token);
-                    return Err(self.sweep_read_failed(
-                        err,
-                        &to_supersede,
-                        &id,
-                        &foreign,
-                        &SweepReport {
-                            kind: "maintenance incident request",
-                            open_noun: "incidents",
-                            advice: &advice,
-                            action_type: "maintenance_incident",
-                        },
-                    ));
-                }
-            };
-            // The new filing matches its own identity: never
-            // supersede it with itself.
-            let open: Vec<String> = open
-                .into_iter()
-                .filter(|oid| oid != &id && !to_supersede.contains(oid))
-                .collect();
-            if open.is_empty() {
-                continue;
-            }
-            // Ownership is the filer's login, or the creator the
-            // create response named when the credentials carry no
-            // username: a foreign incident is classified out here,
-            // never queued for a supersede the server refuses.
-            let username = self.obs.credentials.username().unwrap_or(filer.as_str());
-            let own = match self.own_maintenance_incident_ids(&target, except, username) {
-                Ok(own) => own,
-                Err(err) => {
-                    let advice = incident_sweep_advice(&target, token);
-                    return Err(self.sweep_read_failed(
-                        err,
-                        &to_supersede,
-                        &id,
-                        &foreign,
-                        &SweepReport {
-                            kind: "maintenance incident request",
-                            open_noun: "incidents",
-                            advice: &advice,
-                            action_type: "maintenance_incident",
-                        },
-                    ));
-                }
-            };
-            // The foreign check uses ownership, not age: a newer own
-            // incident is still own, even though the sweep leaves it
-            // standing below.
-            for oid in &open {
-                if !own.contains(oid) && !foreign.contains(oid) {
-                    foreign.push(oid.clone());
-                }
-            }
-            // Only an older incident is superseded: a newer own
-            // incident belongs to a concurrent filing that is
-            // converging on it, and superseding it here while that
-            // filing supersedes this one would leave zero open
-            // incidents instead of one.
-            let older: Vec<String> = own
-                .into_iter()
-                .filter(|oid| {
-                    oid != &id
-                        && !to_supersede.contains(oid)
-                        && new_id.is_some_and(|n| oid.parse::<u64>().is_ok_and(|o| o < n))
-                })
-                .collect();
-            if !older.is_empty() {
-                self.debug.emit(&format!(
-                    "decision: open maintenance_incident request(s) {} already target {}; superseding them with the new request",
-                    older.join(", "),
-                    payload.target_project
-                ));
-                for oid in older {
-                    to_supersede.push(oid);
-                }
-            }
+            let advice = incident_sweep_advice(&target, token);
+            self.sweep_after_create(
+                &target,
+                &id,
+                &filer,
+                &mut to_supersede,
+                &mut foreign,
+                except,
+                &SweepReport {
+                    kind: "maintenance incident request",
+                    open_noun: "incidents",
+                    advice: &advice,
+                    action_type: "maintenance_incident",
+                },
+            )?;
         }
         let superseded = self.supersede_all(&to_supersede, &id, "maintenance incident request")?;
         // A foreign incident is re-verified still open at report
@@ -16900,9 +16822,10 @@ mod tests {
                 superseded: vec!["1399002".to_string()],
             })
         );
-        // The pre-create search, the sweep search, and the sweep
-        // ownership lookup: three reads of the same search URL.
-        assert_eq!(http.get_calls().len(), 3);
+        // The pre-create search and the sweep search: two reads
+        // of the same search URL — the sweep classifies ownership
+        // from the one with-creators read, not a second lookup.
+        assert_eq!(http.get_calls().len(), 2);
         let posted = http.post_calls();
         assert_eq!(posted.len(), 2);
         assert_eq!(
@@ -17045,10 +16968,10 @@ mod tests {
                 superseded: vec!["1399002".to_string()],
             })
         );
-        // The pre-create search, the sweep search, and the sweep
-        // ownership lookup against the filer: three reads of the
-        // same search URL.
-        assert_eq!(http.get_calls().len(), 3);
+        // The pre-create search and the sweep search: two reads
+        // of the same search URL — the sweep classifies against the
+        // filer from the one with-creators read.
+        assert_eq!(http.get_calls().len(), 2);
     }
 
     /// A `show_request` document for a maintenance incident in the
@@ -17122,9 +17045,9 @@ mod tests {
             posted[2].0,
             "https://api.opensuse.org/request/1399002?cmd=changestate&newstate=superseded&superseded_by=1400001"
         );
-        // The pre-create search, the sweep search, the sweep
-        // ownership lookup, and the re-read of the closed target.
-        assert_eq!(http.get_calls().len(), 4);
+        // The pre-create search, the sweep search, and the
+        // re-read of the closed target.
+        assert_eq!(http.get_calls().len(), 3);
     }
 
     #[test]
@@ -17295,58 +17218,6 @@ mod tests {
     }
 
     #[test]
-    fn file_maintenance_incident_live_sweep_ownership_read_failure_still_supersedes_the_queued_incident(
-    ) {
-        // The sweep's ownership read fails after the create: the
-        // incident the pre-create check queued is still superseded,
-        // and the error names the new incident and says a re-run
-        // converges via the pre-create check.
-        let search_url = action_match_url(
-            "maintenance_incident",
-            &[
-                "source/@package='foo'",
-                "target/@project='openSUSE:Maintenance'",
-            ],
-        );
-        let pre_open = "<collection matches=\"1\"><request id=\"1399001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
-        let swept = "<collection matches=\"2\"><request id=\"1400001\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request><request id=\"1399002\" creator=\"scarabeus_iv\"><action type=\"maintenance_incident\"><source project=\"home:alice:branches:OBS_Maintained:foo\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" /></request></collection>";
-        let http = FakeHttp::new()
-            // The pre-create check reads once now: the first entry is its
-            // snapshot, the second the sweep's open read; the sweep's
-            // ownership read has no stub left and fails.
-            .with_get_sequence(&search_url, &[pre_open, swept])
-            .with_post(
-                "https://api.opensuse.org/request?cmd=create&addrevision=1",
-                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
-            )
-            .with_post(
-                "https://api.opensuse.org/request/1399001?cmd=changestate&newstate=superseded&superseded_by=1400001",
-                "<status code=\"ok\" />",
-            );
-        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let dry = DryRun::new(false);
-        let filing = SrFiling::new(&obs, &dry);
-        let err = filing
-            .file_maintenance_incident(&incident_payload())
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::NetworkError);
-        assert!(
-            err.context.contains("1400001"),
-            "error names the new incident: {err}"
-        );
-        assert!(
-            err.context.contains("1399001"),
-            "error names the incident superseded despite the failed read: {err}"
-        );
-        assert!(
-            err.context.contains("re-run"),
-            "error says a re-run converges: {err}"
-        );
-        // The create ran and the queued supersede ran.
-        assert_eq!(http.post_calls().len(), 2);
-    }
-
-    #[test]
     fn file_maintenance_incident_live_sweep_with_token_credentials_reports_a_foreign_concurrent_filing(
     ) {
         // Token credentials carry no username, so the sweep
@@ -17419,9 +17290,9 @@ mod tests {
 
     #[test]
     fn file_maintenance_incident_live_sweep_does_not_report_a_foreign_incident_that_closed() {
-        // A foreign incident that closed between the sweep's `open`
-        // and `own` reads is classified foreign by subtraction, but
-        // the re-verification at report time reads it closed, so
+        // A foreign incident that closed between the sweep's read
+        // and the report is classified foreign from the one read,
+        // but the re-verification at report time reads it closed, so
         // the filing succeeds instead of reporting a duplicate that
         // no longer stands.
         let search_url = action_match_url(
