@@ -45,7 +45,9 @@
 
 use crate::auth::{Credentials, EnvGiteaAuth};
 use crate::config;
-use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
+use crate::debug::{
+    flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked, Debug,
+};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     parse_gitea_repo, parse_scmsync_url, validate_gitea_base, GiteaClient, GiteaMergeMethod,
@@ -2637,7 +2639,9 @@ fn submit_payload(
             None => Value::Array(Vec::new()),
         },
         "validator_skipped": match submitted {
-            Some(submitted) => json!(submitted.validator_skipped),
+            Some(submitted) => {
+                crate::cli_request::validator_skipped_json(&submitted.validator_skipped)
+            }
             None => Value::Array(Vec::new()),
         },
         "dry_run": dry_run.enabled(),
@@ -2708,10 +2712,10 @@ fn submit_text(
                     text.push_str(&format!("\nwarning: {skipped}"));
                 }
                 for finding in &submitted.validator_findings {
-                    text.push_str(&format!("\n{}", finding.render()));
+                    text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
                 }
                 for skipped in &submitted.validator_skipped {
-                    text.push_str(&format!("\n{skipped}"));
+                    text.push_str(&format!("\n{}", flatten_one_line(skipped)));
                 }
                 text
             }
@@ -4418,6 +4422,43 @@ mod tests {
         assert!(
             text.contains("skipped: EntryAuthorMatchesSubmitter:"),
             "live text carries the skipped rule: {text}"
+        );
+    }
+
+    #[test]
+    fn submit_payload_strips_and_text_flattens_a_hostile_skipped_string() {
+        // A hostile finding and a hostile skip ride the submitted
+        // handle: the JSON strips them silently and the text
+        // flattens each to one line.
+        let mut submitted = obs_submitted_fixture();
+        submitted.validator_findings = vec![crate::validators::Finding::error(
+            "source-entry-unresolved",
+            "foo.spec: Source: a\tb\nc\u{1b}[31md\u{2028}e".to_string(),
+        )];
+        submitted.validator_skipped = vec![
+            "skipped: changelog: file foo\u{202e}\u{200b}bar.changes\ninjected".to_string(),
+        ];
+        let submitted = Some(submitted);
+        let dry_run = DryRun::new(false);
+        let payload = submit_payload(&submitted, &[], &[], &dry_run).unwrap();
+        let skipped = payload["validator_skipped"][0].as_str().unwrap();
+        assert!(!skipped.contains("\u{202e}"), "bidi survives into JSON");
+        assert!(!skipped.contains("\u{200b}"), "zero-width survives into JSON");
+        assert!(skipped.contains("foobar.changes"), "readable tail survives");
+        let message = payload["validator_findings"][0]["message"]
+            .as_str()
+            .unwrap();
+        assert!(!message.contains("\u{1b}"), "escape survives into JSON");
+        assert!(message.contains("foo.spec"), "readable head survives");
+        let target = obs_submit_target_fixture();
+        let text = submit_text(&target, &submitted, &[], &[], &dry_run);
+        assert!(
+            text.contains("error: source-entry-unresolved: foo.spec: Source: a b c\u{2026}d e"),
+            "live text carries the flattened finding"
+        );
+        assert!(
+            text.contains("skipped: changelog: file foo\u{2026}bar.changes injected"),
+            "live text carries the flattened skip"
         );
     }
 

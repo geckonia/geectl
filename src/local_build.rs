@@ -83,7 +83,7 @@ use crate::auth::{split_api_url, Credentials};
 use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
 use crate::config::Config;
-use crate::debug::{strip_terminal_controls_marked, Debug};
+use crate::debug::{flatten_one_line, strip_terminal_controls_marked, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs::payload::shell_quote;
@@ -10330,7 +10330,7 @@ impl<'a> LocalBuild<'a> {
                     "refusing the precommit gate for {project}/{package}: {}",
                     errors
                         .iter()
-                        .map(|finding| finding.render())
+                        .map(|finding| flatten_one_line(&finding.render()))
                         .collect::<Vec<_>>()
                         .join("; ")
                 ),
@@ -10342,13 +10342,19 @@ impl<'a> LocalBuild<'a> {
             warnings,
             registry.skipped(&new_view, base_view.as_ref(), ValidationCtx::default()),
         );
+        // Flattened at the boundary: the strings reach the
+        // terminal one per line, like the filing paths.
         Ok((
             report
                 .findings
                 .into_iter()
-                .map(|finding| finding.render())
+                .map(|finding| flatten_one_line(&finding.render()))
                 .collect(),
-            report.skipped,
+            report
+                .skipped
+                .into_iter()
+                .map(|skipped| flatten_one_line(&skipped))
+                .collect(),
         ))
     }
 
@@ -28183,6 +28189,156 @@ exit 0
             assert!(
                 err.to_string().contains("fake-rule"),
                 "refusal names the error finding: {err}"
+            );
+        }
+
+        #[test]
+        fn precommit_refusal_flattens_a_hostile_finding_message() {
+            use crate::validators::{Finding, SourceValidator, ValidationCtx};
+            struct HostileErrorValidator;
+            impl SourceValidator for HostileErrorValidator {
+                fn name(&self) -> &'static str {
+                    "fake-hostile"
+                }
+
+                fn validate(
+                    &self,
+                    _new_files: &crate::validators::EffectivePackage,
+                    _base_files: Option<&crate::validators::EffectivePackage>,
+                    _ctx: ValidationCtx,
+                ) -> Vec<Finding> {
+                    vec![Finding::error(
+                        "fake-rule",
+                        "a\tb\nc\u{1b}[31md\u{2028}e".to_string(),
+                    )]
+                }
+            }
+            static HOSTILE_VALIDATOR: HostileErrorValidator = HostileErrorValidator;
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let mut registry = ValidatorRegistry::new();
+            registry.register(&HOSTILE_VALIDATOR);
+            let err = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("fake-rule"),
+                "refusal names the error finding: {err}"
+            );
+            assert!(
+                !err.to_string().contains("\n"),
+                "refusal stays on one line: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("a b c\u{2026}d e"),
+                "refusal carries the flattened message: {err}"
+            );
+        }
+
+        #[test]
+        fn precommit_gate_flattens_hostile_validator_output() {
+            use crate::validators::{Finding, SourceValidator, ValidationCtx};
+            struct HostileWarningValidator;
+            impl SourceValidator for HostileWarningValidator {
+                fn name(&self) -> &'static str {
+                    "fake-hostile"
+                }
+
+                fn validate(
+                    &self,
+                    _new_files: &crate::validators::EffectivePackage,
+                    _base_files: Option<&crate::validators::EffectivePackage>,
+                    _ctx: ValidationCtx,
+                ) -> Vec<Finding> {
+                    vec![Finding::warning(
+                        "fake-rule",
+                        "a\tb\nc\u{1b}[31md\u{2028}e".to_string(),
+                    )]
+                }
+
+                fn skipped(
+                    &self,
+                    _new_files: &crate::validators::EffectivePackage,
+                    _base_files: Option<&crate::validators::EffectivePackage>,
+                    _ctx: ValidationCtx,
+                ) -> Vec<String> {
+                    vec!["skipped: fake-hostile: file foo\u{202e}\u{200b}bar.changes\ninjected"
+                        .to_string()]
+                }
+            }
+            static HOSTILE_VALIDATOR: HostileWarningValidator = HostileWarningValidator;
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "tarball-bytes").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let mut registry = ValidatorRegistry::new();
+            registry.register(&HOSTILE_VALIDATOR);
+            let (warnings, skipped) = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap();
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning == "warning: fake-rule: a b c\u{2026}d e"),
+                "gate carries the flattened warning: {warnings:?}"
+            );
+            assert!(
+                skipped.iter().any(|skipped| skipped
+                    == "skipped: fake-hostile: file foo\u{2026}bar.changes injected"),
+                "gate carries the flattened skip: {skipped:?}"
+            );
+            assert!(
+                warnings.iter().all(|warning| !warning.contains("\n"))
+                    && skipped.iter().all(|skipped| !skipped.contains("\n")),
+                "no gate line spans lines: {warnings:?} {skipped:?}"
             );
         }
 
