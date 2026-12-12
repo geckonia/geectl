@@ -1668,8 +1668,19 @@ fn ensure_pool_org(http: &UreqClient, base: &str) {
     match http.get(&format!("{base}/api/v1/orgs/pool")) {
         Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            http.post_json(&format!("{base}/api/v1/orgs"), r#"{"username": "pool"}"#)
-                .expect("create the pool org on the Gitea instance");
+            // Two tests can race here: both GET a 404, then both
+            // POST, and the second POST fails on the UNIQUE
+            // constraint because the first already created the
+            // org. A failed POST is fine when the org exists
+            // afterwards: the other test won the race.
+            if let Err(post_err) =
+                http.post_json(&format!("{base}/api/v1/orgs"), r#"{"username": "pool"}"#)
+            {
+                match http.get(&format!("{base}/api/v1/orgs/pool")) {
+                    Ok(_) => {}
+                    Err(_) => panic!("create the pool org on the Gitea instance: {post_err}"),
+                }
+            }
         }
         Err(err) => panic!("GET the pool org on the Gitea instance: {err}"),
     }
