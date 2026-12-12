@@ -658,6 +658,60 @@ pub(crate) fn source_value_matches_expanded(
     source_value_matches(&expanded, file)
 }
 
+/// The tarball suffixes a source directory may carry: a plain
+/// `.tar` and the compressed forms, including the short spellings.
+/// The `check source-files` probe shares this list: a buildtime
+/// service generates any of these from a committed `.obscpio`, so
+/// a `Source:`/`Patch:` naming one resolves against the archive.
+pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
+    ".tar",
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+    ".tar.z",
+    ".tgz",
+    ".tbz",
+    ".tbz2",
+    ".tlz",
+    ".txz",
+    ".taz",
+    ".tzst",
+];
+
+/// Whether a `Source:`/`Patch:` entry resolves to a committed
+/// `.obscpio` archive instead of a committed file: with `obs_scm` in
+/// `disabled` mode plus `tar`/`recompress` in `buildtime` mode, the
+/// tarball the entry names is generated from the committed archive
+/// during the build and never committed (OBS user guide §16.1.1), so
+/// the entry's stem is matched against the archive's stem under the
+/// same macro rules — the version pin still applies, so a drifted
+/// archive does not resolve. The generated tarball carries one of
+/// the shared [`TARBALL_SUFFIXES`], so every suffix a buildtime
+/// service can produce resolves.
+pub(crate) fn resolves_via_obscpio(
+    value: &str,
+    name: Option<&str>,
+    version: Option<&str>,
+    files: &[String],
+) -> bool {
+    let base = value.rsplit('/').next().unwrap_or(value);
+    let Some(suffix) = TARBALL_SUFFIXES
+        .iter()
+        .find(|suffix| base.ends_with(*suffix))
+    else {
+        return false;
+    };
+    let stem = &base[..base.len() - suffix.len()];
+    let probe = format!("{stem}.obscpio");
+    files
+        .iter()
+        .filter(|file| file.ends_with(".obscpio"))
+        .any(|file| source_value_matches_expanded(&probe, file, name, version))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

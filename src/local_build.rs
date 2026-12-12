@@ -94,6 +94,7 @@ use crate::obs::ObsClient;
 use crate::obs::ServiceDef;
 use crate::obs::ServiceParam;
 use crate::obs_name::valid_obs_name;
+use crate::spec::TARBALL_SUFFIXES;
 use crate::url::encode_path_segment;
 use crate::validators::{partition_findings, ValidatorRegistry};
 use crate::working_copy::md5_of_file;
@@ -9722,29 +9723,6 @@ const KNOWN_ARCHITECTURES: &[&str] = &[
     "sparc",
     "sparc64",
     "x86_64",
-];
-
-/// The tarball suffixes a source directory may carry: a plain
-/// `.tar` and the compressed forms, including the short spellings.
-/// The `check source-files` probe shares this list: a buildtime
-/// service generates any of these from a committed `.obscpio`, so
-/// a `Source:`/`Patch:` naming one resolves against the archive.
-pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
-    ".tar",
-    ".tar.gz",
-    ".tar.bz2",
-    ".tar.xz",
-    ".tar.zst",
-    ".tar.lz",
-    ".tar.lzma",
-    ".tar.z",
-    ".tgz",
-    ".tbz",
-    ".tbz2",
-    ".tlz",
-    ".txz",
-    ".taz",
-    ".tzst",
 ];
 
 /// The `*.spec` files of a source directory, as `(name, raw
@@ -27795,10 +27773,15 @@ exit 0
             .unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
             )
             .unwrap();
             fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            // The stub service writes its output as a plain file
+            // in the source directory, so the spec names the
+            // tarball it generates — an unreferenced service
+            // output is a stray file, not test noise.
+            fs::write(dir.path().join("tarball-output"), "").unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");
             let http = FakeHttp::new()
                 .with_get(
@@ -27807,7 +27790,7 @@ exit 0
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.spec",
-                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.changes",
@@ -27845,10 +27828,15 @@ exit 0
             .unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
             )
             .unwrap();
             fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            // The stub service writes its output as a plain file
+            // in the source directory, so the spec names the
+            // tarball it generates — an unreferenced service
+            // output is a stray file, not test noise.
+            fs::write(dir.path().join("tarball-output"), "").unwrap();
             make_working_copy(&src, "home:alice", "foo", "git");
             let http = FakeHttp::new()
                 .with_get(
@@ -27857,7 +27845,7 @@ exit 0
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.spec",
-                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.changes",
@@ -28034,7 +28022,7 @@ exit 0
             .unwrap();
             fs::write(
                 src.join("foo.spec"),
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
             )
             .unwrap();
             fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
@@ -28047,7 +28035,7 @@ exit 0
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.spec",
-                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
                 )
                 .with_get(
                     "https://api.opensuse.org/source/home:alice/foo/foo.changes",
@@ -28066,13 +28054,13 @@ exit 0
                 (
                     "new",
                     "foo.spec",
-                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
                 ),
                 ("new", "foo-1.0.tar.gz", ""),
                 (
                     "base",
                     "foo.spec",
-                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
                 ),
                 ("base", "foo-1.0.tar.gz", ""),
             ] {
