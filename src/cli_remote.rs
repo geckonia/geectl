@@ -6146,7 +6146,7 @@ fn person_json(person: &Person) -> Value {
 /// logins, in server order. The text opens with the coordinate
 /// header, then one login per line; a group with no members reads
 /// `no members`. Logins are server strings: strip terminal
-/// controls (visibly marked) and flatten newlines, so a login
+/// controls (visibly marked) and flatten every line separator, so a login
 /// cannot inject a line or an escape sequence.
 fn group_members_result(group: &str, members: &[String]) -> (Value, String) {
     let payload = json!({
@@ -6156,12 +6156,11 @@ fn group_members_result(group: &str, members: &[String]) -> (Value, String) {
     let text = if members.is_empty() {
         format!("group: {group}\nno members")
     } else {
-        let one_line = |value: &str| strip_terminal_controls_marked(value).replace('\n', " ");
         format!(
             "group: {group}\n{}",
             members
                 .iter()
-                .map(|member| one_line(member))
+                .map(|member| flatten_one_line(member))
                 .collect::<Vec<_>>()
                 .join("\n")
         )
