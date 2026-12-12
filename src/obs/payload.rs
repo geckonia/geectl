@@ -18,7 +18,7 @@ use super::RequestSearch;
 use super::RequestState;
 use super::FACTORY_PROJECT;
 use crate::auth::OBS_CREDENTIALS_HINT;
-use crate::debug::{strip_terminal_controls, Debug};
+use crate::debug::{flatten_one_line, strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::maintainership::Maintainership;
@@ -5143,7 +5143,7 @@ impl<'a> SrFiling<'a> {
                     "refusing to submit {source} to {target}: {}",
                     errors
                         .iter()
-                        .map(|finding| finding.render())
+                        .map(|finding| flatten_one_line(&finding.render()))
                         .collect::<Vec<_>>()
                         .join("; ")
                 ),
@@ -10348,6 +10348,58 @@ mod tests {
                 "error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade"
             ),
             "{}",
+            err.context
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn file_forward_dry_run_refusal_flattens_a_finding_to_one_line() {
+        // A tab inside an unreferenced file name reaches the
+        // refusal error flattened to one terminal-safe line: the
+        // error context is printed verbatim and into error JSON,
+        // so a raw tab must never survive in it.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/_meta",
+            "<project name=\"devel:languages:python\"><title>Devel languages python</title></project>",
+        )
+        .with_get(
+            &forward_guard_search_url(),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/><entry name=\"evil\tfile.tar.gz\"/></directory>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo?expand=1",
+            "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/><entry name=\"evil\tfile.tar.gz\"/></directory>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing.file_forward(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains(
+                "evil file.tar.gz is not referenced by any Source: or Patch: entry"
+            ),
+            "{}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("evil\tfile.tar.gz"),
+            "refusal flattens the finding: {}",
             err.context
         );
         assert!(http.post_calls().is_empty());

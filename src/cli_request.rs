@@ -2168,7 +2168,7 @@ fn file_request_text(
             text.push_str(&format!("\nwarning: {skipped}"));
         }
         for finding in findings {
-            text.push_str(&format!("\n{}", finding.render()));
+            text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
         }
         for skipped in skipped {
             text.push_str(&format!("\n{skipped}"));
@@ -2887,7 +2887,7 @@ pub(crate) fn forward_text(result: &ForwardResult, dry_run: &DryRun) -> String {
             } = action
             {
                 for finding in validator_findings {
-                    text.push_str(&format!("\n{}", finding.render()));
+                    text.push_str(&format!("\n{}", flatten_one_line(&finding.render())));
                 }
                 for skipped in validator_skipped {
                     text.push_str(&format!("\n{skipped}"));
@@ -5984,6 +5984,43 @@ mod tests {
     }
 
     #[test]
+    fn file_request_text_flattens_a_finding_to_one_line() {
+        // A finding message carries server spec bytes: a tab, a
+        // newline, an escape sequence, and U+2028 all flatten to
+        // one terminal-safe line in the live text, never raw.
+        let file = sample_file_args();
+        let cves = parse_cves(&file);
+        let finding = Finding::error(
+            "source-entry-unresolved",
+            "foo.spec: Source: a\tb\nc\u{1b}[31md\u{2028}e".to_string(),
+        );
+        let text = file_request_text(
+            Some("123"),
+            None,
+            None,
+            &file,
+            &cves,
+            None,
+            &[],
+            &[],
+            &[finding],
+            &[],
+            None,
+        );
+        assert!(
+            text.contains(
+                "error: source-entry-unresolved: foo.spec: Source: a b c\u{2026}d e"
+            ),
+            "live text carries the flattened finding: {text}"
+        );
+        assert!(
+            !text.contains("\u{1b}[31m"),
+            "no raw escape survives in the live text: {text}"
+        );
+        assert_eq!(text.lines().count(), 2, "one finding is one line: {text}");
+    }
+
+    #[test]
     fn file_request_text_names_a_skipped_freshness_check() {
         // A live filing whose git-backed source could not be
         // freshness-checked says so in the text as well as the
@@ -6380,6 +6417,40 @@ mod tests {
         assert_eq!(
             dry_value["validator_findings"][0]["rule"],
             "copyright-holder-removed"
+        );
+    }
+
+    #[test]
+    fn forward_text_flattens_a_finding_to_one_line() {
+        // Same hostile finding through the forward text: one
+        // flattened line, never raw bytes on the terminal.
+        let finding = Finding::error(
+            "source-entry-unresolved",
+            "foo.spec: Source: a\tb\nc\u{1b}[31md\u{2028}e".to_string(),
+        );
+        let result = ForwardResult {
+            id: 1398492,
+            actions: vec![ForwardActionResult::Forwarded {
+                source: "devel:languages:python/foo".to_string(),
+                target: "openSUSE:Factory/foo".to_string(),
+                new_id: Some("1400001".to_string()),
+                validator_findings: vec![finding.clone()],
+                validator_skipped: vec![],
+            }],
+            validator_findings: vec![finding],
+            validator_skipped: vec![],
+        };
+        let dry_run = DryRun::new(false);
+        let text = forward_text(&result, &dry_run);
+        assert!(
+            text.contains(
+                "error: source-entry-unresolved: foo.spec: Source: a b c\u{2026}d e"
+            ),
+            "live text carries the flattened finding: {text}"
+        );
+        assert!(
+            !text.contains("\u{1b}[31m"),
+            "no raw escape survives in the live text: {text}"
         );
     }
 
