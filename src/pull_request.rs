@@ -12007,7 +12007,7 @@ please fix this</comment></comments>"#,
             panic!("an OBS checkout must resolve an OBS target");
         };
         assert_eq!(payload.target_project(), "home:devel");
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 5);
         assert_eq!(http.post_calls().len(), 1);
         assert!(outcome.warnings.is_empty());
     }

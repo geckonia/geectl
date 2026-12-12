@@ -596,26 +596,49 @@ fn create_source_branch(client: &ObsClient<'_>, package: &str) -> String {
 /// Upload a spec file for `package` at `version` into the package:
 /// the source has content, so a filing from it carries a change and
 /// an incident filing pins a source revision.
+/// Upload a spec at the given version: the filing runs the
+/// changelog validator, which requires a changelog line in the
+/// spec, so the minimal spec carries one.
 fn upload_spec_version(client: &ObsClient<'_>, project: &str, package: &str, version: &str) {
     client
         .upload_file(
             project,
             package,
             &format!("{package}.spec"),
-            &format!("Name: {package}\nVersion: {version}\n"),
+            &format!("Name: {package}\nVersion: {version}\n\n%changelog\n"),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
         )
         .expect("upload a spec file to the live instance");
 }
 
+/// Upload a `.changes` file carrying the submission's entry: a
+/// filing refuses a submission that carries no `.changes` file
+/// differing from the target, so the fixture states the entry
+/// instead of relying on the server to carry one.
+fn upload_changes(client: &ObsClient<'_>, project: &str, package: &str, changes_entry: &str) {
+    client
+        .upload_file(
+            project,
+            package,
+            &format!("{package}.changes"),
+            changes_entry,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .expect("upload a .changes file to the live instance");
+}
+
 /// A submit-request description and `.changes` entry for the live
 /// tests: source branch to target, version `version`.
+/// The entry carries a substantive sub-bullet nested under the update
+/// line: the changelog validator refuses a bare update with no
+/// summary, and requires detail grouped as sub-bullets.
 fn flow_description(package: &str, version: &str) -> (String, String) {
     (
         format!("Update {package} to {version}: e2e-flow test submission"),
         format!(
-            "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version {version}.\n"
+            "-------------------------------------------------------------------\nFri Nov 20 07:00:00 UTC 2026 - Tomáš Chvátal <tomas.chvatal@gmail.com>\n\n- Update to version {version}.\n  * Test submission for the e2e-flow live run.\n"
         ),
     )
 }
@@ -1690,8 +1713,16 @@ fn ensure_pool_org(http: &UreqClient, base: &str) {
     match http.get(&format!("{base}/api/v1/orgs/pool")) {
         Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            http.post_json(&format!("{base}/api/v1/orgs"), r#"{"username": "pool"}"#)
-                .expect("create the pool org on the Gitea instance");
+            match http.post_json(&format!("{base}/api/v1/orgs"), r#"{"username": "pool"}"#) {
+                Ok(_) => {}
+                // A concurrent test created the org between the GET
+                // and the POST: the create fails on the unique name,
+                // and a re-GET that finds it means the org is there.
+                Err(post_err) => match http.get(&format!("{base}/api/v1/orgs/pool")) {
+                    Ok(_) => {}
+                    Err(_) => panic!("create the pool org on the Gitea instance: {post_err}"),
+                },
+            }
         }
         Err(err) => panic!("GET the pool org on the Gitea instance: {err}"),
     }
@@ -1858,6 +1889,9 @@ fn e2e_flow_home_to_devel_accept_cleans_up_branch() {
     // File through the CLI with the default payload (cleanup): no
     // `--without-cleanup` flag.
     let (description, changes_entry) = flow_description(&setup.package, "2.0");
+    // The submission must carry a `.changes` file differing from
+    // the target: the branch carries only the bumped spec otherwise.
+    upload_changes(&client, &branch_project, &setup.package, &changes_entry);
     let dir = LiveTempDir::new();
     let output = live_geectl_both(&dir, Some(&base), None)
         .args([
@@ -2235,6 +2269,9 @@ fn e2e_flow_full_chain_home_devel_factory() {
     let branch_project = branched.target_project;
     upload_spec_version(&client, &branch_project, &setup.package, "2.0");
     let (description, changes_entry) = flow_description(&setup.package, "2.0");
+    // The submission must carry a `.changes` file differing from
+    // the target: the branch carries only the bumped spec otherwise.
+    upload_changes(&client, &branch_project, &setup.package, &changes_entry);
     let output = live_geectl_both(&dir, Some(&base), None)
         .args([
             "--live",
@@ -2313,7 +2350,15 @@ fn e2e_flow_full_chain_home_devel_factory() {
     // explicitly. The Factory package pre-exists, so presence alone
     // proves nothing about the new content landing: the accept
     // below reads the landed spec back and asserts Version 2.0.
+    // Re-state the `.changes` entry too: the filing must carry a
+    // `.changes` file differing from Factory's, which has none.
     upload_spec_version(&client, &setup.devel_project, &setup.package, "2.0");
+    upload_changes(
+        &client,
+        &setup.devel_project,
+        &setup.package,
+        &changes_entry,
+    );
     let output = live_geectl_both(&dir, Some(&base), None)
         .args([
             "--live",

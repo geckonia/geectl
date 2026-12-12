@@ -22,6 +22,7 @@
 //! reason, never passed silently. A failed lookup (the target cannot
 //! be read at all) is the caller's error, not a skip — see the CLI.
 
+use super::files::needs_no_source_line;
 use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
     added_entry_spans, normalize_changes_content, parse_changes, ChangesFile, Entry,
@@ -126,6 +127,29 @@ pub struct PackageSnapshot {
 }
 
 impl PackageSnapshot {
+    /// Build a snapshot from `(name, content)` pairs, as the
+    /// validator registry passes them: the content rules mirror
+    /// [`PackageSnapshot::from_dir`] — a `.changes` file is
+    /// normalized, a `.spec` file keeps its text, every other file
+    /// is present by name only with empty content.
+    pub fn from_pairs(files: &[(String, String)]) -> Self {
+        PackageSnapshot {
+            files: files
+                .iter()
+                .map(|(name, content)| {
+                    let content = if name.ends_with(".changes") {
+                        normalize_changes_content(content.as_bytes())
+                    } else if name.ends_with(".spec") {
+                        content.clone()
+                    } else {
+                        String::new()
+                    };
+                    (name.clone(), content)
+                })
+                .collect(),
+        }
+    }
+
     /// Read a directory into a snapshot.
     pub fn from_dir(dir: &std::path::Path) -> std::io::Result<Self> {
         let mut files = BTreeMap::new();
@@ -201,6 +225,11 @@ pub struct ValidateOptions<'a> {
     /// author check. `None` means no identity resolved — the rule
     /// is skipped with a reason, never passed silently.
     pub expected_author: Option<&'a str>,
+    /// A downgrade is allowed on this target (Tumbleweed): the
+    /// UpstreamReleases OLDER finding is skipped with a reason
+    /// instead of refusing. Default false — a release target, or
+    /// an unknown one, refuses a downgrade as before.
+    pub downgrade_allowed: bool,
     /// Ignored: the EntryNeedsDetail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
     #[deprecated = "ignored; the EntryNeedsDetail rule reads `news_section` only"]
@@ -219,6 +248,7 @@ impl Default for ValidateOptions<'_> {
             news_section: None,
             releases: None,
             expected_author: None,
+            downgrade_allowed: false,
             tarball_present: false,
             news_lookup_failed: false,
         }
@@ -464,8 +494,10 @@ pub fn validate(
     }
 
     // FilesReferencedInSpec: every file in the directory is referenced in the spec as a
-    // source or a patch. The spec and `.changes` files are the
-    // package itself; `_`-prefixed files are service/link state.
+    // source or a patch. The exemption set is the shared one in
+    // `super::files`: the server source validator's skip list plus
+    // geectl's established exemptions, so the rule cannot drift from
+    // `check source-files` again.
     let referenced: BTreeSet<&str> = parsed
         .specs
         .values()
@@ -477,11 +509,7 @@ pub fn validate(
         })
         .collect();
     for file in local.files.keys() {
-        if file.ends_with(".spec")
-            || file.ends_with(".changes")
-            || file.starts_with('_')
-            || file.starts_with('.')
-        {
+        if needs_no_source_line(file) {
             continue;
         }
         let named = referenced
@@ -566,6 +594,7 @@ pub fn validate(
                 &parsed,
                 target_parsed,
                 options.releases.as_ref(),
+                options.downgrade_allowed,
                 &mut report,
             );
         }
@@ -3444,6 +3473,7 @@ fn check_release_coverage(
     parsed: &Parsed,
     target_parsed: &Parsed,
     releases: Option<&UpstreamReleases>,
+    downgrade_allowed: bool,
     report: &mut ValidationReport,
 ) {
     // No early return on an empty target: a snapshot means the
@@ -3490,6 +3520,7 @@ fn check_release_coverage(
             old,
             new,
             releases,
+            downgrade_allowed,
             report,
         );
     }
@@ -3515,6 +3546,7 @@ fn check_release_range(
     old: &str,
     new: &str,
     releases: Option<&UpstreamReleases>,
+    downgrade_allowed: bool,
     report: &mut ValidationReport,
 ) {
     let old_key = VersionKey::new(old);
@@ -3527,7 +3559,19 @@ fn check_release_range(
         // The one finding for the pair — the repeats drop on this
         // path, as the new entries describe the older version, not
         // a second copy of it — and it needs no entries at all, so
-        // a separator-less `.changes` still reports it.
+        // a separator-less `.changes` still reports it. On a target
+        // that allows downgrades the finding is skipped with a
+        // reason instead: the version validator is the one place a
+        // downgrade refuses, and it stays quiet there.
+        if downgrade_allowed {
+            report.skipped.push(Skipped {
+                rule: Rule::UpstreamReleases,
+                reason: format!(
+                    "{new} here is older than {old} in the target, but a downgrade is allowed on this target"
+                ),
+            });
+            return;
+        }
         report.findings.push(Finding {
             rule: Rule::UpstreamReleases,
             file: name.to_string(),
@@ -4351,6 +4395,42 @@ mod tests {
     }
 
     #[test]
+    fn files_referenced_in_spec_exempts_the_service_archives() {
+        // The npm `node_modules` service layout (devel:tools/codenomad):
+        // the `.obscpio` archive and its `.obsinfo` metadata sit next
+        // to the tarball the spec names, and the server source validator
+        // skips both — so does this rule, along with the rest of the
+        // validator's skip list.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+            ("node_modules.obscpio", "archive"),
+            ("node_modules.obsinfo", "metadata"),
+            ("foo.dsc", "debian"),
+            ("foo.orig", "orig"),
+            ("backup~", "backup"),
+            ("PKGBUILD", "arch"),
+            ("appimage.yml", "appimage"),
+            ("debian.series", "series"),
+            ("debian.foo.install", "install"),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::FilesReferencedInSpec),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
     fn changes_file_format_flags_format_defects_in_the_newest_entry() {
         let sep = "-".repeat(67);
         // 66 dashes, no blank line after the header, a 70-char line,
@@ -4526,6 +4606,7 @@ mod tests {
                 news_section: None,
                 releases: None,
                 expected_author: None,
+                downgrade_allowed: false,
                 tarball_present: true,
                 news_lookup_failed: true,
             },
@@ -7925,6 +8006,47 @@ mod tests {
             upstream_releases_findings(&report).is_empty(),
             "findings: {:?}",
             report.findings
+        );
+    }
+
+    #[test]
+    fn upstream_releases_older_skipped_when_a_downgrade_is_allowed() {
+        // The same downgrade, on a target that allows it: no
+        // finding, and the rule is skipped with a reason naming
+        // the downgrade — never passed silently.
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.1")),
+            (
+                "foo.changes",
+                &changes_file_dated(LOCAL_HEADER, "- Update to 1.1", "- Initial package"),
+            ),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            (
+                "foo.changes",
+                &changes_file_dated(TARGET_HEADER, "- Update to 1.2", "- Initial package"),
+            ),
+        ]);
+        let options = ValidateOptions {
+            downgrade_allowed: true,
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        assert!(
+            upstream_releases_findings(&report).is_empty(),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.rule == Rule::UpstreamReleases
+                    && s.reason.contains("older than")
+                    && s.reason.contains("allowed")),
+            "skipped: {:?}",
+            report.skipped
         );
     }
 

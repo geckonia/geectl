@@ -615,6 +615,28 @@ fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -
     out
 }
 
+/// Expand `%{name}`/`%{version}` (braced or bare) in a `Source:`/
+/// `Patch:` value to the spec's own tags: the expanded value, for
+/// download or display. A literal `%%` comes back as `%`. Unknown
+/// macros stay as `%{...}` (braced) or `*` (bare), so a value that
+/// still carries either after expansion cannot be downloaded as-is.
+pub(crate) fn expand_source_value(
+    value: &str,
+    name: Option<&str>,
+    version: Option<&str>,
+) -> String {
+    expand_known_macros(value, name, version).replace(ESCAPED_PERCENT, "%")
+}
+
+/// Whether a `Source:`/`Patch:` value still carries a macro the spec
+/// cannot resolve after expansion: an escaped `%%{...}` is a literal
+/// `%{...}`, not an unresolved macro, so the check runs on the
+/// expansion before the escaped percent is restored.
+pub(crate) fn has_unresolved_macro(value: &str, name: Option<&str>, version: Option<&str>) -> bool {
+    let expanded = expand_known_macros(value, name, version);
+    expanded.contains("%{") || expanded.contains('*')
+}
+
 /// A `Source:`/`Patch:` value matched against a committed file with
 /// the spec's own `Name:`/`Version:` pinned: `%{name}` and
 /// `%{version}` (braced or bare) expand to the spec's values when the
@@ -634,6 +656,66 @@ pub(crate) fn source_value_matches_expanded(
 ) -> bool {
     let expanded = expand_known_macros(value, name, version);
     source_value_matches(&expanded, file)
+}
+
+/// The tarball suffixes a source directory may carry: a plain
+/// `.tar` and the compressed forms, including the short spellings.
+/// The `check source-files` probe shares this list: a buildtime
+/// service generates any of these from a committed `.obscpio`, so
+/// a `Source:`/`Patch:` naming one resolves against the archive.
+pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
+    ".tar",
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+    ".tar.z",
+    ".tgz",
+    ".tbz",
+    ".tbz2",
+    ".tlz",
+    ".txz",
+    ".taz",
+    ".tzst",
+];
+
+/// Whether a `Source:`/`Patch:` entry resolves to a committed
+/// `.obscpio` archive instead of a committed file: with `obs_scm` in
+/// `disabled` mode plus `tar`/`recompress` in `buildtime` mode, the
+/// tarball the entry names is generated from the committed archive
+/// during the build and never committed (OBS user guide §16.1.1), so
+/// the entry's stem is matched against the archive's stem under the
+/// same macro rules — the version pin still applies, so a drifted
+/// archive does not resolve. The generated tarball carries one of
+/// the shared [`TARBALL_SUFFIXES`], so every suffix a buildtime
+/// service can produce resolves. The archive resolves only when the
+/// package carries a `_service` file: without a service definition
+/// a committed `.obscpio` names no generated tarball, and a bare
+/// stem match would let a spoofed archive stand in for one.
+pub(crate) fn resolves_via_obscpio(
+    value: &str,
+    name: Option<&str>,
+    version: Option<&str>,
+    files: &[String],
+) -> bool {
+    if !files.iter().any(|file| file == "_service") {
+        return false;
+    }
+    let base = value.rsplit('/').next().unwrap_or(value);
+    let Some(suffix) = TARBALL_SUFFIXES
+        .iter()
+        .find(|suffix| base.ends_with(*suffix))
+    else {
+        return false;
+    };
+    let stem = &base[..base.len() - suffix.len()];
+    let probe = format!("{stem}.obscpio");
+    files
+        .iter()
+        .filter(|file| file.ends_with(".obscpio"))
+        .any(|file| source_value_matches_expanded(&probe, file, name, version))
 }
 
 #[cfg(test)]
@@ -982,6 +1064,52 @@ mod tests {
             "foo-1.0.tar.gz",
             Some("foo"),
             Some("2.0"),
+        ));
+    }
+
+    #[test]
+    fn expand_source_value_pins_name_and_version_and_restores_escaped_percent() {
+        assert_eq!(
+            expand_source_value(
+                "https://example.com/%{name}-%{version}.tar.gz",
+                Some("foo"),
+                Some("2.0")
+            ),
+            "https://example.com/foo-2.0.tar.gz"
+        );
+        assert_eq!(
+            expand_source_value(
+                "https://example.com/foo-%%{version}.tar.gz",
+                Some("foo"),
+                Some("2.0")
+            ),
+            "https://example.com/foo-%{version}.tar.gz"
+        );
+        // An unknown macro stays, so the caller can tell the value
+        // cannot be downloaded as-is.
+        assert_eq!(
+            expand_source_value(
+                "https://example.com/%{name}-%{upstream}.tar.gz",
+                Some("foo"),
+                Some("2.0")
+            ),
+            "https://example.com/foo-%{upstream}.tar.gz"
+        );
+    }
+
+    #[test]
+    fn has_unresolved_macro_ignores_an_escaped_macro() {
+        // An escaped `%%{version}` is a literal `%{version}` in the
+        // file name, not a macro the spec failed to resolve.
+        assert!(!has_unresolved_macro(
+            "https://example.com/foo-%%{version}.tar.gz",
+            Some("foo"),
+            Some("2.0")
+        ));
+        assert!(has_unresolved_macro(
+            "https://example.com/%{upstream}.tar.gz",
+            Some("foo"),
+            Some("2.0")
         ));
     }
 

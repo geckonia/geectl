@@ -1,0 +1,2080 @@
+//! Source-vs-base validators: checks that compare a new file set
+//! against a base file set, one finding per problem, each with a
+//! severity. The precommit gate and the SR filing check both run
+//! the registry, so a check written once is enforced at
+//! submission time.
+//!
+//! A new validator is one implementation of [`SourceValidator`]
+//! plus one registration line in [`ValidatorRegistry::new`]: no
+//! new plumbing, no new call sites. The changelog validation is
+//! the second: it runs the whole changelog validation over the new
+//! and base `.changes` files, returning one error finding per rule
+//! breach. The source-files cross-check is the third: it runs the
+//! `check source-files` both-directions check over the new file
+//! set, returning one error finding per missing entry or stray file.
+//! The version-downgrade guard is the fourth: it refuses a filed
+//! `Version:` older than the target's on a release target, and
+//! allows it on Tumbleweed.
+
+use crate::changelog::files::needs_no_source_line;
+use crate::changelog::spec::{parse_spec, resolves_via_obscpio, source_value_matches_expanded};
+use crate::changelog::validate::{
+    scope_to_submission, validate as changelog_validate, PackageSnapshot, Rule, ValidateOptions,
+    ValidationReport,
+};
+use crate::spec::extract_spec_version;
+use crate::version::compare_versions;
+use serde::Serialize;
+use std::cmp::Ordering;
+
+/// The severity of one validator finding: a warning is reported
+/// and the run proceeds; an error refuses the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Warning,
+    Error,
+}
+
+impl Severity {
+    /// The severity spelling: `warning`, `error`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Warning => "warning",
+            Severity::Error => "error",
+        }
+    }
+}
+
+/// One problem a validator found: its severity, the rule that
+/// fired, and the human-readable message. The rule names the
+/// check, like `copyright-holder-removed`, so the message stays
+/// the evidence and the rule stays the handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub severity: Severity,
+    pub rule: &'static str,
+    pub message: String,
+}
+
+impl Finding {
+    /// A warning finding: reported, and the run proceeds.
+    pub fn warning(rule: &'static str, message: String) -> Self {
+        Finding {
+            severity: Severity::Warning,
+            rule,
+            message,
+        }
+    }
+
+    /// An error finding: refuses the run.
+    pub fn error(rule: &'static str, message: String) -> Self {
+        Finding {
+            severity: Severity::Error,
+            rule,
+            message,
+        }
+    }
+
+    /// The one-line rendering: `severity: rule: message`.
+    pub fn render(&self) -> String {
+        format!(
+            "{}: {}: {}",
+            self.severity.as_str(),
+            self.rule,
+            self.message
+        )
+    }
+}
+
+/// What a submission targets: the rolling release or a versioned
+/// release. A version downgrade is an error on a release target
+/// and fine on Tumbleweed — a downgrade there is a normal part of
+/// the rolling flow, not a mistake to refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// The rolling release: `openSUSE:Factory` and its
+    /// subprojects (staging targets included).
+    Tumbleweed,
+    /// Any other target: a versioned release.
+    Release,
+}
+
+/// Classify a submission target by its project name:
+/// `openSUSE:Factory` and its subprojects are Tumbleweed;
+/// anything else is a release. The same `openSUSE:Factory` /
+/// `openSUSE:Factory:*` shape the build scope uses for a Factory
+/// target.
+pub fn target_kind_for(project: &str) -> TargetKind {
+    if project == "openSUSE:Factory" || project.starts_with("openSUSE:Factory:") {
+        TargetKind::Tumbleweed
+    } else {
+        TargetKind::Release
+    }
+}
+
+/// What a validator run knows about the submission beyond the file
+/// sets: the target the submission goes to, when the call site
+/// knows it. The filing check names its target project; the
+/// precommit gate names none — it cannot know where the submission
+/// will go, so the target-relative rules that need it report
+/// themselves skipped there instead of judging a target they
+/// cannot see.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ValidationCtx {
+    /// The submission target's kind, or `None` when the call site
+    /// names no submission target.
+    pub target_kind: Option<TargetKind>,
+}
+
+/// A check over a new file set against a base file set: the files
+/// are `(name, raw content)` pairs, the base is `None` for a
+/// first submission — no base to compare against. A validator
+/// reads only the files it cares about and returns one finding
+/// per problem, each with its severity.
+/// A validator is shared between the precommit gate and the SR
+/// filing check, and the gate runs across threads: it must be safe
+/// to share, so the trait carries `Send` + `Sync`. A validator
+/// holds no mutable state — it reads the files it is given and
+/// returns findings — so the bound costs nothing.
+pub trait SourceValidator: Send + Sync {
+    /// The validator's name, for the debug channel.
+    fn name(&self) -> &'static str;
+
+    /// Validate the new files against the base files, in the run
+    /// context: the target the submission goes to, when the call
+    /// site knows it. A validator that needs the target — the
+    /// version-downgrade guard — reads it from the context; the
+    /// others ignore it.
+    fn validate(
+        &self,
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        ctx: ValidationCtx,
+    ) -> Vec<Finding>;
+
+    /// The rules this validator could not run over the file sets:
+    /// one rendered line per skipped rule, `skipped: <rule>: <reason>`.
+    /// A validator that runs every rule reports nothing; the
+    /// changelog validator reports the lookup rules the registry
+    /// never runs, so a clean pass never hides them. The default
+    /// is empty — most validators skip nothing.
+    fn skipped(
+        &self,
+        _new_files: &[(String, String)],
+        _base_files: Option<&[(String, String)]>,
+        _ctx: ValidationCtx,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// The validators the precommit gate and the SR filing check run:
+/// every registered validator, in registration order, over the
+/// same new and base file sets. Adding a validator is one
+/// implementation plus one line in [`ValidatorRegistry::new`].
+pub struct ValidatorRegistry {
+    validators: Vec<&'static dyn SourceValidator>,
+}
+
+impl ValidatorRegistry {
+    /// The registry with the built-in validators.
+    pub fn new() -> Self {
+        ValidatorRegistry {
+            validators: vec![
+                &CopyrightHolderValidator,
+                &ChangelogValidator,
+                &SourceFilesValidator,
+                &VersionDowngradeValidator,
+            ],
+        }
+    }
+
+    /// Register one more validator, run after the built-ins.
+    pub fn register(&mut self, validator: &'static dyn SourceValidator) {
+        self.validators.push(validator);
+    }
+
+    /// Run every registered validator over the new and base file
+    /// sets, in registration order, and collect the findings.
+    pub fn run(
+        &self,
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        ctx: ValidationCtx,
+    ) -> Vec<Finding> {
+        self.validators
+            .iter()
+            .flat_map(|validator| validator.validate(new_files, base_files, ctx))
+            .collect()
+    }
+
+    /// The rules no registered validator could run over the file
+    /// sets, in registration order — the counterpart of [`Self::run`]
+    /// for the rules the registry never runs, so the call sites
+    /// surface them instead of passing silently.
+    pub fn skipped(
+        &self,
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        ctx: ValidationCtx,
+    ) -> Vec<String> {
+        self.validators
+            .iter()
+            .flat_map(|validator| validator.skipped(new_files, base_files, ctx))
+            .collect()
+    }
+}
+
+impl Default for ValidatorRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Split findings by severity: the error findings, and the
+/// warning findings. The call site refuses on the errors and
+/// records the warnings — the split is shared so a new call site
+/// cannot silently drop one side. Each side renders with
+/// [`Finding::render`].
+pub fn partition_findings(findings: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>) {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for finding in findings {
+        match finding.severity {
+            Severity::Error => errors.push(finding),
+            Severity::Warning => warnings.push(finding),
+        }
+    }
+    (errors, warnings)
+}
+
+/// Warn when a spec drops a third-party `# Copyright` holder of
+/// its base revision: the first validator on the registry. Hand
+/// edits and template refreshes drop such lines, and nothing
+/// reported it — a dropped holder is a warning, never a refusal:
+/// the header template regenerates SUSE/Novell lines, so those
+/// are excluded, and the comparison is by name only, so a year
+/// bump or an added e-mail stays quiet. The detection follows
+/// spec-cleaner's `RpmCopyright`: the notice forms it recognizes,
+/// the year-led continuation lines, and its boilerplate rule for
+/// SUSE holder lines.
+pub struct CopyrightHolderValidator;
+
+impl SourceValidator for CopyrightHolderValidator {
+    fn name(&self) -> &'static str {
+        "copyright-holder"
+    }
+
+    fn validate(
+        &self,
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        _ctx: ValidationCtx,
+    ) -> Vec<Finding> {
+        let Some(base_files) = base_files else {
+            return Vec::new();
+        };
+        let base = holders_in(base_files);
+        if base.is_empty() {
+            return Vec::new();
+        }
+        let kept = holders_in(new_files);
+        base.into_iter()
+            .filter(|holder| !kept.iter().any(|kept| kept.comparable == holder.comparable))
+            .map(|holder| {
+                Finding::warning(
+                    "copyright-holder-removed",
+                    format!(
+                        "{}: base copyright holder {:?} has no line in the new spec",
+                        holder.file, holder.line
+                    ),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Validate the `.changes` files against the base: the whole
+/// changelog validation as one registry validator — the entry
+/// shape, the target-relative rules, the file references — run
+/// with the default options and scoped to the submission, so a
+/// legacy quirk in the target's history never refuses a filing.
+/// The rules that need a lookup the registry does not do —
+/// upstream releases, the submitter identity, NEWS — are skipped
+/// inside the validation, like `changelog validate` without them;
+/// the `changelog validate` leaf is where they run. Skipped
+/// rules are surfaced, never passed silently: see
+/// [`SourceValidator::skipped`].
+/// `FilesReferencedInSpec` is excluded here: the source-files
+/// validator owns the file-reference check, so a stray file is
+/// reported once, not twice. Every finding is an error: a
+/// changelog finding refuses the gate and the filing alike.
+pub struct ChangelogValidator;
+
+impl SourceValidator for ChangelogValidator {
+    fn name(&self) -> &'static str {
+        "changelog"
+    }
+
+    fn validate(
+        &self,
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        ctx: ValidationCtx,
+    ) -> Vec<Finding> {
+        Self::run_changelog(new_files, base_files, ctx)
+            .findings
+            .into_iter()
+            .filter(|finding| finding.rule != Rule::FilesReferencedInSpec)
+            .map(|finding| {
+                Finding::error(
+                    finding.rule.id(),
+                    format!("{}:{}: {}", finding.file, finding.line, finding.message),
+                )
+            })
+            .collect()
+    }
+
+    fn skipped(
+        &self,
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        ctx: ValidationCtx,
+    ) -> Vec<String> {
+        Self::run_changelog(new_files, base_files, ctx)
+            .skipped
+            .into_iter()
+            .map(|skipped| format!("skipped: {}: {}", skipped.rule.id(), skipped.reason))
+            .collect()
+    }
+}
+
+impl ChangelogValidator {
+    /// The scoped changelog report for the file sets: the whole
+    /// changelog validation, scoped to the submission. The target
+    /// kind rides in from the call: on a target that allows
+    /// downgrades the UpstreamReleases OLDER finding is skipped
+    /// with a reason instead of refusing, so the version validator
+    /// is the one place a downgrade refuses. `validate` reads its
+    /// findings and `skipped` its skipped rules, so the validation
+    /// runs once per call — pure in-memory work over the snapshots,
+    /// no server reads.
+    fn run_changelog(
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        ctx: ValidationCtx,
+    ) -> ValidationReport {
+        let local = PackageSnapshot::from_pairs(new_files);
+        let target = base_files.map(PackageSnapshot::from_pairs);
+        let options = ValidateOptions {
+            downgrade_allowed: ctx.target_kind == Some(TargetKind::Tumbleweed),
+            ..ValidateOptions::default()
+        };
+        scope_to_submission(
+            changelog_validate(&local, target.as_ref(), &options),
+            &local,
+            target.as_ref(),
+        )
+    }
+}
+
+/// Cross-check a package's spec `Source:`/`Patch:` entries against
+/// the files in the new set, in both directions — the `check
+/// source-files` leaf as one registry validator, over the file
+/// sets the gate and the filing check already carry, so the same
+/// drift refuses in the gate and at filing alike. Every
+/// `.spec` file in the new set is checked; the base plays no part:
+/// a file the submission drops needs no entry, and an entry the
+/// submission adds must resolve in the submission. The entry counts
+/// carry every spec's entries, so a second spec's stray file is
+/// still flagged. Files the shared exemption set covers — the spec
+/// and changes files themselves, service files, generated files —
+/// need no entry. A `Source:` naming the tarball a buildtime
+/// service generates from a committed `.obscpio` resolves against
+/// that archive, under the same macro rules. A set with no spec
+/// yields nothing: the call site skips a spec-less package before
+/// running the registry, and the validator must not invent
+/// findings for a package it cannot parse. Every finding is an
+/// error: a missing entry or a stray file refuses the gate and the
+/// filing alike.
+pub struct SourceFilesValidator;
+
+/// One `Source:`/`Patch:` entry of a `.spec` file: the spec it came
+/// from, its kind, its value, and the spec's own `Name:`/`Version:`
+/// tags for macro pinning.
+struct SourceEntry {
+    spec: String,
+    kind: &'static str,
+    value: String,
+    name: Option<String>,
+    version: Option<String>,
+}
+
+impl SourceValidator for SourceFilesValidator {
+    fn name(&self) -> &'static str {
+        "source-files"
+    }
+
+    fn validate(
+        &self,
+        new_files: &[(String, String)],
+        _base_files: Option<&[(String, String)]>,
+        _ctx: ValidationCtx,
+    ) -> Vec<Finding> {
+        let file_names: Vec<String> = new_files.iter().map(|(name, _)| name.clone()).collect();
+        let mut entries: Vec<SourceEntry> = Vec::new();
+        for (name, content) in new_files {
+            if !name.ends_with(".spec") {
+                continue;
+            }
+            let parsed = parse_spec(content);
+            for value in parsed.sources {
+                entries.push(SourceEntry {
+                    spec: name.clone(),
+                    kind: "Source",
+                    value,
+                    name: parsed.name.clone(),
+                    version: parsed.version.clone(),
+                });
+            }
+            for value in parsed.patches {
+                entries.push(SourceEntry {
+                    spec: name.clone(),
+                    kind: "Patch",
+                    value,
+                    name: parsed.name.clone(),
+                    version: parsed.version.clone(),
+                });
+            }
+        }
+        if entries.is_empty() && !new_files.iter().any(|(name, _)| name.ends_with(".spec")) {
+            return Vec::new();
+        }
+        let mut findings = Vec::new();
+        // Every entry resolves to a file in the new set: the value's
+        // `%{name}`/`%{version}` pin to its own spec's tags, so a
+        // Source: naming one version while another is committed
+        // fails. A Source: naming the tarball a buildtime service
+        // generates from a committed `.obscpio` resolves against
+        // that archive instead.
+        for entry in &entries {
+            let resolves = file_names.iter().any(|file| {
+                source_value_matches_expanded(
+                    &entry.value,
+                    file,
+                    entry.name.as_deref(),
+                    entry.version.as_deref(),
+                )
+            }) || resolves_via_obscpio(
+                &entry.value,
+                entry.name.as_deref(),
+                entry.version.as_deref(),
+                &file_names,
+            );
+            if !resolves {
+                findings.push(Finding::error(
+                    "source-entry-unresolved",
+                    format!(
+                        "{}: {} {} resolves to no file in the package",
+                        entry.spec, entry.kind, entry.value
+                    ),
+                ));
+            }
+        }
+        // Every file in the new set is referenced by an entry, with
+        // the same pinning: a file carrying another version than the
+        // spec names is unreferenced, and its Source: is missing —
+        // the two findings describe one drift from both sides.
+        for file in &file_names {
+            if needs_no_source_line(file) {
+                continue;
+            }
+            let named = entries.iter().any(|entry| {
+                source_value_matches_expanded(
+                    &entry.value,
+                    file,
+                    entry.name.as_deref(),
+                    entry.version.as_deref(),
+                )
+            });
+            if !named {
+                findings.push(Finding::error(
+                    "source-file-unreferenced",
+                    format!("{file} is not referenced by any Source: or Patch: entry"),
+                ));
+            }
+        }
+        findings
+    }
+}
+
+/// One `# Copyright` holder line of a spec file: the comparable
+/// name, the original line, and the file it came from.
+struct Holder {
+    comparable: String,
+    line: String,
+    file: String,
+}
+
+/// The third-party `# Copyright` holders of the `.spec` files:
+/// one per holder line, deduplicated by comparable name, in file
+/// order. The detection follows spec-cleaner's `RpmCopyright`:
+/// only the leading comment block counts, a notice is any of the
+/// forms spec-cleaner recognizes, a year-led line right after a
+/// copyright line is a continuation holder when its first word
+/// looks like a name, and a SUSE/Novell line is one whose words
+/// are all boilerplate — a line naming another holder alongside
+/// SUSE stays a third-party holder. Lines with no comparable name
+/// (a bare year, an empty holder) are skipped.
+fn holders_in(files: &[(String, String)]) -> Vec<Holder> {
+    let mut holders: Vec<Holder> = Vec::new();
+    for (name, content) in files {
+        if !name.ends_with(".spec") {
+            continue;
+        }
+        // Whether the previous header line was a copyright line:
+        // a year-led line only counts as a continuation holder
+        // right after one, like spec-cleaner's `_prev_was_copyright`.
+        let mut prev_was_copyright = false;
+        for line in content.lines() {
+            // The header is the leading comment block: the first
+            // line that is neither blank nor a `#` comment ends it,
+            // like spec-cleaner's copyright section.
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
+                // A blank line ends the copyright block but not the
+                // header: a year-led line after it is no
+                // continuation of a holder above the blank.
+                prev_was_copyright = false;
+                continue;
+            }
+            if !trimmed.starts_with('#') {
+                break;
+            }
+            if let Some(holder_text) = copyright_notice_text(line) {
+                prev_was_copyright = true;
+                push_holder(&mut holders, &holder_text, line, name);
+            } else if let Some(holder_text) = copyright_continuation_text(line) {
+                if prev_was_copyright && looks_like_holder(&holder_text) {
+                    prev_was_copyright = true;
+                    push_holder(&mut holders, &holder_text, line, name);
+                }
+                // A year-led line that failed the holder test is
+                // dropped but leaves the block open, so a following
+                // holder line still counts as a continuation.
+            } else if !is_year_led(line) {
+                prev_was_copyright = false;
+            }
+        }
+    }
+    holders
+}
+
+/// Record one holder line, unless it is a SUSE/Novell line or has
+/// no comparable name: the header template regenerates the distro
+/// lines, and a bare year names no holder.
+fn push_holder(holders: &mut Vec<Holder>, holder_text: &str, line: &str, file: &str) {
+    let comparable = comparable_holder(holder_text);
+    if comparable.is_empty() || is_suse_copyright_line(line) || is_novell_copyright_line(line) {
+        return;
+    }
+    if holders.iter().any(|kept| kept.comparable == comparable) {
+        return;
+    }
+    holders.push(Holder {
+        comparable,
+        line: line.trim().to_string(),
+        file: file.to_string(),
+    });
+}
+
+/// The holder text of a `# Copyright` notice line, following
+/// spec-cleaner's `re_copyright_string` and
+/// `re_copyright_notice`: `# Copyright (c) ...`, `# Copyright
+/// ...` with no `(c)`, `# Copyright (C) ...`, `# Copyright ©
+/// ...`, `# Copyright: ...`, and a commented-out `# # Copyright
+/// ...`. `Copyrights` and `Copyrighted` are not notices: the
+/// word boundary after `Copyright` keeps them out. Returns `None`
+/// when the line is not a notice or the remainder is empty — a
+/// notice must never be silently dropped, so an empty remainder
+/// is not a holder at all.
+fn copyright_notice_text(line: &str) -> Option<String> {
+    let after_hash = line.trim_start().strip_prefix('#')?.trim_start();
+    // A commented-out notice: `# # Copyright (c) 2023 Foo`.
+    let after_hash = after_hash
+        .strip_prefix('#')
+        .map(str::trim_start)
+        .unwrap_or(after_hash);
+    let head = after_hash.get(..9)?;
+    if !head.eq_ignore_ascii_case("copyright") {
+        return None;
+    }
+    let rest = &after_hash[9..];
+    // The word boundary: a word character right after `Copyright`
+    // means `Copyrights` or `Copyrighted`, not a notice.
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(':').map(str::trim_start).unwrap_or(rest);
+    // The optional `(c)` marker, either case, or the `©` symbol.
+    let rest = rest
+        .strip_prefix("(c)")
+        .or_else(|| rest.strip_prefix("(C)"))
+        .map(str::trim_start)
+        .unwrap_or(rest);
+    let rest = rest.strip_prefix('©').map(str::trim_start).unwrap_or(rest);
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// The holder text of a year-led continuation line, following
+/// spec-cleaner's `re_copyright_continuation`: `# 2022 Jane Doe`,
+/// `# 2022 - 2024 Jane Doe`, `# 2018, 2020 Jane Doe`,
+/// `# 2018-2020, 2022 Jane Doe`, `# 2022, Jane Doe`. The years
+/// are the list or range before the holder; the holder is the
+/// text after them. Returns `None` when the line is not shaped
+/// like a continuation — the caller checks it follows a copyright
+/// line and that the holder looks like a name.
+fn copyright_continuation_text(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    let rest = consume_year(rest)?;
+    let rest = consume_year_range(rest).unwrap_or(rest);
+    let mut rest = rest;
+    loop {
+        let peek = rest.trim_start();
+        let Some(after_comma) = peek.strip_prefix(',') else {
+            break;
+        };
+        let after_comma = after_comma.trim_start();
+        let Some(after_year) = consume_year(after_comma) else {
+            break;
+        };
+        rest = consume_year_range(after_year).unwrap_or(after_year);
+    }
+    // A trailing comma, then whitespace and the holder.
+    let rest = rest.strip_prefix(',').unwrap_or(rest);
+    let rest = rest.strip_prefix(|c: char| c.is_whitespace())?;
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// Consume four digits: the year at the head of `text`, or `None`
+/// when it does not start with one.
+fn consume_year(text: &str) -> Option<&str> {
+    let year = text.get(..4)?;
+    if year.bytes().all(|b| b.is_ascii_digit()) {
+        Some(&text[4..])
+    } else {
+        None
+    }
+}
+
+/// Consume an optional ` - YYYY` year range after a year: the
+/// dash may touch the years or stand spaced.
+fn consume_year_range(text: &str) -> Option<&str> {
+    let after_dash = text.trim_start().strip_prefix('-')?;
+    let after_dash = after_dash.trim_start();
+    consume_year(after_dash)
+}
+
+/// Whether a line is year-led, following spec-cleaner's
+/// `re_copyright_year_led`: `#` then four digits with a word
+/// boundary after them. A year-led line that is not a holder
+/// leaves the copyright block open instead of ending it.
+fn is_year_led(line: &str) -> bool {
+    let Some(after_hash) = line.trim_start().strip_prefix('#') else {
+        return false;
+    };
+    let after_hash = after_hash.trim_start();
+    let Some(year) = after_hash.get(..4) else {
+        return false;
+    };
+    if !year.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    // The word boundary: a fifth digit or letter means the digits
+    // are part of a longer token, not a year.
+    after_hash[4..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+}
+
+/// Whether holder text looks like a holder name, following
+/// spec-cleaner's `_looks_like_holder`: the first word counts
+/// when it contains a letter that is not lowercase — an uppercase
+/// initial (`Jane`), a numeric-initial holder (`3M`), a camelCase
+/// name (`openSUSE`), or an uncased script (`王小明`). An
+/// all-lowercase first word (`was a good year`) is prose and does
+/// not count.
+fn looks_like_holder(text: &str) -> bool {
+    let Some(first) = text.split_whitespace().next() else {
+        return false;
+    };
+    first
+        .chars()
+        .any(|c| c.is_alphabetic() && !c.is_lowercase())
+}
+
+/// Fold the accented Latin letters of a holder name to their
+/// ASCII base: `Sarl` and `SARL` name the same holder, and a
+/// respelling that only drops an accent stays quiet. The map
+/// covers the Latin-1 Supplement and Latin Extended-A letters
+/// holder names use; anything else rides through unchanged.
+fn fold_diacritics(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => folded.push('a'),
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => folded.push('c'),
+            'ď' | 'đ' | 'ð' => folded.push('d'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => folded.push('e'),
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => folded.push('g'),
+            'ĥ' | 'ħ' => folded.push('h'),
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => folded.push('i'),
+            'ĵ' => folded.push('j'),
+            'ķ' => folded.push('k'),
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => folded.push('l'),
+            'ñ' | 'ń' | 'ņ' | 'ň' => folded.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => folded.push('o'),
+            'ŕ' | 'ŗ' | 'ř' => folded.push('r'),
+            'ś' | 'ŝ' | 'ş' | 'š' => folded.push('s'),
+            'ţ' | 'ť' | 'ŧ' => folded.push('t'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => folded.push('u'),
+            'ý' | 'ÿ' | 'ŷ' => folded.push('y'),
+            'ź' | 'ż' | 'ž' => folded.push('z'),
+            'æ' => folded.push_str("ae"),
+            'œ' => folded.push_str("oe"),
+            'ß' => folded.push_str("ss"),
+            'þ' => folded.push_str("th"),
+            other => folded.push(other),
+        }
+    }
+    folded
+}
+
+/// The comparable name of a `# Copyright` holder text: the holder
+/// with the year, `(c)`, e-mail addresses, a trailing `and
+/// contributors`, and punctuation removed, lowercased, with
+/// whitespace collapsed. Two lines name the same holder when
+/// their comparable names match, so a year bump or an added
+/// e-mail stays quiet. A year range may use an en dash or em dash
+/// as well as a hyphen, like spec-cleaner's `© 2008–2013` form.
+fn comparable_holder(text: &str) -> String {
+    // `(c)` is one boilerplate unit: strip it before tokenizing,
+    // so a bare `c` word — a middle initial, like `John C. Doe` —
+    // survives instead of being dropped with it.
+    let folded = fold_diacritics(&text.to_lowercase()).replace("(c)", " ");
+    let mut tokens: Vec<String> = Vec::new();
+    for token in folded.split_whitespace() {
+        let stripped = token.trim_matches(|c: char| !c.is_alphanumeric());
+        if stripped.is_empty() {
+            continue;
+        }
+        if is_year_token(stripped) {
+            continue;
+        }
+        if stripped.contains('@') {
+            continue;
+        }
+        tokens.push(stripped.to_string());
+    }
+    // A trailing `and contributors` names no holder.
+    if tokens.len() >= 2
+        && tokens[tokens.len() - 2] == "and"
+        && tokens[tokens.len() - 1] == "contributors"
+    {
+        tokens.truncate(tokens.len() - 2);
+    }
+    let joined = tokens.join(" ");
+    // Punctuation is not part of a name: a hyphen, comma, or
+    // period separates tokens instead of joining them, so a
+    // respelling that only moves punctuation compares equal.
+    let mut comparable = String::with_capacity(joined.len());
+    for c in joined.chars() {
+        if c.is_alphanumeric() || c == ' ' {
+            comparable.push(c);
+        } else {
+            comparable.push(' ');
+        }
+    }
+    comparable.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a token is a year or a year range: `2024`, `2024/25`,
+/// `2024-2025`, `2008–2013`. A year is four digits; a range joins
+/// two with a slash or a dash — an ASCII hyphen, en dash, or em
+/// dash, like spec-cleaner's `© 2008–2013` form — the second
+/// either a full year or two digits.
+fn is_year_token(token: &str) -> bool {
+    let is_year = |part: &str| part.len() == 4 && part.bytes().all(|b| b.is_ascii_digit());
+    let is_short_year = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+    if is_year(token) {
+        return true;
+    }
+    for sep in ['/', '-', '–', '—'] {
+        if let Some((first, second)) = token.split_once(sep) {
+            if is_year(first) && (is_year(second) || is_short_year(second)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The words a SUSE copyright holder line consists of, after
+/// spec-cleaner's `re_suse_copyright_boilerplate`: the copyright
+/// boilerplate plus the holder wordings, current (`SUSE LLC and
+/// contributors`) and legacy (`SUSE LINUX Products GmbH`, `SUSE
+/// Linux AG`, the Nuremberg spellings). The Nuremberg pattern
+/// below covers `Nuernberg` and `Nürnberg`; `Nuremberg` is a
+/// word here.
+const SUSE_COPYRIGHT_WORDS: &[&str] = &[
+    "copyright",
+    "copyrights",
+    "suse",
+    "llc",
+    "and",
+    "ag",
+    "contributors",
+    "linux",
+    "products",
+    "gmbh",
+    "nuremberg",
+    "germany",
+];
+
+/// Whether a copyright line is a SUSE holder line, following
+/// spec-cleaner's `_is_suse_copyright`: removing the copyright
+/// boilerplate and the SUSE holder words leaves nothing behind.
+/// Legacy holder forms therefore count as SUSE, while a line
+/// naming another holder alongside SUSE stays a third-party
+/// copyright. The line must actually name SUSE: a line of only
+/// generic boilerplate words (`Linux Products GmbH`) names no
+/// SUSE holder and is not excluded.
+fn is_suse_copyright_line(line: &str) -> bool {
+    line_has_word(line, "suse") && boilerplate_only(line, &[])
+}
+
+/// Whether a copyright line is a Novell holder line: the same
+/// boilerplate rule as SUSE, with the Novell wording added. The
+/// header template regenerates Novell lines, so a pure Novell
+/// line is excluded — but a line naming another holder alongside
+/// Novell stays a third-party copyright, like the SUSE rule. The
+/// line must actually name Novell: a line of only generic words
+/// (`Inc LLC`) names no Novell holder and is not excluded.
+fn is_novell_copyright_line(line: &str) -> bool {
+    line_has_word(line, "novell") && boilerplate_only(line, &["novell", "inc"])
+}
+
+/// Whether a word appears in the line as a whole word, lowercased:
+/// the SUSE/Novell exclusion needs the holder token actually
+/// present, so a generic boilerplate line never counts as one.
+fn line_has_word(line: &str, word: &str) -> bool {
+    line.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|token| token == word)
+}
+
+/// Whether stripping the copyright boilerplate (plus `extra`
+/// holder words) from a line leaves nothing behind: every word
+/// is a number, a boilerplate word, or a Nuremberg spelling, and
+/// the rest is punctuation and whitespace. `(c)` is one
+/// boilerplate unit, stripped before tokenizing so a bare `c`
+/// word cannot survive and veto the line.
+fn boilerplate_only(line: &str, extra: &[&str]) -> bool {
+    let lower = line.to_lowercase();
+    let without_c = lower.replace("(c)", "");
+    let mut any_word = false;
+    let mut word = String::new();
+    for c in without_c.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            if !word.is_empty() {
+                any_word = true;
+                if !is_boilerplate_word(&word, extra) {
+                    return false;
+                }
+                word.clear();
+            }
+        }
+    }
+    any_word
+}
+
+/// Whether one lowercased word is copyright boilerplate: all
+/// digits, a boilerplate or extra holder word, or a Nuremberg
+/// spelling (`n` plus one or two letters plus `rnberg`).
+fn is_boilerplate_word(word: &str, extra: &[&str]) -> bool {
+    if word.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if SUSE_COPYRIGHT_WORDS.contains(&word) || extra.contains(&word) {
+        return true;
+    }
+    // `Nuernberg` / `Nürnberg`: `n`, one or two letters, `rnberg`.
+    let len = word.chars().count();
+    (8..=9).contains(&len) && word.starts_with('n') && word.ends_with("rnberg")
+}
+
+/// Refuse a version downgrade at file time — the filed `Version:`
+/// against the target's current `Version:`, compared with RPM
+/// version comparison semantics (`compare_versions`, the one
+/// `Version` ordering), not string comparison. The fourth
+/// validator on the registry, and the one that closes the dry-run
+/// gap: the old filing guard ran live-only, so a dry-run plan
+/// printed "would file" for a downgrade the live filing refused;
+/// the registry runs identically in dry-run and live.
+///
+/// Target-aware, by Tom's call: a downgrade is an error on a
+/// release target and fine on Tumbleweed. The target kind arrives
+/// in the run context — the filing check names its target project,
+/// the precommit gate names none, so the rule reports itself
+/// skipped there instead of judging a target it cannot see. On
+/// Tumbleweed the rule does not run at all — not even the
+/// missing-version and macro checks, which exist only to make the
+/// comparison possible.
+///
+/// Semantics, preserving the old guard's exactly: a spec that
+/// exists but carries no readable `Version:` — empty, missing, or
+/// a macro in the version — refuses fail-closed with the side
+/// named; a spec absent on either side means no version to
+/// compare, so the rule skips that spec; a macro-bearing version
+/// refuses (no ordering exists); a filed version older than the
+/// target's refuses on a release target. A first submission has
+/// no base, so the rule is skipped and reported. Every spec the
+/// new and base sets share is compared, by name — the old guard
+/// read one spec through the API and refused when several specs
+/// left it guessing which to compare; the validator compares each
+/// shared spec, so there is nothing to guess.
+pub struct VersionDowngradeValidator;
+
+impl SourceValidator for VersionDowngradeValidator {
+    fn name(&self) -> &'static str {
+        "version-downgrade"
+    }
+
+    fn validate(
+        &self,
+        new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        ctx: ValidationCtx,
+    ) -> Vec<Finding> {
+        // No target named, or no base: the rule cannot judge, so
+        // it stays quiet — see `skipped`, which reports it.
+        let Some(target_kind) = ctx.target_kind else {
+            return Vec::new();
+        };
+        if target_kind == TargetKind::Tumbleweed {
+            return Vec::new();
+        }
+        let Some(base_files) = base_files else {
+            return Vec::new();
+        };
+        let mut findings = Vec::new();
+        for (name, content) in new_files {
+            if !name.ends_with(".spec") {
+                continue;
+            }
+            let Some((_, base_content)) =
+                base_files.iter().find(|(base_name, _)| base_name == name)
+            else {
+                // No base spec by this name: nothing to compare.
+                continue;
+            };
+            let filed = extract_spec_version(content);
+            let Some(filed) = filed else {
+                findings.push(Finding::error(
+                    "version-downgrade",
+                    format!(
+                        "{name}: cannot read the Version of the new spec (it carries no Version:)"
+                    ),
+                ));
+                continue;
+            };
+            if filed.contains('%') {
+                findings.push(Finding::error(
+                    "version-downgrade",
+                    format!(
+                        "{name}: cannot compare versions: the filed Version {filed:?} contains a macro, so no ordering exists"
+                    ),
+                ));
+                continue;
+            }
+            let current = extract_spec_version(base_content);
+            let Some(current) = current else {
+                findings.push(Finding::error(
+                    "version-downgrade",
+                    format!(
+                        "{name}: cannot read the Version of the base spec (it carries no Version:)"
+                    ),
+                ));
+                continue;
+            };
+            if current.contains('%') {
+                findings.push(Finding::error(
+                    "version-downgrade",
+                    format!(
+                        "{name}: cannot compare versions: the target Version {current:?} contains a macro, so no ordering exists"
+                    ),
+                ));
+                continue;
+            }
+            if compare_versions(&filed, &current) == Ordering::Less {
+                findings.push(Finding::error(
+                    "version-downgrade",
+                    format!(
+                        "{name}: filed version {filed} is older than {current} in the target — a downgrade"
+                    ),
+                ));
+            }
+        }
+        findings
+    }
+
+    fn skipped(
+        &self,
+        _new_files: &[(String, String)],
+        base_files: Option<&[(String, String)]>,
+        ctx: ValidationCtx,
+    ) -> Vec<String> {
+        if ctx.target_kind.is_none() {
+            return vec![
+                "skipped: version-downgrade: no submission target known — the downgrade rule runs at filing"
+                    .to_string(),
+            ];
+        }
+        if base_files.is_none() {
+            return vec!["skipped: version-downgrade: no base to compare against".to_string()];
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A spec file carrying the given `# Copyright` lines, plus
+    /// the header prose that must not read as a holder.
+    fn spec_with(lines: &[&str]) -> (String, String) {
+        let mut spec = String::from(
+            "#\n# spec file for Foobar\n#\n# All modifications and additions to the file contributed by third parties remain the property of their copyright owners.\n#\n",
+        );
+        for line in lines {
+            spec.push_str(line);
+            spec.push('\n');
+        }
+        spec.push_str("Name: foo\nVersion: 1.0\n");
+        ("foo.spec".to_string(), spec)
+    }
+
+    /// The base and new file sets for one holder line each.
+    #[allow(clippy::type_complexity)]
+    fn pair(base: &str, new: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        (vec![spec_with(&[base])], vec![spec_with(&[new])])
+    }
+
+    #[test]
+    fn registry_runs_validators_in_registration_order() {
+        // A validator that always errors, registered after the
+        // built-in copyright validator: the run collects both,
+        // built-in first.
+        struct ErrorValidator;
+        impl SourceValidator for ErrorValidator {
+            fn name(&self) -> &'static str {
+                "fake-error"
+            }
+
+            fn validate(
+                &self,
+                _new_files: &[(String, String)],
+                _base_files: Option<&[(String, String)]>,
+                _ctx: ValidationCtx,
+            ) -> Vec<Finding> {
+                vec![Finding::error("fake-rule", "fake problem".to_string())]
+            }
+        }
+        static ERROR_VALIDATOR: ErrorValidator = ErrorValidator;
+        let (base, new) = pair(
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
+            "Name: foo",
+        );
+        let mut registry = ValidatorRegistry::new();
+        registry.register(&ERROR_VALIDATOR);
+        let findings = registry.run(&new, Some(&base), ValidationCtx::default());
+        // Copyright first, changelog second, the registered fake
+        // last: the pair carries no `.changes` file, so the
+        // changelog validator adds the one submission-level error
+        // — the spec-file findings are scoped away when no
+        // `.changes` file is touched, and the missing entry is the
+        // refusal that remains. The source-files validator stays
+        // quiet: the spec carries no entries and the only file is
+        // the spec itself.
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].rule, "copyright-holder-removed");
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[1].rule, "SubmissionCarriesEntry");
+        assert_eq!(findings[1].severity, Severity::Error);
+        assert_eq!(findings[2].rule, "fake-rule");
+        assert_eq!(findings[2].severity, Severity::Error);
+    }
+
+    /// A `.changes` file with one new entry over the base: the
+    /// newest entry is a plain fix, the older entries are the ones
+    /// the base carries.
+    const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+    /// The base `.changes` file: the two older entries, no new one.
+    const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+    const CHANGELOG_SPEC: &str =
+        "Name: foo\nVersion: 1.0\nLicense: GPL-3.0-only\nSource0: foo-1.0.tar.gz\n%changelog\n";
+
+    /// The new and base file sets for a clean changelog submission.
+    #[allow(clippy::type_complexity)]
+    fn changelog_pair() -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let new = vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            ("foo.changes".to_string(), CHANGES_NEW.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ];
+        let base = vec![
+            ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
+            ("foo.changes".to_string(), CHANGES_BASE.to_string()),
+            ("foo-1.0.tar.gz".to_string(), "binary".to_string()),
+        ];
+        (new, base)
+    }
+
+    #[test]
+    fn changelog_validator_passes_a_clean_submission() {
+        let (new, base) = changelog_pair();
+        let findings = ChangelogValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn changelog_validator_refuses_a_submission_with_no_new_entry() {
+        // The `.changes` file is identical to the base: the
+        // submission carries no new entry, and the finding renders
+        // with the rule, the file and the line.
+        let (_, base) = changelog_pair();
+        let findings = ChangelogValidator.validate(&base, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(
+            findings[0].render(),
+            "error: SubmissionCarriesEntry: foo.changes:0: no .changes file differs from the target — every submit request carries an entry"
+        );
+    }
+
+    #[test]
+    fn changelog_validator_is_quiet_without_a_base() {
+        // A first submission has no target: the target-relative
+        // rules skip, and the clean local file passes.
+        let (new, _) = changelog_pair();
+        let findings = ChangelogValidator.validate(&new, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn changelog_validator_skipped_names_the_lookup_rules() {
+        // The lookup rules never run in the gate or at filing:
+        // they are reported as skipped, not passed silently. The
+        // author rule needs a submitter identity, so it is skipped
+        // with a base present; the releases rule runs its range
+        // check with a base and is skipped only with no target.
+        let (new, base) = changelog_pair();
+        let skipped = ChangelogValidator.skipped(&new, Some(&base), ValidationCtx::default());
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line.starts_with("skipped: EntryAuthorMatchesSubmitter: ")),
+            "skipped: {skipped:?}"
+        );
+        let skipped = ChangelogValidator.skipped(&new, None, ValidationCtx::default());
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line.starts_with("skipped: UpstreamReleases: ")),
+            "skipped: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn changelog_validator_leaves_file_references_to_the_source_files_validator() {
+        // A stray file is the source-files validator's finding, not
+        // this one's: the changelog validator reports nothing for
+        // it, so the gate never names the same file twice.
+        let (mut new, base) = changelog_pair();
+        new.push(("stray.txt".to_string(), String::new()));
+        let findings = ChangelogValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.rule != "FilesReferencedInSpec"),
+            "findings: {findings:?}"
+        );
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    /// A spec carrying the given `Source:`/`Patch:` lines, plus a
+    /// file set of the given names.
+    fn source_pair(spec_lines: &[&str], files: &[&str]) -> Vec<(String, String)> {
+        let mut spec = String::from("Name: foo\nVersion: 1.0\n");
+        for line in spec_lines {
+            spec.push_str(line);
+            spec.push('\n');
+        }
+        let mut pairs = vec![("foo.spec".to_string(), spec)];
+        for file in files {
+            pairs.push((file.to_string(), String::new()));
+        }
+        pairs
+    }
+
+    #[test]
+    fn source_files_validator_passes_a_clean_pair() {
+        let new = source_pair(
+            &["Source0: foo-1.0.tar.gz", "Patch0: fix.patch"],
+            &["foo-1.0.tar.gz", "fix.patch"],
+        );
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn source_files_validator_flags_a_missing_entry_from_both_sides() {
+        // The spec names 2.0 while 1.0 is committed: the entry is
+        // unresolved, and the committed file is unreferenced — one
+        // drift, two findings, like the `check source-files` leaf.
+        let new = source_pair(&["Source0: foo-2.0.tar.gz"], &["foo-1.0.tar.gz"]);
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].rule, "source-entry-unresolved");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(
+            findings[0].message.contains("foo-2.0.tar.gz"),
+            "finding names the entry: {}",
+            findings[0].message
+        );
+        assert_eq!(findings[1].rule, "source-file-unreferenced");
+        assert_eq!(findings[1].severity, Severity::Error);
+        assert!(
+            findings[1].message.contains("foo-1.0.tar.gz"),
+            "finding names the file: {}",
+            findings[1].message
+        );
+    }
+
+    #[test]
+    fn source_files_validator_flags_a_stray_file() {
+        let new = source_pair(
+            &["Source0: foo-1.0.tar.gz"],
+            &["foo-1.0.tar.gz", "stray.txt"],
+        );
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "source-file-unreferenced");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(
+            findings[0].message.contains("stray.txt"),
+            "finding names the file: {}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn source_files_validator_resolves_a_tarball_from_its_obscpio() {
+        // No tarball is committed: the entry names the tarball a
+        // buildtime service generates from the archive, so it
+        // resolves against the archive — and the archive itself
+        // needs no entry. The `_service` file is what makes the
+        // archive a generated tarball's source.
+        let new = source_pair(
+            &["Source0: foo-1.0.tar.gz"],
+            &["_service", "foo-1.0.obscpio"],
+        );
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn source_files_validator_obscpio_without_a_service_does_not_resolve() {
+        // A committed `.obscpio` with no `_service` file names no
+        // generated tarball: the entry stays unresolved instead of
+        // letting a spoofed archive stand in for one.
+        let new = source_pair(&["Source0: foo-1.0.tar.gz"], &["foo-1.0.obscpio"]);
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "source-entry-unresolved");
+    }
+
+    #[test]
+    fn source_files_validator_is_quiet_without_a_spec() {
+        // No spec to parse: the validator invents no findings for
+        // a package the call site skips before running the registry.
+        let new = vec![("stray.txt".to_string(), String::new())];
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn finding_renders_as_severity_rule_message() {
+        let finding = Finding::warning("copyright-holder-removed", "dropped".to_string());
+        assert_eq!(
+            finding.render(),
+            "warning: copyright-holder-removed: dropped"
+        );
+    }
+
+    #[test]
+    fn copyright_holder_removed_warns() {
+        // gcompris-qt sr#1269138, from the issue: the base
+        // carries the Ioda-Net holder, the new spec drops it.
+        let (base, new) = pair(
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
+            "# Copyright (c) 2016 SUSE LLC",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].rule, "copyright-holder-removed");
+        assert!(
+            findings[0].message.contains("Ioda-Net"),
+            "finding names the dropped holder: {}",
+            findings[0].message
+        );
+        assert!(
+            findings[0].message.contains("foo.spec"),
+            "finding names the spec file: {}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn copyright_holder_kept_is_quiet() {
+        let (base, new) = pair(
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_year_bump_is_quiet() {
+        let (base, new) = pair(
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
+            "# Copyright (c) 2025 Ioda-Net Sàrl … Bruno Friedmann",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_year_range_is_quiet() {
+        let (base, new) = pair(
+            "# Copyright (c) 2024 Jane Doe",
+            "# Copyright (c) 2024/25 Jane Doe",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_added_email_is_quiet() {
+        let (base, new) = pair(
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann",
+            "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann <bruno@ioda-net.ch>",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_trailing_comma_is_quiet() {
+        let (base, new) = pair(
+            "# Copyright (c) 2024 Jane Doe",
+            "# Copyright (c) 2024 Jane Doe,",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_and_contributors_is_quiet() {
+        let (base, new) = pair(
+            "# Copyright (c) 2024 Jane Doe",
+            "# Copyright (c) 2024 Jane Doe and contributors",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_respelled_is_quiet() {
+        // Only punctuation and case move: the same holder.
+        let (base, new) = pair(
+            "# Copyright (c) 2024 Ioda-Net Sàrl",
+            "# Copyright (c) 2024 IODA NET SARL",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_suse_line_is_excluded() {
+        // A dropped SUSE line is the template regenerating, not a
+        // dropped third-party holder.
+        let (base, new) = pair(
+            "# Copyright (c) 2024 SUSE LLC",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_generic_boilerplate_line_is_not_suse() {
+        // `Linux Products GmbH` is only generic boilerplate words:
+        // it names no SUSE holder, so dropping it warns.
+        let (base, new) = pair(
+            "# Copyright (c) 2024 Linux Products GmbH",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Linux Products GmbH"));
+    }
+
+    #[test]
+    fn copyright_holder_generic_boilerplate_line_is_not_novell() {
+        // `Inc LLC` is only generic words: it names no Novell
+        // holder, so dropping it warns.
+        let (base, new) = pair(
+            "# Copyright (c) 2024 Inc LLC",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Inc LLC"));
+    }
+
+    #[test]
+    fn copyright_holder_middle_initial_is_kept() {
+        // A middle initial is part of the name: dropping it is a
+        // holder change, not a respelling.
+        let (base, new) = pair(
+            "# Copyright (c) 2024 John C. Doe",
+            "# Copyright (c) 2024 John Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("John C. Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_bare_c_notice_still_strips() {
+        // `(c)` is still boilerplate: dropping it alone stays quiet.
+        let (base, new) = pair("# Copyright (c) 2024 Jane Doe", "# Copyright 2024 Jane Doe");
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_novell_line_is_excluded() {
+        let (base, new) = pair(
+            "# Copyright (c) 2010 Novell, Inc.",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_no_base_is_quiet() {
+        let new = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, None, ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_no_spec_files_is_quiet() {
+        let base = vec![(
+            "foo.changes".to_string(),
+            "# Copyright (c) 2024 Jane Doe".to_string(),
+        )];
+        let new = vec![("foo.changes".to_string(), "nothing".to_string())];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_new_holder_is_not_a_drop() {
+        // A holder added in the new spec warns nothing: only
+        // drops are findings.
+        let base = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
+        let new = vec![spec_with(&[
+            "# Copyright (c) 2024 Jane Doe",
+            "# Copyright (c) 2024 John Smith",
+        ])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_multiple_drops_warn_once_each() {
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2024 Jane Doe",
+            "# Copyright (c) 2024 John Smith",
+            "# Copyright (c) 2024 SUSE LLC",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("John Smith"));
+    }
+
+    #[test]
+    fn copyright_holder_notice_without_c_is_detected() {
+        // spec-cleaner keeps `Copyright YEAR` with no `(c)` marker.
+        let (base, new) = pair(
+            "# Copyright 2015 John Doe <john@example.com>",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("John Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_notice_capital_c_is_detected() {
+        let (base, new) = pair(
+            "# Copyright (C) 2016 Jane Roe",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Jane Roe"));
+    }
+
+    #[test]
+    fn copyright_holder_notice_copyright_symbol_is_detected() {
+        // spec-cleaner's `Copyright © 2008–2013` form, en-dash range.
+        let (base, new) = pair(
+            "# Copyright © 2008–2013 Foo Bar",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Foo Bar"));
+    }
+
+    #[test]
+    fn copyright_holder_en_dash_year_range_bump_is_quiet() {
+        let (base, new) = pair(
+            "# Copyright © 2008–2013 Foo Bar",
+            "# Copyright © 2014–2019 Foo Bar",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_notice_colon_is_detected() {
+        let (base, new) = pair("# Copyright: 2020 Foo Bar", "# Copyright (c) 2024 Jane Doe");
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Foo Bar"));
+    }
+
+    #[test]
+    fn copyright_holder_commented_out_notice_is_detected() {
+        // spec-cleaner keeps `# # Copyright (c) 2023 Foo`.
+        let (base, new) = pair(
+            "# # Copyright (c) 2023 Foo Bar",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Foo Bar"));
+    }
+
+    #[test]
+    fn copyright_holder_copyrights_plural_is_not_a_notice() {
+        let (base, new) = pair("# Copyrights 2020 Foo Bar", "# Copyright (c) 2024 Jane Doe");
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_continuation_drop_warns() {
+        // A year-led continuation holder dropped with the main
+        // line kept: spec-cleaner keeps it as its own copyright.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Jane Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_continuation_kept_is_quiet() {
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 Jane Doe",
+        ])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_continuation_year_list_and_range() {
+        // `2018, 2020` and `2022 - 2024` continuations, from
+        // spec-cleaner's continuation fixture.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2018, 2020 Jane Doe",
+            "# 2022 - 2024 John Smith",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 2);
+        assert!(findings[0].message.contains("Jane Doe"));
+        assert!(findings[1].message.contains("John Smith"));
+    }
+
+    #[test]
+    fn copyright_holder_continuation_after_suse_line_counts() {
+        // A SUSE line still counts as a copyright for continuation
+        // purposes, like spec-cleaner's `_prev_was_copyright`.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 SUSE LLC",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 SUSE LLC"])];
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Jane Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_prose_continuation_is_not_a_holder() {
+        // `was a good year` is prose: dropped, and it leaves the
+        // block open so the following holder still counts.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 was a good year for this package",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Jane Doe"));
+    }
+
+    #[test]
+    fn copyright_holder_year_led_before_any_copyright_is_not_a_holder() {
+        // A year-led line as the very first line is dropped, not
+        // counted as the first line of a notice.
+        let base = vec![spec_with(&["# 2022 Jane Doe"])];
+        let new = vec![spec_with(&["# Copyright (c) 2024 SUSE LLC"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_blank_line_ends_continuation_block() {
+        // A blank line ends the copyright block: a year-led line
+        // after it is no continuation.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "",
+            "# 2022 Jane Doe",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_continuation_holder_shapes() {
+        // Numeric-initial, camelCase, uncased-script and accented
+        // holders all count, from spec-cleaner's fixture.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 3M",
+            "# 2022 openSUSE contributors",
+            "# 2022 王小明",
+            "# 2022 Čech",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 4);
+    }
+
+    #[test]
+    fn copyright_holder_suse_continuation_is_not_a_holder() {
+        // A SUSE continuation is a SUSE line, not a holder.
+        let base = vec![spec_with(&[
+            "# Copyright (c) 2022 Foo Bar",
+            "# 2022 SUSE LLC",
+        ])];
+        let new = vec![spec_with(&["# Copyright (c) 2022 Foo Bar"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_suse_mention_with_other_holder_warns() {
+        // spec-cleaner keeps a line naming SUSE alongside another
+        // holder as a third-party copyright; dropping it warns.
+        let (base, new) = pair(
+            "# Copyright (c) 2022 Bernhard M. Wiedemann / SUSE LLC",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Wiedemann"));
+    }
+
+    #[test]
+    fn copyright_holder_suse_llc_with_other_holder_warns() {
+        let (base, new) = pair(
+            "# Copyright (c) 2020 SUSE LLC, IBM",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("IBM"));
+    }
+
+    #[test]
+    fn copyright_holder_suse_software_solutions_warns() {
+        let (base, new) = pair(
+            "# Copyright (c) 2021 SUSE Software Solutions GmbH",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Software Solutions"));
+    }
+
+    #[test]
+    fn copyright_holder_legacy_suse_line_is_excluded() {
+        // Legacy SUSE holder forms still count as SUSE.
+        let (base, new) = pair(
+            "# Copyright (c) 2013 SUSE LINUX Products GmbH, Nuernberg, Germany.",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_legacy_suse_range_is_excluded() {
+        let (base, new) = pair(
+            "# Copyright (c) 2019-2024 SUSE LINUX GmbH, Nuernberg, Germany.",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    #[test]
+    fn copyright_holder_novell_with_other_holder_warns() {
+        // A line naming Novell alongside another holder is a
+        // third-party copyright, like the SUSE rule.
+        let (base, new) = pair(
+            "# Copyright (c) 2010 Novell, Inc. and Jane Doe",
+            "# Copyright (c) 2024 Jane Doe",
+        );
+        let findings =
+            CopyrightHolderValidator.validate(&new, Some(&base), ValidationCtx::default());
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Novell"));
+    }
+
+    #[test]
+    fn copyright_holder_outside_header_is_not_a_holder() {
+        // A `# Copyright` line past the header (in `%description`)
+        // is not a holder: spec-cleaner only reads the header.
+        let mut base_spec = spec_with(&["# Copyright (c) 2024 Jane Doe"]).1;
+        base_spec.push_str("%description\n# Copyright (c) 2024 John Smith\n");
+        let base = vec![("foo.spec".to_string(), base_spec)];
+        let new = vec![spec_with(&["# Copyright (c) 2024 Jane Doe"])];
+        assert!(CopyrightHolderValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+    }
+
+    fn versioned_spec(name: &str, version: &str) -> (String, String) {
+        (
+            name.to_string(),
+            format!("Name: foo\nVersion: {version}\nRelease: 1\n"),
+        )
+    }
+
+    fn release_ctx() -> ValidationCtx {
+        ValidationCtx {
+            target_kind: Some(TargetKind::Release),
+        }
+    }
+
+    fn tumbleweed_ctx() -> ValidationCtx {
+        ValidationCtx {
+            target_kind: Some(TargetKind::Tumbleweed),
+        }
+    }
+
+    #[test]
+    fn target_kind_for_classifies_factory_and_releases() {
+        assert_eq!(target_kind_for("openSUSE:Factory"), TargetKind::Tumbleweed);
+        assert_eq!(
+            target_kind_for("openSUSE:Factory:Staging:A"),
+            TargetKind::Tumbleweed
+        );
+        assert_eq!(
+            target_kind_for("devel:languages:python"),
+            TargetKind::Release
+        );
+        assert_eq!(target_kind_for("openSUSE:Leap:15.6"), TargetKind::Release);
+        assert_eq!(target_kind_for("home:alice"), TargetKind::Release);
+    }
+
+    #[test]
+    fn version_downgrade_refuses_a_downgrade_on_a_release_target() {
+        let new = vec![versioned_spec("foo.spec", "1.0")];
+        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "version-downgrade");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(
+            findings[0]
+                .message
+                .contains("filed version 1.0 is older than 2.0 in the target"),
+            "finding names both versions: {}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn version_downgrade_allows_a_downgrade_on_tumbleweed() {
+        let new = vec![versioned_spec("foo.spec", "1.0")];
+        let base = vec![versioned_spec("foo.spec", "2.0")];
+        assert!(VersionDowngradeValidator
+            .validate(&new, Some(&base), tumbleweed_ctx())
+            .is_empty());
+        assert!(VersionDowngradeValidator
+            .skipped(&new, Some(&base), tumbleweed_ctx())
+            .is_empty());
+    }
+
+    #[test]
+    fn version_downgrade_allows_an_equal_and_newer_version() {
+        let base = vec![versioned_spec("foo.spec", "2.0")];
+        for version in ["2.0", "2.1"] {
+            let new = vec![versioned_spec("foo.spec", version)];
+            assert!(
+                VersionDowngradeValidator
+                    .validate(&new, Some(&base), release_ctx())
+                    .is_empty(),
+                "version {version} files over 2.0"
+            );
+        }
+    }
+
+    #[test]
+    fn version_downgrade_refuses_a_macro_version() {
+        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let new = vec![versioned_spec("foo.spec", "%{version}")];
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].message.contains("contains a macro"),
+            "{}",
+            findings[0].message
+        );
+        let new = vec![versioned_spec("foo.spec", "1.0")];
+        let base = vec![versioned_spec("foo.spec", "%{version}")];
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].message.contains("target Version"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn version_downgrade_refuses_a_spec_without_a_version() {
+        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let new = vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nRelease: 1\n".to_string(),
+        )];
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0]
+                .message
+                .contains("cannot read the Version of the new spec"),
+            "{}",
+            findings[0].message
+        );
+        let new = vec![versioned_spec("foo.spec", "1.0")];
+        let base = vec![(
+            "foo.spec".to_string(),
+            "Name: foo\nRelease: 1\n".to_string(),
+        )];
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0]
+                .message
+                .contains("cannot read the Version of the base spec"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn version_downgrade_skips_without_a_base_or_a_target() {
+        let new = vec![versioned_spec("foo.spec", "1.0")];
+        assert!(VersionDowngradeValidator
+            .validate(&new, None, release_ctx())
+            .is_empty());
+        assert_eq!(
+            VersionDowngradeValidator.skipped(&new, None, release_ctx()),
+            vec!["skipped: version-downgrade: no base to compare against".to_string()]
+        );
+        let base = vec![versioned_spec("foo.spec", "2.0")];
+        assert!(VersionDowngradeValidator
+            .validate(&new, Some(&base), ValidationCtx::default())
+            .is_empty());
+        assert_eq!(
+            VersionDowngradeValidator.skipped(&new, Some(&base), ValidationCtx::default()),
+            vec!["skipped: version-downgrade: no submission target known — the downgrade rule runs at filing"
+                .to_string()]
+        );
+    }
+
+    #[test]
+    fn version_downgrade_compares_each_shared_spec() {
+        let new = vec![
+            versioned_spec("foo.spec", "1.0"),
+            versioned_spec("bar.spec", "3.0"),
+        ];
+        let base = vec![
+            versioned_spec("foo.spec", "2.0"),
+            versioned_spec("bar.spec", "3.0"),
+        ];
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].message.starts_with("foo.spec:"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn version_downgrade_refuses_a_tilde_pre_release() {
+        let new = vec![versioned_spec("foo.spec", "1.0~rc1")];
+        let base = vec![versioned_spec("foo.spec", "1.0")];
+        let findings = VersionDowngradeValidator.validate(&new, Some(&base), release_ctx());
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn registry_runs_the_downgrade_rule_with_a_release_target() {
+        let new = vec![versioned_spec("foo.spec", "1.0")];
+        let base = vec![versioned_spec("foo.spec", "2.0")];
+        let registry = ValidatorRegistry::new();
+        let findings = registry.run(&new, Some(&base), release_ctx());
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == "version-downgrade"),
+            "registry runs the downgrade rule: {:?}",
+            findings
+                .iter()
+                .map(|finding| finding.rule)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !registry
+                .run(&new, Some(&base), tumbleweed_ctx())
+                .iter()
+                .any(|finding| finding.rule == "version-downgrade"),
+            "Tumbleweed allows the downgrade"
+        );
+        assert!(
+            registry
+                .skipped(&new, Some(&base), ValidationCtx::default())
+                .iter()
+                .any(|line| line.starts_with("skipped: version-downgrade:")),
+            "no target named: the rule is reported skipped"
+        );
+    }
+}

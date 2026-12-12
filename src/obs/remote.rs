@@ -295,6 +295,14 @@ fn delete_project_option_suffix(options: &DeleteProjectOptions) -> String {
 /// truncated to its first 80 characters, like the delete message:
 /// the plan is one line, and the full message rides the payload.
 /// No message — none given, or an empty one — adds no suffix.
+/// Whether `file` ends with `suffix`, case-insensitively: the
+/// suffix rule the file reads share, so a `.CHANGES` upload is the
+/// same file as a `.changes` one.
+fn has_suffix_ci(file: &str, suffix: &str) -> bool {
+    file.get(file.len().saturating_sub(suffix.len())..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
 fn plan_message_suffix(message: Option<&str>) -> String {
     match message.filter(|message| !message.is_empty()) {
         Some(message) => format!(" (message {})", truncate_plan_text(message)),
@@ -443,30 +451,6 @@ fn parse_token_list(body: &str) -> Result<Vec<TokenEntry>, GeectlError> {
         });
     }
     Ok(tokens)
-}
-
-/// A package's spec Version, as read from the server: the package
-/// is absent for this caller, or present with a Version (or none,
-/// when its spec carries no readable `Version:`). The two cases
-/// stay apart so a caller can tell a first submission (absent
-/// target) from a present package whose version cannot be verified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SpecVersion {
-    /// No such package: the read 404'd, and the package is not
-    /// merely hidden — with credentials the authenticated read
-    /// 404s only on a genuinely absent package, and without them
-    /// a hidden package reads as absent, the same fail-open the
-    /// forward check's tree read uses. The downgrade guard treats
-    /// that absence the same way: no version to compare against,
-    /// so filing proceeds.
-    Absent,
-    /// The package exists but carries no spec file at all, so
-    /// there is no `Version:` to read — distinct from a spec
-    /// that exists without one.
-    NoSpec,
-    /// The package exists; its spec's `Version:`, or `None` when
-    /// the spec carries none.
-    Present(Option<String>),
 }
 
 /// A package's `<linkinfo>` from an OBS directory listing: the link
@@ -2926,95 +2910,6 @@ impl<'a> ObsClient<'a> {
         Ok(extract_spec_version(&spec))
     }
 
-    /// Return the `Version:` of package `package` in project
-    /// `project`. The spec is named `{package}.spec` — the OBS
-    /// convention — read through the route the credentials allow,
-    /// so a hidden package reads when credentials are held and a
-    /// public one reads without them. When that name 404s, the
-    /// expanded listing is read instead: a package whose spec kept
-    /// another name after a rename still yields its one spec,
-    /// while a listing that 404s is a package that is not there.
-    /// A present package with no spec at all is `NoSpec`, and a
-    /// spec with no `Version:` is `Present(None)` — present but
-    /// unreadable either way, not absent. Several spec files with
-    /// none named after the package refuse, naming them, instead
-    /// of guessing a file and comparing the wrong version.
-    pub(crate) fn package_spec_version(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<SpecVersion, GeectlError> {
-        for (label, value) in [("project", project), ("package", package)] {
-            if !valid_obs_name(value) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid OBS {label} name: {value:?}"),
-                ));
-            }
-        }
-        let spec_name = format!("{package}.spec");
-        match self.cat_routed(project, package, &spec_name) {
-            Ok(spec) => Ok(SpecVersion::Present(extract_spec_version(&spec))),
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                self.spec_version_from_listing(project, package)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    /// The `{package}.spec` fallback of
-    /// [`ObsClient::package_spec_version`]: read the expanded
-    /// listing — links resolved, so a linked package shows the
-    /// spec it builds from — and take the one `.spec` file it
-    /// carries. A listing that 404s is a package that is not there
-    /// for this caller. No spec at all is `NoSpec` — present but
-    /// unreadable; several specs with none named after the
-    /// package refuse,
-    /// naming them, instead of guessing.
-    fn spec_version_from_listing(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<SpecVersion, GeectlError> {
-        let listing = if self.has_auth() {
-            match self.directory_listing_expanded(project, package) {
-                Ok((listing, _)) => listing,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Ok(SpecVersion::Absent);
-                }
-                Err(err) => return Err(err),
-            }
-        } else {
-            match self.directory_listing_expanded_rev(project, package, None) {
-                Ok(listing) => listing,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Ok(SpecVersion::Absent);
-                }
-                Err(err) => return Err(err),
-            }
-        };
-        let specs: Vec<&str> = listing
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .filter(|name| name.ends_with(".spec"))
-            .collect();
-        match specs.as_slice() {
-            [] => Ok(SpecVersion::NoSpec),
-            [spec_name] => {
-                let spec = self.cat_routed(project, package, spec_name)?;
-                Ok(SpecVersion::Present(extract_spec_version(&spec)))
-            }
-            _ => Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "cannot read the Version of {project}/{package}: several spec files and none is named {package}.spec ({})",
-                    specs.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
-                ),
-            )),
-        }
-    }
-
     /// Return the package's Version in every still-supported
     /// product ([`SUPPORTED_PRODUCTS`]), in list order: the version
     /// matrix a CVE triage or an update decision reads before
@@ -4078,7 +3973,11 @@ impl<'a> ObsClient<'a> {
     /// at revision `rev` (`?rev=N` for a number, `?rev=<srcmd5>` for
     /// the revision carrying that hash — the backend resolves the
     /// hash). A public read: no credentials. A missing file is an
-    /// error, never an empty string. A `.changes` file transcodes instead of failing on legacy bytes; any other file stays strict.
+    /// error, never an empty string. A `.changes` file transcodes
+    /// instead of failing on legacy bytes, a `.spec` file reads
+    /// lossy; any other file stays strict — the same bytes land
+    /// either way, so the public and authenticated routes never
+    /// disagree on what a file says.
     pub fn cat(
         &self,
         project: &str,
@@ -4112,11 +4011,28 @@ impl<'a> ObsClient<'a> {
             &["public", "source", project, package, file],
             &query,
         );
-        if is_changes_file(file) {
-            let bytes = self.http.get_bytes(&url, &Credentials::None)?;
+        self.cat_text(&url, file, &Credentials::None)
+    }
+
+    /// Read the file at `url` with `credentials`, decoding by
+    /// suffix: a `.changes` file transcodes legacy bytes, a `.spec`
+    /// file reads lossy, any other file stays strict. The public
+    /// and authenticated reads share it, so a base file reads the
+    /// same on either route.
+    fn cat_text(
+        &self,
+        url: &str,
+        file: &str,
+        credentials: &Credentials,
+    ) -> Result<String, GeectlError> {
+        if has_suffix_ci(file, ".changes") {
+            let bytes = self.http.get_bytes(url, credentials)?;
             Ok(decode_legacy_text(&bytes))
+        } else if has_suffix_ci(file, ".spec") {
+            let bytes = self.http.get_bytes(url, credentials)?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
         } else {
-            self.http.get_with(&url, &Credentials::None)
+            self.http.get_with(url, credentials)
         }
     }
 
@@ -4205,7 +4121,9 @@ impl<'a> ObsClient<'a> {
     /// reason as `authed_directory_listing`: the public file route
     /// cannot address the pseudo-package. A missing file is an
     /// error, never an empty string. No revision parameter: the
-    /// service read needs none.
+    /// service read needs none. The decoding matches [`ObsClient::cat`]:
+    /// a `.changes` file transcodes legacy bytes, a `.spec` file
+    /// reads lossy — a Latin-1 base file refuses on neither route.
     pub(crate) fn authed_cat(
         &self,
         project: &str,
@@ -4227,7 +4145,7 @@ impl<'a> ObsClient<'a> {
             ));
         }
         let url = build_url(&self.base, &["source", project, package, file], &[]);
-        self.http.get_with(&url, &self.credentials)
+        self.cat_text(&url, file, &self.credentials)
     }
 
     /// Read file `file` of package `package` in project `project`
@@ -8458,143 +8376,6 @@ mod tests {
         let client = ObsClient::new(&http);
         let err = client.devel_version("foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-    }
-
-    #[test]
-    fn package_spec_version_reads_the_spec_authenticated() {
-        // With credentials the spec reads through the authenticated
-        // route, so a hidden package reads too.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-            "Name: foo\nVersion: 2.0\nRelease: 1\n",
-        );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::Present(Some("2.0".to_string()))
-        );
-        assert_eq!(
-            http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec".to_string(),
-                true
-            )]
-        );
-    }
-
-    #[test]
-    fn package_spec_version_reads_the_spec_public_without_credentials() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/devel:languages:python/foo/foo.spec",
-            "Name: foo\nVersion: 2.0\nRelease: 1\n",
-        );
-        let client = ObsClient::new(&http);
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::Present(Some("2.0".to_string()))
-        );
-    }
-
-    #[test]
-    fn package_spec_version_absent_when_the_package_is_not_there() {
-        // The spec read 404s and the expanded listing 404s too:
-        // the package does not exist for this caller.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                ErrorKind::NotFound,
-            )
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
-                ErrorKind::NotFound,
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::Absent
-        );
-    }
-
-    #[test]
-    fn package_spec_version_falls_back_to_the_one_spec_in_the_listing() {
-        // The spec kept another name after a rename: the direct
-        // read 404s, and the expanded listing names the one spec
-        // the package carries.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
-                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo/bar.spec",
-                "Name: bar\nVersion: 3.0\nRelease: 1\n",
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::Present(Some("3.0".to_string()))
-        );
-    }
-
-    #[test]
-    fn package_spec_version_no_spec_when_the_package_carries_none() {
-        // The package exists but carries no spec at all: present
-        // but unreadable, not absent — and distinct from a spec
-        // that exists without a `Version:`.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
-                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.tar.gz\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        assert_eq!(
-            client
-                .package_spec_version("devel:languages:python", "foo")
-                .unwrap(),
-            SpecVersion::NoSpec
-        );
-    }
-
-    #[test]
-    fn package_spec_version_refuses_several_specs_with_no_name_match() {
-        // Several spec files, none named after the package: the
-        // Version is ambiguous, so the read refuses instead of
-        // guessing a file.
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
-                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"baz.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client
-            .package_spec_version("devel:languages:python", "foo")
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("\"bar.spec\", \"baz.spec\""),
-            "{}",
-            err.context
-        );
     }
 
     #[test]
@@ -15138,7 +14919,7 @@ mod tests {
             "Name: foo\nVersion: 1.0\n"
         );
         assert_eq!(
-            http.get_calls(),
+            http.get_bytes_calls(),
             vec![(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec".to_string(),
                 false
@@ -15264,26 +15045,52 @@ mod tests {
 
     #[test]
     fn cat_reads_other_files_with_the_strict_read() {
-        // A `.spec` file stays on the strict read: only `.changes` files transcode.
+        // Any other file stays on the strict read: only `.changes`
+        // files transcode and only `.spec` files read lossy.
         let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_service",
+            "<services/>\n",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .cat("openSUSE:Factory", "foo", "_service", None)
+                .unwrap(),
+            "<services/>\n"
+        );
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_service".to_string(),
+                false
+            )]
+        );
+        assert!(http.get_bytes_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_reads_a_spec_lossily() {
+        // One non-UTF8 byte in a `.spec` reads as the replacement
+        // character, like the local disk read — never a refusal.
+        let http = FakeHttp::new().with_get_bytes(
             "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
-            "Name: foo\nVersion: 1.0\n",
+            b"Name: foo\n# bar\xff\n",
         );
         let client = ObsClient::new(&http);
         assert_eq!(
             client
                 .cat("openSUSE:Factory", "foo", "foo.spec", None)
                 .unwrap(),
-            "Name: foo\nVersion: 1.0\n"
+            "Name: foo\n# bar\u{fffd}\n"
         );
         assert_eq!(
-            http.get_calls(),
+            http.get_bytes_calls(),
             vec![(
                 "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec".to_string(),
                 false
             )]
         );
-        assert!(http.get_bytes_calls().is_empty());
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -15328,7 +15135,7 @@ mod tests {
             "Name: foo\nVersion: 1.0\n"
         );
         assert_eq!(
-            http.get_calls(),
+            http.get_bytes_calls(),
             vec![(
                 format!("https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev={hash}"),
                 false
@@ -15437,6 +15244,55 @@ mod tests {
             .authed_cat("openSUSE:Factory", "foo", ".hidden")
             .is_err());
         assert!(client.authed_cat("openSUSE:Factory", "foo", "a/b").is_err());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn authed_cat_transcodes_a_legacy_changes_file() {
+        // The authenticated twin of `cat` transcodes too: a Latin-1
+        // base `.changes` reads instead of refusing, where the same
+        // base without credentials already succeeded.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+            b"Fix the th\xe9\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client
+                .authed_cat("home:alice", "foo", "foo.changes")
+                .unwrap(),
+            "Fix the th\u{e9}\n"
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo/foo.changes".to_string(),
+                true
+            )]
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn authed_cat_reads_a_spec_lossily() {
+        // One non-UTF8 byte in a base `.spec` reads as the
+        // replacement character on the authenticated route too.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+            b"Name: foo\n# bar\xff\n",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.authed_cat("home:alice", "foo", "foo.spec").unwrap(),
+            "Name: foo\n# bar\u{fffd}\n"
+        );
+        assert_eq!(
+            http.get_bytes_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec".to_string(),
+                true
+            )]
+        );
         assert!(http.get_calls().is_empty());
     }
 

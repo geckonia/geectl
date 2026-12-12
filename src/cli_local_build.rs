@@ -50,6 +50,7 @@ use crate::local_build::{
 };
 use crate::obs::{DryRun, ObsClient};
 use crate::periodic::{self, PeriodicOs, PeriodicOutcome, PeriodicStatus};
+use crate::validators::ValidatorRegistry;
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -346,6 +347,25 @@ fn service_run_precommit_warning(mode: ServiceRunMode) -> Option<&'static str> {
     }
 }
 
+/// Credentials for a call that reads from the server: none when
+/// no credential is configured anywhere, else the call's
+/// credentials — a half-set or malformed set fails fast instead
+/// of resolving to none. The build dry-run arm and the precommit
+/// arm share it: both make server reads (precommit reads the base
+/// revision) but must not gate a credential-less run, which takes
+/// the public route.
+fn credentials_unless_none_configured(
+    obs_url: &str,
+    instance: Option<&str>,
+    instances: &[(String, String)],
+) -> Result<Credentials, GeectlError> {
+    if !EnvObsAuth::obs_has_any_credential(instances)? {
+        Ok(Credentials::None)
+    } else {
+        EnvObsAuth::credentials_for_call(obs_url, instance, instances)
+    }
+}
+
 /// Run a `local-build` command, returning the JSON payload and its
 /// text rendering.
 pub fn run_local_build(
@@ -358,16 +378,19 @@ pub fn run_local_build(
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
     let obs_url = config::obs_base_url(instance, &file_config)?;
-    // Credentials resolve for the build leaf (see
-    // `auth::resolve_for_call`): a half-configured, conflicting,
-    // or malformed set fails fast here, in dry-run too. Only a
-    // live build uses them (it fetches buildinfo/buildconfig
-    // then); its dry run touches nothing, so a dry-run build
-    // with no credentials for the alias resolves to none instead
-    // of failing the call. The service leaves make no server
-    // calls and resolve nothing. With `--instance` the
-    // credentials resolve strictly from the alias's own
-    // variables.
+    // Credentials resolve for the build leaf and the precommit
+    // gate (see `auth::resolve_for_call`): a half-configured,
+    // conflicting, or malformed set fails fast here, in dry-run
+    // too. Only a live build uses them for its own reads (it
+    // fetches buildinfo/buildconfig then); its dry run touches
+    // nothing, so a dry-run build with no credentials for the
+    // alias resolves to none instead of failing the call. The
+    // precommit gate reads the base revision in either mode, so
+    // it resolves them in both — a hidden package takes the
+    // authed route instead of 404ing on the public one. The
+    // service leaves make no server calls and resolve nothing.
+    // With `--instance` the credentials resolve strictly from
+    // the alias's own variables.
     let resolved = match &command {
         LocalBuildCommand::Build { .. } if live => {
             EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?
@@ -377,23 +400,27 @@ pub fn run_local_build(
             // must not gate it. Half-set or malformed still fails
             // fast — only no credential configured anywhere
             // resolves to none.
-            match instance {
-                Some(_) if !EnvObsAuth::obs_has_any_credential(&file_config.instances)? => {
-                    Credentials::None
-                }
-                _ => EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?,
-            }
+            credentials_unless_none_configured(&obs_url, instance, &file_config.instances)?
+        }
+        LocalBuildCommand::Precommit { .. } => {
+            credentials_unless_none_configured(&obs_url, instance, &file_config.instances)?
         }
         _ => Credentials::None,
     };
     let credentials = match &command {
         LocalBuildCommand::Build { .. } if live => resolved,
+        LocalBuildCommand::Precommit { .. } => resolved,
         _ => Credentials::None,
     };
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let client = ObsClient::with_base_and_credentials(&http, &obs_url, credentials)?
         .with_debug(debug.clone());
-    let vertical = LocalBuild::from_config(&client, &effective.config)?.with_debug(debug.clone());
+    // The source-vs-base validator registry: the built-ins run
+    // on every local-build precommit gate.
+    let validators = ValidatorRegistry::new();
+    let vertical = LocalBuild::from_config(&client, &effective.config)?
+        .with_debug(debug.clone())
+        .with_validators(Some(&validators));
     match command {
         LocalBuildCommand::ServiceRun {
             directory,
@@ -892,6 +919,14 @@ fn render_precommit(record: &PrecommitRecord) -> String {
     };
     text.push('\n');
     text.push_str(&line);
+    for warning in &record.warnings {
+        text.push('\n');
+        text.push_str(warning);
+    }
+    for skipped in &record.skipped {
+        text.push('\n');
+        text.push_str(skipped);
+    }
     text
 }
 
@@ -2177,6 +2212,8 @@ mod tests {
                 stderr: String::new(),
             },
             services_skipped: vec![],
+            warnings: vec![],
+            skipped: vec![],
             dry_run: true,
         };
         let text = render_precommit(&record);
@@ -2198,6 +2235,8 @@ mod tests {
                 stderr: String::new(),
             },
             services_skipped: vec![],
+            warnings: vec![],
+            skipped: vec![],
             dry_run: false,
         };
         let text = render_precommit(&record);
@@ -2219,6 +2258,8 @@ mod tests {
                 stderr: String::new(),
             },
             services_skipped: vec!["beta".to_string()],
+            warnings: vec![],
+            skipped: vec![],
             dry_run: false,
         };
         assert!(render_precommit(&record)
@@ -2239,9 +2280,49 @@ mod tests {
                 stderr: String::new(),
             },
             services_skipped: vec![],
+            warnings: vec![
+                "warning: copyright-holder-removed: foo.spec: base copyright holder \"# Copyright (c) 2016 Ioda-Net Sàrl\" has no line in the new spec".to_string(),
+            ],
+            skipped: vec![
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+            ],
             dry_run: false,
         };
         assert!(render_precommit(&record).contains("pre_checkin.sh: not present"));
+        assert!(render_precommit(&record)
+            .contains("warning: copyright-holder-removed: foo.spec: base copyright holder"));
+        assert!(render_precommit(&record)
+            .contains("skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved"));
+    }
+
+    #[test]
+    fn precommit_credentials_resolve_when_configured_and_none_when_absent() {
+        // The precommit gate reads the base revision, so it needs
+        // the call's credentials when any are configured — a hidden
+        // package takes the authed route, not the public one — and
+        // resolves to none when nothing is configured anywhere, so
+        // a credential-less precommit still takes the public route.
+        use crate::obs::test_support::{RestoreVar, OBS_ENV_LOCK};
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
+        let _plain_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
+        let _plain_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
+        let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let instances: Vec<(String, String)> = vec![];
+        assert!(matches!(
+            credentials_unless_none_configured("https://api.opensuse.org", None, &instances)
+                .unwrap(),
+            Credentials::None
+        ));
+        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        let _plain_pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
+        match credentials_unless_none_configured("https://api.opensuse.org", None, &instances)
+            .unwrap()
+        {
+            Credentials::Basic { .. } => {}
+            other => panic!("configured credentials resolve to basic auth, got {other:?}"),
+        }
     }
 
     #[test]

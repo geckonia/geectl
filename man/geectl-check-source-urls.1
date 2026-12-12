@@ -1,0 +1,21 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-check-source-urls 1  "geectl-check-source-urls 0.3.8" 
+.SH NAME
+geectl\-check\-source\-urls \- Download every URL `Source:` in the package\*(Aqs specs inside the local\-build service container and compare each download with the committed file: a download whose md5 differs from the committed file fails the run (exit 24), as does a URL that cannot be downloaded at all. A tarball a buildtime service generates from a committed `.obscpio` is `skipped (service\-generated)`. With one argument the target is a source directory on disk; with two it is a project and a package on the server
+.SH SYNOPSIS
+\fBgeectl check source\-urls\fR [\fB\-h\fR|\fB\-\-help\fR] <\fITARGET\fR> [\fIPACKAGE\fR] 
+.SH DESCRIPTION
+Download every URL `Source:` in the package\*(Aqs specs inside the local\-build service container and compare each download with the committed file: a download whose md5 differs from the committed file fails the run (exit 24), as does a URL that cannot be downloaded at all. A tarball a buildtime service generates from a committed `.obscpio` is `skipped (service\-generated)`. With one argument the target is a source directory on disk; with two it is a project and a package on the server
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fITARGET\fR>
+The source directory to check, or the project the package is in (with PACKAGE)
+.TP
+[\fIPACKAGE\fR]
+The package to check, when TARGET is a project
+.SH VERSION
+v0.3.8

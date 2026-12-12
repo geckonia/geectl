@@ -80,6 +80,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::auth::{split_api_url, Credentials};
+use crate::changelog::PackageSnapshot;
 use crate::checkout_record;
 use crate::config::Config;
 use crate::debug::{strip_terminal_controls_marked, Debug};
@@ -88,11 +89,15 @@ use crate::error::GeectlError;
 use crate::obs::payload::shell_quote;
 use crate::obs::services::parse_services;
 use crate::obs::BuildDep;
+use crate::obs::DirectoryListing;
 use crate::obs::ObsClient;
 use crate::obs::ServiceDef;
 use crate::obs::ServiceParam;
 use crate::obs_name::valid_obs_name;
+use crate::spec::TARBALL_SUFFIXES;
 use crate::url::encode_path_segment;
+use crate::validators::{partition_findings, ValidationCtx, ValidatorRegistry};
+use crate::working_copy::md5_of_file;
 
 /// The default build image: Tumbleweed `latest`. One image, one
 /// target — a Leap pool build stays OBS-ONLY.
@@ -846,6 +851,18 @@ pub struct PrecommitRecord {
     /// gate run.
     #[serde(default)]
     pub services_skipped: Vec<String>,
+    /// The source-vs-base validator warnings of this run: one
+    /// rendered line per warning finding. Empty when the check
+    /// had nothing to report, or when no checkout named a base
+    /// to compare against. An error finding refuses the gate
+    /// instead of landing here.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// The rules the registry could not run over the file sets:
+    /// one rendered line per skipped rule. A clean pass never
+    /// hides them.
+    #[serde(default)]
+    pub skipped: Vec<String>,
     /// True for a dry run: nothing was touched.
     pub dry_run: bool,
 }
@@ -972,6 +989,13 @@ pub struct LocalBuild<'a> {
     selinux_relabel: bool,
     podman: PathBuf,
     debug: Debug,
+    /// The source-vs-base validator registry the precommit gate
+    /// runs: `None` (the default) skips the check entirely — no
+    /// reads, no findings — so a gate without a registry proceeds
+    /// exactly as before. The CLI wires the built-in registry; a
+    /// validator is added by registering it there, never by
+    /// touching the gate.
+    validators: Option<&'a ValidatorRegistry>,
     /// Pause between warm retries (fixed). Tests set it to
     /// milliseconds so a retry test does not sleep real seconds.
     warm_retry_delay: Duration,
@@ -1009,6 +1033,7 @@ impl<'a> LocalBuild<'a> {
             selinux_relabel: false,
             podman: PathBuf::from("podman"),
             debug: Debug::disabled(),
+            validators: None,
             warm_retry_delay: WARM_RETRY_DELAY,
             warm_retry_budget: WARM_RETRY_BUDGET,
             warm_retries_used: AtomicU32::new(0),
@@ -1093,6 +1118,15 @@ impl<'a> LocalBuild<'a> {
     /// Report decision lines to `debug` instead of dropping them.
     pub fn with_debug(mut self, debug: Debug) -> Self {
         self.debug = debug;
+        self
+    }
+
+    /// Wire the source-vs-base validator registry the precommit
+    /// gate runs. `None` (the default) skips the check: a gate
+    /// without a registry proceeds exactly as before — see
+    /// [`LocalBuild::precommit_with_deadline`].
+    pub fn with_validators(mut self, validators: Option<&'a ValidatorRegistry>) -> Self {
+        self.validators = validators;
         self
     }
 
@@ -9696,29 +9730,11 @@ const KNOWN_ARCHITECTURES: &[&str] = &[
     "x86_64",
 ];
 
-/// The tarball suffixes a source directory may carry: a plain
-/// `.tar` and the compressed forms, including the short spellings.
-/// The `check source-files` probe shares this list: a buildtime
-/// service generates any of these from a committed `.obscpio`, so
-/// a `Source:`/`Patch:` naming one resolves against the archive.
-pub(crate) const TARBALL_SUFFIXES: &[&str] = &[
-    ".tar",
-    ".tar.gz",
-    ".tar.bz2",
-    ".tar.xz",
-    ".tar.zst",
-    ".tar.lz",
-    ".tar.lzma",
-    ".tar.z",
-    ".tgz",
-    ".tbz",
-    ".tbz2",
-    ".tlz",
-    ".txz",
-    ".taz",
-    ".tzst",
-];
-
+/// The `*.spec` files of a source directory, as `(name, raw
+/// content)` pairs: top-level regular files only, like
+/// `refuse_obscpio_and_tarball`, sorted by name so the validators
+/// see a stable order. Contents are read lossy — a Latin-1 byte
+/// must not fail the gate.
 /// Whether an `.obsinfo` stem identifies an `.obscpio` archive:
 /// obs_scm writes `<name>.obsinfo` beside `<name>-<version>.obscpio`
 /// (live: `gamescope.obsinfo` beside `gamescope-3.17.0.obscpio`),
@@ -10103,13 +10119,174 @@ impl<'a> LocalBuild<'a> {
         };
         let source_dir = require_source_dir(source_dir)?;
         refuse_obscpio_and_tarball(&source_dir)?;
+        let (warnings, skipped) = match self.validators {
+            Some(registry) => self.run_source_validators(&source_dir, project, registry)?,
+            None => {
+                self.debug.emit(
+                    "decision: no source-vs-base validator registry wired; skipping the check",
+                );
+                (Vec::new(), Vec::new())
+            }
+        };
         let pre_checkin = self.run_precheckin(&source_dir, deadline, dry_run)?;
         Ok(PrecommitRecord {
             services,
             pre_checkin,
             services_skipped,
+            warnings,
+            skipped,
             dry_run,
         })
+    }
+
+    /// Run the source-vs-base validators over the source
+    /// directory: the local package files against the base
+    /// revision's, from the OBS package the checkout names. A
+    /// checkout-less source directory carries no base to compare
+    /// against, and a package with no spec on either side has
+    /// nothing to compare: both skip with a debug note. A first
+    /// submission has no base either, but the registry still runs
+    /// over the new files with no base — the local-only rules
+    /// refuse, the base-relative rules are skipped and reported —
+    /// exactly like the filing check, which runs the registry
+    /// with no base when the target package does not exist. An
+    /// error finding refuses the gate; a warning finding is
+    /// returned for the record. A base read that fails for any
+    /// reason other than a missing package propagates: a failed
+    /// read must not silently skip the check.
+    fn run_source_validators(
+        &self,
+        source_dir: &Path,
+        project: Option<&str>,
+        registry: &ValidatorRegistry,
+    ) -> Result<(Vec<String>, Vec<String>), GeectlError> {
+        let context = resolve_service_context(source_dir, project)?;
+        let (Some(project), Some(package)) = (context.project, context.package) else {
+            self.debug.emit(
+                "decision: no checkout project and package for the source directory; skipping the source-vs-base validators",
+            );
+            return Ok((Vec::new(), Vec::new()));
+        };
+        // The full package file set, not just the specs: the
+        // validators compare specs, `.changes` files, and the file
+        // names alike, so the registry sees the directory as the
+        // package stands. Content rides only for `.spec` and
+        // `.changes` files; every other file is present by name
+        // only, and a source tarball is never read into memory.
+        let new_files: Vec<(String, String)> = PackageSnapshot::from_dir(source_dir)
+            .map_err(|e| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("cannot read source directory {}: {e}", source_dir.display()),
+                )
+            })?
+            .files
+            .into_iter()
+            .collect();
+        if !new_files.iter().any(|(name, _)| name.ends_with(".spec")) {
+            self.debug.emit(&format!(
+                "decision: no .spec file in {}; skipping the source-vs-base validators",
+                source_dir.display()
+            ));
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // The package does not exist on the server yet: a first
+        // submission has no base, so the registry runs with no base
+        // instead of skipping — the local-only rules still refuse,
+        // the base-relative rules are skipped and reported.
+        let base_files = self.base_package_files(&project, &package)?;
+        if base_files.is_none() {
+            self.debug.emit(&format!(
+                "decision: no package {project}/{package} on the server; running the source-vs-base validators without a base (first submission)"
+            ));
+        }
+        let (errors, warnings) = partition_findings(registry.run(
+            &new_files,
+            base_files.as_deref(),
+            ValidationCtx::default(),
+        ));
+        if !errors.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing the precommit gate for {project}/{package}: {}",
+                    errors
+                        .iter()
+                        .map(|finding| finding.render())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            ));
+        }
+        Ok((
+            warnings
+                .into_iter()
+                .map(|finding| finding.render())
+                .collect(),
+            registry.skipped(&new_files, base_files.as_deref(), ValidationCtx::default()),
+        ))
+    }
+
+    /// The base revision's files of an OBS package, as `(name,
+    /// content)` pairs, or `None` when the package does not exist
+    /// on the server yet. Content rides only for `.spec` and
+    /// `.changes` files; every other file maps to `""` — present
+    /// by name only, which is all the file-reference checks need,
+    /// and a source tarball is never read over the API. Reads ride
+    /// the route the credentials allow. A listed file that cannot
+    /// be read fails the check — a file that disappears between
+    /// listing and read must not silently skip it.
+    fn base_package_files(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<Vec<(String, String)>>, GeectlError> {
+        let listing = match self.obs_listing(project, package) {
+            Ok(listing) => listing,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        names.sort_unstable();
+        let mut files = Vec::new();
+        for name in names {
+            let text = if name.ends_with(".spec") || name.ends_with(".changes") {
+                self.obs_file_text(project, package, name)?
+            } else {
+                String::new()
+            };
+            files.push((name.to_string(), text));
+        }
+        Ok(Some(files))
+    }
+
+    /// Read one file of a package, on the route the credentials
+    /// allow. A missing file is `NotFound`, never an empty read.
+    fn obs_file_text(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+    ) -> Result<String, GeectlError> {
+        if self.obs.has_auth() {
+            self.obs.authed_cat(project, package, file)
+        } else {
+            self.obs.cat(project, package, file, None)
+        }
+    }
+
+    /// List a package's files, on the route the credentials
+    /// allow. A missing package is `NotFound`.
+    fn obs_listing(&self, project: &str, package: &str) -> Result<DirectoryListing, GeectlError> {
+        if self.obs.has_auth() {
+            self.obs.authed_directory_listing(project, package, &[])
+        } else {
+            self.obs.directory_listing(project, package, None, false)
+        }
     }
 
     /// Run `spec-cleaner` on `spec` in the container. `spec` is a
@@ -10324,6 +10501,116 @@ impl<'a> LocalBuild<'a> {
         );
         remove_stash(&stash, &self.debug);
         result
+    }
+
+    /// Download URL sources inside one service container run, for
+    /// `check source-urls`. The container is the local-build service
+    /// container; `workdir` is a caller-owned scratch dir it mounts
+    /// (never the package directory), so the bytes land there and the
+    /// host hashes them. `curl` is probed first and installed via
+    /// the service install path when the image lacks it; a failed
+    /// install fails the run, while a failed download reports per
+    /// URL (`Unreachable`, or `TooLarge` past the size cap) instead
+    /// of failing the run. No URLs means no container: a package
+    /// with no URL source never needs podman.
+    pub fn download_urls_in_service_container(
+        &self,
+        workdir: &Path,
+        urls: &[String],
+    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let container_secs = SOURCE_URL_INSTALL_BUDGET_SECS
+            + urls.len() as u64 * (SOURCE_URL_DOWNLOAD_TIMEOUT_SECS + SOURCE_URL_EXEC_SLACK_SECS);
+        let deadline = std::time::Instant::now() + Duration::from_secs(container_secs);
+        let _image = self.resolve_image(false, container_secs, deadline)?;
+        let container =
+            ServiceContainer::start(self, workdir, DEFAULT_IMAGE, container_secs, None)?;
+        let install_deadline =
+            std::time::Instant::now() + Duration::from_secs(SOURCE_URL_INSTALL_BUDGET_SECS);
+        self.ensure_curl_in_service_container(&container, install_deadline)?;
+        let mut outcomes = Vec::with_capacity(urls.len());
+        for (index, url) in urls.iter().enumerate() {
+            let dest = format!("download-{index}");
+            let deadline = std::time::Instant::now()
+                + Duration::from_secs(
+                    SOURCE_URL_DOWNLOAD_TIMEOUT_SECS + SOURCE_URL_EXEC_SLACK_SECS,
+                );
+            let argv = vec![
+                "curl".to_string(),
+                "-fsSL".to_string(),
+                "--max-time".to_string(),
+                SOURCE_URL_DOWNLOAD_TIMEOUT_SECS.to_string(),
+                "--max-filesize".to_string(),
+                SOURCE_URL_MAX_BYTES.to_string(),
+                "-o".to_string(),
+                dest.clone(),
+                url.clone(),
+            ];
+            let output = container.exec(&argv, deadline)?;
+            outcomes.push(match output.status.code() {
+                Some(0) => {
+                    // The download is hashed streamed, never read
+                    // whole into memory: the cap is 1 GiB, and a
+                    // full read would hold all of it at once. The
+                    // size comes from the file metadata.
+                    let path = workdir.join(&dest);
+                    let size = fs::metadata(&path)
+                        .map_err(|e| {
+                            GeectlError::new(
+                                ErrorKind::InternalError,
+                                format!("cannot read the downloaded {url}: {e}"),
+                            )
+                        })?
+                        .len();
+                    if size > SOURCE_URL_MAX_BYTES {
+                        ServiceUrlOutcome::TooLarge
+                    } else {
+                        ServiceUrlOutcome::Downloaded {
+                            md5: md5_of_file(&path)?,
+                            size,
+                        }
+                    }
+                }
+                Some(63) => ServiceUrlOutcome::TooLarge,
+                _ => ServiceUrlOutcome::Unreachable,
+            });
+        }
+        Ok(outcomes)
+    }
+
+    /// `curl` in the service container, probed first and installed
+    /// when the image lacks it: the probe is one cheap exec, the
+    /// install is the service install path with its repo fallback.
+    /// A failed install fails the run — without `curl` the container
+    /// cannot download at all.
+    fn ensure_curl_in_service_container(
+        &self,
+        container: &ServiceContainer,
+        deadline: std::time::Instant,
+    ) -> Result<(), GeectlError> {
+        let probe = container.exec(&["curl".to_string(), "--version".to_string()], deadline)?;
+        if probe.status.success() {
+            return Ok(());
+        }
+        let install = install_with_repo_fallback(
+            &|argv, d| container.exec(argv, d),
+            &service_install_argv(&["curl".to_string()]),
+            &service_swap_repo_oss_to_fallback_argv(),
+            deadline,
+            &self.debug,
+        )?;
+        if install.status.success() {
+            return Ok(());
+        }
+        Err(GeectlError::new(
+            ErrorKind::ServiceFailed,
+            format!(
+                "cannot install curl in the service container: {}",
+                last_lines(&String::from_utf8_lossy(&install.stderr), 20).join("\n")
+            ),
+        ))
     }
 
     /// The service run body: the container, the package install,
@@ -10749,6 +11036,64 @@ const SERVICE_CONTAINER_MEMORY: &str = "4g";
 
 /// Process cap for the service container.
 const SERVICE_CONTAINER_PIDS_LIMIT: &str = "1024";
+
+/// Per-URL download timeout inside the service container, in
+/// seconds: `curl --max-time` for one URL. The `exec` deadline
+/// carries a slack over it, so a slow URL reports `Unreachable`
+/// from curl instead of failing the run on the exec timeout.
+const SOURCE_URL_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+
+/// Slack over the per-URL download timeout for the container
+/// `exec` deadline: curl must be the one to time out, not the
+/// exec around it.
+const SOURCE_URL_EXEC_SLACK_SECS: u64 = 30;
+
+/// Per-URL download size cap inside the service container, in
+/// bytes: `curl --max-filesize` for one URL, with a host-side
+/// check on the downloaded file behind it.
+const SOURCE_URL_MAX_BYTES: u64 = 1 << 30;
+
+/// Install budget for `curl` in the service container, in seconds:
+/// the image may lack it, and the zypper install (with its repo
+/// metadata refresh) gets this long before the run fails.
+const SOURCE_URL_INSTALL_BUDGET_SECS: u64 = 600;
+
+/// One URL download inside the service container, for `check
+/// source-urls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceUrlOutcome {
+    /// The download completed: the bytes' md5 hex digest and byte
+    /// count.
+    Downloaded { md5: String, size: u64 },
+    /// The download failed: DNS, connect, HTTP error, or timeout.
+    Unreachable,
+    /// The download passed the size cap.
+    TooLarge,
+}
+
+/// Downloads URL sources inside the local-build service container.
+/// The trait is the seam `check source-urls` tests through: the
+/// real download needs podman, the tests fake it.
+pub trait UrlDownloader {
+    /// Download each URL, in order, into the scratch `workdir`
+    /// (a caller-owned temp dir the container mounts, never the
+    /// package directory): one outcome per URL, in the same order.
+    fn download_urls(
+        &self,
+        workdir: &Path,
+        urls: &[String],
+    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError>;
+}
+
+impl UrlDownloader for LocalBuild<'_> {
+    fn download_urls(
+        &self,
+        workdir: &Path,
+        urls: &[String],
+    ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+        self.download_urls_in_service_container(workdir, urls)
+    }
+}
 
 /// One ephemeral container for a service run, a precommit, or a
 /// `spec-cleaner` invocation: started detached on `sleep` so the
@@ -13905,6 +14250,15 @@ mod tests {
     /// that plays the build container — no real build runs in CI.
     #[cfg(unix)]
     mod unix_tests {
+
+        /// A `.changes` file carrying one new entry over the base: the
+        /// newest entry is a plain fix, the older entries are the ones
+        /// the base carries. The gate's changelog validator needs the
+        /// submission to carry an entry, so the validator fixtures
+        /// write this locally and serve the base below.
+        const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+        /// The base `.changes` file: the two older entries, no new one.
+        const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
         use super::*;
         use std::os::unix::fs::PermissionsExt;
 
@@ -25957,6 +26311,7 @@ if [ "$1" = "exec" ]; then
     esac
     if [ "$3" = "install" ] && [ -f "{DIR}/fail-install-metadata-once" ] && [ ! -f "{DIR}/install-metadata-failed" ]; then echo "Repository 'openSUSE-Tumbleweed-Oss' is invalid." >&2; echo "[repo-oss|http://download.opensuse.org/tumbleweed/repo/oss/] Failed to retrieve new repository metadata." >&2; touch "{DIR}/install-metadata-failed"; exit 1; fi
     if [ -f "{DIR}/fail-spec-cleaner-install" ]; then echo "cannot install spec-cleaner" >&2; exit 1; fi
+    if [ -f "{DIR}/fail-curl-install" ]; then echo "cannot install curl" >&2; exit 1; fi
     exit 0
   fi
   if [ "$1" = "bash" ]; then cd "{SRC}" && bash ./pre_checkin.sh; exit $?; fi
@@ -25964,6 +26319,22 @@ if [ "$1" = "exec" ]; then
     if [ -f "{DIR}/fail-spec-cleaner-binary" ]; then echo "spec-cleaner failed" >&2; exit 3; fi
     for last; do true; done
     echo "# spec-cleaner ran" >> "{SRC}/$last"
+    exit 0
+  fi
+  if [ "$1" = "curl" ]; then
+    if [ "$2" = "--version" ]; then
+      if [ -f "{DIR}/fail-curl-probe" ]; then echo "curl: executable file not found in \$PATH" >&2; exit 127; fi
+      echo "curl 8.0.0 (x86_64-suse-linux-gnu)"; exit 0
+    fi
+    dest=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-o" ]; then dest="$arg"; fi
+      prev="$arg"
+    done
+    if [ -f "{DIR}/fail-curl-download" ]; then echo "curl: (6) Could not resolve host" >&2; exit 6; fi
+    if [ -f "{DIR}/curl-too-large" ]; then echo "curl: (63) Maximum file size exceeded" >&2; exit 63; fi
+    printf 'downloaded-bytes' > "{SRC}/$(basename "$dest")"
     exit 0
   fi
   case "$1" in
@@ -26647,6 +27018,144 @@ exit 0
         }
 
         #[test]
+        fn download_urls_in_service_container_downloads_and_hashes() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap();
+            assert_eq!(
+                outcomes,
+                [ServiceUrlOutcome::Downloaded {
+                    md5: format!("{:x}", md5::compute(b"downloaded-bytes")),
+                    size: 16,
+                }]
+            );
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert!(calls.contains("curl --version"));
+            assert!(calls.contains(
+                "curl -fsSL --max-time 300 --max-filesize 1073741824 -o download-0 https://example.com/foo-2.0.tar.gz"
+            ));
+            assert!(!calls.contains("zypper --non-interactive install --no-recommends curl"));
+        }
+
+        #[test]
+        fn download_urls_installs_curl_when_the_image_lacks_it() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            fs::write(dir.path().join("fail-curl-probe"), "").unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap();
+            assert_eq!(
+                outcomes,
+                [ServiceUrlOutcome::Downloaded {
+                    md5: format!("{:x}", md5::compute(b"downloaded-bytes")),
+                    size: 16,
+                }]
+            );
+            let calls = fs::read_to_string(&call_log).unwrap();
+            assert!(calls.contains(
+                "setpriv --reuid=0 --regid=0 --clear-groups zypper --non-interactive install --no-recommends curl"
+            ));
+        }
+
+        #[test]
+        fn download_urls_fails_when_the_curl_install_fails() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            fs::write(dir.path().join("fail-curl-probe"), "").unwrap();
+            fs::write(dir.path().join("fail-curl-install"), "").unwrap();
+            let (podman, _call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let err = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServiceFailed);
+            assert!(
+                err.context.contains("cannot install curl"),
+                "{}",
+                err.context
+            );
+        }
+
+        #[test]
+        fn download_urls_reports_an_unreachable_url() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            fs::write(dir.path().join("fail-curl-download"), "").unwrap();
+            let (podman, _call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap();
+            assert_eq!(outcomes, [ServiceUrlOutcome::Unreachable]);
+        }
+
+        #[test]
+        fn download_urls_reports_a_download_past_the_size_cap() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            fs::write(dir.path().join("curl-too-large"), "").unwrap();
+            let (podman, _call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(
+                    &work,
+                    &["https://example.com/foo-2.0.tar.gz".to_string()],
+                )
+                .unwrap();
+            assert_eq!(outcomes, [ServiceUrlOutcome::TooLarge]);
+        }
+
+        #[test]
+        fn download_urls_with_no_urls_starts_no_container() {
+            let dir = TempDir::new();
+            let work = dir.path().join("work");
+            fs::create_dir_all(&work).unwrap();
+            let (podman, call_log) = stub_service_podman(dir.path(), &work);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let outcomes = vertical
+                .download_urls_in_service_container(&work, &[])
+                .unwrap();
+            assert!(outcomes.is_empty());
+            assert!(!call_log.exists());
+        }
+
+        #[test]
         fn service_run_retries_the_install_on_the_fallback_mirror_after_a_metadata_failure() {
             // The service install hits the same repo-oss metadata
             // failure as the engine install: the container
@@ -27276,6 +27785,340 @@ exit 0
                 .precommit(&src, Some("home:alice"), 3600, false)
                 .unwrap();
             assert_eq!(record.services.project.as_deref(), Some("home:alice"));
+        }
+
+        #[test]
+        fn precommit_warns_when_the_new_spec_drops_a_copyright_holder() {
+            // The base revision carries the Ioda-Net holder and the
+            // local spec drops it: the gate still passes — a warning,
+            // never a refusal — but the record names the holder.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            // The stub service writes its output as a plain file
+            // in the source directory, so the spec names the
+            // tarball it generates — an unreferenced service
+            // output is a stray file, not test noise.
+            fs::write(dir.path().join("tarball-output"), "").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert_eq!(record.warnings.len(), 1);
+            assert!(
+                record.warnings[0].contains("copyright-holder-removed"),
+                "warning names the rule: {}",
+                record.warnings[0]
+            );
+            assert!(
+                record.warnings[0].contains("Ioda-Net"),
+                "warning names the dropped holder: {}",
+                record.warnings[0]
+            );
+        }
+
+        #[test]
+        fn precommit_passes_quietly_when_copyright_holders_match() {
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            // The stub service writes its output as a plain file
+            // in the source directory, so the spec names the
+            // tarball it generates — an unreferenced service
+            // output is a stray file, not test noise.
+            fs::write(dir.path().join("tarball-output"), "").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.xz\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert!(record.warnings.is_empty());
+        }
+
+        #[test]
+        fn precommit_skips_the_copyright_check_without_a_checkout() {
+            // No checkout names a base to compare against, so the
+            // check never reads: the fake serves nothing, and a
+            // read would fail the gate instead of passing quietly.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
+            let record = vertical.precommit(&src, None, 3600, false).unwrap();
+            assert!(record.warnings.is_empty());
+        }
+
+        #[test]
+        fn precommit_runs_the_registry_for_a_first_submission() {
+            // The package does not exist on the server yet, so
+            // there is no base to compare against: the registry
+            // still runs over the new files with no base — the
+            // local-only rules apply, the base-relative rules are
+            // skipped and reported, like the filing check.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: alpha.out\n",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new().with_get_error(
+                "https://api.opensuse.org/source/home:alice/foo",
+                ErrorKind::NotFound,
+            );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert!(record.warnings.is_empty());
+            assert!(
+                record
+                    .skipped
+                    .iter()
+                    .any(|line| line.starts_with("skipped: EntryAuthorMatchesSubmitter: ")),
+                "record carries the skipped lookup rule: {:?}",
+                record.skipped
+            );
+        }
+
+        #[test]
+        fn precommit_validators_refuse_on_an_error_finding() {
+            // An error finding refuses the gate: a fake validator
+            // that always errors, run through the same seam the
+            // gate uses.
+            use crate::validators::{Finding, SourceValidator, ValidationCtx};
+            struct ErrorValidator;
+            impl SourceValidator for ErrorValidator {
+                fn name(&self) -> &'static str {
+                    "fake-error"
+                }
+
+                fn validate(
+                    &self,
+                    _new_files: &[(String, String)],
+                    _base_files: Option<&[(String, String)]>,
+                    _ctx: ValidationCtx,
+                ) -> Vec<Finding> {
+                    vec![Finding::error("fake-rule", "fake problem".to_string())]
+                }
+            }
+            static ERROR_VALIDATOR: ErrorValidator = ErrorValidator;
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n",
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let vertical = vertical(&client, dir.path(), podman);
+            let mut registry = ValidatorRegistry::new();
+            registry.register(&ERROR_VALIDATOR);
+            let err = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("fake-rule"),
+                "refusal names the error finding: {err}"
+            );
+        }
+
+        #[test]
+        fn precommit_passes_the_full_package_file_set_to_the_registry() {
+            // The registry sees the package as it stands: the spec
+            // and `.changes` contents, and every other file by name
+            // only — a tarball is present as a name with empty
+            // content, never read into memory. A base read that
+            // fetched a tarball would fail the fake, so the test
+            // also pins that no tarball is ever read.
+            use crate::validators::{Finding, SourceValidator, ValidationCtx};
+            struct RecordingValidator;
+            static SEEN: std::sync::Mutex<Vec<(String, String, String)>> =
+                std::sync::Mutex::new(Vec::new());
+            impl SourceValidator for RecordingValidator {
+                fn name(&self) -> &'static str {
+                    "recorder"
+                }
+
+                fn validate(
+                    &self,
+                    new_files: &[(String, String)],
+                    base_files: Option<&[(String, String)]>,
+                    _ctx: ValidationCtx,
+                ) -> Vec<Finding> {
+                    let mut seen = SEEN.lock().unwrap();
+                    seen.extend(
+                        new_files.iter().map(|(name, content)| {
+                            ("new".to_string(), name.clone(), content.clone())
+                        }),
+                    );
+                    if let Some(base_files) = base_files {
+                        seen.extend(base_files.iter().map(|(name, content)| {
+                            ("base".to_string(), name.clone(), content.clone())
+                        }));
+                    }
+                    Vec::new()
+                }
+            }
+            static RECORDER: RecordingValidator = RecordingValidator;
+            SEEN.lock().unwrap().clear();
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            fs::write(src.join("foo-1.0.tar.gz"), "tarball-bytes").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new()
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
+                )
+                .with_get(
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes",
+                    CHANGES_BASE,
+                );
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let client = client_with(&http);
+            let mut registry = ValidatorRegistry::new();
+            registry.register(&RECORDER);
+            let vertical = vertical(&client, dir.path(), podman).with_validators(Some(&registry));
+            vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap();
+            let seen = SEEN.lock().unwrap();
+            for (side, name, content) in [
+                (
+                    "new",
+                    "foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
+                ),
+                ("new", "foo-1.0.tar.gz", ""),
+                (
+                    "base",
+                    "foo.spec",
+                    "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
+                ),
+                ("base", "foo-1.0.tar.gz", ""),
+            ] {
+                assert!(
+                    seen.iter()
+                        .any(|(s, n, c)| s == side && n == name && c == content),
+                    "registry saw ({side}, {name}): {seen:?}"
+                );
+            }
+            for (side, name) in [("new", "foo.changes"), ("base", "foo.changes")] {
+                assert!(
+                    seen.iter()
+                        .any(|(s, n, c)| s == side && n == name && c.contains("- Update to 1.0")),
+                    "registry saw ({side}, {name}) with the entry: {seen:?}"
+                );
+            }
         }
 
         #[test]
