@@ -19460,3 +19460,91 @@ fn gitea_repo_create_with_conflicting_token_fails_with_config_error_in_both_mode
         assert_eq!(value["error"]["code"], "config_error", "live={live}");
     }
 }
+
+/// Assert the `pull-request cleanup` polarity for the checkout's
+/// recorded request: a dry run plans from the local record without
+/// credentials, a live run fails closed naming the flagged
+/// instance's variables. The two call sites (recorded request id,
+/// recorded `obs:` handle) share the runner, so both tests run
+/// the same assertions.
+fn assert_pull_request_cleanup_polarity(dir: &TempDir, checkout: &std::path::Path) {
+    // Dry run: plans without credentials for the flagged instance.
+    let out = geectl_isolated(dir)
+        .current_dir(checkout)
+        .args(["--instance", "example", "pull-request", "cleanup"])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(value["dry_run"], true);
+    assert_eq!(value["recorded"], serde_json::json!("obs:1398492"));
+    assert_eq!(value["state"], serde_json::Value::Null);
+    // Live: fails closed before any server read, naming the
+    // flagged instance's variables.
+    let out = geectl_isolated(dir)
+        .current_dir(checkout)
+        .args(["--live", "--instance", "example", "pull-request", "cleanup"])
+        .env_remove("GEECTL_OBS_USERNAME_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_EXAMPLE")
+        .env_remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE")
+        .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(9));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "config_error");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn pull_request_cleanup_dry_run_plans_and_live_fails_closed_for_recorded_request() {
+    // The cleanup call sites pass `live` to the OBS runner: a dry
+    // run plans the wipe from the local record without credentials,
+    // a live run fails closed without them. The inversion that
+    // passed `live` as `plan` gave live runs the discarding client
+    // and dry runs the strict one; this pins the recorded-request
+    // call site.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let checkout = git_submit_checkout(&dir);
+    git_in(
+        &checkout,
+        &["config", "--local", "geectl.submitted-request", "1398492"],
+    );
+    assert_pull_request_cleanup_polarity(&dir, &checkout);
+}
+
+#[test]
+fn pull_request_cleanup_dry_run_plans_and_live_fails_closed_for_recorded_handle() {
+    // Same polarity pin for the recorded-handle call site: a
+    // recorded `obs:` pull-request handle reaches the same runner.
+    let dir = TempDir::new();
+    write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
+    let checkout = git_submit_checkout(&dir);
+    git_in(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "geectl.submitted-pull-request",
+            "obs:1398492",
+        ],
+    );
+    assert_pull_request_cleanup_polarity(&dir, &checkout);
+}
