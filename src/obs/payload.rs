@@ -10334,6 +10334,37 @@ mod tests {
     }
 
     #[test]
+    fn file_dry_run_plan_carries_a_non_http_url_source_skip_line() {
+        // An ftp-only Source: is not downloadable, so no vertical
+        // is constructed and no podman probe runs — the URL
+        // validator reports the skip, and the dry-run plan renders
+        // it from the one report like any other skipped line.
+        let http = file_http_with_versions("2.0", "2.0")
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRelease: 1\nSource0: ftp://example.com/foo-1.0.tar.gz\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory name=\"home:scarabeus_iv/foo\"><entry name=\"foo.spec\"/><entry name=\"foo.changes\"/><entry name=\"foo-1.0.tar.gz\"/></directory>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::default();
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        assert_eq!(filing.file(&payload()).unwrap(), None);
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line
+                    == "[dry-run] skipped: source-urls: non-http(s) URL: foo-1.0.tar.gz"),
+            "plan carries the URL skip line: {:?}",
+            dry.plan()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
     fn refile_dry_run_refuses_a_downgrade() {
         // The version-downgrade validator runs identically in
         // dry-run and live, on the refile path too.
