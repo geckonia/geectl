@@ -10619,7 +10619,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
@@ -10631,7 +10631,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
@@ -10649,13 +10649,13 @@ mod tests {
             (
                 "new",
                 "foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
             ),
             ("new", "foo-1.0.tar.gz", ""),
             (
                 "base",
                 "foo.spec",
-                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: foo-1.0.tar.gz\n%changelog\n",
             ),
             ("base", "foo-1.0.tar.gz", ""),
         ] {
