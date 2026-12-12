@@ -6351,14 +6351,30 @@ struct GateOutputs {
     commit_snapshot: CommitSnapshot,
 }
 
+/// The nothing-to-commit refusal: the staged set is empty, so
+/// there is nothing for the commit to send. One construction for
+/// the pre-pipeline check, the post-gate check, and the
+/// in-pipeline check alike.
+fn nothing_to_commit_error() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::NothingToCommit,
+        "there is nothing to commit: the index matches the base",
+    )
+}
+
 /// The commit gate pipeline, shared by both backends: snapshot
 /// the gate inputs, run the service gate, stage what it changed,
-/// re-read the staged set, refuse a swept-in unstaged edit, run
-/// the changelog gate, snapshot the commit inputs. One order for
-/// both backends — the post-gate clean-worktree refusal precedes
-/// the changelog gate, so a commit that both sweeps an unstaged
-/// edit and violates the changelog gate fails with the refusal
-/// on either backend. The staged set is read by the caller: the
+/// re-read the staged set, report nothing to commit when the gate
+/// emptied it on the OBS path, refuse a swept-in unstaged edit,
+/// run the changelog gate, snapshot the commit inputs. One order
+/// for both backends — the empty check precedes the refusal, and
+/// the post-gate clean-worktree refusal precedes the changelog
+/// gate, so a commit that both sweeps an unstaged edit and
+/// violates the changelog gate fails with the refusal on either
+/// backend. The empty check is OBS-only: a git commit also sends
+/// the local commits ahead of the base, so an empty staged set
+/// is not nothing to commit there. The staged set is read by the
+/// caller: the
 /// OBS path reads its commit entries (changed files against the
 /// base, service-generated files skipped), the git path reads
 /// `git diff --cached` against HEAD — the two reads answer
@@ -6387,6 +6403,16 @@ fn run_commit_gates(
     }
     stage_gate_changes(wc, &snapshot)?;
     let staged_files = read_staged(wc)?;
+    // The service gate may have emptied the commit set - a gate
+    // that rewrites the only staged file back to base content
+    // leaves nothing to commit, and that is reported before the
+    // refusal or the changelog gate, as before the pipeline
+    // was shared. OBS only: a git commit also sends the local
+    // commits ahead of the base, so an empty staged set there
+    // is not nothing to commit.
+    if staged_files.is_empty() && matches!(wc.backend, Backend::Obs) {
+        return Err(nothing_to_commit_error());
+    }
     // The gate may have staged an unstaged edit whole: refuse
     // before the changelog gate and the snapshot, so nothing is
     // sent.
@@ -7749,10 +7775,7 @@ fn commit_obs(
     refuse_on_conflicts(wc)?;
     let (_, committed_files) = build_commit_entries(wc)?;
     if committed_files.is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::NothingToCommit,
-            "there is nothing to commit: the index matches the base",
-        ));
+        return Err(nothing_to_commit_error());
     }
     // One gate pipeline for both backends (see run_commit_gates).
     // The post-gate rebuild is the entries the commit sends, so
@@ -7766,10 +7789,7 @@ fn commit_obs(
     })?;
     let committed_files = gates.staged_files;
     if committed_files.is_empty() {
-        return Err(GeectlError::new(
-            ErrorKind::NothingToCommit,
-            "there is nothing to commit: the index matches the base",
-        ));
+        return Err(nothing_to_commit_error());
     }
     let mut entries = entries.expect("the gate reader always builds the entries");
     let snapshot = gates.commit_snapshot;
@@ -18116,6 +18136,57 @@ mod tests {
             message.contains("--require-clean-worktree") && message.contains("foo.spec"),
             "message: {message}"
         );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_gates_report_nothing_to_commit_when_the_gate_empties_the_staged_set() {
+        // The empty-set order, pinned: a commit whose only staged
+        // file the service gate rewrites back to base content, on
+        // a tree that also trips the post-gate refusal, reports
+        // NothingToCommit - the empty check runs before the
+        // refusal and the changelog gate, as before the pipeline
+        // was shared. The reader plays the gate here: it rewrites
+        // the staged file back to base content and re-stages it,
+        // so the post-gate staged set is empty.
+        let dir = TempDirGuard::new("gate-order-empty-first");
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        write_file(&dir.path, "bar.spec", "Name: bar\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(
+            &dir.path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                &format!("geectl base {REV1} {SRCMD5_1}"),
+            ],
+        );
+        record_obs(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        // The only staged change: the gate rewrites it away below.
+        write_file(&dir.path, "foo.spec", "Name: gated\n");
+        git_ok(&dir.path, &["add", "foo.spec"]);
+        // An unstaged edit the gate does not touch: without the
+        // empty check the post-gate refusal fires on it.
+        write_file(&dir.path, "bar.spec", "Name: bar-edit\n");
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = run_commit_gates(
+            &wc,
+            &client,
+            &Config::default(),
+            ServiceSkips::all(),
+            true,
+            |wc| {
+                write_file(&dir.path, "foo.spec", "Name: foo\n");
+                git(&dir.path, "add", &["foo.spec"], &[]).unwrap();
+                index_file_list(wc)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NothingToCommit);
         let _ = dir;
     }
 
