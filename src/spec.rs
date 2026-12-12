@@ -581,9 +581,19 @@ const ESCAPED_PERCENT: char = '\u{1}';
 /// basename: the last segment after the final `/` is the renamed
 /// file.
 fn url_basename(value: &str) -> &str {
-    let base = value.rsplit('/').next().unwrap_or(value);
-    let base = base.split('#').next().unwrap_or(base);
-    base.split('?').next().unwrap_or(base)
+    // A fragment starting with `/` names a renamed file: the last
+    // segment of the fragment is the basename. Any other fragment
+    // or query is metadata, so it is stripped before the last
+    // segment is taken — a `#sha256=ab/cd` fragment must not leak
+    // its trailing segment as the basename.
+    if let Some(fragment) = value.split('#').nth(1) {
+        if let Some(renamed) = fragment.strip_prefix('/') {
+            return renamed.rsplit('/').next().unwrap_or(renamed);
+        }
+    }
+    let base = value.split('#').next().unwrap_or(value);
+    let base = base.split('?').next().unwrap_or(base);
+    base.rsplit('/').next().unwrap_or(base)
 }
 
 /// A `Source:`/`Patch:` value as a glob: macros become `*` —
@@ -1068,6 +1078,21 @@ mod tests {
         assert!(source_value_matches(
             "https://example.com/foo-2.0.tar.gz#/bar-2.0.tar.gz",
             "bar-2.0.tar.gz"
+        ));
+        // A fragment carrying a `/` that is not a rename keeps the
+        // pre-fragment basename, never the fragment's last segment.
+        assert!(source_value_matches(
+            "https://example.com/foo-2.0.tar.gz#sha256=ab/cd",
+            "foo-2.0.tar.gz"
+        ));
+        assert!(!source_value_matches(
+            "https://example.com/foo-2.0.tar.gz#sha256=ab/cd",
+            "cd"
+        ));
+        // A query carrying a `/` likewise never leaks its segment.
+        assert!(source_value_matches(
+            "https://example.com/foo-2.0.tar.gz?download=ab/cd",
+            "foo-2.0.tar.gz"
         ));
     }
 
