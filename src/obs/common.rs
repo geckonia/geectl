@@ -4,13 +4,16 @@ use super::HistoryEntry;
 use super::NamedRole;
 use super::RevisionRange;
 use super::RevisionSpec;
+use crate::debug::format_body_preview;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
 use crate::url::UrlBuilder;
+use crate::xml::find_attr_raw;
 use crate::xml::find_tag_end;
+use crate::xml::skip_xml_prolog;
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_content_blank;
 use crate::xml::xml_descendant_spans;
@@ -1031,66 +1034,117 @@ pub(crate) fn parse_status_invoked(body: &str) -> bool {
 /// entity-encoded whitespace (`&#32;`) counts too. The blank rule is
 /// the shared one, see `crate::xml::xml_attr_blank`.
 pub(crate) fn tag_attr(element: &str, name: &str) -> Option<String> {
-    if name.is_empty() {
+    let raw = find_attr_raw(element, name)?;
+    // The blank rule runs on the unescaped value: `&#32;` is a space
+    // once read, so it is absent like a literal one. The raw slice is
+    // still what is returned: callers unescape it.
+    let blank = if raw.contains('&') {
+        xml_attr_blank(&xml_unescape(raw))
+    } else {
+        xml_attr_blank(raw)
+    };
+    if blank {
         return None;
     }
-    let bytes = element.as_bytes();
-    let first = name.as_bytes()[0];
-    let mut in_quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == first
-            && element[i..].starts_with(name)
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-        {
-            // The name must be followed by `=`, with optional
-            // whitespace around it.
-            let mut j = i + name.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    let after = &element[j + 1..];
-                    let close = after.find(quote as char)?;
-                    let value = &after[..close];
-                    // The blank rule runs on the unescaped value:
-                    // `&#32;` is a space once read, so it is absent
-                    // like a literal one. The raw slice is still
-                    // what is returned: callers unescape it.
-                    let blank = if value.contains('&') {
-                        xml_attr_blank(&xml_unescape(value))
-                    } else {
-                        xml_attr_blank(value)
-                    };
-                    if blank {
-                        return None;
-                    }
-                    return Some(value.to_string());
-                }
-            }
-        }
-        i += 1;
+    Some(raw.to_string())
+}
+
+/// The fail-closed error for a body that is not the `<{root}>` document
+/// it claims to be: the error carries a bounded preview of what was
+/// received, so the failure is diagnosable instead of a bare "not a
+/// <directory> document". The preview is the debug channel's redacting
+/// preview: credential values are masked, binary bodies are never
+/// dumped, and the text is capped at DEBUG_BODY_CAP bytes.
+pub(crate) fn malformed_xml_document(body: &str, root: &str, kind: &str) -> GeectlError {
+    let body = body.trim();
+    let preview = format_body_preview(body);
+    let received = if preview.is_empty() {
+        "<empty response>".to_string()
+    } else {
+        preview
+    };
+    GeectlError::new(
+        ErrorKind::ServerError,
+        format!("unexpected OBS {kind} response: not a <{root}> document; received: {received}"),
+    )
+}
+
+/// The opened envelope of a `<{root}>` document: the opening tag's
+/// text and, unless the root is self-closing, the inner XML between
+/// the tags.
+pub(crate) struct OpenXmlDocument<'a> {
+    /// The opening tag without its closing `>`, e.g. `directory
+    /// name="foo" srcmd5="..."`.
+    pub(crate) open_tag: &'a str,
+    /// The inner XML, or `None` for a self-closing root element.
+    pub(crate) inner: Option<&'a str>,
+}
+
+/// Open a `<{root}>` document: trim, skip the XML prolog, check the
+/// root element and its tag-name end, find the closing tag, and refuse
+/// trailing content. The one envelope the `<directory>` and
+/// `<revisionlist>` parsers share, so a strictness fix lands in all
+/// of them at once. The opening tag ends at the first `>` outside a
+/// quoted attribute value, the same quote-aware scan the
+/// child-element loops use. A body that is not the document is a
+/// fail-closed [`malformed_xml_document`] error, never an empty
+/// answer.
+pub(crate) fn open_xml_document<'a>(
+    body: &'a str,
+    root: &str,
+    kind: &str,
+) -> Result<OpenXmlDocument<'a>, GeectlError> {
+    let body = body.trim();
+    let malformed = || malformed_xml_document(body, root, kind);
+    // The server may emit an XML prolog (`<?xml version="1.0"?>`)
+    // before the root element; skip it. The prolog must terminate
+    // (`?>`) — an unterminated prolog is malformed, not a missing
+    // root element.
+    let body = match skip_xml_prolog(body) {
+        Ok(body) => body,
+        Err(()) => return Err(malformed()),
+    };
+    let open_prefix = format!("<{root}");
+    let Some(after_open) = body.strip_prefix(open_prefix.as_str()) else {
+        return Err(malformed());
+    };
+    // The tag name must end here: the next character is whitespace,
+    // `/`, or `>` — anything else means the root name is only a
+    // prefix of a longer element name.
+    let Some(first) = after_open.chars().next() else {
+        return Err(malformed());
+    };
+    if !(first.is_whitespace() || first == '/' || first == '>') {
+        return Err(malformed());
     }
-    None
+    let Some(end) = find_tag_end(after_open) else {
+        return Err(malformed());
+    };
+    let open_tag = &after_open[..end];
+    let after_tag = &after_open[end + 1..];
+    if open_tag.trim_end().ends_with('/') {
+        // Self-closing root: no children, and nothing but whitespace
+        // may follow the tag.
+        if !after_tag.trim().is_empty() {
+            return Err(malformed());
+        }
+        return Ok(OpenXmlDocument {
+            open_tag,
+            inner: None,
+        });
+    }
+    let close_tag = format!("</{root}>");
+    let Some(close) = after_tag.find(close_tag.as_str()) else {
+        return Err(malformed());
+    };
+    // Nothing but whitespace may follow the closing tag.
+    if !after_tag[close + close_tag.len()..].trim().is_empty() {
+        return Err(malformed());
+    }
+    Ok(OpenXmlDocument {
+        open_tag,
+        inner: Some(&after_tag[..close]),
+    })
 }
 
 /// Restrict `entries` (server order, oldest first) to `range`.

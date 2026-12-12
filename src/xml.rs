@@ -155,13 +155,19 @@ fn child_open_tag_attr(entry: &str, attr: &str) -> Option<String> {
 /// closing `>`, or a whole element's open tag): the attribute value
 /// with its quotes stripped, unescaped. The name must match exactly
 /// and be preceded by whitespace, so `project=` does not match
-/// `target_project=`. None when the attribute is absent or malformed.
+/// `target_project=`. None when the attribute is absent, blank
+/// (whitespace-only, after unescaping), or malformed.
 /// The scan is quote-aware: a `name=` inside an earlier attribute's
 /// value (e.g. `title="see name=x"`) must not match, and a malformed
 /// occurrence (an unquoted value) is skipped, not fatal — the
 /// attribute may still follow. Whitespace around `=` is allowed:
 /// `name = "value"` is the same attribute.
-pub(crate) fn find_attr(tag: &str, name: &str) -> Option<String> {
+/// The raw slice of attribute `name` in a tag's text, quotes stripped
+/// and nothing else done: no unescaping, no blank rule. The one scan
+/// `find_attr` and `tag_attr` share — the readers differ only in what
+/// they do with the slice (unescape it, or hand it back raw), never in
+/// how they find it.
+pub(crate) fn find_attr_raw<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     if name.is_empty() {
         return None;
     }
@@ -202,7 +208,7 @@ pub(crate) fn find_attr(tag: &str, name: &str) -> Option<String> {
                     let quote = bytes[j];
                     let after = &tag[j + 1..];
                     let close = after.find(quote as char)?;
-                    return Some(xml_unescape(&after[..close]));
+                    return Some(&after[..close]);
                 }
             }
         }
@@ -211,13 +217,30 @@ pub(crate) fn find_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn find_attr(tag: &str, name: &str) -> Option<String> {
+    let raw = find_attr_raw(tag, name)?;
+    // The blank rule runs on the unescaped value: `&#32;` is a space
+    // once read, so it is absent like a literal one — the same rule
+    // `tag_attr` applies, so blank means absent whichever reader a
+    // parser uses.
+    let blank = if raw.contains('&') {
+        xml_attr_blank(&xml_unescape(raw))
+    } else {
+        xml_attr_blank(raw)
+    };
+    if blank {
+        return None;
+    }
+    Some(xml_unescape(raw))
+}
+
 /// XML whitespace, one definition per domain. Stated once here — no
 /// other helper defines XML whitespace. Attribute values use
 /// Unicode whitespace (`str::trim`): a whitespace-only value is
 /// blank, and NBSP counts as whitespace. Element content uses only
 /// the four XML whitespace characters (space, tab, CR, LF), so NBSP
 /// between children is character data, not formatting. The attribute
-/// side is the rule for `tag_attr`, `xml_attr_non_blank`, and the
+/// side is the rule for `tag_attr`, `find_attr`, `xml_attr_non_blank`, and the
 /// remote-parser optional-attribute reads.
 pub(crate) fn xml_attr_blank(value: &str) -> bool {
     value.trim().is_empty()
@@ -2185,6 +2208,18 @@ mod tests {
         assert_eq!(
             find_attr("name=\"&#65;pple\"", "name").as_deref(),
             Some("Apple")
+        );
+    }
+
+    #[test]
+    fn find_attr_reads_a_blank_value_as_absent() {
+        // Blank means absent, the same rule `tag_attr` applies: a
+        // whitespace-only value — literal or escaped — is no value.
+        assert_eq!(find_attr("srcmd5=\" \"", "srcmd5"), None);
+        assert_eq!(find_attr("srcmd5=\"&#32;\"", "srcmd5"), None);
+        assert_eq!(
+            find_attr("srcmd5=\"abc\"", "srcmd5").as_deref(),
+            Some("abc")
         );
     }
 
