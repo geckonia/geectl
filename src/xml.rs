@@ -222,16 +222,13 @@ pub(crate) fn find_attr(tag: &str, name: &str) -> Option<String> {
     // The blank rule runs on the unescaped value: `&#32;` is a space
     // once read, so it is absent like a literal one — the same rule
     // `tag_attr` applies, so blank means absent whichever reader a
-    // parser uses.
-    let blank = if raw.contains('&') {
-        xml_attr_blank(&xml_unescape(raw))
-    } else {
-        xml_attr_blank(raw)
-    };
-    if blank {
+    // parser uses. The value is unescaped once, then the blank check
+    // and the return share it.
+    let value = xml_unescape(raw);
+    if xml_attr_blank(&value) {
         return None;
     }
-    Some(xml_unescape(raw))
+    Some(value)
 }
 
 /// XML whitespace, one definition per domain. Stated once here — no
@@ -2208,6 +2205,17 @@ mod tests {
         assert_eq!(
             find_attr("name=\"&#65;pple\"", "name").as_deref(),
             Some("Apple")
+        );
+    }
+
+    #[test]
+    fn find_attr_unescapes_exactly_once() {
+        // `&amp;lt;` is `&lt;` once read: a second unescape would
+        // turn it into `<`, so the reader unescapes once, not once
+        // for the blank check and once for the return.
+        assert_eq!(
+            find_attr("name=\"&amp;lt;\"", "name").as_deref(),
+            Some("&lt;")
         );
     }
 
