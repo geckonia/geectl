@@ -70,7 +70,7 @@ use crate::text::has_suffix_ci;
 use crate::working_copy::md5_of_file;
 use clap::Subcommand;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -610,8 +610,63 @@ fn split_url_rename(value: &str) -> (&str, &str) {
 /// so a committed `.obscpio` alone never skips the download — a
 /// package carrying `foo-2.0.obscpio` with no `_service` has its
 /// URL verified like any other.
-fn resolves_via_obscpio_for_name(local: &str, committed: &HashMap<String, String>) -> bool {
-    if !committed.contains_key("_service") {
+/// The committed files a URL-source check compares against: the
+/// md5 of a named file when it is committed, and whether a name
+/// is committed at all. The directory check hashes lazily —
+///
+/// hashing every file up front fails the whole check on one
+/// unreadable irrelevant file — while the remote check reads the
+/// listing md5s, which are already in hand.
+trait CommittedFiles {
+    /// The md5 of a committed file, or `None` when it is not
+    /// committed. Only a file a `Source:` actually references is
+    /// ever hashed: an unreadable referenced file is a real
+    /// failure, an unreadable irrelevant one is not.
+    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError>;
+    /// Whether the name is committed, without reading any file:
+    /// the `_service` / `*.obscpio` presence gate needs names
+    /// only, never bytes.
+    fn contains(&self, name: &str) -> bool;
+}
+
+/// Committed md5s from a remote listing: every md5 is already in
+/// hand, so both lookups are map reads.
+struct ListingCommitted<'a> {
+    md5s: &'a HashMap<String, String>,
+}
+
+impl CommittedFiles for ListingCommitted<'_> {
+    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+        Ok(self.md5s.get(name).cloned())
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.md5s.contains_key(name)
+    }
+}
+
+/// Committed files on disk: the md5 is hashed on first use, and
+/// presence is the directory listing.
+struct DirCommitted<'a> {
+    dir: &'a Path,
+    names: &'a HashSet<String>,
+}
+
+impl CommittedFiles for DirCommitted<'_> {
+    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+        if !self.names.contains(name) {
+            return Ok(None);
+        }
+        Ok(Some(md5_of_file(&self.dir.join(name))?))
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+}
+
+fn resolves_via_obscpio_for_name(local: &str, committed: &dyn CommittedFiles) -> bool {
+    if !committed.contains("_service") {
         return false;
     }
     let Some(suffix) = TARBALL_SUFFIXES
@@ -621,21 +676,20 @@ fn resolves_via_obscpio_for_name(local: &str, committed: &HashMap<String, String
         return false;
     };
     let stem = &local[..local.len() - suffix.len()];
-    committed.contains_key(&format!("{stem}.obscpio"))
+    committed.contains(&format!("{stem}.obscpio"))
 }
 
-/// Check every URL `Source:` in `entries` against `committed`
-/// (committed file name → md5): expand `%{name}`/`%{version}`,
-/// apply the `#/` rename, download the downloadable ones in one
-/// container run, and compare hashes. A plain file name carries no
-/// scheme and is not a URL source; a value with a scheme that is
-/// not http(s) is one, and is reported as skipped with the reason
-/// instead of silently dropped. Returns the per-source report, in
-/// spec order.
+/// Check every URL `Source:` in `entries` against `committed`:
+/// expand `%{name}`/`%{version}`, apply the `#/` rename,
+/// download the downloadable ones in one container run, and
+/// compare hashes. A plain file name carries no scheme and is not
+/// a URL source; a value with a scheme that is not http(s) is
+/// one, and is reported as skipped with the reason instead of
+/// silently dropped. Returns the per-source report, in spec order.
 fn check_url_sources(
     downloader: &dyn UrlDownloader,
     entries: &[SourceEntry],
-    committed: &HashMap<String, String>,
+    committed: &dyn CommittedFiles,
 ) -> Result<Vec<UrlSourceReport>, GeectlError> {
     let mut reports: Vec<UrlSourceReport> = Vec::new();
     let mut pending: Vec<(usize, String, String)> = Vec::new();
@@ -683,7 +737,7 @@ fn check_url_sources(
             entry.version.as_deref(),
         ) {
             report.reason = Some("unresolved macro".to_string());
-        } else if let Some(expected) = committed.get(local) {
+        } else if let Some(expected) = committed.md5(local)? {
             pending.push((reports.len(), url.to_string(), expected.clone()));
         } else if resolves_via_obscpio_for_name(local, committed) {
             report.reason = Some("service-generated".to_string());
@@ -897,6 +951,7 @@ fn source_urls_remote(
             });
         }
     }
+    let committed = ListingCommitted { md5s: &committed };
     let reports = check_url_sources(downloader, &entries, &committed)?;
     finish_url_sources(
         &header,
@@ -955,10 +1010,16 @@ fn source_urls_dir(
             format!("no .spec file in {}", dir.display()),
         ));
     }
-    let mut committed: HashMap<String, String> = HashMap::new();
-    for name in &names {
-        committed.insert(name.clone(), md5_of_file(&dir.join(name))?);
-    }
+    // The committed md5s are hashed lazily, at the check:
+    // hashing every file up front fails the whole check on one
+    // unreadable irrelevant file, and only the files a `Source:`
+    // references are ever hashed. Presence is the directory
+    // listing, which never reads a file.
+    let names_set: HashSet<String> = names.iter().cloned().collect();
+    let committed = DirCommitted {
+        dir,
+        names: &names_set,
+    };
     let mut entries: Vec<SourceEntry> = Vec::new();
     for spec_name in &spec_names {
         // The spec reads lossy, like the gate's
@@ -1830,7 +1891,8 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let err = check_url_sources(&downloader, &entries, &committed).unwrap_err();
+        let listing = ListingCommitted { md5s: &committed };
+        let err = check_url_sources(&downloader, &entries, &listing).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InternalError);
         assert!(
             err.to_string().contains("1 outcome(s) for 2 URL(s)"),
@@ -1843,8 +1905,9 @@ mod tests {
         let mut committed = HashMap::new();
         committed.insert("_service".to_string(), "x".to_string());
         committed.insert("foo-2.0.obscpio".to_string(), "y".to_string());
-        assert!(resolves_via_obscpio_for_name("foo-2.0.TAR.GZ", &committed));
-        assert!(resolves_via_obscpio_for_name("foo-2.0.tar.gz", &committed));
+        let listing = ListingCommitted { md5s: &committed };
+        assert!(resolves_via_obscpio_for_name("foo-2.0.TAR.GZ", &listing));
+        assert!(resolves_via_obscpio_for_name("foo-2.0.tar.gz", &listing));
     }
 
     #[test]
@@ -2450,6 +2513,28 @@ mod tests {
             downloader.seen.borrow().as_slice(),
             ["https://example.com/foo-2.0.tar.gz".to_string()]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn source_urls_dir_ignores_an_unreadable_irrelevant_file() {
+        // One unreadable file the spec never references must not
+        // fail the whole check: the committed md5s are hashed
+        // lazily, only for files a `Source:` references.
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("foo.spec"), URL_SPEC).unwrap();
+        std::fs::write(temp.path().join("foo-2.0.tar.gz"), b"tarball-bytes").unwrap();
+        let unreadable = temp.path().join("unrelated.bin");
+        std::fs::write(&unreadable, b"unreadable-bytes").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: format!("{:x}", md5::compute(b"tarball-bytes")),
+            size: 13,
+        }]);
+        let (payload, _) = source_urls_dir(&downloader, temp.path()).unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["sources"][0]["status"], "match");
     }
 
     #[test]
