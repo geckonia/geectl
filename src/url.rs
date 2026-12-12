@@ -531,7 +531,11 @@ pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
         )
     };
     let (scheme, rest) = url.split_once("://").ok_or_else(|| invalid("no scheme"))?;
-    let scheme = scheme.strip_prefix("git+").unwrap_or(scheme);
+    // The scheme compares case-insensitively: `HTTPS://` and
+    // `Git+https://` name the same repo as their lowercase forms,
+    // and the default-port strip below sees the lowered scheme.
+    let scheme = scheme.to_ascii_lowercase();
+    let scheme = scheme.strip_prefix("git+").unwrap_or(&scheme);
     if scheme != "https" && scheme != "http" {
         return Err(invalid(
             "the scheme must be https (or http for a test instance)",
@@ -954,6 +958,9 @@ mod tests {
             "https://src.opensuse.org:443/pool/systemd",
             "https://fbui@src.opensuse.org/pool/systemd",
             "https://src.opensuse.org/pool/systemd/",
+            "HTTPS://src.opensuse.org/pool/systemd",
+            "Git+https://src.opensuse.org/pool/systemd",
+            "HTTPS://src.opensuse.org:443/pool/systemd",
         ] {
             assert_eq!(
                 normalize_repo_url(spelling).unwrap(),

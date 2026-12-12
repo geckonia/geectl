@@ -574,6 +574,18 @@ fn glob_here(pat: &[char], mut pi: usize, txt: &[char], mut ti: usize) -> bool {
 /// to `*` conversion is done.
 const ESCAPED_PERCENT: char = '\u{1}';
 
+/// The basename of a `Source:` value, without any `?query` or
+/// `#fragment`: a URL query or fragment is metadata, not part of
+/// the file name — `foo-2.0.tar.gz?download=1#frag` names the
+/// same file as `foo-2.0.tar.gz`. A `#/` rename keeps its renamed
+/// basename: the last segment after the final `/` is the renamed
+/// file.
+fn url_basename(value: &str) -> &str {
+    let base = value.rsplit('/').next().unwrap_or(value);
+    let base = base.split('#').next().unwrap_or(base);
+    base.split('?').next().unwrap_or(base)
+}
+
 /// A `Source:`/`Patch:` value as a glob: macros become `*` —
 /// `%{...}` and bare `%name` alike — `%%` is a literal `%`, and only
 /// the basename is matched (values are usually bare filenames,
@@ -583,7 +595,7 @@ const ESCAPED_PERCENT: char = '\u{1}';
 /// only in the pinning: the expanded matcher expands `%{name}`/
 /// `%{version}` to the spec's values, this one wildcards them.
 pub(crate) fn source_value_matches(value: &str, file: &str) -> bool {
-    let base = value.rsplit('/').next().unwrap_or(value);
+    let base = url_basename(value);
     let normalized = expand_known_macros(base, None, None);
     let mut pattern = String::new();
     let mut rest = normalized.as_str();
@@ -774,7 +786,7 @@ pub(crate) fn resolves_via_obscpio(
     if !files.iter().any(|file| file == "_service") {
         return false;
     }
-    let base = value.rsplit('/').next().unwrap_or(value);
+    let base = url_basename(value);
     let Some(suffix) = TARBALL_SUFFIXES
         .iter()
         .find(|suffix| has_suffix_ci(base, suffix))
@@ -1036,6 +1048,38 @@ mod tests {
         assert_eq!(info.build_requires, ["pkgconfig"]);
         let indented = parse_spec("  Name: bar\nVersion: 1.0\n");
         assert_eq!(indented.name.as_deref(), Some("bar"));
+    }
+
+    #[test]
+    fn source_value_matches_ignores_a_url_query_and_fragment() {
+        assert!(source_value_matches(
+            "https://example.com/foo-2.0.tar.gz?download=1#frag",
+            "foo-2.0.tar.gz"
+        ));
+        assert!(source_value_matches(
+            "https://example.com/foo-2.0.tar.gz#frag",
+            "foo-2.0.tar.gz"
+        ));
+        assert!(!source_value_matches(
+            "https://example.com/foo-2.0.tar.gz?download=1",
+            "foo-2.1.tar.gz"
+        ));
+        // A `#/` rename keeps its renamed basename.
+        assert!(source_value_matches(
+            "https://example.com/foo-2.0.tar.gz#/bar-2.0.tar.gz",
+            "bar-2.0.tar.gz"
+        ));
+    }
+
+    #[test]
+    fn resolves_via_obscpio_ignores_a_url_query_and_fragment() {
+        let files = vec!["_service".to_string(), "foo-2.0.obscpio".to_string()];
+        assert!(resolves_via_obscpio(
+            "https://example.com/foo-2.0.tar.gz?download=1#frag",
+            Some("foo"),
+            Some("2.0"),
+            &files
+        ));
     }
 
     #[test]
