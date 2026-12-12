@@ -13,6 +13,7 @@ use super::CveId;
 use super::DirectoryListing;
 use super::DryRun;
 use super::ObsClient;
+use super::Request;
 use super::RequestAction;
 use super::RequestSearch;
 use super::RequestState;
@@ -3568,7 +3569,7 @@ impl<'a> SrFiling<'a> {
             .target_projects(vec![payload.target_project.clone()])
             .target_packages(vec![payload.target_package.clone()])
             .types(vec!["submit".to_string()])
-            .states(vec![RequestState::New, RequestState::Review]);
+            .states(RequestState::OPEN_STATES.to_vec());
         let open = self.obs.search_requests(&search)?;
         let mine = self.obs.credentials().username();
         for request in open {
@@ -3712,6 +3713,34 @@ impl<'a> SrFiling<'a> {
         )
     }
 
+    /// The shared refile validation skeleton: the old request must
+    /// be open and name this payload's target, or the refile refuses
+    /// before anything is filed, naming what the old request is
+    /// actually for. The per-kind target matching and the "actual"
+    /// description stay in the callers — only the open check, the
+    /// accept, and the refusal are shared. `actual` runs only on the
+    /// refusal path.
+    fn validate_refile_target(
+        request: &Request,
+        old_id: &str,
+        kind: &str,
+        filing: &str,
+        names_target: bool,
+        actual: impl FnOnce() -> String,
+    ) -> Result<(), GeectlError> {
+        if request.state.name.is_open() && names_target {
+            return Ok(());
+        }
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot supersede {kind} request {old_id} with a filing {filing}: request {old_id} is {} for {}",
+                request.state.name.as_str(),
+                actual(),
+            ),
+        ))
+    }
+
     /// Check the named request a refile supersedes names the
     /// payload's target: it must be an open (`new` or `review`)
     /// submit request with one submit action to the payload's
@@ -3724,7 +3753,6 @@ impl<'a> SrFiling<'a> {
     /// lists the supersede without reading the old request.
     fn validate_refile_old_id(&self, payload: &SrPayload, old_id: &str) -> Result<(), GeectlError> {
         let request = self.obs.show_request(old_id)?;
-        let open = matches!(request.state.name, RequestState::New | RequestState::Review);
         let names_target = request.actions.iter().any(|action| match action {
             RequestAction::Submit {
                 target_project,
@@ -3736,46 +3764,44 @@ impl<'a> SrFiling<'a> {
             }
             _ => false,
         });
-        if open && names_target {
-            return Ok(());
-        }
-        let actual = match request.actions.iter().find_map(|action| match action {
-            RequestAction::Submit {
-                source_project,
-                source_package,
-                target_project,
-                target_package,
-                ..
-            } => Some((
-                source_project,
-                source_package,
-                target_project,
-                target_package,
-            )),
-            _ => None,
-        }) {
-            Some((source_project, source_package, target_project, target_package)) => {
-                match (target_project, target_package) {
-                    (Some(target_project), Some(target_package)) => {
-                        format!("{source_project}/{source_package} to {target_project}/{target_package}")
-                    }
-                    _ => format!("{source_project}/{source_package} with no target"),
-                }
-            }
-            None => "no submit action".to_string(),
-        };
-        Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "cannot supersede submit request {old_id} with a filing from {}/{} to {}/{}: request {old_id} is {} for {}",
+        Self::validate_refile_target(
+            &request,
+            old_id,
+            "submit",
+            &format!(
+                "from {}/{} to {}/{}",
                 payload.source_project,
                 payload.source_package,
                 payload.target_project,
-                payload.target_package,
-                request.state.name.as_str(),
-                actual,
+                payload.target_package
             ),
-        ))
+            names_target,
+            || match request.actions.iter().find_map(|action| match action {
+                RequestAction::Submit {
+                    source_project,
+                    source_package,
+                    target_project,
+                    target_package,
+                    ..
+                } => Some((
+                    source_project,
+                    source_package,
+                    target_project,
+                    target_package,
+                )),
+                _ => None,
+            }) {
+                Some((source_project, source_package, target_project, target_package)) => {
+                    match (target_project, target_package) {
+                        (Some(target_project), Some(target_package)) => {
+                            format!("{source_project}/{source_package} to {target_project}/{target_package}")
+                        }
+                        _ => format!("{source_project}/{source_package} with no target"),
+                    }
+                }
+                None => "no submit action".to_string(),
+            },
+        )
     }
 
     /// Check the named request a maintenance refile supersedes names
@@ -3797,7 +3823,6 @@ impl<'a> SrFiling<'a> {
         old_id: &str,
     ) -> Result<(), GeectlError> {
         let request = self.obs.show_request(old_id)?;
-        let open = matches!(request.state.name, RequestState::New | RequestState::Review);
         let incident_actions = request.actions.iter().filter_map(|action| match action {
             RequestAction::MaintenanceIncident {
                 source_package,
@@ -3820,37 +3845,35 @@ impl<'a> SrFiling<'a> {
             }
             any && all
         };
-        if open && names_target {
-            return Ok(());
-        }
-        let actual = match request.actions.iter().find_map(|action| match action {
-            RequestAction::MaintenanceIncident {
-                source_project,
-                source_package,
-                target_project,
-                ..
-            } => Some((source_project, source_package, target_project)),
-            _ => None,
-        }) {
-            Some((source_project, source_package, target_project)) => match source_package {
-                Some(source_package) => {
-                    format!("{source_project}/{source_package} to {target_project}")
-                }
-                None => format!("{source_project} to {target_project}"),
-            },
-            None => "no maintenance incident action".to_string(),
-        };
-        Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "cannot supersede maintenance incident request {old_id} with a filing from {}/{} to {}: request {old_id} is {} for {}",
+        Self::validate_refile_target(
+            &request,
+            old_id,
+            "maintenance incident",
+            &format!(
+                "from {}/{} to {}",
                 payload.source_project,
                 payload.source_packages.join(", "),
-                payload.target_project,
-                request.state.name.as_str(),
-                actual,
+                payload.target_project
             ),
-        ))
+            names_target,
+            || match request.actions.iter().find_map(|action| match action {
+                RequestAction::MaintenanceIncident {
+                    source_project,
+                    source_package,
+                    target_project,
+                    ..
+                } => Some((source_project, source_package, target_project)),
+                _ => None,
+            }) {
+                Some((source_project, source_package, target_project)) => match source_package {
+                    Some(source_package) => {
+                        format!("{source_project}/{source_package} to {target_project}")
+                    }
+                    None => format!("{source_project} to {target_project}"),
+                },
+                None => "no maintenance incident action".to_string(),
+            },
+        )
     }
 
     /// File `payload` and supersede the open submit requests for
@@ -5280,13 +5303,7 @@ impl<'a> SrFiling<'a> {
     /// failure never masks as convergence.
     fn request_already_closed(&self, id: &str) -> bool {
         match self.obs.show_request(id) {
-            Ok(request) => matches!(
-                request.state.name,
-                RequestState::Superseded
-                    | RequestState::Accepted
-                    | RequestState::Revoked
-                    | RequestState::Deleted
-            ),
+            Ok(request) => request.state.name.is_final(),
             Err(_) => false,
         }
     }
@@ -5344,9 +5361,7 @@ impl<'a> SrFiling<'a> {
         foreign
             .iter()
             .filter(|id| match self.obs.show_request(id) {
-                Ok(request) => {
-                    matches!(request.state.name, RequestState::New | RequestState::Review)
-                }
+                Ok(request) => request.state.name.is_open(),
                 Err(_) => true,
             })
             .cloned()
