@@ -5500,11 +5500,7 @@ impl<'a> GiteaClient<'a> {
         // The OBS fork's scmsync is the full URL: the server stores
         // Built through the one builder (`convert_scmsync_url`), never a raw `format!`: the builder re-parses the URL and validates the branch, and the shared check requires the clone URL to name the verified fork.
         self.validate_fork_clone_url(&fork, false)?;
-        let clone_url = fork
-            .clone_url
-            .strip_suffix(".git")
-            .unwrap_or(&fork.clone_url);
-        let fork_scmsync = convert_scmsync_url(clone_url, Some(&self.base), &source_branch)?;
+        let fork_scmsync = convert_scmsync_url(&fork.clone_url, Some(&self.base), &source_branch)?;
         let created_target_project = match &target_project {
             Some(target) => {
                 let (title, description) = if source_package == "_project" {
@@ -5806,16 +5802,11 @@ impl<'a> GiteaClient<'a> {
         self.validate_fork_clone_url(&fork, scmsync_base.is_none())?;
         // The OBS package's scmsync is the full URL: the server
         // stores it verbatim and the sync backend clones it. The
-        // established scmsync form names the repo without the clone
-        // URL's `.git` suffix; the base, when set, replaces the
-        // clone URL's base with the one the OBS backend fetches
-        // from (see `convert_scmsync_url`).
-        let clone_url = fork
-            .clone_url
-            .strip_suffix(".git")
-            .unwrap_or(&fork.clone_url);
+        // base, when set, replaces the clone URL's base with the
+        // one the OBS backend fetches from (see
+        // `convert_scmsync_url`).
         let fork_scmsync =
-            convert_scmsync_url(clone_url, scmsync_base.as_deref(), &resolved.branch)?;
+            convert_scmsync_url(&fork.clone_url, scmsync_base.as_deref(), &resolved.branch)?;
         let created_target_project = self.ensure_branch_target_project(
             obs,
             &target_project,
@@ -6635,6 +6626,11 @@ pub(crate) fn convert_scmsync_url(
             Ok(url)
         }
         None => {
+            // The established scmsync form names the repo without
+            // the clone URL's `.git` suffix: the strip lives here,
+            // in the one builder, so every flow stores the same
+            // form instead of each call site stripping (or not).
+            let clone_url = clone_url.strip_suffix(".git").unwrap_or(clone_url);
             let url = format!("{clone_url}#{branch}");
             parse_scmsync_url(&url)?;
             Ok(url)
@@ -13695,9 +13691,16 @@ mod tests {
 
     #[test]
     fn convert_scmsync_url_defaults_to_the_clone_url() {
+        // The no-base arm stores the established form: the repo
+        // without the clone URL's `.git` suffix, the same form the
+        // base arm rebuilds from the parsed owner/repo.
         assert_eq!(
             convert_scmsync_url("http://127.0.0.1:3002/alice/foo.git", None, "main").unwrap(),
-            "http://127.0.0.1:3002/alice/foo.git#main"
+            "http://127.0.0.1:3002/alice/foo#main"
+        );
+        assert_eq!(
+            convert_scmsync_url("http://127.0.0.1:3002/alice/foo", None, "main").unwrap(),
+            "http://127.0.0.1:3002/alice/foo#main"
         );
     }
 

@@ -2155,11 +2155,8 @@ fn pool_create_wire_and_verify(
             )));
         }
     };
-    // The established scmsync form (branch, maintenance-branch)
-    // names the repo without the clone URL's `.git` suffix; the
-    // base, when set, replaces the clone URL's base with the one
-    // the OBS backend fetches from (see `convert_scmsync_url`).
-    let clone_url = clone_url.strip_suffix(".git").unwrap_or(clone_url);
+    // The base, when set, replaces the clone URL's base with the
+    // one the OBS backend fetches from (see `convert_scmsync_url`).
     let scmsync_url = convert_scmsync_url(clone_url, scmsync_base, &branch)?;
     // Create the OBS package tracking the new repo. An existing
     // package is refused (no force: a re-run after a partial
