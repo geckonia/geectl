@@ -134,7 +134,7 @@ pub fn run_person(
             query.validate()?;
             match query.backend {
                 Some(PersonBackend::Obs) => {
-                    crate::cli_arms::with_obs(debug, false, instance, |obs| {
+                    crate::cli_arms::with_obs(debug, true, instance, |obs| {
                         search_with(&PersonClient::new(Some(obs), None), &query, &[])
                     })
                 }
@@ -190,7 +190,7 @@ pub fn run_person(
             query.validate()?;
             match backend {
                 Some(PersonBackend::Obs) => {
-                    crate::cli_arms::with_obs(debug, false, instance, |obs| {
+                    crate::cli_arms::with_obs(debug, true, instance, |obs| {
                         let searched = searched_kinds(&query, true, false);
                         memberships_with(
                             &MembershipClient::new(Some(obs), None),
