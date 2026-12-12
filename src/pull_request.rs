@@ -12353,7 +12353,10 @@ please fix this</comment></comments>"#,
                 freshness: Some(FreshnessOutcome::SkippedNoClient),
                 warnings: vec![],
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+            ],
             })
         );
         let SubmitTarget::Obs(payload) = &outcome.target else {
@@ -12499,7 +12502,10 @@ please fix this</comment></comments>"#,
                 freshness: Some(FreshnessOutcome::SkippedNoClient),
                 warnings: vec![],
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+            ],
             })
         );
         assert_eq!(http.post_calls().len(), 1);

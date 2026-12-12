@@ -6248,7 +6248,11 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }
         );
         let posted = http.post_calls();
@@ -6493,7 +6497,10 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }
         );
         assert_eq!(http.post_calls().len(), 1);
@@ -6558,7 +6565,10 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }
         );
         assert!(http.post_calls().is_empty());
@@ -6736,7 +6746,11 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }]
         );
         let posted = http.post_calls();
@@ -6816,7 +6830,10 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -6909,7 +6926,10 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -6983,7 +7003,10 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -7315,7 +7338,11 @@ mod tests {
                     target: "openSUSE:Factory/foo".to_string(),
                     new_id: Some("1400001".to_string()),
                     validator_findings: Vec::new(),
-                    validator_skipped: Vec::new(),
+                    validator_skipped: vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
                 },
                 ForwardActionResult::Skipped {
                     source: "devel:languages:python/bar".to_string(),
@@ -7421,7 +7448,10 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }]
         );
         assert!(http.post_calls().is_empty());
@@ -7609,7 +7639,11 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }
         );
         let posted = http.post_calls();
@@ -7700,7 +7734,10 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: None,
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }
         );
         assert!(http.post_calls().is_empty());
@@ -7880,7 +7917,11 @@ mod tests {
                 target: "openSUSE:Factory/foo".to_string(),
                 new_id: Some("1400001".to_string()),
                 validator_findings: Vec::new(),
-                validator_skipped: Vec::new(),
+                validator_skipped: vec![
+                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: version-downgrade: Tumbleweed targets allow downgrades — the rule never runs there".to_string(),
+            ],
             }
         );
         assert_eq!(http.post_calls().len(), 1);
