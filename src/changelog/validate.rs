@@ -25,7 +25,7 @@
 use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
     added_entry_spans, normalize_changes_content, parse_changes, ChangesFile, Entry,
-    ARCHIVE_SUFFIXES,
+    ARCHIVE_SUFFIXES, SEPARATOR_LEN,
 };
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
@@ -913,14 +913,14 @@ fn check_entry_format(
     for (k, entry) in file.entries.iter().take(entries).enumerate() {
         // Separator dash count.
         let sep = &file.lines[entry.separator_line - 1];
-        if sep.len() != 67 || !sep.chars().all(|c| c == '-') {
+        if sep.len() != SEPARATOR_LEN || !sep.chars().all(|c| c == '-') {
             report.findings.push(Finding {
                 rule: Rule::ChangesFileFormat,
                 file: changes_name.to_string(),
                 line: entry.separator_line,
                 upper_line: None,
                 message: format!(
-                    "separator is {} dashes, must be exactly 67",
+                    "separator is {} dashes, must be exactly {SEPARATOR_LEN}",
                     sep.trim_end().len()
                 ),
             });
@@ -1091,7 +1091,7 @@ fn check_entry_format(
             }
             // Line length: a word too long for 67 excuses the line
             // only when it is all of it.
-            if line.chars().count() > 67 {
+            if line.chars().count() > SEPARATOR_LEN {
                 let words: Vec<&str> = line.split_whitespace().collect();
                 let lead = indent
                     + if words.first().is_some_and(|w| ["-", "*", "+"].contains(w)) {
@@ -1104,7 +1104,8 @@ fn check_entry_format(
                 } else {
                     &words[..]
                 };
-                let single_long_word = text.len() == 1 && text[0].chars().count() + lead > 67;
+                let single_long_word =
+                    text.len() == 1 && text[0].chars().count() + lead > SEPARATOR_LEN;
                 if !single_long_word {
                     report.findings.push(Finding {
                         rule: Rule::ChangesFileFormat,
@@ -1112,7 +1113,7 @@ fn check_entry_format(
                         line: *line_no,
                         upper_line: None,
                         message: format!(
-                            "line is {} characters: wrap it at 67, the .changes convention",
+                            "line is {} characters: wrap it at {SEPARATOR_LEN}, the .changes convention",
                             line.chars().count()
                         ),
                     });

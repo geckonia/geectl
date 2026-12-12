@@ -24,6 +24,7 @@
 use super::version::{is_version_token, normalize_version_token, VersionKey};
 use crate::changelog::changes::{
     normalize_changes_content_checked, parse_changes, separator_line, weekday_abbr, Header,
+    SEPARATOR_LEN,
 };
 use crate::changelog::news::NewsSection;
 use crate::changelog::validate::{
@@ -77,7 +78,7 @@ pub fn now_header(author: &str) -> Header {
 /// prefix and continuation prefix. A word too long for the width
 /// stays on a line of its own.
 fn wrap_bullet(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String> {
-    let width = 67usize;
+    let width = SEPARATOR_LEN;
     let mut lines = Vec::new();
     let mut current = first_prefix.to_string();
     for word in text.split_whitespace() {
