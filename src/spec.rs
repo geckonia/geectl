@@ -882,21 +882,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_spec_ignores_lowercase_tags_except_url() {
-        // The tag reads are case-sensitive, except the URL: a
-        // lowercase `name:` / `version:` / `source:` tag is not
-        // read — the validator reads tags the same way, so a spec
-        // that only spells its tags lowercase has no name, version,
-        // or source here. The URL read stays case-insensitive, like
-        // rpm and osc.
+    fn parse_spec_reads_lowercase_tags_including_url() {
+        // Tag reads are case-insensitive, like rpm and osc: a
+        // lowercase `name:` / `version:` / `source:` tag reads the
+        // same as the capitalised spelling, and so does the URL.
         let info = parse_spec(
             "name: foo\nversion: 2.0\nlicense: GPL-3.0-only\nsource0: foo-1.0.tar.gz\nurl: https://example.com/foo\n",
         );
-        assert_eq!(info.name, None);
-        assert_eq!(info.version, None);
-        assert_eq!(info.license, None);
-        assert_eq!(info.source0, None);
-        assert!(info.sources.is_empty());
+        assert_eq!(info.name.as_deref(), Some("foo"));
+        assert_eq!(info.version.as_deref(), Some("2.0"));
+        assert_eq!(info.license.as_deref(), Some("GPL-3.0-only"));
+        assert_eq!(info.source0.as_deref(), Some("foo-1.0.tar.gz"));
+        assert_eq!(info.sources, ["foo-1.0.tar.gz"]);
         assert_eq!(info.url.as_deref(), Some("https://example.com/foo"));
     }
 

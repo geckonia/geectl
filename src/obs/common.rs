@@ -1161,6 +1161,15 @@ pub(crate) fn open_xml_document<'a>(
             inner: None,
         });
     }
+    // A slash separated from `>` by whitespace is a malformed tag:
+    // `<root .../ >` is neither self-closing (the slash must directly
+    // precede `>`) nor a valid open tag — reject it with or without a
+    // closing tag, instead of reading it as an empty open element.
+    // `find_tag_end` is quote-aware, so a trailing slash here sits
+    // outside any quoted attribute value.
+    if open_tag.trim_end().ends_with('/') {
+        return Err(malformed());
+    }
     let close_tag = format!("</{root}>");
     let Some(close) = after_tag.find(close_tag.as_str()) else {
         return Err(malformed());
