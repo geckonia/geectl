@@ -9,8 +9,12 @@
 //! new plumbing, no new call sites. The changelog validation is
 //! the second: it runs the whole changelog validation over the new
 //! and base `.changes` files, returning one error finding per rule
-//! breach.
+//! breach. The source-files cross-check is the third: it runs the
+//! `check source-files` both-directions check over the new file
+//! set, returning one error finding per missing entry or stray file.
 
+use crate::changelog::files::needs_no_source_line;
+use crate::changelog::spec::{parse_spec, resolves_via_obscpio, source_value_matches_expanded};
 use crate::changelog::validate::{
     scope_to_submission, validate as changelog_validate, PackageSnapshot, Rule, ValidateOptions,
 };
@@ -110,7 +114,11 @@ impl ValidatorRegistry {
     /// The registry with the built-in validators.
     pub fn new() -> Self {
         ValidatorRegistry {
-            validators: vec![&CopyrightHolderValidator, &ChangelogValidator],
+            validators: vec![
+                &CopyrightHolderValidator,
+                &ChangelogValidator,
+                &SourceFilesValidator,
+            ],
         }
     }
 
@@ -244,6 +252,135 @@ impl SourceValidator for ChangelogValidator {
                 )
             })
             .collect()
+    }
+}
+
+/// Cross-check a package's spec `Source:`/`Patch:` entries against
+/// the files in the new set, in both directions — the `check
+/// source-files` leaf as one registry validator, over the file
+/// sets the gate and the filing check already carry, so the same
+/// drift refuses at commit time and at filing time alike. Every
+/// `.spec` file in the new set is checked; the base plays no part:
+/// a file the submission drops needs no entry, and an entry the
+/// submission adds must resolve in the submission. The entry counts
+/// carry every spec's entries, so a second spec's stray file is
+/// still flagged. Files the shared exemption set covers — the spec
+/// and changes files themselves, service files, generated files —
+/// need no entry. A `Source:` naming the tarball a buildtime
+/// service generates from a committed `.obscpio` resolves against
+/// that archive, under the same macro rules. A set with no spec
+/// yields nothing: the call site skips a spec-less package before
+/// running the registry, and the validator must not invent
+/// findings for a package it cannot parse. Every finding is an
+/// error: a missing entry or a stray file refuses the gate and the
+/// filing alike.
+pub struct SourceFilesValidator;
+
+/// One `Source:`/`Patch:` entry of a `.spec` file: the spec it came
+/// from, its kind, its value, and the spec's own `Name:`/`Version:`
+/// tags for macro pinning.
+struct SourceEntry {
+    spec: String,
+    kind: &'static str,
+    value: String,
+    name: Option<String>,
+    version: Option<String>,
+}
+
+impl SourceValidator for SourceFilesValidator {
+    fn name(&self) -> &'static str {
+        "source-files"
+    }
+
+    fn validate(
+        &self,
+        new_files: &[(String, String)],
+        _base_files: Option<&[(String, String)]>,
+    ) -> Vec<Finding> {
+        let file_names: Vec<String> = new_files.iter().map(|(name, _)| name.clone()).collect();
+        let mut entries: Vec<SourceEntry> = Vec::new();
+        for (name, content) in new_files {
+            if !name.ends_with(".spec") {
+                continue;
+            }
+            let parsed = parse_spec(content);
+            for value in parsed.sources {
+                entries.push(SourceEntry {
+                    spec: name.clone(),
+                    kind: "Source",
+                    value,
+                    name: parsed.name.clone(),
+                    version: parsed.version.clone(),
+                });
+            }
+            for value in parsed.patches {
+                entries.push(SourceEntry {
+                    spec: name.clone(),
+                    kind: "Patch",
+                    value,
+                    name: parsed.name.clone(),
+                    version: parsed.version.clone(),
+                });
+            }
+        }
+        if entries.is_empty() && !new_files.iter().any(|(name, _)| name.ends_with(".spec")) {
+            return Vec::new();
+        }
+        let mut findings = Vec::new();
+        // Every entry resolves to a file in the new set: the value's
+        // `%{name}`/`%{version}` pin to its own spec's tags, so a
+        // Source: naming one version while another is committed
+        // fails. A Source: naming the tarball a buildtime service
+        // generates from a committed `.obscpio` resolves against
+        // that archive instead.
+        for entry in &entries {
+            let resolves = file_names.iter().any(|file| {
+                source_value_matches_expanded(
+                    &entry.value,
+                    file,
+                    entry.name.as_deref(),
+                    entry.version.as_deref(),
+                )
+            }) || resolves_via_obscpio(
+                &entry.value,
+                entry.name.as_deref(),
+                entry.version.as_deref(),
+                &file_names,
+            );
+            if !resolves {
+                findings.push(Finding::error(
+                    "source-entry-unresolved",
+                    format!(
+                        "{}: {} {} resolves to no file in the package",
+                        entry.spec, entry.kind, entry.value
+                    ),
+                ));
+            }
+        }
+        // Every file in the new set is referenced by an entry, with
+        // the same pinning: a file carrying another version than the
+        // spec names is unreferenced, and its Source: is missing —
+        // the two findings describe one drift from both sides.
+        for file in &file_names {
+            if needs_no_source_line(file) {
+                continue;
+            }
+            let named = entries.iter().any(|entry| {
+                source_value_matches_expanded(
+                    &entry.value,
+                    file,
+                    entry.name.as_deref(),
+                    entry.version.as_deref(),
+                )
+            });
+            if !named {
+                findings.push(Finding::error(
+                    "source-file-unreferenced",
+                    format!("{file} is not referenced by any Source: or Patch: entry"),
+                ));
+            }
+        }
+        findings
     }
 }
 
@@ -708,7 +845,9 @@ mod tests {
         // changelog validator adds the one submission-level error
         // — the spec-file findings are scoped away when no
         // `.changes` file is touched, and the missing entry is the
-        // refusal that remains.
+        // refusal that remains. The source-files validator stays
+        // quiet: the spec carries no entries and the only file is
+        // the spec itself.
         assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].rule, "copyright-holder-removed");
         assert_eq!(findings[0].severity, Severity::Warning);
@@ -728,6 +867,7 @@ mod tests {
         "Name: foo\nVersion: 1.0\nLicense: GPL-3.0-only\nSource0: foo-1.0.tar.gz\n%changelog\n";
 
     /// The new and base file sets for a clean changelog submission.
+    #[allow(clippy::type_complexity)]
     fn changelog_pair() -> (Vec<(String, String)>, Vec<(String, String)>) {
         let new = vec![
             ("foo.spec".to_string(), CHANGELOG_SPEC.to_string()),
@@ -787,6 +927,92 @@ mod tests {
                 .all(|finding| finding.rule != "FilesReferencedInSpec"),
             "findings: {findings:?}"
         );
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    /// A spec carrying the given `Source:`/`Patch:` lines, plus a
+    /// file set of the given names.
+    fn source_pair(spec_lines: &[&str], files: &[&str]) -> Vec<(String, String)> {
+        let mut spec = String::from("Name: foo\nVersion: 1.0\n");
+        for line in spec_lines {
+            spec.push_str(line);
+            spec.push('\n');
+        }
+        let mut pairs = vec![("foo.spec".to_string(), spec)];
+        for file in files {
+            pairs.push((file.to_string(), String::new()));
+        }
+        pairs
+    }
+
+    #[test]
+    fn source_files_validator_passes_a_clean_pair() {
+        let new = source_pair(
+            &["Source0: foo-1.0.tar.gz", "Patch0: fix.patch"],
+            &["foo-1.0.tar.gz", "fix.patch"],
+        );
+        let findings = SourceFilesValidator.validate(&new, None);
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn source_files_validator_flags_a_missing_entry_from_both_sides() {
+        // The spec names 2.0 while 1.0 is committed: the entry is
+        // unresolved, and the committed file is unreferenced — one
+        // drift, two findings, like the `check source-files` leaf.
+        let new = source_pair(&["Source0: foo-2.0.tar.gz"], &["foo-1.0.tar.gz"]);
+        let findings = SourceFilesValidator.validate(&new, None);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].rule, "source-entry-unresolved");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(
+            findings[0].message.contains("foo-2.0.tar.gz"),
+            "finding names the entry: {}",
+            findings[0].message
+        );
+        assert_eq!(findings[1].rule, "source-file-unreferenced");
+        assert_eq!(findings[1].severity, Severity::Error);
+        assert!(
+            findings[1].message.contains("foo-1.0.tar.gz"),
+            "finding names the file: {}",
+            findings[1].message
+        );
+    }
+
+    #[test]
+    fn source_files_validator_flags_a_stray_file() {
+        let new = source_pair(
+            &["Source0: foo-1.0.tar.gz"],
+            &["foo-1.0.tar.gz", "stray.txt"],
+        );
+        let findings = SourceFilesValidator.validate(&new, None);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "source-file-unreferenced");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(
+            findings[0].message.contains("stray.txt"),
+            "finding names the file: {}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn source_files_validator_resolves_a_tarball_from_its_obscpio() {
+        // No tarball is committed: the entry names the tarball a
+        // buildtime service generates from the archive, so it
+        // resolves against the archive — and the archive itself
+        // needs no entry.
+        let new = source_pair(&["Source0: foo-1.0.tar.gz"], &["foo-1.0.obscpio"]);
+        let findings = SourceFilesValidator.validate(&new, None);
+        assert!(findings.is_empty(), "findings: {findings:?}");
+    }
+
+    #[test]
+    fn source_files_validator_is_quiet_without_a_spec() {
+        // No spec to parse: the validator invents no findings for
+        // a package the call site skips before running the registry.
+        let new = vec![("stray.txt".to_string(), String::new())];
+        let findings = SourceFilesValidator.validate(&new, None);
         assert!(findings.is_empty(), "findings: {findings:?}");
     }
 

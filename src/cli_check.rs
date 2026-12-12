@@ -51,7 +51,8 @@
 use crate::auth::{Credentials, EnvObsAuth};
 use crate::changelog::files::needs_no_source_line;
 use crate::changelog::spec::{
-    expand_source_value, has_unresolved_macro, parse_spec, source_value_matches_expanded,
+    expand_source_value, has_unresolved_macro, parse_spec, resolves_via_obscpio,
+    source_value_matches_expanded, TARBALL_SUFFIXES,
 };
 use crate::cli_remote::obs_endpoint;
 use crate::config;
@@ -59,7 +60,7 @@ use crate::debug::Debug;
 use crate::download::contained_dest;
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::{Timeout, UreqClient};
-use crate::local_build::{LocalBuild, ServiceUrlOutcome, UrlDownloader, TARBALL_SUFFIXES};
+use crate::local_build::{LocalBuild, ServiceUrlOutcome, UrlDownloader};
 use crate::obs::ObsClient;
 use crate::obs::RevisionSpec;
 use crate::rpm::{
@@ -420,37 +421,6 @@ fn source_mismatch_message(
         ));
     }
     text
-}
-
-/// Whether a `Source:`/`Patch:` entry resolves to a committed
-/// `.obscpio` archive instead of a committed file: with `obs_scm` in
-/// `disabled` mode plus `tar`/`recompress` in `buildtime` mode, the
-/// tarball the entry names is generated from the committed archive
-/// during the build and never committed (OBS user guide §16.1.1), so
-/// the entry's stem is matched against the archive's stem under the
-/// same macro rules — the version pin still applies, so a drifted
-/// archive does not resolve. The generated tarball carries one of
-/// the shared [`TARBALL_SUFFIXES`], so every suffix a buildtime
-/// service can produce resolves.
-fn resolves_via_obscpio(
-    value: &str,
-    name: Option<&str>,
-    version: Option<&str>,
-    files: &[String],
-) -> bool {
-    let base = value.rsplit('/').next().unwrap_or(value);
-    let Some(suffix) = TARBALL_SUFFIXES
-        .iter()
-        .find(|suffix| base.ends_with(*suffix))
-    else {
-        return false;
-    };
-    let stem = &base[..base.len() - suffix.len()];
-    let probe = format!("{stem}.obscpio");
-    files
-        .iter()
-        .filter(|file| file.ends_with(".obscpio"))
-        .any(|file| source_value_matches_expanded(&probe, file, name, version))
 }
 
 /// Cross-check a package's spec `Source:`/`Patch:` entries against
