@@ -14,22 +14,34 @@
 //! set, returning one error finding per missing entry or stray file.
 //! The version-downgrade guard is the fourth: it refuses a filed
 //! `Version:` older than the target's on a release target, and
-//! allows it on Tumbleweed.
+//! allows it on Tumbleweed. The source-URL check is the fifth: it
+//! downloads every URL `Source:` in the new file set inside the
+//! local-build service container and compares each download with
+//! the committed file, returning one error finding per mismatch or
+//! unreachable URL. It is the one validator that fetches: its
+//! downloader and committed side arrive through the run context,
+//! never through the view.
 
 use crate::changelog::files::needs_no_source_line;
-use crate::changelog::spec::{parse_spec, resolves_via_obscpio, source_value_matches_expanded};
+use crate::changelog::spec::{
+    expand_source_value, has_unresolved_macro, parse_spec, resolves_via_obscpio,
+    source_value_matches_expanded, TARBALL_SUFFIXES,
+};
 use crate::changelog::validate::{
     scope_to_submission, validate as changelog_validate, PackageSnapshot, Rule, ValidateOptions,
     ValidationReport,
 };
-use crate::error::GeectlError;
-use crate::local_build::UrlDownloader;
+use crate::error::{ErrorKind, GeectlError};
+use crate::local_build::{ServiceUrlOutcome, UrlDownloader};
 use crate::spec::extract_spec_version;
 use crate::text::has_suffix_ci;
 use crate::version::compare_versions;
+use crate::working_copy::md5_of_file;
 use serde::Serialize;
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
 
 /// The severity of one validator finding: a warning is reported
 /// and the run proceeds; an error refuses the run.
@@ -242,6 +254,7 @@ impl ValidatorRegistry {
                 &ChangelogValidator,
                 &SourceFilesValidator,
                 &VersionDowngradeValidator,
+                &SourceUrlValidator,
             ],
         }
     }
@@ -579,13 +592,49 @@ pub struct SourceFilesValidator;
 
 /// One `Source:`/`Patch:` entry of a `.spec` file: the spec it came
 /// from, its kind, its value, and the spec's own `Name:`/`Version:`
-/// tags for macro pinning.
-struct SourceEntry {
-    spec: String,
-    kind: &'static str,
-    value: String,
-    name: Option<String>,
-    version: Option<String>,
+/// tags for macro pinning. One type for the validators and the
+/// `check` leaf alike, so the entry a check reads is the entry a
+/// validator reads.
+pub(crate) struct SourceEntry {
+    pub(crate) spec: String,
+    pub(crate) kind: &'static str,
+    pub(crate) value: String,
+    pub(crate) name: Option<String>,
+    pub(crate) version: Option<String>,
+}
+
+/// The `Source:`/`Patch:` entries of the view's `.spec` files, in
+/// file order: the shared entry collection for the validators that
+/// read spec entries — the source-files cross-check and the
+/// source-URL check read the same entries, so a spec parsed once
+/// never drifts between them.
+fn source_entries(new_files: &EffectivePackage) -> Vec<SourceEntry> {
+    let mut entries: Vec<SourceEntry> = Vec::new();
+    for (name, content) in new_files.files() {
+        if !has_suffix_ci(name, ".spec") {
+            continue;
+        }
+        let parsed = parse_spec(content);
+        for value in parsed.sources {
+            entries.push(SourceEntry {
+                spec: name.clone(),
+                kind: "Source",
+                value,
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+            });
+        }
+        for value in parsed.patches {
+            entries.push(SourceEntry {
+                spec: name.clone(),
+                kind: "Patch",
+                value,
+                name: parsed.name.clone(),
+                version: parsed.version.clone(),
+            });
+        }
+    }
+    entries
 }
 
 impl SourceValidator for SourceFilesValidator {
@@ -600,31 +649,7 @@ impl SourceValidator for SourceFilesValidator {
         _ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         let file_names: Vec<String> = new_files.names().into_iter().map(str::to_string).collect();
-        let mut entries: Vec<SourceEntry> = Vec::new();
-        for (name, content) in new_files.files() {
-            if !has_suffix_ci(name, ".spec") {
-                continue;
-            }
-            let parsed = parse_spec(content);
-            for value in parsed.sources {
-                entries.push(SourceEntry {
-                    spec: name.clone(),
-                    kind: "Source",
-                    value,
-                    name: parsed.name.clone(),
-                    version: parsed.version.clone(),
-                });
-            }
-            for value in parsed.patches {
-                entries.push(SourceEntry {
-                    spec: name.clone(),
-                    kind: "Patch",
-                    value,
-                    name: parsed.name.clone(),
-                    version: parsed.version.clone(),
-                });
-            }
-        }
+        let entries = source_entries(new_files);
         if entries.is_empty() && !new_files.has_spec() {
             return Vec::new();
         }
@@ -1307,9 +1332,1082 @@ fn specs_share_any(new_specs: &[SpecIdentity], base_specs: &[SpecIdentity]) -> b
     })
 }
 
+/// One URL `Source:` and its check outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UrlSourceReport {
+    /// The `Source:` value as the spec wrote it.
+    pub(crate) source: String,
+    /// The expanded download URL (macros pinned, `#/` rename split
+    /// off).
+    pub(crate) url: String,
+    /// The committed file the download is compared with.
+    pub(crate) file: String,
+    /// The outcome for this source.
+    pub(crate) status: UrlSourceStatus,
+    /// Why a source is `skipped`, when it is.
+    pub(crate) reason: Option<String>,
+    /// The mismatch detail for a `differs` source (both md5s).
+    pub(crate) detail: Option<String>,
+}
+
+/// The outcome for one URL `Source:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UrlSourceStatus {
+    /// The download's md5 matches the committed file.
+    Match,
+    /// The download's md5 differs from the committed file.
+    Differs,
+    /// The download failed: DNS, connect, HTTP error, or timeout.
+    Unreachable,
+    /// Not compared: service-generated, no committed file,
+    /// unresolved macro, or past the size cap.
+    Skipped,
+}
+
+impl UrlSourceStatus {
+    /// The outcome spelling: `match`, `differs`, `unreachable`,
+    /// `skipped`.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            UrlSourceStatus::Match => "match",
+            UrlSourceStatus::Differs => "differs",
+            UrlSourceStatus::Unreachable => "unreachable",
+            UrlSourceStatus::Skipped => "skipped",
+        }
+    }
+}
+
+/// Split a `Source:` URL value at the `#/` rename: the download URL
+/// and the committed file name it lands as. Without a rename the
+/// file name is the URL path's last segment, without any query
+/// string or `#fragment` — a fragment is metadata, not part of the
+/// file name, and keeping it makes the name never match the
+/// committed file.
+pub(crate) fn split_url_rename(value: &str) -> (&str, &str) {
+    if let Some((url, local)) = value.split_once("#/") {
+        return (url, local);
+    }
+    let without_fragment = value.split('#').next().unwrap_or(value);
+    let path = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let local = path.rsplit('/').next().unwrap_or(path);
+    (value, local)
+}
+
+/// Committed md5s from a remote listing: every md5 is already in
+/// hand, so both lookups are map reads.
+pub struct ListingCommitted<'a> {
+    md5s: &'a HashMap<String, String>,
+}
+
+impl<'a> ListingCommitted<'a> {
+    /// The committed side over a listing's md5 map.
+    pub(crate) fn new(md5s: &'a HashMap<String, String>) -> Self {
+        ListingCommitted { md5s }
+    }
+}
+
+impl CommittedFiles for ListingCommitted<'_> {
+    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+        Ok(self.md5s.get(name).cloned())
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.md5s.contains_key(name)
+    }
+}
+
+/// Committed files on disk: the md5 is hashed on first use, and
+/// presence is the directory listing.
+pub struct DirCommitted<'a> {
+    dir: &'a Path,
+    names: &'a HashSet<String>,
+}
+
+impl<'a> DirCommitted<'a> {
+    /// The committed side over a source directory and its file
+    /// names.
+    pub(crate) fn new(dir: &'a Path, names: &'a HashSet<String>) -> Self {
+        DirCommitted { dir, names }
+    }
+}
+
+impl CommittedFiles for DirCommitted<'_> {
+    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+        if !self.names.contains(name) {
+            return Ok(None);
+        }
+        Ok(Some(md5_of_file(&self.dir.join(name))?))
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+}
+
+pub(crate) fn resolves_via_obscpio_for_name(local: &str, committed: &dyn CommittedFiles) -> bool {
+    if !committed.contains("_service") {
+        return false;
+    }
+    let Some(suffix) = TARBALL_SUFFIXES
+        .iter()
+        .find(|suffix| has_suffix_ci(local, suffix))
+    else {
+        return false;
+    };
+    let stem = &local[..local.len() - suffix.len()];
+    committed.contains(&format!("{stem}.obscpio"))
+}
+
+/// The pure scan of a URL-source check: per-source reports for the
+/// sources that need no download, plus the pending downloads
+/// (report index, URL, expected md5) for the ones that do. A report
+/// with no reason is a pending download — the download phase fills
+/// its status in — while a report with a reason is a pure skip, so
+/// the validator's `skipped()` reads the same scan without
+/// downloading.
+struct UrlScan {
+    reports: Vec<UrlSourceReport>,
+    pending: Vec<(usize, String, String)>,
+}
+
+fn scan_url_sources(
+    entries: &[SourceEntry],
+    committed: &dyn CommittedFiles,
+) -> Result<UrlScan, GeectlError> {
+    let mut reports: Vec<UrlSourceReport> = Vec::new();
+    let mut pending: Vec<(usize, String, String)> = Vec::new();
+    for entry in entries {
+        let expanded = expand_source_value(
+            &entry.value,
+            entry.name.as_deref(),
+            entry.version.as_deref(),
+        );
+        // The scheme compares case-insensitively: an
+        // `HTTP://` Source: URL downloads like an `http://` one,
+        // instead of reporting as a skipped non-http(s) URL.
+        let lower = expanded.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            // A URL the downloader cannot fetch is still a URL
+            // source: report it as skipped, so a package whose only
+            // URL source is ftp:// says so instead of reporting
+            // zero sources checked. A plain file name is not a URL
+            // source and stays unreported.
+            if expanded.contains("://") {
+                let (url, local) = split_url_rename(&expanded);
+                reports.push(UrlSourceReport {
+                    source: entry.value.clone(),
+                    url: url.to_string(),
+                    file: local.to_string(),
+                    status: UrlSourceStatus::Skipped,
+                    reason: Some("non-http(s) URL".to_string()),
+                    detail: None,
+                });
+            }
+            continue;
+        }
+        let (url, local) = split_url_rename(&expanded);
+        let mut report = UrlSourceReport {
+            source: entry.value.clone(),
+            url: url.to_string(),
+            file: local.to_string(),
+            status: UrlSourceStatus::Skipped,
+            reason: None,
+            detail: None,
+        };
+        if has_unresolved_macro(
+            &entry.value,
+            entry.name.as_deref(),
+            entry.version.as_deref(),
+        ) {
+            report.reason = Some("unresolved macro".to_string());
+        } else if let Some(expected) = committed.md5(local)? {
+            pending.push((reports.len(), url.to_string(), expected.clone()));
+        } else if resolves_via_obscpio_for_name(local, committed) {
+            report.reason = Some("service-generated".to_string());
+        } else {
+            report.reason = Some("no committed file".to_string());
+        }
+        reports.push(report);
+    }
+    Ok(UrlScan { reports, pending })
+}
+
+/// Check every URL `Source:` in `entries` against `committed`:
+/// expand `%{name}`/`%{version}`, apply the `#/` rename,
+/// download the downloadable ones in one container run, and
+/// compare hashes. A plain file name carries no scheme and is not
+/// a URL source; a value with a scheme that is not http(s) is
+/// one, and is reported as skipped with the reason instead of
+/// silently dropped. Returns the per-source report, in spec order.
+pub(crate) fn check_url_sources(
+    downloader: &dyn UrlDownloader,
+    entries: &[SourceEntry],
+    committed: &dyn CommittedFiles,
+) -> Result<Vec<UrlSourceReport>, GeectlError> {
+    let mut scan = scan_url_sources(entries, committed)?;
+    if !scan.pending.is_empty() {
+        // One download per distinct URL: two specs naming the same
+        // Source: URL share the bytes, so the second costs no
+        // second container download. Each pending entry still
+        // compares the one download against its own committed file.
+        let mut urls: Vec<String> = Vec::new();
+        for (_, url, _) in &scan.pending {
+            if !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+        let temp = tempfile::tempdir().map_err(|e| {
+            GeectlError::new(
+                ErrorKind::InternalError,
+                format!("cannot create the source-urls download directory: {e}"),
+            )
+        })?;
+        let outcomes = downloader.download_urls(temp.path(), &urls)?;
+        if outcomes.len() != urls.len() {
+            return Err(GeectlError::new(
+                ErrorKind::InternalError,
+                format!(
+                    "the downloader returned {} outcome(s) for {} URL(s)",
+                    outcomes.len(),
+                    urls.len()
+                ),
+            ));
+        }
+        let by_url: HashMap<&str, &ServiceUrlOutcome> = urls
+            .iter()
+            .map(String::as_str)
+            .zip(outcomes.iter())
+            .collect();
+        for (index, url, expected) in scan.pending {
+            let outcome = by_url[url.as_str()];
+            let (status, detail, reason) = match outcome {
+                ServiceUrlOutcome::Downloaded { md5, .. } if md5 == &expected => {
+                    (UrlSourceStatus::Match, None, None)
+                }
+                ServiceUrlOutcome::Downloaded { md5, .. } => (
+                    UrlSourceStatus::Differs,
+                    Some(format!("downloaded md5 {md5}, committed md5 {expected}")),
+                    None,
+                ),
+                ServiceUrlOutcome::Unreachable => (UrlSourceStatus::Unreachable, None, None),
+                ServiceUrlOutcome::TooLarge => (
+                    UrlSourceStatus::Skipped,
+                    None,
+                    Some("exceeds size cap".to_string()),
+                ),
+            };
+            scan.reports[index].status = status;
+            scan.reports[index].detail = detail;
+            scan.reports[index].reason = reason;
+        }
+    }
+    Ok(scan.reports)
+}
+
+/// Whether the view carries a URL `Source:` the downloader could
+/// fetch: an http(s) value after `%{name}`/`%{version}` expansion.
+/// The run sites probe podman only when this is true — a package
+/// with no URL source never needs a downloader at all.
+pub(crate) fn has_downloadable_url_sources(new_files: &EffectivePackage) -> bool {
+    source_entries(new_files).iter().any(|entry| {
+        let expanded = expand_source_value(
+            &entry.value,
+            entry.name.as_deref(),
+            entry.version.as_deref(),
+        );
+        let lower = expanded.to_ascii_lowercase();
+        lower.starts_with("http://") || lower.starts_with("https://")
+    })
+}
+
+/// Whether the run must refuse for a missing podman after the
+/// registry ran: registry errors refuse first — the caller refuses
+/// on those before asking — so a missing podman refuses only when
+/// the registry is otherwise clean and URL sources exist. A
+/// package with no URL source never probes podman at all. Shared
+/// by the precommit gate and the filing check so the two sites
+/// cannot drift apart.
+pub(crate) fn refuse_for_missing_podman(
+    errors: &[Finding],
+    has_url_sources: bool,
+    podman_available: bool,
+) -> bool {
+    errors.is_empty() && has_url_sources && !podman_available
+}
+
+/// The per-source pure skip lines of a scan: `skipped:
+/// source-urls: <reason>: <file>` for every source the scan
+/// skipped without downloading. Pending downloads carry no reason
+/// and stay out — the validator checked those, or reported that
+/// it could not.
+fn pure_skip_lines(scan: &UrlScan) -> Vec<String> {
+    scan.reports
+        .iter()
+        .filter(|report| report.status == UrlSourceStatus::Skipped && report.reason.is_some())
+        .map(|report| {
+            format!(
+                "skipped: source-urls: {}: {}",
+                report.reason.as_deref().unwrap_or(""),
+                report.file
+            )
+        })
+        .collect()
+}
+
+/// The URL `Source:` check, the fifth validator: it downloads
+/// every URL `Source:` in the new file set through the run
+/// context's downloader and compares each download with the
+/// committed file — `match` passes, `differs` or `unreachable`
+/// refuses, a download past the size cap warns. It is the one
+/// validator that fetches: the downloader and the committed side
+/// arrive through the context, so a caller that passes neither
+/// gets the skipped outcome instead of a download it did not ask
+/// for. The base is unused — the check is single-sided, download
+/// against committed file. Registered last, so its findings render
+/// after the cheap pure checks.
+pub struct SourceUrlValidator;
+
+impl SourceValidator for SourceUrlValidator {
+    fn name(&self) -> &'static str {
+        "source-urls"
+    }
+
+    fn validate(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+    ) -> Vec<Finding> {
+        let (Some(downloader), Some(committed)) = (ctx.downloader, ctx.committed) else {
+            return Vec::new();
+        };
+        let entries = source_entries(new_files);
+        let reports = match check_url_sources(downloader, &entries, committed) {
+            Ok(reports) => reports,
+            Err(err) => {
+                return vec![Finding::error(
+                    "source-url-mechanism",
+                    format!("source-url check failed: {err}"),
+                )];
+            }
+        };
+        let mut findings = Vec::new();
+        for report in reports {
+            match report.status {
+                UrlSourceStatus::Differs => findings.push(Finding::error(
+                    "source-url-mismatch",
+                    format!(
+                        "{}: differs — {}",
+                        report.source,
+                        report.detail.as_deref().unwrap_or("")
+                    ),
+                )),
+                UrlSourceStatus::Unreachable => findings.push(Finding::error(
+                    "source-url-unreachable",
+                    format!("{}: unreachable", report.source),
+                )),
+                UrlSourceStatus::Skipped
+                    if report.reason.as_deref() == Some("exceeds size cap") =>
+                {
+                    findings.push(Finding::warning(
+                        "source-url-skipped",
+                        format!("{}: skipped — exceeds size cap", report.source),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        findings
+    }
+
+    fn skipped(
+        &self,
+        new_files: &EffectivePackage,
+        _base_files: Option<&EffectivePackage>,
+        ctx: ValidationCtx<'_>,
+    ) -> Vec<String> {
+        if !new_files.has_spec() {
+            return vec!["skipped: source-urls: no .spec file".to_string()];
+        }
+        match (ctx.downloader, ctx.committed) {
+            (Some(_), Some(committed)) => {
+                // The pure scan only: the downloadable sources were
+                // checked by validate(), so only the pure skips
+                // report here. A scan error returns nothing — the
+                // mechanism finding in validate() already reports
+                // the failure.
+                match scan_url_sources(&source_entries(new_files), committed) {
+                    Ok(scan) => pure_skip_lines(&scan),
+                    Err(_) => Vec::new(),
+                }
+            }
+            (None, Some(committed)) => {
+                match scan_url_sources(&source_entries(new_files), committed) {
+                    Ok(scan) => {
+                        let pending = !scan.pending.is_empty();
+                        let mut lines = pure_skip_lines(&scan);
+                        if pending {
+                            lines.push("skipped: source-urls: no downloader".to_string());
+                        }
+                        lines
+                    }
+                    Err(_) => Vec::new(),
+                }
+            }
+            (_, None) => {
+                // No committed side, so the scan cannot run:
+                // classify without it. A non-http(s) URL and an
+                // unresolved macro need no committed file to call
+                // skipped; an http(s) source that would need a
+                // download reports the missing input instead.
+                let mut lines = Vec::new();
+                let mut downloadable = false;
+                for entry in source_entries(new_files) {
+                    let expanded = expand_source_value(
+                        &entry.value,
+                        entry.name.as_deref(),
+                        entry.version.as_deref(),
+                    );
+                    let lower = expanded.to_ascii_lowercase();
+                    if lower.starts_with("http://") || lower.starts_with("https://") {
+                        if has_unresolved_macro(
+                            &entry.value,
+                            entry.name.as_deref(),
+                            entry.version.as_deref(),
+                        ) {
+                            let (_, local) = split_url_rename(&expanded);
+                            lines.push(format!("skipped: source-urls: unresolved macro: {local}"));
+                        } else {
+                            downloadable = true;
+                        }
+                    } else if expanded.contains("://") {
+                        let (_, local) = split_url_rename(&expanded);
+                        lines.push(format!("skipped: source-urls: non-http(s) URL: {local}"));
+                    }
+                }
+                if downloadable {
+                    lines.push(if ctx.downloader.is_none() {
+                        "skipped: source-urls: no downloader".to_string()
+                    } else {
+                        "skipped: source-urls: no committed files".to_string()
+                    });
+                }
+                lines
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `UrlDownloader` returning canned outcomes and recording
+    /// the URLs it was asked for. `Mutex`, not `RefCell`: the run
+    /// context needs `Send + Sync`.
+    struct FakeDownloader {
+        outcomes: Vec<ServiceUrlOutcome>,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeDownloader {
+        fn with(outcomes: Vec<ServiceUrlOutcome>) -> Self {
+            FakeDownloader {
+                outcomes,
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl UrlDownloader for FakeDownloader {
+        fn download_urls(
+            &self,
+            _workdir: &Path,
+            urls: &[String],
+        ) -> Result<Vec<ServiceUrlOutcome>, GeectlError> {
+            self.seen.lock().unwrap().extend(urls.iter().cloned());
+            Ok(self.outcomes.clone())
+        }
+    }
+
+    /// Committed md5s from a canned map, for the URL validator
+    /// tests.
+    struct MapCommitted {
+        md5s: HashMap<String, String>,
+        names: HashSet<String>,
+    }
+
+    impl MapCommitted {
+        fn new(md5s: &[(&str, &str)], names: &[&str]) -> Self {
+            MapCommitted {
+                md5s: md5s
+                    .iter()
+                    .map(|(name, md5)| (name.to_string(), md5.to_string()))
+                    .collect(),
+                names: names.iter().map(|name| name.to_string()).collect(),
+            }
+        }
+    }
+
+    impl CommittedFiles for MapCommitted {
+        fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
+            Ok(self.md5s.get(name).cloned())
+        }
+
+        fn contains(&self, name: &str) -> bool {
+            self.names.contains(name)
+        }
+    }
+
+    /// A committed side whose md5 read always fails.
+    struct FailingCommitted;
+
+    impl CommittedFiles for FailingCommitted {
+        fn md5(&self, _name: &str) -> Result<Option<String>, GeectlError> {
+            Err(GeectlError::new(
+                ErrorKind::InternalError,
+                "cannot read the committed file",
+            ))
+        }
+
+        fn contains(&self, _name: &str) -> bool {
+            true
+        }
+    }
+
+    /// The run context carrying a fake downloader and a canned
+    /// committed side.
+    fn url_ctx<'a>(
+        downloader: &'a (dyn UrlDownloader + Send + Sync),
+        committed: &'a (dyn CommittedFiles + Send + Sync),
+    ) -> ValidationCtx<'a> {
+        ValidationCtx {
+            downloader: Some(downloader),
+            committed: Some(committed),
+            ..ValidationCtx::default()
+        }
+    }
+
+    /// One `.spec` file as an effective package.
+    fn url_view(spec: &str) -> EffectivePackage {
+        EffectivePackage::new(vec![("foo.spec".to_string(), spec.to_string())])
+    }
+
+    /// The committed md5 a download matches, and a different one.
+    const COMMITTED_MD5: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DOWNLOADED_MD5: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    const URL_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n";
+
+    #[test]
+    fn source_url_validator_matches_a_downloaded_url() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: COMMITTED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a matching download is clean: {findings:?}"
+        );
+        assert_eq!(
+            downloader.seen(),
+            vec!["https://example.com/foo-2.0.tar.gz".to_string()],
+            "one download for one URL source"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_flags_a_differing_download() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: DOWNLOADED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert_eq!(findings.len(), 1, "one mismatch finding: {findings:?}");
+        assert_eq!(findings[0].rule, "source-url-mismatch");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(
+            findings[0].message.contains(COMMITTED_MD5)
+                && findings[0].message.contains(DOWNLOADED_MD5),
+            "the message carries both md5s: {}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn source_url_validator_flags_an_unreachable_url() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Unreachable]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert_eq!(findings.len(), 1, "one unreachable finding: {findings:?}");
+        assert_eq!(findings[0].rule, "source-url-unreachable");
+        assert_eq!(findings[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn source_url_validator_warns_on_a_download_past_the_size_cap() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::TooLarge]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert_eq!(findings.len(), 1, "one cap warning: {findings:?}");
+        assert_eq!(findings[0].rule, "source-url-skipped");
+        assert_eq!(findings[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn source_url_validator_reports_a_short_downloader_as_a_mechanism_error() {
+        // A downloader that returns fewer outcomes than URLs is one
+        // mechanism error, never a panic and never one finding per
+        // URL.
+        let downloader = FakeDownloader::with(vec![]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert_eq!(findings.len(), 1, "one mechanism finding: {findings:?}");
+        assert_eq!(findings[0].rule, "source-url-mechanism");
+        assert_eq!(findings[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn source_url_validator_reports_a_committed_read_failure_as_a_mechanism_error() {
+        let downloader = FakeDownloader::with(vec![]);
+        let committed = FailingCommitted;
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert_eq!(findings.len(), 1, "one mechanism finding: {findings:?}");
+        assert_eq!(findings[0].rule, "source-url-mechanism");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert!(
+            downloader.seen().is_empty(),
+            "no download when the committed read fails"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_skips_without_a_downloader() {
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let ctx = ValidationCtx {
+            downloader: None,
+            committed: Some(&committed),
+            ..ValidationCtx::default()
+        };
+        assert!(
+            SourceUrlValidator.validate(&view, None, ctx).is_empty(),
+            "no downloader means no findings"
+        );
+        let skipped = SourceUrlValidator.skipped(&view, None, ctx);
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: no downloader"),
+            "the missing downloader is recorded: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_skips_without_any_fetch_input() {
+        let view = url_view(URL_SPEC);
+        let ctx = ValidationCtx::default();
+        assert!(
+            SourceUrlValidator.validate(&view, None, ctx).is_empty(),
+            "no fetch inputs means no findings"
+        );
+        let skipped = SourceUrlValidator.skipped(&view, None, ctx);
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: no downloader"),
+            "the missing inputs are recorded: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_skips_a_service_generated_tarball() {
+        let downloader = FakeDownloader::with(vec![]);
+        let committed = MapCommitted::new(&[], &["_service", "foo-2.0.obscpio"]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a service tarball is no finding: {findings:?}"
+        );
+        assert!(
+            downloader.seen().is_empty(),
+            "a service tarball is never downloaded"
+        );
+        let skipped = SourceUrlValidator.skipped(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: service-generated: foo-2.0.tar.gz"),
+            "the service skip is recorded: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_verifies_an_obscpio_without_a_service() {
+        // A committed `.obscpio` alone, with no `_service`, does
+        // not skip — that package's URL is verified like any other.
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: COMMITTED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.obscpio"]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a matching download is clean: {findings:?}"
+        );
+        assert_eq!(
+            downloader.seen(),
+            vec!["https://example.com/foo-2.0.tar.gz".to_string()],
+            "the URL is downloaded without a service"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_skips_an_unresolved_macro() {
+        let downloader = FakeDownloader::with(vec![]);
+        let committed = MapCommitted::new(&[], &[]);
+        let view =
+            url_view("Name: foo\nVersion: 2.0\nSource0: https://example.com/%{upstream}.tar.gz\n");
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "an unresolved macro is no finding: {findings:?}"
+        );
+        assert!(
+            downloader.seen().is_empty(),
+            "an unresolved macro is never downloaded"
+        );
+        let skipped = SourceUrlValidator.skipped(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: unresolved macro: %{upstream}.tar.gz"),
+            "the macro skip is recorded: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_skips_a_non_http_url() {
+        let downloader = FakeDownloader::with(vec![]);
+        let committed = MapCommitted::new(&[], &[]);
+        let view = url_view("Name: foo\nVersion: 2.0\nSource0: ftp://example.com/foo-2.0.tar.gz\n");
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a non-http URL is no finding: {findings:?}"
+        );
+        assert!(
+            downloader.seen().is_empty(),
+            "a non-http URL is never downloaded"
+        );
+        let skipped = SourceUrlValidator.skipped(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: non-http(s) URL: foo-2.0.tar.gz"),
+            "the non-http skip is recorded: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_skips_a_source_with_no_committed_file() {
+        let downloader = FakeDownloader::with(vec![]);
+        let committed = MapCommitted::new(&[], &[]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "no committed file is no finding: {findings:?}"
+        );
+        assert!(
+            downloader.seen().is_empty(),
+            "nothing is downloaded without a committed file"
+        );
+        let skipped = SourceUrlValidator.skipped(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: no committed file: foo-2.0.tar.gz"),
+            "the missing-file skip is recorded: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_skips_a_package_without_a_spec() {
+        let downloader = FakeDownloader::with(vec![]);
+        let committed = MapCommitted::new(&[], &[]);
+        let view = EffectivePackage::new(vec![(
+            "README".to_string(),
+            "nothing to see here".to_string(),
+        )]);
+        assert!(SourceUrlValidator
+            .validate(&view, None, url_ctx(&downloader, &committed))
+            .is_empty());
+        assert_eq!(
+            SourceUrlValidator.skipped(&view, None, url_ctx(&downloader, &committed)),
+            vec!["skipped: source-urls: no .spec file".to_string()]
+        );
+    }
+
+    #[test]
+    fn source_url_validator_ignores_non_url_sources() {
+        let downloader = FakeDownloader::with(vec![]);
+        let committed = MapCommitted::new(&[], &[]);
+        let view = url_view("Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n");
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a plain file name is no finding: {findings:?}"
+        );
+        assert!(
+            downloader.seen().is_empty(),
+            "a plain file name is never downloaded"
+        );
+        assert!(
+            SourceUrlValidator
+                .skipped(&view, None, url_ctx(&downloader, &committed))
+                .is_empty(),
+            "a plain file name is not even a skip"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_downloads_a_shared_url_once() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: COMMITTED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = EffectivePackage::new(vec![
+            ("foo.spec".to_string(), URL_SPEC.to_string()),
+            (
+                "bar.spec".to_string(),
+                "Name: bar\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n"
+                    .to_string(),
+            ),
+        ]);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "shared matching downloads are clean: {findings:?}"
+        );
+        assert_eq!(
+            downloader.seen(),
+            vec!["https://example.com/foo-2.0.tar.gz".to_string()],
+            "two specs naming one URL download it once"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_expands_name_and_version_before_downloading() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: COMMITTED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(
+            "Name: foo\nVersion: 2.0\nSource0: https://example.com/%{name}-%{version}.tar.gz\n",
+        );
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "an expanded matching URL is clean: {findings:?}"
+        );
+        assert_eq!(
+            downloader.seen(),
+            vec!["https://example.com/foo-2.0.tar.gz".to_string()],
+            "the download uses the expanded URL"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_strips_a_fragment_from_the_local_name() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: COMMITTED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(
+            "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz#sha256=deadbeef\n",
+        );
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a fragment is metadata, not a file: {findings:?}"
+        );
+        assert_eq!(
+            downloader.seen(),
+            vec!["https://example.com/foo-2.0.tar.gz#sha256=deadbeef".to_string()],
+            "the download keeps the full URL"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_applies_the_rename_before_downloading() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: COMMITTED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed = MapCommitted::new(
+            &[("renamed-1.0.tar.gz", COMMITTED_MD5)],
+            &["renamed-1.0.tar.gz"],
+        );
+        let view = url_view(
+            "Name: foo\nVersion: 2.0\nSource0: https://example.com/extra-1.0.tar.gz#/renamed-1.0.tar.gz\n",
+        );
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a renamed matching URL is clean: {findings:?}"
+        );
+        assert_eq!(
+            downloader.seen(),
+            vec!["https://example.com/extra-1.0.tar.gz".to_string()],
+            "the download uses the pre-rename URL"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_downloads_an_uppercase_http_url() {
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: COMMITTED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view =
+            url_view("Name: foo\nVersion: 2.0\nSource0: HTTP://example.com/foo-2.0.tar.gz\n");
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "an uppercase scheme downloads: {findings:?}"
+        );
+        assert_eq!(
+            downloader.seen(),
+            vec!["HTTP://example.com/foo-2.0.tar.gz".to_string()],
+            "the download keeps the written scheme"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_runs_last_in_the_registry() {
+        // The view carries a URL source whose download differs, and
+        // the tarball is not in the view, so the source-files
+        // validator errors too: the URL finding renders after it.
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: DOWNLOADED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let registry = ValidatorRegistry::new();
+        let findings = registry.run(&view, None, url_ctx(&downloader, &committed));
+        let rules: Vec<&str> = findings.iter().map(|finding| finding.rule).collect();
+        let files_pos = rules
+            .iter()
+            .position(|rule| *rule == "source-entry-unresolved")
+            .expect("a source-files finding");
+        let url_pos = rules
+            .iter()
+            .position(|rule| *rule == "source-url-mismatch")
+            .expect("a URL mismatch finding");
+        assert!(
+            files_pos < url_pos,
+            "the URL validator runs after source-files: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn registry_error_does_not_stop_the_url_download() {
+        // `run()` has no short-circuit: a registry error still pays
+        // the download, so the report stays complete.
+        struct ErrorValidator;
+        impl SourceValidator for ErrorValidator {
+            fn name(&self) -> &'static str {
+                "fake-error"
+            }
+
+            fn validate(
+                &self,
+                _new_files: &EffectivePackage,
+                _base_files: Option<&EffectivePackage>,
+                _ctx: ValidationCtx<'_>,
+            ) -> Vec<Finding> {
+                vec![Finding::error("fake-rule", "fake problem".to_string())]
+            }
+        }
+        static ERROR_VALIDATOR: ErrorValidator = ErrorValidator;
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: COMMITTED_MD5.to_string(),
+            size: 23,
+        }]);
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let mut registry = ValidatorRegistry::new();
+        registry.register(&ERROR_VALIDATOR);
+        let findings = registry.run(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.iter().any(|finding| finding.rule == "fake-rule"),
+            "the registry error is collected: {findings:?}"
+        );
+        assert_eq!(
+            downloader.seen(),
+            vec!["https://example.com/foo-2.0.tar.gz".to_string()],
+            "the URL validator still downloads after a registry error"
+        );
+    }
+
+    #[test]
+    fn refuse_for_missing_podman_only_refuses_a_clean_run_with_url_sources() {
+        let errors = vec![Finding::error("fake-rule", "fake problem".to_string())];
+        assert!(
+            refuse_for_missing_podman(&[], true, false),
+            "clean run, URL sources, no podman refuses"
+        );
+        assert!(
+            !refuse_for_missing_podman(&[], true, true),
+            "podman present never refuses"
+        );
+        assert!(
+            !refuse_for_missing_podman(&[], false, false),
+            "no URL sources never probes podman"
+        );
+        assert!(
+            !refuse_for_missing_podman(&errors, true, false),
+            "registry errors refuse first, not podman"
+        );
+    }
 
     /// A spec file carrying the given `# Copyright` lines, plus
     /// the header prose that must not read as a holder.
