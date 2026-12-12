@@ -22,11 +22,14 @@ use crate::changelog::validate::{
     scope_to_submission, validate as changelog_validate, PackageSnapshot, Rule, ValidateOptions,
     ValidationReport,
 };
+use crate::error::GeectlError;
+use crate::local_build::UrlDownloader;
 use crate::spec::extract_spec_version;
 use crate::text::has_suffix_ci;
 use crate::version::compare_versions;
 use serde::Serialize;
 use std::cmp::Ordering;
+use std::fmt;
 
 /// The severity of one validator finding: a warning is reported
 /// and the run proceeds; an error refuses the run.
@@ -114,18 +117,68 @@ pub fn target_kind_for(project: &str) -> TargetKind {
     }
 }
 
+/// Whether a `Source:` value names a tarball a buildtime service
+/// generates from a committed `.obscpio`: the tarball is generated
+/// during the build and never committed, so there is no committed
+/// file to compare — the same stem rule `resolves_via_obscpio`
+/// applies to a `Source:` entry. The `_service` presence gate is
+/// part of the rule: without a `_service` file no service runs,
+/// so a committed `.obscpio` alone never skips the download — a
+/// package carrying `foo-2.0.obscpio` with no `_service` has its
+/// URL verified like any other.
+/// The committed files a URL-source check compares against: the
+/// md5 of a named file when it is committed, and whether a name
+/// is committed at all. The directory check hashes lazily —
+///
+/// hashing every file up front fails the whole check on one
+/// unreadable irrelevant file — while the remote check reads the
+/// listing md5s, which are already in hand.
+pub trait CommittedFiles {
+    /// The md5 of a committed file, or `None` when it is not
+    /// committed. Only a file a `Source:` actually references is
+    /// ever hashed: an unreadable referenced file is a real
+    /// failure, an unreadable irrelevant one is not.
+    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError>;
+    /// Whether the name is committed, without reading any file:
+    /// the `_service` / `*.obscpio` presence gate needs names
+    /// only, never bytes.
+    fn contains(&self, name: &str) -> bool;
+}
+
 /// What a validator run knows about the submission beyond the file
 /// sets: the target the submission goes to, when the call site
-/// knows it. The filing check names its target project; the
-/// precommit gate names none — it cannot know where the submission
-/// will go, so the target-relative rules that need it report
-/// themselves skipped there instead of judging a target they
-/// cannot see.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ValidationCtx {
+/// knows it, and the fetch inputs the source-URL validator needs.
+/// The filing check names its target project; the precommit gate
+/// names none — it cannot know where the submission will go, so
+/// the target-relative rules that need it report themselves
+/// skipped there instead of judging a target they cannot see.
+/// The fetch inputs are `None` unless the call site passes them —
+/// a caller without them gets the validator's skipped outcome,
+/// never a download it did not ask for. The context stays `Copy`
+/// (shared references only); `Debug` is manual, reporting only
+/// whether the fetch inputs are present, since trait objects
+/// carry no `Debug`.
+#[derive(Clone, Copy, Default)]
+pub struct ValidationCtx<'a> {
     /// The submission target's kind, or `None` when the call site
     /// names no submission target.
     pub target_kind: Option<TargetKind>,
+    /// The URL downloader the source-URL validator fetches through,
+    /// or `None` when the call site passes none.
+    pub downloader: Option<&'a (dyn UrlDownloader + Send + Sync)>,
+    /// The committed files the source-URL validator compares
+    /// downloads against, or `None` when the call site passes none.
+    pub committed: Option<&'a (dyn CommittedFiles + Send + Sync)>,
+}
+
+impl fmt::Debug for ValidationCtx<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidationCtx")
+            .field("target_kind", &self.target_kind)
+            .field("downloader", &self.downloader.is_some())
+            .field("committed", &self.committed.is_some())
+            .finish()
+    }
 }
 
 /// A check over a new effective package against a base one: the
@@ -152,7 +205,7 @@ pub trait SourceValidator: Send + Sync {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<Finding>;
 
     /// The rules this validator could not run over the file sets:
@@ -165,7 +218,7 @@ pub trait SourceValidator: Send + Sync {
         &self,
         _new_files: &EffectivePackage,
         _base_files: Option<&EffectivePackage>,
-        _ctx: ValidationCtx,
+        _ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
         Vec::new()
     }
@@ -204,7 +257,7 @@ impl ValidatorRegistry {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         self.validators
             .iter()
@@ -220,7 +273,7 @@ impl ValidatorRegistry {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
         self.validators
             .iter()
@@ -383,7 +436,7 @@ impl SourceValidator for CopyrightHolderValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        _ctx: ValidationCtx,
+        _ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         let Some(base_files) = base_files else {
             return Vec::new();
@@ -434,7 +487,7 @@ impl SourceValidator for ChangelogValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         Self::run_changelog(new_files, base_files, ctx)
             .findings
@@ -453,7 +506,7 @@ impl SourceValidator for ChangelogValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
         Self::run_changelog(new_files, base_files, ctx)
             .skipped
@@ -478,7 +531,7 @@ impl ChangelogValidator {
     fn run_changelog(
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx,
+        ctx: ValidationCtx<'_>,
     ) -> ValidationReport {
         let local = PackageSnapshot::from_pairs(new_files.files());
         let target = base_files.map(|base| PackageSnapshot::from_pairs(base.files()));
@@ -544,7 +597,7 @@ impl SourceValidator for SourceFilesValidator {
         &self,
         new_files: &EffectivePackage,
         _base_files: Option<&EffectivePackage>,
-        _ctx: ValidationCtx,
+        _ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         let file_names: Vec<String> = new_files.names().into_iter().map(str::to_string).collect();
         let mut entries: Vec<SourceEntry> = Vec::new();
@@ -1101,7 +1154,7 @@ impl SourceValidator for VersionDowngradeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<Finding> {
         // No target named, or no base: the rule cannot judge, so
         // it stays quiet — see `skipped`, which reports it.
@@ -1195,7 +1248,7 @@ impl SourceValidator for VersionDowngradeValidator {
         &self,
         new_files: &EffectivePackage,
         base_files: Option<&EffectivePackage>,
-        ctx: ValidationCtx,
+        ctx: ValidationCtx<'_>,
     ) -> Vec<String> {
         if ctx.target_kind.is_none() {
             return vec![
@@ -1295,7 +1348,7 @@ mod tests {
                 &self,
                 _new_files: &EffectivePackage,
                 _base_files: Option<&EffectivePackage>,
-                _ctx: ValidationCtx,
+                _ctx: ValidationCtx<'_>,
             ) -> Vec<Finding> {
                 vec![Finding::error("fake-rule", "fake problem".to_string())]
             }
@@ -2075,15 +2128,17 @@ mod tests {
         )
     }
 
-    fn release_ctx() -> ValidationCtx {
+    fn release_ctx() -> ValidationCtx<'static> {
         ValidationCtx {
             target_kind: Some(TargetKind::Release),
+            ..ValidationCtx::default()
         }
     }
 
-    fn tumbleweed_ctx() -> ValidationCtx {
+    fn tumbleweed_ctx() -> ValidationCtx<'static> {
         ValidationCtx {
             target_kind: Some(TargetKind::Tumbleweed),
+            ..ValidationCtx::default()
         }
     }
 
