@@ -2488,7 +2488,7 @@ fn request_accept_live_forwards_after_accept() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "changed request 42 to accepted; forwarded request 42\nforwarded devel:languages:python/foo to openSUSE:Factory/foo as request 1400001"
+        "changed request 42 to accepted; forwarded request 42\nforwarded devel:languages:python/foo to openSUSE:Factory/foo as request 1400001\nskipped: source-vs-base validators: no .spec file in devel:languages:python/foo"
     );
 }
 
@@ -3186,7 +3186,7 @@ fn pull_request_merge_obs_live_forwards_after_merge() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "merged obs:42 (now merged); forwarded request 42\nforwarded devel:languages:python/foo to openSUSE:Factory/foo as request 1400001"
+        "merged obs:42 (now merged); forwarded request 42\nforwarded devel:languages:python/foo to openSUSE:Factory/foo as request 1400001\nskipped: source-vs-base validators: no .spec file in devel:languages:python/foo"
     );
 }
 
