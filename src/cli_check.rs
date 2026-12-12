@@ -67,6 +67,7 @@ use crate::rpm::{
     count_shared_paths, find_install_conflicts, read_rpm, render_conflict, InstallConflict, RpmFile,
 };
 use crate::text::has_suffix_ci;
+use crate::validators::CommittedFiles;
 use crate::working_copy::md5_of_file;
 use clap::Subcommand;
 use serde_json::{json, Value};
@@ -599,34 +600,6 @@ fn split_url_rename(value: &str) -> (&str, &str) {
         .unwrap_or(without_fragment);
     let local = path.rsplit('/').next().unwrap_or(path);
     (value, local)
-}
-
-/// Whether a `Source:` value names a tarball a buildtime service
-/// generates from a committed `.obscpio`: the tarball is generated
-/// during the build and never committed, so there is no committed
-/// file to compare — the same stem rule `resolves_via_obscpio`
-/// applies to a `Source:` entry. The `_service` presence gate is
-/// part of the rule: without a `_service` file no service runs,
-/// so a committed `.obscpio` alone never skips the download — a
-/// package carrying `foo-2.0.obscpio` with no `_service` has its
-/// URL verified like any other.
-/// The committed files a URL-source check compares against: the
-/// md5 of a named file when it is committed, and whether a name
-/// is committed at all. The directory check hashes lazily —
-///
-/// hashing every file up front fails the whole check on one
-/// unreadable irrelevant file — while the remote check reads the
-/// listing md5s, which are already in hand.
-trait CommittedFiles {
-    /// The md5 of a committed file, or `None` when it is not
-    /// committed. Only a file a `Source:` actually references is
-    /// ever hashed: an unreadable referenced file is a real
-    /// failure, an unreadable irrelevant one is not.
-    fn md5(&self, name: &str) -> Result<Option<String>, GeectlError>;
-    /// Whether the name is committed, without reading any file:
-    /// the `_service` / `*.obscpio` presence gate needs names
-    /// only, never bytes.
-    fn contains(&self, name: &str) -> bool;
 }
 
 /// Committed md5s from a remote listing: every md5 is already in

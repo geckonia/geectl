@@ -5134,6 +5134,7 @@ impl<'a> SrFiling<'a> {
             target_view.as_ref(),
             ValidationCtx {
                 target_kind: Some(target_kind_for(&payload.target_project)),
+                ..ValidationCtx::default()
             },
         ));
         if !errors.is_empty() {
@@ -5156,6 +5157,7 @@ impl<'a> SrFiling<'a> {
                 target_view.as_ref(),
                 ValidationCtx {
                     target_kind: Some(target_kind_for(&payload.target_project)),
+                    ..ValidationCtx::default()
                 },
             ),
         );
@@ -11396,7 +11398,7 @@ mod tests {
                 &self,
                 new_files: &EffectivePackage,
                 base_files: Option<&EffectivePackage>,
-                _ctx: ValidationCtx,
+                _ctx: ValidationCtx<'_>,
             ) -> Vec<Finding> {
                 let mut seen = SEEN.lock().unwrap();
                 seen.extend(
@@ -11561,7 +11563,7 @@ mod tests {
                 &self,
                 _new_files: &EffectivePackage,
                 _base_files: Option<&EffectivePackage>,
-                _ctx: ValidationCtx,
+                _ctx: ValidationCtx<'_>,
             ) -> Vec<Finding> {
                 vec![Finding::error("fake-rule", "fake problem".to_string())]
             }

@@ -28153,7 +28153,7 @@ exit 0
                     &self,
                     _new_files: &crate::validators::EffectivePackage,
                     _base_files: Option<&crate::validators::EffectivePackage>,
-                    _ctx: ValidationCtx,
+                    _ctx: ValidationCtx<'_>,
                 ) -> Vec<Finding> {
                     vec![Finding::error("fake-rule", "fake problem".to_string())]
                 }
@@ -28205,7 +28205,7 @@ exit 0
                     &self,
                     _new_files: &crate::validators::EffectivePackage,
                     _base_files: Option<&crate::validators::EffectivePackage>,
-                    _ctx: ValidationCtx,
+                    _ctx: ValidationCtx<'_>,
                 ) -> Vec<Finding> {
                     vec![Finding::error(
                         "fake-rule",
@@ -28268,7 +28268,7 @@ exit 0
                     &self,
                     _new_files: &crate::validators::EffectivePackage,
                     _base_files: Option<&crate::validators::EffectivePackage>,
-                    _ctx: ValidationCtx,
+                    _ctx: ValidationCtx<'_>,
                 ) -> Vec<Finding> {
                     vec![Finding::warning(
                         "fake-rule",
@@ -28280,7 +28280,7 @@ exit 0
                     &self,
                     _new_files: &crate::validators::EffectivePackage,
                     _base_files: Option<&crate::validators::EffectivePackage>,
-                    _ctx: ValidationCtx,
+                    _ctx: ValidationCtx<'_>,
                 ) -> Vec<String> {
                     vec![
                         "skipped: fake-hostile: file foo\u{202e}\u{200b}bar.changes\ninjected"
@@ -28365,7 +28365,7 @@ exit 0
                     &self,
                     new_files: &crate::validators::EffectivePackage,
                     base_files: Option<&crate::validators::EffectivePackage>,
-                    _ctx: ValidationCtx,
+                    _ctx: ValidationCtx<'_>,
                 ) -> Vec<Finding> {
                     let mut seen = SEEN.lock().unwrap();
                     seen.extend(
