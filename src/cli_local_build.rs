@@ -50,6 +50,7 @@ use crate::local_build::{
 };
 use crate::obs::{DryRun, ObsClient};
 use crate::periodic::{self, PeriodicOs, PeriodicOutcome, PeriodicStatus};
+use crate::table::with_header;
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -832,10 +833,6 @@ fn periodic_os() -> Result<PeriodicOs, GeectlError> {
 
 /// Prepend the one-line coordinate header to a text rendering
 /// (design rule 1): `header` first, then the body unchanged.
-fn with_header(header: &str, text: String) -> String {
-    format!("{header}\n{text}")
-}
-
 /// A service run as text: the dry-run plan (image plus one argv
 /// line per planned service), or the run's per-service exit codes
 /// plus the image digest. An empty run reports that no services

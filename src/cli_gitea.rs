@@ -65,6 +65,7 @@ use crate::obs_name::valid_obs_name;
 use crate::plan::add_plan;
 use crate::plan::mutation_result;
 use crate::pull_request::{build_comment_body, PullRequestClient, PullRequestRef, ReviewComment};
+use crate::table::{render_table, with_header};
 use crate::url::{normalize_authority, sanitize_url_for_display, sanitize_url_for_error};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -542,7 +543,7 @@ pub fn run_gitea(
             });
             Ok((
                 payload,
-                with_header(&repo_list_header(&args), render_repositories(&repos)),
+                with_header(&repo_list_header(&args), render_repositories(&repos)?),
             ))
         }
         GiteaCommand::RepoSearch { query } => {
@@ -553,7 +554,7 @@ pub fn run_gitea(
             });
             Ok((
                 payload,
-                with_header(&repo_search_header(&query), render_repositories(&repos)),
+                with_header(&repo_search_header(&query), render_repositories(&repos)?),
             ))
         }
         GiteaCommand::Whoami => {
@@ -712,7 +713,7 @@ pub fn run_gitea(
                 payload,
                 with_header(
                     &format!("owner: {owner} repo: {repo}"),
-                    render_branches(&branches),
+                    render_branches(&branches)?,
                 ),
             ))
         }
@@ -835,7 +836,7 @@ pub fn run_gitea(
             });
             Ok((
                 payload,
-                with_header(&format!("owner: {owner} repo: {repo}"), render_tree(&tree)),
+                with_header(&format!("owner: {owner} repo: {repo}"), render_tree(&tree)?),
             ))
         }
         GiteaCommand::CommitStatuses { owner, repo, sha } => {
@@ -850,7 +851,7 @@ pub fn run_gitea(
                 payload,
                 with_header(
                     &format!("owner: {owner} repo: {repo} commit: {sha}"),
-                    render_commit_statuses(&statuses),
+                    render_commit_statuses(&statuses)?,
                 ),
             ))
         }
@@ -860,7 +861,7 @@ pub fn run_gitea(
         }
         GiteaCommand::TeamList { org } => {
             let teams = client.team_list(&org)?;
-            Ok(team_list_result(&org, &teams))
+            team_list_result(&org, &teams)
         }
         GiteaCommand::TeamListMembers { id } => {
             let members = client.team_list_members(id)?;
@@ -1457,10 +1458,6 @@ fn repo_fork_result_line(forked: Option<&GiteaRepository>, owner: &str, repo: &s
 
 /// Prepend the one-line coordinate header to a text rendering
 /// (design rule 1): `header` first, then the body unchanged.
-fn with_header(header: &str, text: String) -> String {
-    format!("{header}\n{text}")
-}
-
 /// The `repo-list` coordinate header: the filters given, or the
 /// token owner's own repos when neither is given.
 fn repo_list_header(args: &RepoListArgs) -> String {
@@ -1568,9 +1565,9 @@ fn render_whoami(user: &GiteaUser) -> String {
     lines.join("\n")
 }
 
-fn render_repositories(repositories: &[GiteaRepository]) -> String {
+fn render_repositories(repositories: &[GiteaRepository]) -> Result<String, GeectlError> {
     if repositories.is_empty() {
-        return "no repositories".to_string();
+        return Ok("no repositories".to_string());
     }
     let rows: Vec<Vec<String>> = repositories
         .iter()
@@ -1589,9 +1586,9 @@ fn render_repositories(repositories: &[GiteaRepository]) -> String {
     render_table(&["NAME", "DEFAULT BRANCH", "PRIVATE"], &rows)
 }
 
-fn render_branches(branches: &[GiteaBranch]) -> String {
+fn render_branches(branches: &[GiteaBranch]) -> Result<String, GeectlError> {
     if branches.is_empty() {
-        return "no branches".to_string();
+        return Ok("no branches".to_string());
     }
     let rows: Vec<Vec<String>> = branches
         .iter()
@@ -2288,14 +2285,14 @@ fn gitea_tree_entry_json(entry: &GiteaTreeEntry) -> Value {
 /// entry SHAs are server free text: terminal controls are stripped
 /// at the render, leaving a marker where characters were removed,
 /// and newlines are flattened — the table needs one line per entry.
-fn render_tree(tree: &GiteaTree) -> String {
+fn render_tree(tree: &GiteaTree) -> Result<String, GeectlError> {
     let mut text = format!("tree: {}", tree.sha);
     if tree.truncated {
         text.push_str("\ntruncated: yes");
     }
     if tree.entries.is_empty() {
         text.push_str("\nno entries");
-        return text;
+        return Ok(text);
     }
     let rows: Vec<Vec<String>> = tree
         .entries
@@ -2315,9 +2312,9 @@ fn render_tree(tree: &GiteaTree) -> String {
         .collect();
     text.push_str(&format!(
         "\n{}",
-        render_table(&["PATH", "MODE", "TYPE", "SIZE", "SHA"], &rows)
+        render_table(&["PATH", "MODE", "TYPE", "SIZE", "SHA"], &rows)?
     ));
-    text
+    Ok(text)
 }
 
 /// One commit status as JSON: the id, state, target URL,
@@ -2340,9 +2337,9 @@ fn commit_status_json(status: &GiteaCommitStatus) -> Value {
 /// description, and target URL are stripped at the render, leaving
 /// a marker where characters were removed: they are server free
 /// text and reach the terminal through this table.
-fn render_commit_statuses(statuses: &[GiteaCommitStatus]) -> String {
+fn render_commit_statuses(statuses: &[GiteaCommitStatus]) -> Result<String, GeectlError> {
     if statuses.is_empty() {
-        return "no statuses".to_string();
+        return Ok("no statuses".to_string());
     }
     let rows: Vec<Vec<String>> = statuses
         .iter()
@@ -2380,14 +2377,14 @@ fn maintainers_result(owner: &str, repo: &str, maintainership: &Maintainership) 
 /// team. A team carries its id, name, description, organization,
 /// and permission — the per-unit grants are repo-access detail,
 /// not the membership identity, and are not carried.
-fn team_list_result(org: &str, teams: &[GiteaTeam]) -> (Value, String) {
-    (
+fn team_list_result(org: &str, teams: &[GiteaTeam]) -> Result<(Value, String), GeectlError> {
+    Ok((
         json!({
             "org": org,
             "teams": teams.iter().map(gitea_team_json).collect::<Vec<_>>(),
         }),
-        with_header(&format!("org: {org}"), render_teams(teams)),
-    )
+        with_header(&format!("org: {org}"), render_teams(teams)?),
+    ))
 }
 
 /// A team as JSON: the id, name, description, organization, and
@@ -2408,9 +2405,9 @@ fn gitea_team_json(team: &GiteaTeam) -> Value {
 /// are stripped at the render, leaving a marker where characters
 /// were removed, then newlines are flattened — the table needs
 /// one line per team.
-fn render_teams(teams: &[GiteaTeam]) -> String {
+fn render_teams(teams: &[GiteaTeam]) -> Result<String, GeectlError> {
     if teams.is_empty() {
-        return "no teams".to_string();
+        return Ok("no teams".to_string());
     }
     let one_line = |value: &str| strip_terminal_controls_marked(value).replace('\n', " ");
     let rows: Vec<Vec<String>> = teams
@@ -2519,47 +2516,6 @@ fn maintainer_names_or_dash(info: &MaintainerInfo) -> String {
     } else {
         names.join(", ")
     }
-}
-
-/// Render rows as a space-aligned table with a header row. Widths are
-/// the widest value in the printed set, in characters.
-fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect();
-    for row in rows {
-        // A row longer than the headers would panic on the width
-        // lookup below; fail with a clear message instead of an
-        // index-out-of-bounds panic in the shipped binary.
-        assert_eq!(
-            row.len(),
-            headers.len(),
-            "row has {} cells, headers have {}",
-            row.len(),
-            headers.len()
-        );
-        for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(cell.chars().count());
-        }
-    }
-    let mut lines = vec![join_row(headers, &widths)];
-    for row in rows {
-        let cells: Vec<&str> = row.iter().map(String::as_str).collect();
-        lines.push(join_row(&cells, &widths));
-    }
-    lines.join("\n")
-}
-
-fn join_row(cells: &[&str], widths: &[usize]) -> String {
-    cells
-        .iter()
-        .enumerate()
-        .map(|(index, cell)| format!("{:<width$}", cell, width = widths[index]))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end()
-        .to_string()
 }
 
 /// The payload for a build-link comment: the reference, the
@@ -3841,7 +3797,7 @@ mod tests {
             sample_team(7, "factory-team", GiteaAccessMode::None),
             sample_team(8, "reviewers", GiteaAccessMode::Read),
         ];
-        let (payload, text) = team_list_result("pool", &teams);
+        let (payload, text) = team_list_result("pool", &teams).expect("table renders");
         assert_eq!(payload["org"], json!("pool"));
         assert_eq!(payload["teams"][0]["id"], json!(7));
         assert_eq!(payload["teams"][0]["name"], json!("factory-team"));
@@ -3866,7 +3822,7 @@ mod tests {
             "fa\u{1b}[2Jctory\nteam",
             GiteaAccessMode::Unknown("o\u{202e}wner".to_string()),
         )];
-        let (payload, text) = team_list_result("pool", &teams);
+        let (payload, text) = team_list_result("pool", &teams).expect("table renders");
         assert_eq!(payload["teams"][0]["name"], json!("fa\u{1b}[2Jctory\nteam"));
         assert_eq!(payload["teams"][0]["permission"], json!("o\u{202e}wner"));
         assert!(!text.contains('\u{1b}'), "text: {text}");
@@ -3880,7 +3836,7 @@ mod tests {
 
     #[test]
     fn team_list_result_empty_is_no_teams() {
-        let (payload, text) = team_list_result("pool", &[]);
+        let (payload, text) = team_list_result("pool", &[]).expect("table renders");
         assert_eq!(payload["teams"], json!([]));
         assert_eq!(text, "org: pool\nno teams");
     }
@@ -5370,7 +5326,7 @@ mod tests {
 
     #[test]
     fn render_commit_statuses_renders_a_table() {
-        let text = render_commit_statuses(&[sample_status()]);
+        let text = render_commit_statuses(&[sample_status()]).expect("table renders");
         assert_eq!(
             text,
             "CONTEXT STATE   DESCRIPTION     TARGET\nobs     success Build succeeded https://ci.example.org/1"
@@ -5387,7 +5343,7 @@ mod tests {
         let mut status = sample_status();
         status.description = "Build\nsucceeded".to_string();
         status.context = "ob\u{1b}[2Js".to_string();
-        let text = render_commit_statuses(&[status]);
+        let text = render_commit_statuses(&[status]).expect("table renders");
         assert_eq!(
             text,
             "CONTEXT STATE   DESCRIPTION     TARGET\nob…s    success Build succeeded https://ci.example.org/1"
@@ -5403,7 +5359,7 @@ mod tests {
         let mut status = sample_status();
         status.context = "o\u{202e}bs".to_string();
         status.description = "bu\u{1b}[2Jild\u{7} ok".to_string();
-        let text = render_commit_statuses(&[status]);
+        let text = render_commit_statuses(&[status]).expect("table renders");
         assert!(!text.contains('\u{1b}'), "text: {text}");
         assert!(!text.contains('\u{7}'), "text: {text}");
         assert!(!text.contains('\u{202e}'), "text: {text}");
@@ -5413,7 +5369,10 @@ mod tests {
 
     #[test]
     fn render_commit_statuses_empty_is_no_statuses() {
-        assert_eq!(render_commit_statuses(&[]), "no statuses");
+        assert_eq!(
+            render_commit_statuses(&[]).expect("table renders"),
+            "no statuses"
+        );
     }
 
     #[test]
@@ -5692,7 +5651,10 @@ mod tests {
     #[test]
     fn repo_tree_text_is_tree_sha_and_table() {
         let tree = tree_fixture();
-        let text = with_header("owner: openSUSE repo: Leap", render_tree(&tree));
+        let text = with_header(
+            "owner: openSUSE repo: Leap",
+            render_tree(&tree).expect("table renders"),
+        );
         assert_eq!(
             text,
             "owner: openSUSE repo: Leap\ntree: d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d\nPATH           MODE   TYPE SIZE SHA\n.gitea         040000 tree 0    d9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd\n.gitattributes 100644 blob 869  d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0"
@@ -5703,7 +5665,7 @@ mod tests {
     fn repo_tree_text_marks_a_truncated_listing() {
         let mut tree = tree_fixture();
         tree.truncated = true;
-        let text = render_tree(&tree);
+        let text = render_tree(&tree).expect("table renders");
         assert!(text.contains("truncated: yes"));
         assert!(
             text.contains("tree: d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d")
@@ -5718,7 +5680,7 @@ mod tests {
             truncated: false,
         };
         assert_eq!(
-            render_tree(&tree),
+            render_tree(&tree).expect("table renders"),
             "tree: d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d\nno entries"
         );
     }
@@ -5737,7 +5699,7 @@ mod tests {
             }],
             truncated: false,
         };
-        let text = render_tree(&tree);
+        let text = render_tree(&tree).expect("table renders");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
         assert!(text.contains("a\u{2026}red x"));
         assert!(text.contains("10 0\u{2026}644"));
@@ -5884,14 +5846,18 @@ mod tests {
 
     #[test]
     fn repositories_render_a_table_without_clone_urls() {
-        let text = render_repositories(&[sample_repository(), sample_fork()]);
+        let text =
+            render_repositories(&[sample_repository(), sample_fork()]).expect("table renders");
         assert!(text.contains("pool/systemd"));
         assert!(text.contains("alice/systemd"));
         assert!(!text.contains("src.opensuse.org"));
-        assert_eq!(render_repositories(&[]), "no repositories");
+        assert_eq!(
+            render_repositories(&[]).expect("table renders"),
+            "no repositories"
+        );
         // The fork parent is JSON-only: a fork-only list carries the
         // fork's own name and the PRIVATE column, never the parent.
-        let fork_only = render_repositories(&[sample_fork()]);
+        let fork_only = render_repositories(&[sample_fork()]).expect("table renders");
         assert!(fork_only.contains("alice/systemd"));
         assert!(!fork_only.contains("pool/systemd"));
         assert!(fork_only.contains("PRIVATE"));
@@ -5907,12 +5873,15 @@ mod tests {
         assert_eq!(repo_search_header("geectl"), "query: \"geectl\"");
         let text = with_header(
             &repo_search_header("geectl"),
-            render_repositories(&[sample_repository(), sample_fork()]),
+            render_repositories(&[sample_repository(), sample_fork()]).expect("table renders"),
         );
         assert!(text.starts_with("query: \"geectl\"\n"));
         assert!(text.contains("pool/systemd"));
         assert!(text.contains("alice/systemd"));
-        let empty = with_header(&repo_search_header("nobody"), render_repositories(&[]));
+        let empty = with_header(
+            &repo_search_header("nobody"),
+            render_repositories(&[]).expect("table renders"),
+        );
         assert_eq!(empty, "query: \"nobody\"\nno repositories");
         // A newline in the query cannot forge a second header line:
         // the header stays one line with the escape visible.
@@ -5934,7 +5903,7 @@ mod tests {
             "0123456789abcdef0123456789abcdef01234567"
         );
         assert_eq!(payload["protected"], true);
-        assert_eq!(render_branches(&[]), "no branches");
+        assert_eq!(render_branches(&[]).expect("table renders"), "no branches");
     }
 
     #[test]
@@ -6015,7 +5984,8 @@ mod tests {
         ] {
             assert!(text.contains(field), "repo text misses {field}:\n{text}");
         }
-        let text = render_repositories(&[sample_repository(), sample_fork()]);
+        let text =
+            render_repositories(&[sample_repository(), sample_fork()]).expect("table renders");
         for field in ["pool/systemd", "alice/systemd", "factory"] {
             assert!(
                 text.contains(field),
@@ -6025,7 +5995,7 @@ mod tests {
         assert!(!text.contains("src.opensuse.org"));
 
         let branch = sample_branch();
-        let text = render_branches(std::slice::from_ref(&branch));
+        let text = render_branches(std::slice::from_ref(&branch)).expect("table renders");
         assert!(text.contains("factory"));
         assert!(text.contains("0123456789abcdef0123456789abcdef01234567"));
         assert!(text.contains("yes"));

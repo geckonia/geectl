@@ -47,6 +47,7 @@ use crate::obs::{
     format_prjconf_report, prjconf_finding_line, prjconf_skipped_line, DryRun, ObsClient,
     PrjconfCleanResult, PrjconfFinding, PrjconfSeverity, PrjconfSkipped, PrjconfValidation,
 };
+use crate::table::with_header;
 use clap::Subcommand;
 use serde_json::{json, Value};
 
@@ -187,10 +188,6 @@ fn obs_client<'a>(
 
 /// Prepend the one-line coordinate header to a text rendering
 /// (design rule 1): `header` first, then the body unchanged.
-fn with_header(header: &str, text: String) -> String {
-    format!("{header}\n{text}")
-}
-
 fn validation_json(validation: &PrjconfValidation) -> Value {
     json!({
         "project": validation.project,

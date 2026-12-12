@@ -110,6 +110,7 @@ pub mod working_copy;
 
 pub(crate) mod git_runner;
 pub(crate) mod plan;
+pub(crate) mod table;
 #[cfg(test)]
 mod test_scan;
 pub(crate) mod text;

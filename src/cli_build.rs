@@ -65,6 +65,7 @@ use crate::obs::{
 use crate::obs_name::valid_obs_name;
 use crate::plan::mutation_result;
 use crate::rpm;
+use crate::table::with_header;
 use clap::{Args, Subcommand};
 use fs2::FileExt;
 use regex::Regex;
@@ -1836,10 +1837,6 @@ fn coordinates_header(command: &BuildCommand) -> String {
 }
 
 /// Prepend the coordinate header line to a renderer's text.
-fn with_header(header: &str, text: String) -> String {
-    format!("{header}\n{text}")
-}
-
 /// The build-control action a `rebuild-package`, `restart-build` or
 /// `abort-build` call performs.
 #[derive(Debug, Clone, Copy)]
