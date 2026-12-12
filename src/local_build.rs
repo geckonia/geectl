@@ -28282,8 +28282,10 @@ exit 0
                     _base_files: Option<&crate::validators::EffectivePackage>,
                     _ctx: ValidationCtx,
                 ) -> Vec<String> {
-                    vec!["skipped: fake-hostile: file foo\u{202e}\u{200b}bar.changes\ninjected"
-                        .to_string()]
+                    vec![
+                        "skipped: fake-hostile: file foo\u{202e}\u{200b}bar.changes\ninjected"
+                            .to_string(),
+                    ]
                 }
             }
             static HOSTILE_VALIDATOR: HostileWarningValidator = HostileWarningValidator;

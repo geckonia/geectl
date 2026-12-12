@@ -6023,9 +6023,7 @@ mod tests {
             None,
         );
         assert!(
-            text.contains(
-                "error: source-entry-unresolved: foo.spec: Source: a b c\u{2026}d e"
-            ),
+            text.contains("error: source-entry-unresolved: foo.spec: Source: a b c\u{2026}d e"),
             "live text carries the flattened finding: {text}"
         );
         assert!(
@@ -6458,9 +6456,7 @@ mod tests {
         let dry_run = DryRun::new(false);
         let text = forward_text(&result, &dry_run);
         assert!(
-            text.contains(
-                "error: source-entry-unresolved: foo.spec: Source: a b c\u{2026}d e"
-            ),
+            text.contains("error: source-entry-unresolved: foo.spec: Source: a b c\u{2026}d e"),
             "live text carries the flattened finding: {text}"
         );
         assert!(
@@ -6512,11 +6508,20 @@ mod tests {
     fn file_request_text_flattens_a_hostile_skipped_string() {
         let file = sample_file_args();
         let cves = parse_cves(&file);
-        let skipped = vec![
-            "skipped: changelog: file foo\u{202e}\u{200b}bar.changes\ninjected".to_string(),
-        ];
+        let skipped =
+            vec!["skipped: changelog: file foo\u{202e}\u{200b}bar.changes\ninjected".to_string()];
         let text = file_request_text(
-            Some("123"), None, None, &file, &cves, None, &[], &[], &[], &skipped, None,
+            Some("123"),
+            None,
+            None,
+            &file,
+            &cves,
+            None,
+            &[],
+            &[],
+            &[],
+            &skipped,
+            None,
         );
         assert!(
             text.contains("skipped: changelog: file foo\u{2026}bar.changes injected"),
@@ -6943,9 +6948,7 @@ mod tests {
             project: "openSUSE:Factory\u{202e}".to_string(),
             package: "foo\u{200b}".to_string(),
         };
-        let skipped = vec![
-            "skipped: changelog: file foo\u{202e}\u{200b}bar.changes".to_string(),
-        ];
+        let skipped = vec!["skipped: changelog: file foo\u{202e}\u{200b}bar.changes".to_string()];
         let value = file_request_json(
             Some("123"),
             None,

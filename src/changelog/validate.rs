@@ -700,9 +700,7 @@ pub fn validate(
         let Some(entry) = newest_entry(file) else {
             continue;
         };
-        let spec = parsed
-            .spec_for_changes(changes_name)
-            .map(|(_, spec)| spec);
+        let spec = parsed.spec_for_changes(changes_name).map(|(_, spec)| spec);
         let target_spec = target_parsed
             .as_ref()
             .and_then(|parsed| parsed.spec_for_changes(changes_name))
@@ -8252,8 +8250,11 @@ mod tests {
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
         assert!(
-            report.findings.iter().any(|finding| finding.rule == Rule::UpstreamReleases
-                && finding.message.contains("older than")),
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == Rule::UpstreamReleases
+                    && finding.message.contains("older than")),
             "findings: {:?}",
             report.findings
         );
