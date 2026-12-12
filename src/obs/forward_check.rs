@@ -667,7 +667,7 @@ impl<'a> Checker<'a> {
         }
         let (own, accepted) = self.one()?;
         if let Some(own) = own {
-            if matches!(own.state, RequestState::New | RequestState::Review) {
+            if own.state.is_open() {
                 return Ok(self.result(
                     ForwardCheckVerdict::NotLanded,
                     format!("{} {}", own.id, own.state.as_str()),
@@ -724,19 +724,12 @@ impl<'a> Checker<'a> {
         if let Some(result) = self.cut_off_if_interrupted() {
             return Ok(result);
         }
-        let reqs = self.forwards(
-            vec![
-                RequestState::New,
-                RequestState::Review,
-                RequestState::Declined,
-            ],
-            None,
-        )?;
+        let reqs = self.forwards(RequestState::open_or_declined_states(), None)?;
         for request in &reqs {
             if let Some(result) = self.cut_off_if_interrupted() {
                 return Ok(result);
             }
-            if matches!(request.state, RequestState::New | RequestState::Review) {
+            if request.state.is_open() {
                 let current = self.carries(&devel, request.rev.as_deref())?;
                 let age = if current { "current" } else { "stale" };
                 if request.creator == self.user {

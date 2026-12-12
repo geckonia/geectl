@@ -18,7 +18,7 @@ use super::parse_search_matches;
 use super::parse_status_invoked;
 use super::parse_status_ok;
 use super::quoted_attr_value;
-use super::request::xpath_string_literal;
+use super::request::{xpath_string_literal, RequestState};
 use super::single_element_text;
 use super::tag_attr;
 use super::valid_attribute_name;
@@ -5958,7 +5958,8 @@ impl<'a> ObsClient<'a> {
         // filter server-side — that is a follow-up, not this change;
         // the client-side filter stays as defence-in-depth.
         let match_expr = format!(
-            "action/target/@package='{package}' and (state/@name='new' or state/@name='review')"
+            "action/target/@package='{package}' and {}",
+            RequestState::states_xpath(RequestState::OPEN_STATES)
         );
         Ok(build_url(
             &self.base,
@@ -6010,7 +6011,8 @@ impl<'a> ObsClient<'a> {
             }
         }
         let match_expr = format!(
-            "action[source/@project='{source_project}' and source/@package='{source_package}' and target/@project='{target_project}' and target/@package='{target_package}'] and (state/@name='new' or state/@name='review')"
+            "action[source/@project='{source_project}' and source/@package='{source_package}' and target/@project='{target_project}' and target/@package='{target_package}'] and {}",
+            RequestState::states_xpath(RequestState::OPEN_STATES)
         );
         Ok(build_url(
             &self.base,

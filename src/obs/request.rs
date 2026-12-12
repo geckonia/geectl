@@ -290,6 +290,57 @@ impl RequestState {
         }
     }
 
+    /// The states in which a request is still open: filed and
+    /// awaiting a decision. The single home for the open rule —
+    /// the `matches!` spellings, the search-default vecs, and the
+    /// XPath strings all read from here, so a new open state lands
+    /// in every spelling at once.
+    pub const OPEN_STATES: &'static [RequestState] = &[RequestState::New, RequestState::Review];
+
+    /// Whether this state is open: the request is filed and
+    /// awaiting a decision (`new` or `review`).
+    pub fn is_open(&self) -> bool {
+        Self::OPEN_STATES.contains(self)
+    }
+
+    /// Whether this state is final: the request is closed for good
+    /// (superseded, accepted, revoked, or deleted). Declined is
+    /// neither open nor final: a declined request is decided, but
+    /// the already-closed skip names only the four states above,
+    /// so a declined request is still superseded rather than
+    /// skipped.
+    pub fn is_final(&self) -> bool {
+        matches!(
+            self,
+            RequestState::Superseded
+                | RequestState::Accepted
+                | RequestState::Revoked
+                | RequestState::Deleted
+        )
+    }
+
+    /// The XPath `match` fragment selecting requests in `states` —
+    /// `(state/@name='new' or state/@name='review')` for the open
+    /// states. Built from the enum spellings, so a new state
+    /// reaches every search string with the enum instead of a
+    /// copied literal.
+    pub fn states_xpath(states: &[RequestState]) -> String {
+        let parts: Vec<String> = states
+            .iter()
+            .map(|state| format!("state/@name='{}'", state.as_str()))
+            .collect();
+        format!("({})", parts.join(" or "))
+    }
+
+    /// The states a default request search lists: the open states
+    /// plus declined — a declined request is decided, not open,
+    /// but still listed, so a default search sees it.
+    pub fn open_or_declined_states() -> Vec<RequestState> {
+        let mut states = Self::OPEN_STATES.to_vec();
+        states.push(RequestState::Declined);
+        states
+    }
+
     /// Parse a state name the server sent. None for anything else:
     /// an unknown state is a server shape change, not a state the
     /// library can act on.
@@ -2977,14 +3028,8 @@ impl RequestSearch {
             // states a request can still be reviewed in: a declined
             // or accepted request keeps its open reviews, so it is
             // not awaiting review.
-            None if !self.reviewers.is_empty() => {
-                vec![RequestState::New, RequestState::Review]
-            }
-            None => vec![
-                RequestState::New,
-                RequestState::Review,
-                RequestState::Declined,
-            ],
+            None if !self.reviewers.is_empty() => RequestState::OPEN_STATES.to_vec(),
+            None => RequestState::open_or_declined_states(),
         };
         if !states.is_empty() {
             let values: Vec<String> = states
@@ -3227,7 +3272,7 @@ impl<'a> ObsClient<'a> {
     /// search, shared by the id list and the creator-partitioned
     /// list, so both read the same server state.
     fn search_action_request_body(&self, target: &ActionTarget<'_>) -> Result<String, GeectlError> {
-        let states = "(state/@name='new' or state/@name='review')";
+        let states = RequestState::states_xpath(RequestState::OPEN_STATES);
         let mut action_parts: Vec<String> = Vec::new();
         if let Some(source_project) = target.source_project {
             if !valid_obs_name(source_project) {
@@ -3366,7 +3411,7 @@ impl<'a> ObsClient<'a> {
         source_project: &str,
         source_package: Option<&str>,
     ) -> Result<Vec<String>, GeectlError> {
-        let states = "(state/@name='new' or state/@name='review')";
+        let states = RequestState::states_xpath(RequestState::OPEN_STATES);
         if !valid_obs_name(source_project) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -3682,7 +3727,8 @@ impl<'a> ObsClient<'a> {
             }
         }
         let match_expr = format!(
-            "(action/source/@project='{project}' and action/source/@package='{package}' or action/target/@project='{project}' and action/target/@package='{package}') and (state/@name='new' or state/@name='review' or state/@name='declined')"
+            "(action/source/@project='{project}' and action/source/@package='{package}' or action/target/@project='{project}' and action/target/@package='{package}') and {}",
+            RequestState::states_xpath(&RequestState::open_or_declined_states())
         );
         Ok(build_url(
             &self.base,
@@ -3736,7 +3782,7 @@ impl<'a> ObsClient<'a> {
     /// without `_scmsync.obsinfo`, whose content changes while
     /// the sources stay the same commit.
     pub fn request_staleness(&self, request: &Request) -> RequestStaleness {
-        if !matches!(request.state.name, RequestState::New | RequestState::Review) {
+        if !request.state.name.is_open() {
             return RequestStaleness {
                 verdict: RequestStalenessVerdict::NotChecked,
                 actions: Vec::new(),
@@ -6079,7 +6125,8 @@ mod tests {
         target_package: &str,
     ) -> String {
         let match_expr = format!(
-            "(state/@name='new' or state/@name='review') and action/@type='submit' and action[source/@project='{source_project}' and source/@package='{source_package}' and target/@project='{target_project}' and target/@package='{target_package}']"
+            "{} and action/@type='submit' and action[source/@project='{source_project}' and source/@package='{source_package}' and target/@project='{target_project}' and target/@package='{target_package}']",
+            RequestState::states_xpath(RequestState::OPEN_STATES)
         );
         build_url(
             "https://api.opensuse.org",
@@ -10026,6 +10073,49 @@ description</description>
             assert_eq!(RequestState::parse(name), Some(state));
         }
         assert_eq!(RequestState::parse("exploded"), None);
+    }
+
+    #[test]
+    fn request_state_open_and_final_partition() {
+        // The open rule lives on the enum: new and review are open,
+        // the four closed states are final, and declined is neither
+        // — decided, but still superseded rather than skipped.
+        for state in [
+            RequestState::New,
+            RequestState::Review,
+            RequestState::Accepted,
+            RequestState::Declined,
+            RequestState::Revoked,
+            RequestState::Superseded,
+            RequestState::Deleted,
+        ] {
+            assert_eq!(
+                state.is_open(),
+                matches!(state, RequestState::New | RequestState::Review)
+            );
+            assert_eq!(
+                state.is_final(),
+                matches!(
+                    state,
+                    RequestState::Superseded
+                        | RequestState::Accepted
+                        | RequestState::Revoked
+                        | RequestState::Deleted
+                )
+            );
+        }
+        assert_eq!(
+            RequestState::OPEN_STATES,
+            &[RequestState::New, RequestState::Review]
+        );
+        assert_eq!(
+            RequestState::states_xpath(RequestState::OPEN_STATES),
+            "(state/@name='new' or state/@name='review')"
+        );
+        assert_eq!(
+            RequestState::states_xpath(&RequestState::open_or_declined_states()),
+            "(state/@name='new' or state/@name='review' or state/@name='declined')"
+        );
     }
 
     #[test]
