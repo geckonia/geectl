@@ -22,6 +22,7 @@ use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{valid_obs_name, valid_role_name, RoleKind};
 use crate::plan::plan_bypass_suffix;
+use crate::spec::spec_tag;
 use crate::url::build_url;
 use crate::url::normalize_repo_url;
 use crate::xml::skip_xml_prolog;
@@ -921,20 +922,6 @@ fn parse_spec_meta(spec: &str) -> SpecMeta {
         url: url.filter(|v| !v.is_empty()),
         description: description.filter(|v| !v.is_empty()),
     }
-}
-
-/// The value of a spec tag on `line` (`Summary: value`, whitespace
-/// allowed before the colon, case insensitive), or None when the
-/// line is not that tag. The tag must start the line, like osc's
-/// `^Summary` match.
-fn spec_tag(line: &str, tag: &str) -> Option<String> {
-    let head = line.get(..tag.len())?;
-    if !head.eq_ignore_ascii_case(tag) {
-        return None;
-    }
-    let rest = line[tag.len()..].trim_start();
-    let value = rest.strip_prefix(':')?;
-    Some(value.trim().to_string())
 }
 
 /// True when `line` starts the `%changelog` section: the prose
