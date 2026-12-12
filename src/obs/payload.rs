@@ -11226,6 +11226,27 @@ mod tests {
         assert_eq!(info.name.as_deref(), Some("bar"));
         assert_eq!(info.requires, ["one", "two"]);
         assert_eq!(info.other_names, ["baz"]);
+        // The listed-spec reads ride `get_bytes`, like the
+        // package-named one: they are canned with `with_get`,
+        // which answers either route, so only the call log pins
+        // it.
+        for url in [
+            "https://api.opensuse.org/source/devel:languages:python/foo/bar.spec",
+            "https://api.opensuse.org/source/devel:languages:python/foo/baz.spec",
+        ] {
+            assert!(
+                http.get_bytes_calls()
+                    .iter()
+                    .any(|(called, _)| called == url),
+                "the listed-spec read of {url} rides get_bytes: {:?}",
+                http.get_bytes_calls()
+            );
+            assert!(
+                !http.get_calls().iter().any(|(called, _)| called == url),
+                "the listed-spec read of {url} must not ride get: {:?}",
+                http.get_calls()
+            );
+        }
     }
 
     /// A `.changes` file carrying one new entry over the base, for
@@ -11401,6 +11422,29 @@ mod tests {
                 seen.iter()
                     .any(|(s, n, c)| s == side && n == name && c.contains("- Update to 2.0")),
                 "registry saw ({side}, {name}) with the entry: {seen:?}"
+            );
+        }
+        // The `.spec` / `.changes` reads ride `get_bytes`, not
+        // `get`: a canned string body is the same response either
+        // way, so only the call log pins the routing — a `get`
+        // regression would otherwise pass silently.
+        for url in [
+            "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+            "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+        ] {
+            assert!(
+                http.get_bytes_calls()
+                    .iter()
+                    .any(|(called, _)| called == url),
+                "the validator read of {url} rides get_bytes: {:?}",
+                http.get_bytes_calls()
+            );
+            assert!(
+                !http.get_calls().iter().any(|(called, _)| called == url),
+                "the validator read of {url} must not ride get: {:?}",
+                http.get_calls()
             );
         }
     }
