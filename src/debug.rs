@@ -1118,6 +1118,17 @@ Host: api.opensuse.org";
     }
 
     #[test]
+    fn flatten_one_line_flattens_all_four_line_breaks() {
+        // The marked strip keeps newlines and tabs, and U+2028/29
+        // are not stripped at all: the flatten step turns all
+        // four into spaces, and the strip still marks a removed
+        // escape sequence.
+        assert_eq!(flatten_one_line("a\nb\tc\u{2028}d\u{2029}e"), "a b c d e");
+        assert_eq!(flatten_one_line("a\u{1b}[2Jb"), "a…b");
+        assert_eq!(flatten_one_line("plain"), "plain");
+    }
+
+    #[test]
     fn body_preview_never_dumps_binary_bodies() {
         let body = "ok\0binary";
         assert_eq!(format_body_preview(body), "<binary body, 9 bytes>");

@@ -8276,6 +8276,21 @@ mod tests {
     }
 
     #[test]
+    fn render_table_flattens_a_cell_to_one_line() {
+        // A cell carrying a newline, a tab, and U+2028/29
+        // renders as one line: the row layout holds, and the
+        // width measures the flattened cell.
+        let text = render_table(
+            &["ID", "STATE"],
+            &[vec![
+                "a\u{2028}b\nc\td\u{2029}e".to_string(),
+                "x".to_string(),
+            ]],
+        );
+        assert_eq!(text, "ID        STATE\na b c d e x");
+    }
+
+    #[test]
     fn cat_parses_positionals_and_optional_rev() {
         let parsed = parse(&[
             "geectl",

@@ -69,7 +69,9 @@
 use crate::auth::{obs_alias_vars, snapshot_env, OBS_USERNAME_VAR};
 use crate::cli::CommandOutput;
 use crate::cli_gitea::gitea_client;
-use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
+use crate::debug::{
+    flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked, Debug,
+};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
 use crate::http::{HttpClient, Timeout, UreqClient};
@@ -3895,8 +3897,8 @@ fn render_comments_text(id: &str, comments: &[RequestComment]) -> String {
         if let Some(diff) = &comment.diff {
             line.push_str(&format!(
                 " on {} {}:{}",
-                strip_terminal_controls_marked(&diff.target),
-                strip_terminal_controls_marked(&diff.file),
+                flatten_one_line(&diff.target),
+                flatten_one_line(&diff.file),
                 diff.line
             ));
         }
@@ -4903,6 +4905,19 @@ mod tests {
     }
 
     #[test]
+    fn render_table_flattens_a_cell_to_one_line() {
+        // A cell carrying a newline, a tab, and U+2028 renders
+        // as one line: the row layout holds, and the width
+        // measures the flattened cell.
+        let text = render_table(
+            &["ID", "STATE"],
+            &[vec!["a\u{2028}b\nc\td".to_string(), "x".to_string()]],
+        )
+        .expect("table renders");
+        assert_eq!(text, "ID      STATE\na b c d x");
+    }
+
+    #[test]
     fn party_less_role_actions_name_the_unknown_party() {
         assert_eq!(
             action_summary(&RequestAction::AddRole {
@@ -4951,6 +4966,31 @@ mod tests {
         assert!(text.contains("a reply"));
         assert!(text.contains("(reply to 1)"));
         assert_eq!(render_comments_text("42", &[]), "no comments on request 42");
+    }
+
+    #[test]
+    fn comments_text_flattens_a_diff_anchor_to_one_line() {
+        // A diff anchor carrying U+2028 stays on the comment's
+        // line: the anchor renders through the same one-line
+        // flattening as the table cells.
+        use crate::obs::request::{DiffAnchor, RequestComment};
+        let comments = [RequestComment {
+            id: 1,
+            who: "alice".to_string(),
+            when: "2026-12-12".to_string(),
+            parent_id: None,
+            body: "see this".to_string(),
+            diff: Some(DiffAnchor {
+                target: "home:alice\u{2028}foo".to_string(),
+                file: "foo.spec".to_string(),
+                line: 3,
+            }),
+        }];
+        let text = render_comments_text("42", &comments);
+        assert_eq!(
+            text,
+            "id: 42\ncomment 1 by alice at 2026-12-12 on home:alice foo foo.spec:3: see this"
+        );
     }
 
     #[test]
