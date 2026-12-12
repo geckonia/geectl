@@ -8781,6 +8781,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_directory_rev_rejects_space_before_self_closing_slash() {
+        // The slash must directly precede `>`: `<directory .../ >`
+        // is not self-closing, it is malformed — the server never
+        // emits that form. The tight form still reads.
+        assert!(parse_directory_rev(
+            "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" / >"
+        )
+        .is_err());
+        assert_eq!(
+            parse_directory_rev(
+                "<directory name=\"srcpkg\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" />"
+            )
+            .unwrap(),
+            (
+                Some("42".to_string()),
+                None,
+                Some("ffffffffffffffffffffffffffffffff".to_string()),
+            )
+        );
+    }
+
+    #[test]
     fn parse_directory_rev_accepts_an_xml_prolog() {
         // The server may emit an XML prolog before the directory
         // element; the result is the same as without one.

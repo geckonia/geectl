@@ -14641,6 +14641,43 @@ exit 0
         }
 
         #[test]
+        fn build_container_timeout_error_names_the_budget() {
+            // A command that outruns its budget is killed and
+            // reported with the budget it had: the timeout message
+            // names the seconds, so a timeout reads as a spent
+            // budget rather than a hung engine.
+            let dir = TempDir::new();
+            let opts = PodmanStubOpts {
+                engine_sleeps: true,
+                ..PodmanStubOpts::new(true)
+            };
+            let (podman, _, _) = stub_podman_opts(dir.path(), opts);
+            let setup = Setup::new();
+            let client = setup.client();
+            let vertical = vertical(&client, dir.path(), podman);
+            let workdir = dir.path().join("workdir");
+            fs::create_dir_all(&workdir).unwrap();
+            let root = dir.path().join("root");
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let build = BuildContainer::start(&vertical, &workdir, &root, false, deadline).unwrap();
+            let soon = std::time::Instant::now() + Duration::from_secs(2);
+            let err = build.exec(&["build".to_string()], soon).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::BuildTimeout);
+            assert!(
+                err.context
+                    .contains("build container command timed out after"),
+                "got: {}",
+                err.context
+            );
+            assert!(
+                err.context
+                    .contains("s: build; the build container was killed"),
+                "got: {}",
+                err.context
+            );
+        }
+
+        #[test]
         fn validate_build_request_rejects_a_bad_alternative_project() {
             let dir = TempDir::new();
             let source = write_source(dir.path(), "foo.spec");

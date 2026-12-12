@@ -124,6 +124,12 @@ pub(crate) fn extract_spec_version(spec_text: &str) -> Option<String> {
 
 /// Parse a spec file's text, up to `%changelog`: the prose after
 /// it carries no tags.
+///
+/// The tag reads are case-sensitive, except the URL: a lowercase
+/// `name:` / `version:` / `source:` tag is not read, so a spec that
+/// only spells its tags lowercase has no name, version, or source
+/// here — the validator reads tags the same way, so the two agree.
+/// The URL read is case-insensitive (see [`spec_tag`]).
 pub fn parse_spec(text: &str) -> SpecInfo {
     let mut info = SpecInfo::default();
     // The `%if` / `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos`
@@ -754,6 +760,25 @@ mod tests {
         let info =
             parse_spec("Name: foo\n%changelog\n- Update to 2.0\n- URL: https://example.com/evil\n");
         assert_eq!(info.url, None);
+    }
+
+    #[test]
+    fn parse_spec_ignores_lowercase_tags_except_url() {
+        // The tag reads are case-sensitive, except the URL: a
+        // lowercase `name:` / `version:` / `source:` tag is not
+        // read — the validator reads tags the same way, so a spec
+        // that only spells its tags lowercase has no name, version,
+        // or source here. The URL read stays case-insensitive, like
+        // rpm and osc.
+        let info = parse_spec(
+            "name: foo\nversion: 2.0\nlicense: GPL-3.0-only\nsource0: foo-1.0.tar.gz\nurl: https://example.com/foo\n",
+        );
+        assert_eq!(info.name, None);
+        assert_eq!(info.version, None);
+        assert_eq!(info.license, None);
+        assert_eq!(info.source0, None);
+        assert!(info.sources.is_empty());
+        assert_eq!(info.url.as_deref(), Some("https://example.com/foo"));
     }
 
     #[test]

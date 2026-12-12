@@ -1148,9 +1148,11 @@ pub(crate) fn open_xml_document<'a>(
     };
     let open_tag = &after_open[..end];
     let after_tag = &after_open[end + 1..];
-    if open_tag.trim_end().ends_with('/') {
-        // Self-closing root: no children, and nothing but whitespace
-        // may follow the tag.
+    if open_tag.ends_with('/') {
+        // Self-closing root: the slash directly precedes `>` — a
+        // space between the slash and `>` is not self-closing.
+        // No children, and nothing but whitespace may follow
+        // the tag.
         if !after_tag.trim().is_empty() {
             return Err(malformed());
         }

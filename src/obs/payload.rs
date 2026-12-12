@@ -5178,10 +5178,10 @@ impl<'a> SrFiling<'a> {
     /// target fails even though the goal — the target closed — is
     /// met, and aborting on it would leave the rest of the list
     /// open. The re-read decides, not the error text: a failure
-    /// whose target still reads open aborts the list, naming the
-    /// new id, the id that failed, and every id still open (the
-    /// failed one plus the ones not yet attempted), so the caller
-    /// finishes the supersede manually.
+    /// whose target is not in a final state aborts the list, naming
+    /// the new id, the id that failed, and every id not yet
+    /// superseded (the failed one plus the ones not yet attempted),
+    /// so the caller finishes the supersede manually.
     /// One post-create sweep for one search target: re-read the open
     /// requests for the target once, with their creators, and
     /// partition them — own ones older than the new filing queue for
@@ -5284,7 +5284,7 @@ impl<'a> SrFiling<'a> {
                     return Err(GeectlError::new(
                         err.kind(),
                         format!(
-                            "filed {kind} {new_id} but could not supersede {old_id}: {}; {kind}s {} are still open — supersede them manually with the new id",
+                            "filed {kind} {new_id} but could not supersede {old_id}: {}; {kind}s {} still need superseding — supersede them manually with the new id",
                             err.context,
                             remaining.join(", ")
                         ),
@@ -5314,7 +5314,7 @@ impl<'a> SrFiling<'a> {
     /// already queued — and the error names the new request and
     /// says how to converge. When the queued supersede itself
     /// fails, its error stands: it names the new id and the ids
-    /// still open, which is what the caller must act on. The
+    /// still to supersede, which is what the caller must act on. The
     /// report wording is built by the caller: with token
     /// credentials a re-run cannot converge, so the incident's
     /// token branch names the search that lists the open incidents
@@ -15663,6 +15663,65 @@ mod tests {
         // All three POSTs were attempted: the filing plus both
         // supersedes, in order.
         assert_eq!(http.post_calls().len(), 3);
+    }
+
+    #[test]
+    fn file_live_supersede_failure_on_declined_id_does_not_claim_still_open() {
+        // The second supersede fails and the re-read shows the
+        // failed id declined: declined is not final, so the list
+        // still aborts — but the error must not call the remaining
+        // ids "still open", since the failed one is declined.
+        let http = FakeHttp::new();
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let search_url = obs
+            .search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
+            .unwrap();
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:scarabeus_iv",
+            "foo",
+            "2.0",
+            "devel:languages:python",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+                &search_url,
+                "<collection matches=\"2\"><request id=\"1398492\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request><request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"new\" /></request></collection>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request?cmd=create&addrevision=1",
+                "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1398492?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"ok\" />",
+            )
+            .with_post(
+                "https://api.opensuse.org/request/1398493?cmd=changestate&newstate=superseded&superseded_by=1400001",
+                "<status code=\"not_found\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/request/1398493?withhistory=1",
+                "<request id=\"1398493\" creator=\"scarabeus_iv\"><action type=\"submit\"><source project=\"home:scarabeus_iv\" package=\"foo\" /><target project=\"devel:languages:python\" package=\"foo\" /></action><state name=\"declined\" who=\"alice\" when=\"2026-11-24T00:00:00Z\" /><description>Update foo</description></request>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let filing = SrFiling::new(&obs, &dry);
+        let err = filing.file(&payload()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("1400001"), "error names the new id");
+        assert!(err.context.contains("1398493"), "error names the failed id");
+        assert!(
+            !err.context.contains("still open"),
+            "a declined id is not still open: {}",
+            err.context
+        );
+        assert!(
+            err.context.contains("still need superseding"),
+            "error names what remains: {}",
+            err.context
+        );
     }
 
     #[test]
