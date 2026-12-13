@@ -1597,7 +1597,7 @@ impl<'a> PullRequestClient<'a> {
     /// `reviews: []` means "no reviews" on both arms. The OBS
     /// arm also resolves each action's target revision — the target
     /// package's current srcmd5 at read time — so a consumer pins
-    /// what was reviewed instead of re-reading the target later; a
+    /// the target as of this read instead of re-reading the target later; a
     /// target without a package, or one whose revision cannot be
     /// read, keeps `commit: None`.
     pub fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
