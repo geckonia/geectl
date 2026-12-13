@@ -315,6 +315,44 @@ impl<'a> ObsClient<'a> {
         checker.decide()
     }
 
+    /// Does the source tree of `project`/`package` at revision `rev` still carry the package's current files?
+    /// A revision equal to the current srcmd5 does; any other revision is read at that revision and compared
+    /// by expanded files, link-expansion-aware, so a decline against an unchanged tree still applies even
+    /// when the revision number moved. No revision, or an absent package, is not carried. An unparsable
+    /// revision, or a revision the source listing cannot be read at, fails closed instead of guessing.
+    pub fn source_revision_carries_current(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<bool, GeectlError> {
+        for (label, value) in [("project", project), ("package", package)] {
+            if !valid_obs_name(value) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid OBS {label} name: {value:?}"),
+                ));
+            }
+        }
+        // The comparison never consults the interruption flag or
+        // the maintainership reader: only the two tree reads run,
+        // so both stay unset here.
+        let interrupted = AtomicBool::new(false);
+        let mut checker = Checker {
+            obs: self,
+            reader: None,
+            user: "",
+            project,
+            package,
+            rev_trees: HashMap::new(),
+            interrupted: &interrupted,
+        };
+        let Some(devel) = checker.expanded_tree(project, package, None)? else {
+            return Ok(false);
+        };
+        checker.carries(&devel, rev)
+    }
+
     /// The (project, package) pairs your requests were accepted
     /// into since `since` (`YYYY-MM-DD`): the `--mine` listing.
     /// A request counts when its last state change is at or after
@@ -3226,6 +3264,75 @@ mod tests {
             .expect("expansion succeeds")
             .expect("package present");
         assert!(!checker.carries(&devel, Some(OTHER_MD5)).unwrap());
+    }
+
+    #[test]
+    fn source_revision_carries_current_when_rev_equals_current_srcmd5() {
+        // The forward's revision is the devel srcmd5, so the
+        // comparison takes the shortcut and never reads at the
+        // revision: only the current listing is stubbed, and a
+        // read at the revision would fail on the unstubbed URL.
+        let listing = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
+        );
+        let http = FakeHttp::new().with_get(&directory_url(PROJECT, PACKAGE), &listing);
+        let client = obs_client(&http);
+        assert!(client
+            .source_revision_carries_current(PROJECT, PACKAGE, Some(DEVEL_SRCMD5))
+            .unwrap());
+    }
+
+    #[test]
+    fn source_revision_carries_current_when_rev_files_match() {
+        // The forward's revision is not the devel srcmd5, so the
+        // tree is read at that revision and compared by files: the
+        // same (name, md5) set is carried even though the revision
+        // number moved.
+        let current = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
+        );
+        let at_rev = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="1" vrev="1" srcmd5="{OTHER_MD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
+        );
+        let http = FakeHttp::new()
+            .with_get(&directory_url(PROJECT, PACKAGE), &current)
+            .with_get(&directory_rev_url(PROJECT, PACKAGE, OTHER_MD5), &at_rev);
+        let client = obs_client(&http);
+        assert!(client
+            .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
+            .unwrap());
+    }
+
+    #[test]
+    fn source_revision_carries_current_when_rev_files_differ() {
+        // The forward's revision holds a different spec md5, so
+        // the decline's tree is gone: the revision is not carried.
+        let current = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
+        );
+        let at_rev = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="1" vrev="1" srcmd5="{OTHER_MD5}"><entry name="python-foo.spec" md5="33333333333333333333333333333333" size="120" mtime="1700000000"/></directory>"#
+        );
+        let http = FakeHttp::new()
+            .with_get(&directory_url(PROJECT, PACKAGE), &current)
+            .with_get(&directory_rev_url(PROJECT, PACKAGE, OTHER_MD5), &at_rev);
+        let client = obs_client(&http);
+        assert!(!client
+            .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
+            .unwrap());
+    }
+
+    #[test]
+    fn source_revision_carries_current_without_a_revision() {
+        // No revision to compare against: nothing is carried.
+        let listing = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
+        );
+        let http = FakeHttp::new().with_get(&directory_url(PROJECT, PACKAGE), &listing);
+        let client = obs_client(&http);
+        assert!(!client
+            .source_revision_carries_current(PROJECT, PACKAGE, None)
+            .unwrap());
     }
 
     #[test]
