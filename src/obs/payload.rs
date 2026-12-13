@@ -6423,7 +6423,7 @@ impl<'a> SrFiling<'a> {
                 }
                 None if self.dry_run.enabled() => {
                     return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
+                        ErrorKind::MissingCredentials,
                         format!(
                             "refusing to plan change devel for {}/{} to {}/{}: the git-backed status of the source package cannot be determined without credentials, so this dry-run cannot prove the live run would file it",
                             payload.source_project,
@@ -21124,7 +21124,7 @@ mod tests {
         )
         .expect("test change devel payload");
         let err = filing.file_change_devel(&payload).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains(
                 "refusing to plan change devel for devel:openSUSE:Factory/hwdata to openSUSE:Factory/hwdata: the git-backed status of the source package cannot be determined without credentials"

@@ -86,7 +86,7 @@ impl<'a> ObsClient<'a> {
                 })
             }
             Credentials::SshKey { .. } => Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
             )),
         }
@@ -110,7 +110,7 @@ impl<'a> ObsClient<'a> {
                 })
             }
             Credentials::SshKey { .. } => Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
             )),
         }
@@ -150,24 +150,38 @@ mod tests {
 
     #[test]
     fn with_credentials_rejects_ssh_key_only() {
-        // An SSH key cannot authenticate an HTTP request, so it is
-        // refused at construction. Basic, Bearer, and None are
-        // accepted.
+        // An SSH key alone cannot authenticate an HTTP request, so it
+        // is refused at construction - as MissingCredentials per the
+        // boundary in error.rs (a configured credential that cannot
+        // authenticate this arm), not ConfigError. Basic, Bearer, and
+        // None are accepted.
         let http = FakeHttp::new();
         assert!(ObsClient::with_credentials(
             &http,
             Credentials::Bearer {
-                token: "tok3n".to_string()
-            }
+                token: "token".to_string(),
+            },
         )
         .is_ok());
-        assert!(ObsClient::with_credentials(
+        let err = ObsClient::with_credentials(
             &http,
             Credentials::SshKey {
                 path: std::path::PathBuf::from("/home/user/.ssh/id_ed25519"),
-            }
+            },
         )
-        .is_err());
+        .err()
+        .expect("an SSH-key-only client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let err = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::SshKey {
+                path: std::path::PathBuf::from("/home/user/.ssh/id_ed25519"),
+            },
+        )
+        .err()
+        .expect("an SSH-key-only client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(ObsClient::with_credentials(&http, basic_credentials()).is_ok());
         assert!(ObsClient::with_credentials(&http, Credentials::None).is_ok());
     }
