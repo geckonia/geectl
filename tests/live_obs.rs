@@ -5717,6 +5717,111 @@ fn create_path_target(client: &ObsClient<'_>, base: &str) -> String {
     target
 }
 
+#[test]
+fn live_ptf_create_uploads_the_pinned_patch_once() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let client = live_client_authed(&base);
+    let mode = DryRun::new(false);
+    let source = create_path_target(&client, &base);
+    let package = "ptf-example";
+    client
+        .create_package(
+            &source,
+            package,
+            "PTF example",
+            "Synthetic live fixture",
+            &mode,
+        )
+        .expect("create the source package");
+    let dir = TempDir::new();
+    let archive_name = "ptf-example-1.0.tar.gz";
+    let archive = dir.path().join(archive_name);
+    let tree = dir.path().join("ptf-example-1.0");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("message.txt"), "original\n").unwrap();
+    assert!(Command::new("tar")
+        .current_dir(dir.path())
+        .arg("-czf")
+        .arg(&archive)
+        .arg("ptf-example-1.0")
+        .status()
+        .expect("archive the synthetic source")
+        .success());
+    let spec = "Name: ptf-example\nVersion: 1.0\nRelease: 0\nSummary: Test package\nLicense: MIT\nSource0: %{name}-%{version}.tar.gz\n%description\nA synthetic package.\n%prep\n%autosetup -p1\n%install\ninstall -Dm0644 message.txt %{buildroot}%{_datadir}/%{name}/message.txt\n%files\n%{_datadir}/%{name}/message.txt\n";
+    let changes = "-------------------------------------------------------------------\nMon Dec  1 08:00:00 UTC 2025 - Example Packager <packager@example.test>\n\n- Add the synthetic package.\n";
+    let source_tar = std::fs::read(&archive).unwrap();
+    for (name, contents) in [
+        ("ptf-example.spec", spec.as_bytes()),
+        ("ptf-example.changes", changes.as_bytes()),
+        (archive_name, source_tar.as_slice()),
+    ] {
+        client
+            .upload_file_bytes(
+                &source,
+                package,
+                name,
+                contents,
+                &mode,
+                DevelGuardBypass::Enforce,
+            )
+            .expect("upload the source fixture");
+    }
+    let pin = client
+        .list_files(&source, package, None, false)
+        .unwrap()
+        .srcmd5
+        .unwrap();
+    let revision = RevisionSpec::parse(&pin).unwrap();
+    let patch = dir.path().join("fix.patch");
+    let diff = "--- a/message.txt\n+++ b/message.txt\n@@ -1 +1 @@\n-original\n+fixed\n";
+    std::fs::write(&patch, diff).unwrap();
+    let bug = unique_suffix().replace('-', "");
+    let options = geectl::ptf::CreatePtf {
+        source: geectl::ptf::ReleasedBuild {
+            project: &source,
+            package,
+            repository: "standard",
+            arch: "x86_64",
+        },
+        revision: &revision,
+        bug: &bug,
+        base_build: Some("4"),
+        seq: 0,
+        patch: &patch,
+        message: "Fix the synthetic message",
+        author: "Example Packager <packager@example.test>",
+        wait_secs: 0,
+    };
+    let debug = geectl::debug::Debug::disabled();
+    let config = Config::default();
+    let run = || geectl::ptf::create(&client, &options, &config, &debug, &mode);
+    let result = run().expect("create and upload the PTF");
+    let target = format!("PTF:{bug}");
+    assert_eq!(result.project, target);
+    let list = || {
+        client
+            .list_files(&target, package, None, false)
+            .unwrap()
+            .srcmd5
+            .unwrap()
+    };
+    let uploaded = list();
+    let wc = working_copy::checkout(&client, &target, package, None, dir.path(), None, &mode)
+        .expect("check out the uploaded PTF")
+        .unwrap();
+    let read = |file| std::fs::read_to_string(wc.root.join(file)).unwrap();
+    let link = read("_link");
+    assert!(link.contains(&format!("rev=\"{pin}\"")));
+    assert!(link.contains("cicount=\"copy\""));
+    assert!(read("ptf-example.spec").contains(&format!("<CI_CNT>.4.PTF.{bug}.0")));
+    assert!(read("ptf-example.changes").contains("Fix the synthetic message"));
+    assert_eq!(read("fix.patch"), diff);
+    run().expect("retry the PTF creation");
+    assert_eq!(list(), uploaded);
+}
+
 /// The binaries for a package that was never built: no files to
 /// list, and neither a download nor a fileinfo exists.
 #[test]
