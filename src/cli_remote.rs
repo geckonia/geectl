@@ -6117,19 +6117,36 @@ fn package_meta_json(meta: &PackageMeta) -> Value {
 
 /// The login a `whois` read looks up: the given login, or the
 /// authenticated user's login when none is given. Fails closed
-/// when the configured credentials carry no username.
+/// when the configured credentials carry no username: a Bearer
+/// token authenticates but names no user, so the missing input
+/// is the login and the refusal stays `ConfigError` per the
+/// `MissingCredentials` boundary in error.rs; with no usable
+/// credential at all the refusal is `MissingCredentials`.
 fn resolve_whois_login(
     login: &Option<String>,
     credentials: &Credentials,
 ) -> Result<String, GeectlError> {
     match login {
         Some(login) => Ok(login.clone()),
-        None => credentials.username().map(str::to_string).ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::MissingCredentials,
-                "remote whois with no login needs OBS Basic credentials (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
-            )
-        }),
+        None => match credentials.username() {
+            Some(username) => Ok(username.to_string()),
+            None => match credentials {
+                // A Bearer token authenticates but names no user:
+                // the missing input is the login, not the credential,
+                // so this stays a ConfigError per the MissingCredentials
+                // boundary in error.rs. The override is the whois login.
+                Credentials::Bearer { .. } => Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)",
+                )),
+                // No usable HTTP credential at all: an SSH key alone
+                // cannot authenticate HTTP either.
+                _ => Err(GeectlError::new(
+                    ErrorKind::MissingCredentials,
+                    "remote whois with no login needs OBS Basic credentials (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
+                )),
+            },
+        },
     }
 }
 
@@ -8714,12 +8731,29 @@ mod tests {
     }
 
     #[test]
-    fn resolve_whois_login_fails_closed_without_a_username() {
+    fn resolve_whois_login_bearer_without_a_login_names_the_login_override() {
+        // A Bearer token authenticates but names no user: the missing
+        // input is the login, not the credential, so the refusal is a
+        // ConfigError naming the `[LOGIN]` override - not MissingCredentials.
+        let err = resolve_whois_login(
+            &None,
+            &Credentials::Bearer {
+                token: "api-key".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("[LOGIN]"), "{err}");
+        assert!(err.to_string().contains("GEECTL_OBS_USERNAME"), "{err}");
+    }
+
+    #[test]
+    fn resolve_whois_login_fails_closed_without_any_credentials() {
+        // No usable credential at all: the refusal is
+        // MissingCredentials - the same kind a Bearer token used to
+        // return before the two failures were separated.
         for credentials in [
             Credentials::None,
-            Credentials::Bearer {
-                token: "token".to_string(),
-            },
             Credentials::SshKey {
                 path: std::path::PathBuf::from("/x"),
             },
