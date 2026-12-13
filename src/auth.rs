@@ -1013,7 +1013,7 @@ pub fn resolve_for_call(
 
 /// The fallback when neither alias nor plain variables apply to
 /// this URL: `None` when nothing is configured at all, else a
-/// `ConfigError` naming what to set (`guidance` — the alias
+/// `CredentialsNotForwarded` naming what to set (`guidance` — the alias
 /// variables when an alias matches, the `[instances]` entry to add
 /// when none does). The plain credentials, when configured, belong
 /// to the default instance and are never forwarded.
@@ -1026,7 +1026,7 @@ fn resolve_obs_unmatched_url(
     match resolve_obs_plain(vars, read_file) {
         Ok(Credentials::None) => Ok(Credentials::None),
         Ok(_) => Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::CredentialsNotForwarded,
             format!(
                 "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
             ),
@@ -1044,7 +1044,7 @@ fn resolve_obs_unmatched_url(
 
 /// The fallback when neither alias nor plain variables apply to
 /// this URL: `None` when nothing is configured at all, else a
-/// `ConfigError` naming what to set (`guidance` — the alias
+/// `CredentialsNotForwarded` naming what to set (`guidance` — the alias
 /// variables when an alias matches, the `[instances]` entry to add
 /// when none does). The plain pair, when configured, belongs to
 /// the default instance and is never forwarded.
@@ -1057,7 +1057,7 @@ fn resolve_unmatched_url(
     match resolve_obs_basic(vars, read_file) {
         Ok(Credentials::None) => Ok(Credentials::None),
         Ok(_) => Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::CredentialsNotForwarded,
             format!(
                 "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
             ),
@@ -1307,7 +1307,7 @@ pub fn resolve_gitea_bearer_for_url(
 
 /// The fallback when neither alias nor plain variables apply to
 /// this URL: `None` when nothing is configured at all, else a
-/// `ConfigError` naming what to set (`guidance` — the alias
+/// `CredentialsNotForwarded` naming what to set (`guidance` — the alias
 /// variables when an alias matches, the `[instances]` entry to add
 /// when none does). The plain token, when configured, belongs to
 /// the default instance and is never forwarded.
@@ -1320,7 +1320,7 @@ fn resolve_gitea_unmatched_url(
     match resolve_gitea_bearer(vars, read_file) {
         Ok(Credentials::None) => Ok(Credentials::None),
         Ok(_) => Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::CredentialsNotForwarded,
             format!(
                 "no credentials configured for {url}; {guidance} — the credentials configured for the default instance are never forwarded to another instance"
             ),
@@ -3867,7 +3867,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
         assert!(
             err.context.contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
             "alias token var form missing from the error"
