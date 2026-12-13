@@ -3546,6 +3546,30 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Read the revision of package `package` in project `project`
+    /// through the route the credentials allow: the authenticated
+    /// source listing (`GET /source/<project>/<package>`) when
+    /// credentials are held, the public listing otherwise. The one
+    /// place the revision route split lives: the public access
+    /// check cannot see a private package, so a caller that must
+    /// read a target the acting user can see reads here instead of
+    /// through [`ObsClient::directory_rev`], which stays the public
+    /// read the commit gate wants.
+    pub(crate) fn directory_rev_routed(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<DirectoryRev, GeectlError> {
+        if self.has_auth() {
+            validate_project_package(project, package)?;
+            let url = build_url(&self.base, &["source", project, package], &[]);
+            let body = self.http.get_with(&url, &self.credentials)?;
+            parse_directory_rev(&body)
+        } else {
+            self.directory_rev(project, package)
+        }
+    }
+
+    /// Read the revision of package `package` in project `project`
     /// (`GET /public/source/<project>/<package>`) plus the expanded
     /// md5s the listing carries: the linkinfo's `xsrcmd5` and the
     /// serviceinfo's `xsrcmd5`/`lsrcmd5`. A link pins its expanded
@@ -12924,6 +12948,40 @@ mod tests {
         let client = ObsClient::new(&http);
         assert_eq!(
             client.directory_rev("home:alice", "foo").unwrap(),
+            (
+                Some("42".to_string()),
+                Some("1".to_string()),
+                Some("ffffffffffffffffffffffffffffffff".to_string()),
+            )
+        );
+    }
+
+    #[test]
+    fn directory_rev_routed_reads_the_authenticated_listing() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        assert_eq!(
+            client.directory_rev_routed("home:alice", "foo").unwrap(),
+            (
+                Some("42".to_string()),
+                Some("1".to_string()),
+                Some("ffffffffffffffffffffffffffffffff".to_string()),
+            )
+        );
+    }
+
+    #[test]
+    fn directory_rev_routed_reads_the_public_listing_without_credentials() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/home:alice/foo",
+            "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client.directory_rev_routed("home:alice", "foo").unwrap(),
             (
                 Some("42".to_string()),
                 Some("1".to_string()),
