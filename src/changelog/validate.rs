@@ -128,6 +128,32 @@ pub struct PackageSnapshot {
     pub files: BTreeMap<String, String>,
 }
 
+/// The largest validator content file accepted (100 MiB): the same
+/// bound the HTTP transport applies to a file read off the server
+/// (`MAX_BODY_BYTES`), so the local gate and the filing check agree
+/// on what a `.spec` or `.changes` file may hold — a file over the
+/// cap refuses on both sides instead of one. Real files stay far
+/// under it: the largest Factory `.changes` file measured,
+/// kernel-source, is ~11 MiB.
+pub const MAX_VALIDATOR_FILE_BYTES: usize = 100 * 1024 * 1024;
+
+/// Read one validator content file (`.spec` or `.changes`) from a
+/// package directory, bounded and symlink-safe: the shared guarded
+/// read ([`crate::auth::read_bounded_file_production`]) capped at
+/// [`MAX_VALIDATOR_FILE_BYTES`]. A symlink — a `.spec` pointing
+/// outside the package directory, say — is refused, not followed;
+/// a non-regular file (a FIFO, a device) is refused before any
+/// read, so it cannot hang the gate or return unbounded data; a
+/// file over the cap fails instead of reading whole into memory.
+/// A file that vanishes between the directory listing and the read
+/// fails with `NotFound`: the snapshot fails, it never reads as an
+/// empty file — the same rule the server side applies to a listed
+/// file that cannot be read.
+fn read_validator_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    crate::auth::read_bounded_file_production(path, MAX_VALIDATOR_FILE_BYTES)
+        .map(|(_, bytes)| bytes)
+}
+
 impl PackageSnapshot {
     /// Build a snapshot from `(name, content)` pairs, as the
     /// validator registry passes them: the content rules mirror
@@ -164,9 +190,6 @@ impl PackageSnapshot {
                 continue;
             }
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
             // Only .spec and .changes files are ever parsed; every
             // other file is needed by name alone (FilesReferencedInSpec), so its content
             // stays empty — a source tarball must not be read into
@@ -178,13 +201,28 @@ impl PackageSnapshot {
             // entry. A `.spec` file is UTF-8 and keeps the lossy
             // read. The suffixes match case-insensitively, like the
             // reads that decode them.
+            //
+            // The content reads are bounded and symlink-safe
+            // (`read_validator_file`): a symlinked `.spec` or
+            // `.changes` — including one pointing outside the
+            // package directory — is refused rather than followed,
+            // a non-regular file is refused before any read, and a
+            // file over the cap fails instead of reading whole into
+            // memory. A listed file that cannot be read fails the
+            // snapshot: it never reads as an empty file, and it is
+            // never silently skipped. Every other file is present by
+            // name only when it is a file — a symlink to a file
+            // still names the file the spec references.
             let content = if has_suffix_ci(&name, ".changes") {
-                let bytes = std::fs::read(&path)?;
+                let bytes = read_validator_file(&path)?;
                 normalize_changes_content(&bytes)
             } else if has_suffix_ci(&name, ".spec") {
-                let bytes = std::fs::read(&path)?;
+                let bytes = read_validator_file(&path)?;
                 String::from_utf8_lossy(&bytes).into_owned()
             } else {
+                if !path.is_file() {
+                    continue;
+                }
                 String::new()
             };
             files.insert(name, content);
@@ -5365,6 +5403,85 @@ mod tests {
         assert!(!report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
         ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_refuses_a_symlinked_spec() {
+        // A `.spec` that is a symlink — including one pointing at a
+        // perfectly readable file outside the package directory —
+        // is refused, not followed: the validator must never read
+        // content from outside the directory it was pointed at.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(&outside, "Name: outside\n").unwrap();
+        symlink(outside.path(), dir.path().join("foo.spec")).unwrap();
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_refuses_a_dangling_symlinked_spec() {
+        // A `.spec` symlink with nothing behind it fails the
+        // snapshot with `NotFound`: a listed file that cannot be
+        // read fails the check, it never reads as an empty file.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        symlink(dir.path().join("gone.spec"), dir.path().join("foo.spec")).unwrap();
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn from_dir_refuses_an_over_cap_spec() {
+        // A `.spec` over the validator cap fails instead of reading
+        // whole into memory.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("foo.spec"),
+            vec![b'x'; MAX_VALIDATOR_FILE_BYTES + 1],
+        )
+        .unwrap();
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_refuses_a_fifo_spec() {
+        // A FIFO named `foo.spec` with no writer blocks a plain
+        // open forever; the non-blocking open returns at once, and
+        // the regular-file check refuses it. If the open ever
+        // blocked, this test would hang rather than fail — that is
+        // the signal.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo.spec");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo must be available to create the test FIFO");
+        assert!(status.success(), "mkfifo must create the test FIFO");
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_still_lists_a_symlinked_tarball_by_name() {
+        // The refusal applies to content reads only: a symlinked
+        // tarball is still present by name, which is all the
+        // file-reference checks need.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.spec"), "Name: foo\n").unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(&outside, "tarball").unwrap();
+        symlink(outside.path(), dir.path().join("foo-1.0.tar.gz")).unwrap();
+        let snapshot = PackageSnapshot::from_dir(dir.path()).unwrap();
+        assert_eq!(snapshot.files["foo-1.0.tar.gz"], "");
+        assert!(snapshot.files["foo.spec"].contains("Name: foo"));
     }
 
     #[test]

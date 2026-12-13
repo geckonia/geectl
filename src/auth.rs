@@ -310,24 +310,27 @@ pub(crate) fn open_file_nonblocking(path: &Path) -> std::io::Result<std::fs::Fil
     }
 }
 
-/// Open a secret file in production and return its unix mode
-/// together with its contents. The file must be a regular file (not
-/// a device, pipe, or directory — reading those could block or
-/// return unbounded data) and at most [`MAX_SECRET_FILE_BYTES`]
-/// long. The open itself is non-blocking on unix, so a FIFO at the
-/// path cannot block the open either: the regular-file check below
-/// refuses it before any read. The size check is enforced while
-/// reading (`take(MAX + 1)`),
-/// so a file that grows between the open and the read is still
-/// capped.
-///
-/// The type and mode checks and the read are all on the one open
-/// file, not on a path re-resolved in between: the mode comes from
-/// fstat on the open descriptor, and on unix the path's lstat
-/// identity (dev, ino) must match the fstat identity — so a symlink
-/// (the open follows it; lstat is the link) and a path swapped
-/// after the open are both refused rather than silently read.
-pub fn open_secret_file_production(path: &Path) -> std::io::Result<(Option<u32>, String)> {
+/// Read a file in production, bounded and symlink-safe: the open
+/// is non-blocking on unix, so a FIFO at the path cannot block the
+/// open; the file the open returns is the file the checks apply
+/// to — its fstat identity must match the path's lstat identity
+/// (dev, ino) on unix, so a symlink (the open follows it; lstat
+/// is the link) and a path swapped after the open are both refused
+/// rather than silently read — and a non-regular file (a device,
+/// a pipe, a directory) is refused before any read, so reading it
+/// can neither block nor return unbounded data. The size check is
+/// enforced while reading (`take(max_bytes + 1)`), so a file that
+/// grows between the open and the read is still capped; a file
+/// over the cap fails instead of truncating silently. A file that
+/// vanishes between the directory listing and the open fails with
+/// `NotFound`: the caller decides what a missing file means —
+/// nothing here reads as an empty file. The mode is the opened
+/// file's unix mode (`None` off unix); the bytes are returned
+/// undecided, so the caller decodes them.
+pub fn read_bounded_file_production(
+    path: &Path,
+    max_bytes: usize,
+) -> std::io::Result<(Option<u32>, Vec<u8>)> {
     use std::io::Read;
     // Non-blocking on unix, so a FIFO at the path cannot block the
     // open; the regular-file check below refuses it before any read.
@@ -354,14 +357,23 @@ pub fn open_secret_file_production(path: &Path) -> std::io::Result<(Option<u32>,
         ));
     }
     let mut contents = Vec::new();
-    file.take((MAX_SECRET_FILE_BYTES + 1) as u64)
+    file.take((max_bytes + 1) as u64)
         .read_to_end(&mut contents)?;
-    if contents.len() > MAX_SECRET_FILE_BYTES {
+    if contents.len() > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("secret file exceeds {MAX_SECRET_FILE_BYTES} bytes"),
+            format!("file exceeds {max_bytes} bytes"),
         ));
     }
+    Ok((mode, contents))
+}
+
+/// Open a secret file in production and return its unix mode
+/// together with its contents: the bounded, symlink-safe read
+/// ([`read_bounded_file_production`]) at [`MAX_SECRET_FILE_BYTES`],
+/// with the bytes decoded as strict UTF-8.
+pub fn open_secret_file_production(path: &Path) -> std::io::Result<(Option<u32>, String)> {
+    let (mode, contents) = read_bounded_file_production(path, MAX_SECRET_FILE_BYTES)?;
     let text = String::from_utf8(contents)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok((mode, text))
