@@ -12734,7 +12734,6 @@ fn collect_root_entries(
 mod tests {
     use super::*;
     use crate::obs::test_support::{basic_credentials, FakeHttp, GITEA_ENV_LOCK};
-    use std::sync::atomic::Ordering;
 
     /// A temp dir exclusively created per test (`tempfile::tempdir`
     /// creates with `O_EXCL` under a random name): no two test
