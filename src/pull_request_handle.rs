@@ -199,7 +199,8 @@ pub struct PullRequestEndpoint {
     #[serde(default)]
     pub branch: Option<String>,
     /// The head/base SHA on Gitea; the OBS source revision when the
-    /// action carries one.
+    /// action carries one; the OBS target package's current srcmd5
+    /// at read time, when the read resolved it.
     #[serde(default)]
     pub commit: Option<String>,
 }

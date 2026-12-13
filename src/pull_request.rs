@@ -606,6 +606,30 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
     }
 }
 
+/// Fill the target revision of every OBS action whose target names
+/// a package: the target package's current srcmd5 at read time,
+/// read off its directory listing. A target without a package, or
+/// one whose revision cannot be read (deleted target, failed read),
+/// keeps `commit: None` — the read still succeeds, the revision is
+/// simply unknown. The top-level target follows the first action,
+/// as `from_obs` sets it.
+fn resolve_target_revisions(obs: &ObsClient<'_>, pull_request: &mut PullRequest) {
+    for action in &mut pull_request.actions {
+        let Some((project, package)) = action.target.repository.split_once('/') else {
+            continue;
+        };
+        if package.is_empty() {
+            continue;
+        }
+        if let Ok((_, _, Some(srcmd5))) = obs.directory_rev(project, package) {
+            action.target.commit = Some(srcmd5);
+        }
+    }
+    if let Some(first) = pull_request.actions.first() {
+        pull_request.target = first.target.clone();
+    }
+}
+
 /// One endpoint of a Gitea pull request: the repo the branch lives
 /// in (empty when the fork is deleted), the branch, and the head
 /// commit SHA.
@@ -1571,13 +1595,20 @@ impl<'a> PullRequestClient<'a> {
     /// reads the request with its reviews, the Gitea arm reads the
     /// PR and its reviews. A Gitea reviews fetch that fails fails
     /// the read: a returned PR always carries its reviews, so
-    /// `reviews: []` means "no reviews" on both arms.
+    /// `reviews: []` means "no reviews" on both arms. The OBS
+    /// arm also resolves each action's target revision — the target
+    /// package's current srcmd5 at read time — so a consumer pins
+    /// what was reviewed instead of re-reading the target later; a
+    /// target without a package, or one whose revision cannot be
+    /// read, keeps `commit: None`.
     pub fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
         match reference {
             PullRequestRef::Obs(id) => {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 let request = obs.show_request(&id.to_string())?;
-                PullRequest::from_obs(&request)
+                let mut pull_request = PullRequest::from_obs(&request)?;
+                resolve_target_revisions(obs, &mut pull_request);
+                Ok(pull_request)
             }
             PullRequestRef::Gitea {
                 owner,
@@ -5650,6 +5681,16 @@ mod tests {
   <state name="declined" when="2010-12-27T01:36:29" who="abc" />
 </request>"#;
 
+    const SUBMIT_TARGET_REQUEST_XML: &str = r#"<request creator="creator" id="127">
+  <action type="submit">
+    <source package="abc" project="xyz" rev="3" />
+    <target project="home:foo" package="bar" />
+  </action>
+  <state name="review" when="2010-12-27T01:36:29" who="abc" />
+</request>"#;
+
+    const TARGET_DIRECTORY_XML: &str = r#"<directory rev="7" vrev="1" srcmd5="0123456789abcdef0123456789abcdef"><entry name="bar.spec" md5="0123456789abcdef0123456789abcdef" size="10" mtime="123" /></directory>"#;
+
     const INCIDENT_REQUEST_XML: &str = r#"<request creator="adrianSuSE" id="107538">
   <action type="maintenance_incident">
     <source project="home:adrianSuSE:branches:OBS_Maintained:build" />
@@ -5795,6 +5836,75 @@ mod tests {
         assert_eq!(pr.actions[0].target.repository, "home:foo/bar");
         assert_eq!(pr.source.repository, "");
         assert_eq!(pr.target.repository, "home:foo/bar");
+    }
+
+    #[test]
+    fn show_obs_submit_target_revision_resolves() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/127?withhistory=1",
+                SUBMIT_TARGET_REQUEST_XML,
+            )
+            .with_get(
+                "https://api.opensuse.org/public/source/home:foo/bar",
+                TARGET_DIRECTORY_XML,
+            );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(127)).unwrap();
+        assert_eq!(pr.actions[0].kind, "submit");
+        assert_eq!(pr.actions[0].source.repository, "xyz/abc");
+        assert_eq!(pr.actions[0].source.commit.as_deref(), Some("3"));
+        assert_eq!(pr.actions[0].target.repository, "home:foo/bar");
+        assert_eq!(
+            pr.actions[0].target.commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        // The top-level target follows the first action.
+        assert_eq!(pr.target.repository, "home:foo/bar");
+        assert_eq!(
+            pr.target.commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn show_obs_unreadable_target_revision_stays_none() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/127?withhistory=1",
+                SUBMIT_TARGET_REQUEST_XML,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/public/source/home:foo/bar",
+                ErrorKind::NotFound,
+            );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(127)).unwrap();
+        assert_eq!(pr.actions[0].target.repository, "home:foo/bar");
+        assert_eq!(pr.actions[0].target.commit, None);
+        assert_eq!(pr.target.commit, None);
+    }
+
+    #[test]
+    fn show_obs_project_only_target_issues_no_revision_read() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/123?withhistory=1",
+            REQUEST_XML,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(123)).unwrap();
+        assert_eq!(pr.action_count, 2);
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("/public/source/")),
+            "a project-only target issues no directory read: {:?}",
+            http.get_calls()
+        );
     }
 
     #[test]
