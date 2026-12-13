@@ -1131,7 +1131,11 @@ pub(crate) fn resolve_identity_with_source(
             Err(err)
                 if matches!(
                     err.kind(),
-                    ErrorKind::ConfigError | ErrorKind::AuthFailed | ErrorKind::InvalidInput
+                    ErrorKind::ConfigError
+                        | ErrorKind::MissingCredentials
+                        | ErrorKind::CredentialsNotForwarded
+                        | ErrorKind::AuthFailed
+                        | ErrorKind::InvalidInput
                 ) =>
             {
                 return Err(err);
@@ -1932,6 +1936,40 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind, ErrorKind::ConfigError);
         assert!(err.context.contains("SSH key"), "{}", err.context);
+    }
+
+    #[test]
+    fn resolve_identity_obs_missing_credentials_propagates() {
+        // A missing credential in the OBS lookup is not a
+        // missing identity: it is reported instead of falling
+        // through to git, so a missing credential is never
+        // silently papered over by the git author.
+        let dir = tempfile::tempdir().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        for (key, value) in [
+            ("user.name", "Git Author"),
+            ("user.email", "git@example.com"),
+        ] {
+            std::process::Command::new("git")
+                .args(["config", "--local", key, value])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+        let err =
+            resolve_changelog_identity(&Config::default(), &HashMap::new(), dir.path(), || {
+                Err(GeectlError::new(
+                    ErrorKind::MissingCredentials,
+                    "no credentials configured for instance \"example\"",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::MissingCredentials);
+        assert!(err.context.contains("example"), "{}", err.context);
     }
 
     #[test]
