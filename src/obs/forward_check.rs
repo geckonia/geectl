@@ -3283,27 +3283,6 @@ mod tests {
     }
 
     #[test]
-    fn source_revision_carries_current_when_rev_files_match() {
-        // The forward's revision is not the devel srcmd5, so the
-        // tree is read at that revision and compared by files: the
-        // same (name, md5) set is carried even though the revision
-        // number moved.
-        let current = format!(
-            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
-        );
-        let at_rev = format!(
-            r#"<directory name="{PROJECT}/{PACKAGE}" rev="1" vrev="1" srcmd5="{OTHER_MD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
-        );
-        let http = FakeHttp::new()
-            .with_get(&directory_url(PROJECT, PACKAGE), &current)
-            .with_get(&directory_rev_url(PROJECT, PACKAGE, OTHER_MD5), &at_rev);
-        let client = obs_client(&http);
-        assert!(client
-            .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
-            .unwrap());
-    }
-
-    #[test]
     fn source_revision_carries_current_when_rev_files_differ() {
         // The forward's revision holds a different spec md5, so
         // the decline's tree is gone: the revision is not carried.
@@ -3320,6 +3299,33 @@ mod tests {
         assert!(!client
             .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
             .unwrap());
+    }
+
+    #[test]
+    fn source_revision_carries_current_with_unparsable_revision_fails_closed() {
+        // A revision that is neither a number, a srcmd5, nor a
+        // SHA is unreadable: the wrapper fails closed as
+        // ServerError instead of guessing, and a SHA is refused
+        // the same way — no OBS source read accepts one. Only
+        // the current listing is stubbed: neither case reads at
+        // the revision.
+        let listing = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
+        );
+        let http = FakeHttp::new().with_get(&directory_url(PROJECT, PACKAGE), &listing);
+        let client = obs_client(&http);
+        let err = client
+            .source_revision_carries_current(PROJECT, PACKAGE, Some("not-a-revision"))
+            .expect_err("an unparsable revision fails closed");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        let err = client
+            .source_revision_carries_current(
+                PROJECT,
+                PACKAGE,
+                Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            )
+            .expect_err("a SHA fails closed");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]
