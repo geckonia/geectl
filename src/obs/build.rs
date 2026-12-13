@@ -3053,7 +3053,7 @@ impl<'a> ObsClient<'a> {
             return Ok(());
         }
         Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             format!("reading build state requires OBS credentials {OBS_CREDENTIALS_HINT}"),
         ))
     }
@@ -4190,7 +4190,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot {cmd} package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -4278,7 +4278,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot wipe binaries in {what} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -4839,7 +4839,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot add a repository without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -4936,7 +4936,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot remove a repository without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -7407,7 +7407,7 @@ mod tests {
         let err = client
             .results("testproject", &ResultsQuery::default())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -11671,7 +11671,7 @@ mod tests {
                 &BuildLogQuery::default(),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -13044,7 +13044,7 @@ mod tests {
         let err = client
             .buildinfo("testproject", "foo", "standard", "x86_64")
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -13073,7 +13073,7 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
         let err = client.buildconfig("testproject", "standard").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -15022,13 +15022,13 @@ mod tests {
     }
 
     #[test]
-    fn add_repository_without_credentials_is_a_config_error() {
+    fn add_repository_without_credentials_is_a_missing_credentials_error() {
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
         let err = client
             .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
     }
@@ -15442,7 +15442,7 @@ mod tests {
                 .remove_repository("test:factory", "standard", &dry_run)
                 .unwrap_err()
                 .kind(),
-            ErrorKind::ConfigError
+            ErrorKind::MissingCredentials
         );
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
@@ -16184,7 +16184,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 

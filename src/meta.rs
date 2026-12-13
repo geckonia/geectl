@@ -418,7 +418,7 @@ fn missing_obs_arm(target: &MetaTarget) -> GeectlError {
         MetaTarget::GiteaRepo { .. } => "project",
     };
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         format!(
             "cannot set meta on an OBS {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
         ),
@@ -428,7 +428,7 @@ fn missing_obs_arm(target: &MetaTarget) -> GeectlError {
 /// The missing-Gitea-arm error: the write needs a Gitea token.
 fn missing_gitea_arm() -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         "cannot set meta on a Gitea repository without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
     )
 }
@@ -962,7 +962,7 @@ mod tests {
                     DevelGuardBypass::Enforce,
                 )
                 .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
             let message = err.to_string();
             let noun = match target {
                 MetaTarget::ObsProject { .. } => "OBS project",
@@ -997,7 +997,7 @@ mod tests {
                 DevelGuardBypass::Enforce,
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(dry_run.plan().is_empty());
     }
@@ -1488,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn set_meta_without_an_arm_is_a_configuration_error() {
+    fn set_meta_without_an_arm_is_a_missing_credentials_error() {
         let client = MetaClient::new(None, None);
         for target in [
             MetaTarget::ObsProject {
@@ -1511,7 +1511,7 @@ mod tests {
                     DevelGuardBypass::Enforce,
                 )
                 .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
             let message = err.to_string();
             let phrase = match target {
                 MetaTarget::ObsProject { .. } => "cannot set meta on an OBS project",

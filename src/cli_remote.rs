@@ -4500,7 +4500,7 @@ fn require_set_meta_credentials(client: &ObsClient<'_>, what: &str) -> Result<()
         return Ok(());
     }
     Err(GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         format!("cannot set {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
     ))
 }
@@ -6126,7 +6126,7 @@ fn resolve_whois_login(
         Some(login) => Ok(login.clone()),
         None => credentials.username().map(str::to_string).ok_or_else(|| {
             GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "remote whois with no login needs OBS Basic credentials (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
             )
         }),
@@ -7659,7 +7659,7 @@ fn convert_to_gitea(
     // token is refused before any repo is created.
     let token = gitea.bearer_token().ok_or_else(|| {
         GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             "no Gitea token is configured: the push authenticates with the token header, not a key",
         )
     })?;
@@ -8725,7 +8725,7 @@ mod tests {
             },
         ] {
             let err = resolve_whois_login(&None, &credentials).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         }
     }
 
@@ -18469,7 +18469,7 @@ mod tests {
             &dry_run,
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 

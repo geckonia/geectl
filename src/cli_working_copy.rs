@@ -820,7 +820,7 @@ fn checkout_pr_result(
 /// token.
 pub(crate) fn update_needs_gitea_credentials(reference: &PullRequestRef) -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         format!(
             "updating a checkout backed by {reference} needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
         ),

@@ -714,7 +714,7 @@ pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String) {
 ///    configured default (`default_url`, compared with
 ///    [`same_api_url`]): one configured URL works exactly as before.
 /// 3. Otherwise — a different URL, credentials configured for the
-///    default, none for this URL — a `ConfigError` naming what to
+///    default, none for this URL — a `CredentialsNotForwarded` naming what to
 ///    set: the alias variables when an alias matches this URL, or
 ///    the `[instances]` entry to add when none does. The default's
 ///    credentials are never forwarded to another instance.
@@ -830,7 +830,7 @@ fn resolve_obs_plain(
 /// `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>`); the plain variables
 /// never apply here, and another instance's variables are never
 /// borrowed. A missing credential for the named instance is a
-/// `ConfigError` naming the variables to set — it fails closed
+/// `MissingCredentials` naming the variables to set — it fails closed
 /// even when nothing is configured anywhere, unlike
 /// [`resolve_obs_for_url`], which returns [`Credentials::None`]
 /// in that case.
@@ -854,7 +854,7 @@ pub fn resolve_obs_for_instance(
     )?;
     match scoped {
         Credentials::None => Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             format!(
                 "no credentials configured for instance {alias:?}; set {apikey_var} or {username_var} and {password_var}"
             ),
@@ -918,7 +918,7 @@ pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
 ///
 /// Precedence: the matching alias's variables (see
 /// [`same_api_url`]), else the plain variables when this URL is
-/// the configured default, else a `ConfigError` naming what to
+/// the configured default, else a `CredentialsNotForwarded` naming what to
 /// set. The default's credentials are never forwarded to another
 /// instance.
 ///
@@ -1191,7 +1191,7 @@ pub fn gitea_alias_vars(alias: &str) -> (String, String) {
 /// (`GEECTL_GITEA_TOKEN[_FILE]_<ALIAS>`); the plain variables
 /// never apply here, and another instance's variables are never
 /// borrowed. A missing token for the named instance is a
-/// `ConfigError` naming the variables to set — it fails closed
+/// `MissingCredentials` naming the variables to set — it fails closed
 /// even when nothing is configured anywhere, unlike
 /// [`resolve_gitea_bearer_for_url`], which returns
 /// [`Credentials::None`] in that case. This resolves only the
@@ -1208,7 +1208,7 @@ pub fn resolve_gitea_for_instance(
     let (token_var, token_file_var) = gitea_alias_vars(alias);
     match resolve_gitea_bearer_with(&token_var, &token_file_var, vars, read_file)? {
         Credentials::None => Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             format!(
                 "no Gitea token configured for instance {alias:?}; set {token_var} or {token_file_var}"
             ),
@@ -1254,7 +1254,7 @@ pub fn resolve_gitea_for_instance_optional(
 ///    configured default (`default_url`, compared with
 ///    [`same_api_url`]): one configured URL works exactly as before.
 /// 3. Otherwise — a different URL, credentials configured for the
-///    default, none for this URL — a `ConfigError` naming what to
+///    default, none for this URL — a `CredentialsNotForwarded` naming what to
 ///    set: the alias variables when an alias matches this URL, or
 ///    the `[instances]` entry to add when none does. The default's
 ///    credentials are never forwarded to another instance.
@@ -2429,7 +2429,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("GEECTL_GITEA_TOKEN_EXAMPLE"));
     }
 
@@ -2443,7 +2443,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("GEECTL_GITEA_TOKEN_EXAMPLE"));
     }
 
@@ -2586,7 +2586,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
         assert!(
             err.context.contains("GEECTL_GITEA_TOKEN_EXAMPLE"),
             "alias token var name missing from the error"
@@ -2606,7 +2606,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
         assert!(
             err.context.contains("[instances]"),
             "instances entry missing from the error"
@@ -2675,7 +2675,7 @@ mod tests {
                 &reader(&empty_files()),
             )
             .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
             let example = toml_string_literal(
                 err.context
                     .split("myinstance = ")
@@ -3450,7 +3450,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
         assert!(
             err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
             "alias username var name missing from the error"
@@ -3478,7 +3478,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
         assert!(
             err.context.contains("[instances]"),
             "instances entry missing from the error"
@@ -3509,7 +3509,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
         // The TOML serializer renders a string containing a
         // quote as a literal string ('...'), not a basic string
         // with an escape — still valid TOML (see
@@ -3541,7 +3541,7 @@ mod tests {
                 &reader(&empty_files()),
             )
             .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
             let example = err
                 .context
                 .split("myinstance = ")
@@ -3847,7 +3847,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
         assert!(
             err.context.contains("GEECTL_OBS_APIKEY_EXAMPLE"),
             "alias token var name missing from the error"
@@ -4297,7 +4297,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("example"));
         assert!(err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"));
         assert!(!err.context.contains("plain-user"));
@@ -4316,7 +4316,7 @@ mod tests {
             &reader(&empty_files()),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("example"));
         assert!(err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"));
     }

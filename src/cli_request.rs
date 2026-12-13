@@ -4232,7 +4232,9 @@ fn forward_check_lookup_result(
     match outcome {
         Ok(result) => Ok(result),
         Err(err)
-            if err.kind() == ErrorKind::InvalidInput || err.kind() == ErrorKind::ConfigError =>
+            if err.kind() == ErrorKind::InvalidInput
+                || err.kind() == ErrorKind::ConfigError
+                || err.kind() == ErrorKind::MissingCredentials =>
         {
             Err(err)
         }

@@ -2822,7 +2822,7 @@ impl ObsClient<'_> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot read a project config without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -2842,7 +2842,7 @@ impl ObsClient<'_> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot write a project config without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -3048,7 +3048,7 @@ impl ObsClient<'_> {
         // fail-closed gate the way `project_config` enforces it.
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot validate a project config without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -4848,7 +4848,7 @@ mod tests {
         let err = client
             .validate_project_config("home:test")
             .expect_err("validate without credentials must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("without OBS credentials"));
         assert!(
             http.get_calls().is_empty(),
@@ -4867,7 +4867,7 @@ mod tests {
         let err = client
             .clean_project_config("home:test", &DryRun::new(true), false)
             .expect_err("clean without credentials must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("without OBS credentials"));
         assert!(
             http.get_calls().is_empty(),

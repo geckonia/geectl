@@ -2987,7 +2987,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot delete a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -3061,7 +3061,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot create a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -3163,7 +3163,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot create a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -3251,7 +3251,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot upload a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -3348,7 +3348,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot upload a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -3437,7 +3437,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot stage a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -3503,7 +3503,7 @@ impl<'a> ObsClient<'a> {
                 Credentials::Basic { username, .. } => username.clone(),
                 _ => {
                     return Err(GeectlError::new(
-                        ErrorKind::ConfigError,
+                        ErrorKind::MissingCredentials,
                         "cannot commit a file list without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
                     ));
                 }
@@ -4103,7 +4103,7 @@ impl<'a> ObsClient<'a> {
         if include_deleted {
             if !self.has_auth() {
                 return Err(GeectlError::new(
-                    ErrorKind::ConfigError,
+                    ErrorKind::MissingCredentials,
                     format!("cannot list deleted files of package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"),
                 ));
             }
@@ -4449,7 +4449,7 @@ impl<'a> ObsClient<'a> {
         validate_obs_names(&[("project", project)])?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("reading project meta requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -4501,7 +4501,7 @@ impl<'a> ObsClient<'a> {
         validate_project_package(project, package)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("reading package meta requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -4629,7 +4629,7 @@ impl<'a> ObsClient<'a> {
         let term = validate_search_term(term)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("searching packages requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -4659,7 +4659,7 @@ impl<'a> ObsClient<'a> {
         let term = validate_search_term(term)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("searching projects requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -4698,7 +4698,7 @@ impl<'a> ObsClient<'a> {
         let userid = validate_equality_search_term(userid)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "searching projects by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -4737,7 +4737,7 @@ impl<'a> ObsClient<'a> {
         let userid = validate_equality_search_term(userid)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "searching packages by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -4782,7 +4782,7 @@ impl<'a> ObsClient<'a> {
         let match_expr = person_or_groups_match(userid, groups)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "searching projects by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -4811,7 +4811,7 @@ impl<'a> ObsClient<'a> {
         let match_expr = person_or_groups_match(userid, groups)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "searching packages by person requires OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -4941,7 +4941,7 @@ impl<'a> ObsClient<'a> {
         };
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("searching packages by devel project requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -5033,7 +5033,7 @@ impl<'a> ObsClient<'a> {
         validate_project_package(project, package)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("searching packages by devel package requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -5131,7 +5131,7 @@ impl<'a> ObsClient<'a> {
         let repo_url = validate_search_term(&repo_url)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("searching packages by scmsync URL requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -5165,7 +5165,7 @@ impl<'a> ObsClient<'a> {
         let name = validate_search_term(name)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "searching packages by name requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -5212,7 +5212,7 @@ impl<'a> ObsClient<'a> {
         let url_prefix = validate_search_term(url_prefix)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("{verb} scmsync projects requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -5257,7 +5257,7 @@ impl<'a> ObsClient<'a> {
     ) -> Result<Vec<Owner>, GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("searching owners requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -5388,7 +5388,7 @@ impl<'a> ObsClient<'a> {
         let target_project = validate_search_term(target_project)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -5430,7 +5430,7 @@ impl<'a> ObsClient<'a> {
         validate_search_term(attribute)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("finding the maintenance project requires OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -5582,7 +5582,7 @@ impl<'a> ObsClient<'a> {
         validate_login(login)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("reading a person requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -5607,7 +5607,7 @@ impl<'a> ObsClient<'a> {
         validate_obs_names(&[("group", group)])?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("reading a group requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -5630,7 +5630,7 @@ impl<'a> ObsClient<'a> {
     pub fn group_list(&self) -> Result<Vec<String>, GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("listing OBS groups requires OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -6341,7 +6341,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot delete a file without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -6385,7 +6385,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot delete the link of a package without OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -6455,7 +6455,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot delete a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -6539,7 +6539,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot restore a deleted package without OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -6584,7 +6584,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot restore a deleted project without OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -6660,7 +6660,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot aggregate a package without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -6793,7 +6793,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot release a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -6832,7 +6832,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot release a project without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -6947,7 +6947,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot lock {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -7024,7 +7024,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot unlock {what} without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -7075,7 +7075,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot add channels to {what} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -7128,7 +7128,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot add containers to package {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -7220,7 +7220,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot create a token without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -7265,7 +7265,7 @@ impl<'a> ObsClient<'a> {
     pub fn list_tokens(&self) -> Result<Vec<TokenEntry>, GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot list tokens without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -7293,7 +7293,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot delete a token without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -7364,7 +7364,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot create a package without OBS credentials {OBS_CREDENTIALS_HINT}"),
             ));
         }
@@ -9508,7 +9508,7 @@ mod tests {
                 DevelGuardBypass::Enforce,
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.delete_calls().is_empty());
     }
 
@@ -10741,7 +10741,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -10906,7 +10906,7 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
         let err = client.list_tokens().unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -12866,7 +12866,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
@@ -13560,7 +13560,7 @@ mod tests {
                 DevelGuardBypass::Enforce,
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.delete_calls().is_empty());
     }
 
@@ -15739,7 +15739,7 @@ mod tests {
         let err = client
             .list_files("openSUSE:Factory", "foo", None, true)
             .expect_err("deleted listing without credentials must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("without OBS credentials"));
         assert!(
             http.get_calls().is_empty(),
@@ -17444,7 +17444,7 @@ mod tests {
         let err = client
             .package_meta_authenticated("openSUSE:Factory", "foo")
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("GEECTL_OBS_USERNAME"));
         assert!(http.get_calls().is_empty());
     }
@@ -17460,7 +17460,7 @@ mod tests {
         let err = client
             .project_meta_authenticated("openSUSE:Factory")
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("GEECTL_OBS_USERNAME"));
         assert!(http.get_calls().is_empty());
     }
@@ -20435,7 +20435,7 @@ mod tests {
         let err = client
             .project_diff("old", "new", &[], &[], true)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]

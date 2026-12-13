@@ -1408,7 +1408,7 @@ pub fn require_credentials_for_url(
             String::new()
         };
         return Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             format!(
                 "no credentials configured for {base}; instance alias '{alias}' matches this URL — set {token_var} (or {token_file_var}){default_suffix}"
             ),
@@ -1416,7 +1416,7 @@ pub fn require_credentials_for_url(
     }
     if !same_api_url(base, default_url)? {
         return Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             format!(
                 "no credentials configured for {base}; no instance alias matches it — add an [instances] entry for it in the config file and set GEECTL_GITEA_TOKEN_<ALIAS> (or GEECTL_GITEA_TOKEN_FILE_<ALIAS>) for that alias"
             ),
@@ -7614,7 +7614,7 @@ mod tests {
         ) {
             Ok(_) => panic!("construction without any token must fail"),
             Err(err) => {
-                assert_eq!(err.kind(), ErrorKind::ConfigError);
+                assert_eq!(err.kind(), ErrorKind::MissingCredentials);
                 assert!(err.context.contains("[instances]"));
             }
         }
@@ -7670,7 +7670,7 @@ mod tests {
         ) {
             Ok(_) => panic!("construction without any token must fail"),
             Err(err) => {
-                assert_eq!(err.kind(), ErrorKind::ConfigError);
+                assert_eq!(err.kind(), ErrorKind::MissingCredentials);
                 assert!(err.context.contains("GEECTL_GITEA_TOKEN_EXAMPLE"));
             }
         }
@@ -7710,7 +7710,7 @@ mod tests {
         match GiteaClient::with_base_resolved(&http, BASE, BASE, &instances, &lookup, &files) {
             Ok(_) => panic!("construction without any token must fail"),
             Err(err) => {
-                assert_eq!(err.kind(), ErrorKind::ConfigError);
+                assert_eq!(err.kind(), ErrorKind::MissingCredentials);
                 assert!(err.context.contains("GEECTL_GITEA_TOKEN_MYINSTANCE"));
                 assert!(err
                     .context
@@ -7739,7 +7739,7 @@ mod tests {
         ) {
             Ok(_) => panic!("None for an aliased URL must fail"),
             Err(err) => {
-                assert_eq!(err.kind(), ErrorKind::ConfigError);
+                assert_eq!(err.kind(), ErrorKind::MissingCredentials);
                 assert!(err.context.contains("GEECTL_GITEA_TOKEN_EXAMPLE"));
                 assert!(!err.context.contains(
                     "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
@@ -7750,7 +7750,7 @@ mod tests {
         {
             Ok(_) => panic!("None for an unmatched URL must fail"),
             Err(err) => {
-                assert_eq!(err.kind(), ErrorKind::ConfigError);
+                assert_eq!(err.kind(), ErrorKind::MissingCredentials);
                 assert!(err.context.contains("[instances]"));
             }
         }

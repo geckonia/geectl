@@ -401,7 +401,7 @@ mod tests {
             &instances,
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
@@ -475,7 +475,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(!ran.get());
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     /// Point the config lookup at a fake home holding one
@@ -523,7 +523,7 @@ mod tests {
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
         let err = resolve_obs_for_plan(false, Some("example")).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
             "error names the alias variables: {}",
@@ -543,7 +543,7 @@ mod tests {
         let _env = clear_obs_env();
         let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
         let err = resolve_obs_for_plan(true, Some("example")).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
             "error names the alias variables: {}",
@@ -659,7 +659,7 @@ mod tests {
         let _env = clear_gitea_env();
         let _plain_token = RestoreVar::set("GEECTL_GITEA_TOKEN", "secret");
         let err = resolve_gitea_for_plan(false, Some("example")).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains("GEECTL_GITEA_TOKEN_EXAMPLE"),
             "{err}"
@@ -677,7 +677,7 @@ mod tests {
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
         let err = resolve_gitea_for_plan(true, Some("example")).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains("GEECTL_GITEA_TOKEN_EXAMPLE"),
             "{err}"
