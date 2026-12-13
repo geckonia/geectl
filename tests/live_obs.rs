@@ -5749,7 +5749,7 @@ fn live_ptf_create_uploads_the_pinned_patch_once() {
         .status()
         .expect("archive the synthetic source")
         .success());
-    let spec = "Name: ptf-example\nVersion: 1.0\nRelease: 0\nSummary: Test package\nLicense: MIT\nSource0: %{name}-%{version}.tar.gz\n%description\nA synthetic package.\n%prep\n%autosetup -p1\n%install\ninstall -Dm0644 message.txt %{buildroot}%{_datadir}/%{name}/message.txt\n%files\n%{_datadir}/%{name}/message.txt\n";
+    let spec = "Name: ptf-example\nVersion: 1.0\nRelease: 0\nSummary: Test package\nLicense: MIT\nSource0: %{name}-%{version}.tar.gz\n%description\nA synthetic package.\n%prep\n%autosetup -p1\n%install\ninstall -Dm0644 message.txt %{buildroot}%{_datadir}/%{name}/message.txt\n%files\n%{_datadir}/%{name}/message.txt\n%changelog\n";
     let changes = "-------------------------------------------------------------------\nMon Dec  1 08:00:00 UTC 2025 - Example Packager <packager@example.test>\n\n- Add the synthetic package.\n";
     let source_tar = std::fs::read(&archive).unwrap();
     for (name, contents) in [
