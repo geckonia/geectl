@@ -21422,24 +21422,28 @@ exit 0
         #[cfg(not(target_os = "macos"))]
         fn build_pull_and_engine_share_one_timeout_budget() {
             // The timeout is one budget for the whole op: a pull
-            // that takes 2 s of a 3 s budget leaves the engine 1 s,
-            // not a fresh 3 s. Without the shared deadline this
-            // build takes 2 + 3 = 5 s; with it, ~3 s.
+            // that takes 6 s of a 10 s budget leaves the engine 4 s,
+            // not a fresh 10 s. Without the shared deadline this
+            // build takes 6 + 10 = 16 s; with it, ~10 s. The bound
+            // sits halfway between the two totals, so the ~3 s
+            // margin on either side absorbs scheduling jitter under
+            // parallel load: a 3 s budget with a 4 s bound left
+            // under a second of margin and flaked.
             let dir = TempDir::new();
-            // A slow pull (2 s) plus an engine exec that sleeps:
+            // A slow pull (6 s) plus an engine exec that sleeps:
             // the pull eats the budget, so the engine exec times
             // out at the deadline instead of getting a fresh one.
             let slow_podman = dir.path().join("podman-slow-pull");
             write_script(
                 &slow_podman,
-                "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 2; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then sleep 30; fi; exit 0; fi\nexit 0\n",
+                "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then sleep 30; fi; exit 0; fi\nexit 0\n",
             );
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
             let source = write_source(dir.path(), "foo.spec");
             let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
-            req.timeout_secs = 3;
+            req.timeout_secs = 10;
             req.refresh_image = true;
             // The privileged shape: the hand-written slow-pull
             // stub plays no `cp`, so the rootless patch-in-place
@@ -21448,7 +21452,7 @@ exit 0
             let started = std::time::Instant::now();
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildTimeout);
-            assert!(started.elapsed() < Duration::from_secs(4));
+            assert!(started.elapsed() < Duration::from_secs(13));
         }
 
         /// A podman stub whose service runs take 2 s each: the
