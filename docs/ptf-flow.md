@@ -55,7 +55,7 @@ geectl ptf set-release <DIR> --bug <bug-number> --release-project <update-projec
   --repository <release-repository> --arch <release-arch> --live
 ```
 
-Detection reads the released source RPM and its originating OBS build history.
+Detection reads metadata for the released source RPM and its originating OBS build history.
 It takes the checkout's pinned file-name-to-MD5 manifest, not a source tree:
 the manifest's entries must match that build's sources, and the RPM Release
 must agree with the original build counter. The RPM's DISTURL supplies the
