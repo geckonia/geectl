@@ -608,21 +608,53 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
 
 /// Fill the target revision of every OBS action whose target names
 /// a package: the target package's current srcmd5 at read time,
-/// read off its directory listing. A target without a package, or
-/// one whose revision cannot be read (deleted target, failed read),
-/// keeps `commit: None` — the read still succeeds, the revision is
-/// simply unknown. The top-level target follows the first action,
-/// as `from_obs` sets it.
-fn resolve_target_revisions(obs: &ObsClient<'_>, pull_request: &mut PullRequest) {
-    for action in &mut pull_request.actions {
+/// read off the authenticated source listing when the client holds
+/// credentials (the public listing cannot see a private package),
+/// the public listing otherwise. One lookup per distinct target:
+/// repeated actions targeting the same package share the one read,
+/// so a response never reports different hashes for it. A target
+/// without a package, or one whose revision cannot be read
+/// (deleted target, failed read), keeps `commit: None` — the read
+/// still succeeds, the revision is simply unknown, and the failed
+/// lookup goes on the debug channel. The top-level target follows
+/// the first action, as `from_obs` sets it.
+fn resolve_target_revisions(obs: &ObsClient<'_>, pull_request: &mut PullRequest, debug: &Debug) {
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for action in &pull_request.actions {
         let Some((project, package)) = action.target.repository.split_once('/') else {
             continue;
         };
         if package.is_empty() {
             continue;
         }
-        if let Ok((_, _, Some(srcmd5))) = obs.directory_rev(project, package) {
-            action.target.commit = Some(srcmd5);
+        let target = (project.to_string(), package.to_string());
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    let mut revisions: Vec<((String, String), String)> = Vec::new();
+    for (project, package) in &targets {
+        match obs.directory_rev_routed(project, package) {
+            Ok((_, _, Some(srcmd5))) => {
+                revisions.push(((project.clone(), package.clone()), srcmd5));
+            }
+            Ok((_, _, None)) => debug.emit(&format!(
+                "target revision lookup for {project}/{package} returned no srcmd5; target commit stays unknown"
+            )),
+            Err(err) => debug.emit(&format!(
+                "target revision lookup for {project}/{package} failed: {err}; target commit stays unknown"
+            )),
+        }
+    }
+    for action in &mut pull_request.actions {
+        let Some((project, package)) = action.target.repository.split_once('/') else {
+            continue;
+        };
+        if let Some((_, srcmd5)) = revisions
+            .iter()
+            .find(|((p, q), _)| p == project && q == package)
+        {
+            action.target.commit = Some(srcmd5.clone());
         }
     }
     if let Some(first) = pull_request.actions.first() {
@@ -1600,15 +1632,29 @@ impl<'a> PullRequestClient<'a> {
     /// package's current srcmd5 at read time — so a consumer pins
     /// the target as of this read instead of re-reading the target later; a
     /// target without a package, or one whose revision cannot be
-    /// read, keeps `commit: None`.
+    /// read, keeps `commit: None`. The target hash is a current,
+    /// `show`-only value: the status re-read after an act does not
+    /// resolve it, and neither does the list shape.
     pub fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
+        let mut pull_request = self.show_unenriched(reference)?;
+        if let PullRequestRef::Obs(_) = reference {
+            let obs = self.obs.ok_or_else(missing_obs_arm)?;
+            resolve_target_revisions(obs, &mut pull_request, &self.debug);
+        }
+        Ok(pull_request)
+    }
+
+    /// Read one pull request as the unified shape, without
+    /// resolving target revisions: the record `show` enriches, and
+    /// the status re-read after an act — which needs the status
+    /// only and discards the revisions, so it must not pay for the
+    /// target lookups.
+    fn show_unenriched(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
         match reference {
             PullRequestRef::Obs(id) => {
                 let obs = self.obs.ok_or_else(missing_obs_arm)?;
                 let request = obs.show_request(&id.to_string())?;
-                let mut pull_request = PullRequest::from_obs(&request)?;
-                resolve_target_revisions(obs, &mut pull_request);
-                Ok(pull_request)
+                PullRequest::from_obs(&request)
             }
             PullRequestRef::Gitea {
                 owner,
@@ -3665,7 +3711,7 @@ impl<'a> PullRequestClient<'a> {
                 reread_error: None,
             };
         }
-        match self.show(reference) {
+        match self.show_unenriched(reference) {
             Ok(pr) => ActOutcome {
                 status: Some(pr.status),
                 reread_error: None,
@@ -5691,6 +5737,18 @@ mod tests {
 
     const TARGET_DIRECTORY_XML: &str = r#"<directory rev="7" vrev="1" srcmd5="0123456789abcdef0123456789abcdef"><entry name="bar.spec" md5="0123456789abcdef0123456789abcdef" size="10" mtime="123" /></directory>"#;
 
+    const SUBMIT_SAME_TARGET_REQUEST_XML: &str = r#"<request creator="creator" id="128">
+  <action type="submit">
+    <source package="abc" project="xyz" rev="3" />
+    <target project="home:foo" package="bar" />
+  </action>
+  <action type="submit">
+    <source package="def" project="xyz" rev="5" />
+    <target project="home:foo" package="bar" />
+  </action>
+  <state name="review" when="2010-12-27T01:36:29" who="abc" />
+</request>"#;
+
     const INCIDENT_REQUEST_XML: &str = r#"<request creator="adrianSuSE" id="107538">
   <action type="maintenance_incident">
     <source project="home:adrianSuSE:branches:OBS_Maintained:build" />
@@ -5846,7 +5904,7 @@ mod tests {
                 SUBMIT_TARGET_REQUEST_XML,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:foo/bar",
+                "https://api.opensuse.org/source/home:foo/bar",
                 TARGET_DIRECTORY_XML,
             );
         let obs = obs_client(&http);
@@ -5866,6 +5924,22 @@ mod tests {
             pr.target.commit.as_deref(),
             Some("0123456789abcdef0123456789abcdef")
         );
+        // The lookup goes through the authenticated source route:
+        // the test client holds Basic credentials, and the public
+        // route cannot see a private package.
+        assert_eq!(
+            http.get_calls(),
+            vec![
+                (
+                    "https://api.opensuse.org/request/127?withhistory=1".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/source/home:foo/bar".to_string(),
+                    true
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -5876,7 +5950,7 @@ mod tests {
                 SUBMIT_TARGET_REQUEST_XML,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:foo/bar",
+                "https://api.opensuse.org/source/home:foo/bar",
                 ErrorKind::NotFound,
             );
         let obs = obs_client(&http);
@@ -5885,6 +5959,66 @@ mod tests {
         assert_eq!(pr.actions[0].target.repository, "home:foo/bar");
         assert_eq!(pr.actions[0].target.commit, None);
         assert_eq!(pr.target.commit, None);
+    }
+
+    #[test]
+    fn show_obs_same_target_revision_read_once() {
+        // Repeated actions targeting the same package share one
+        // lookup, so the response never reports different hashes
+        // for it.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/128?withhistory=1",
+                SUBMIT_SAME_TARGET_REQUEST_XML,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:foo/bar",
+                TARGET_DIRECTORY_XML,
+            );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(128)).unwrap();
+        assert_eq!(pr.action_count, 2);
+        assert_eq!(
+            pr.actions[0].target.commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            pr.actions[1].target.commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .filter(|(url, _)| url.contains("/source/home:foo/bar"))
+                .count(),
+            1,
+            "one lookup per distinct target: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn show_obs_unreadable_target_revision_reports_the_lookup_in_debug() {
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/127?withhistory=1",
+                SUBMIT_TARGET_REQUEST_XML,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/home:foo/bar",
+                ErrorKind::NotFound,
+            );
+        let obs = obs_client(&http);
+        let (debug, lines) = Debug::captured(true, false);
+        let client = PullRequestClient::new(Some(&obs), None).with_debug(debug);
+        let pr = client.show(&PullRequestRef::Obs(127)).unwrap();
+        assert_eq!(pr.actions[0].target.commit, None);
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|line| line.contains("home:foo/bar")),
+            "the failed lookup names its target in debug output: {lines:?}"
+        );
     }
 
     #[test]
@@ -5901,7 +6035,7 @@ mod tests {
             !http
                 .get_calls()
                 .iter()
-                .any(|(url, _)| url.contains("/public/source/")),
+                .any(|(url, _)| url.contains("/source/")),
             "a project-only target issues no directory read: {:?}",
             http.get_calls()
         );
@@ -9356,6 +9490,35 @@ please fix this</comment></comments>"#,
         assert!(outcome.status.is_none());
         assert!(outcome.reread_error.is_some());
         assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn decline_obs_reread_issues_no_target_revision_read() {
+        // The status re-read after an act runs on the unenriched
+        // request read: the declined request targets a package, and
+        // the re-read must not pay for the target lookup.
+        let http = FakeHttp::new()
+            .with_post(
+                "https://api.opensuse.org/request/1398977?cmd=changestate&newstate=declined",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/request/1398977?withhistory=1",
+                &SUBMIT_TARGET_REQUEST_XML.replace("id=\"127\"", "id=\"1398977\""),
+            );
+        let obs = obs_client(&http);
+        let outcome = act_client(Some(&obs), None)
+            .decline(&obs_ref(), Some("Not now."), &DryRun::new(false))
+            .unwrap();
+        assert_eq!(outcome.status, Some(PullRequestStatus::Open));
+        assert_eq!(outcome.reread_error, None);
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .map(|(url, _)| url.as_str())
+                .collect::<Vec<_>>(),
+            vec!["https://api.opensuse.org/request/1398977?withhistory=1"]
+        );
     }
 
     #[test]
