@@ -44,6 +44,7 @@
 //! `show` call away.
 
 use crate::auth::{Credentials, EnvGiteaAuth};
+use crate::cli::CommandOutput;
 use crate::config;
 use crate::debug::{
     flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked, Debug,
@@ -60,14 +61,14 @@ use crate::obs::{
 };
 use crate::plan::add_plan;
 use crate::pull_request::{
-    ActOutcome, MergeCleanupOutcome, MergeForwardOutcome, MergeOptions, MergeOutcome, OpenPrReader,
-    OpenSubmission, PrBuildStatus, PrStaging, PullRequest, PullRequestBackend, PullRequestClient,
-    PullRequestEndpoint, PullRequestRef, PullRequestSearch, PullRequestStatus, PullRequestSummary,
-    ReviewComment, ReviewOpinion, ReviewRequestOutcome, SkippedSearchItem, SubmitFiling,
-    SubmitTarget, Submitted,
+    ActOutcome, GiteaTreeValidation, GiteaTreeVerdict, MergeCleanupOutcome, MergeForwardOutcome,
+    MergeOptions, MergeOutcome, OpenPrReader, OpenSubmission, PrBuildStatus, PrStaging,
+    PullRequest, PullRequestBackend, PullRequestClient, PullRequestEndpoint, PullRequestRef,
+    PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewComment, ReviewOpinion,
+    ReviewRequestOutcome, SkippedSearchItem, SubmitFiling, SubmitTarget, Submitted,
 };
 use crate::table::render_table;
-use crate::validators::ValidatorRegistry;
+use crate::validators::{Severity, ValidatorRegistry};
 use crate::working_copy::{self, Backend};
 use clap::{Args, Subcommand};
 use serde::Serialize;
@@ -138,6 +139,19 @@ pub enum PullRequestCommand {
     /// read, always live. An OBS handle is refused: the staging
     /// read is a Gitea pull-request read.
     PrStaging {
+        /// The pull-request handle: `gitea:<owner>/<repo>#<number>`.
+        reference: String,
+    },
+    /// Validate a Gitea pull request's git trees with the
+    /// source-vs-base validator registry: the head tree against
+    /// the base tree. Copyright, changelog, and source-files run
+    /// fully; version-downgrade runs when the target is known;
+    /// the source-URL check runs scan-only, with no downloads on
+    /// a tree. A read, always live. An OBS handle is refused: the
+    /// tree check is a Gitea pull-request read. The filing check
+    /// stays authoritative — this run never gates a merge. A
+    /// failing run still emits the JSON report and exits 24.
+    Validate {
         /// The pull-request handle: `gitea:<owner>/<repo>#<number>`.
         reference: String,
     },
@@ -545,8 +559,12 @@ pub fn run_pull_request(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<(Value, String), GeectlError> {
-    match command {
+) -> Result<CommandOutput, GeectlError> {
+    // The exit code is the validate outcome's; every other leaf
+    // exits 0. The validate arm assigns it from inside its
+    // client closure (see `validate_exit_code`).
+    let mut exit_code = 0u8;
+    let (payload, text) = match command {
         PullRequestCommand::Show { reference } => {
             // The handle is parsed before any credential
             // resolution, so an invalid handle fails as
@@ -727,6 +745,19 @@ pub fn run_pull_request(
                 Ok((
                     staging_payload(&reference, &staging)?,
                     staging_text(&reference, &staging),
+                ))
+            })
+        }
+        PullRequestCommand::Validate { reference } => {
+            let reference: PullRequestRef = reference.parse()?;
+            refuse_obs_ref(&reference, "validate")?;
+            with_gitea_try_obs(debug, instance, |obs, gitea| {
+                let client = PullRequestClient::new(obs, Some(gitea));
+                let validation = client.validate_gitea(&reference)?;
+                exit_code = validate_exit_code(validation.verdict);
+                Ok((
+                    validate_payload(&reference, &validation)?,
+                    validate_text(&reference, &validation)?,
                 ))
             })
         }
@@ -979,7 +1010,7 @@ pub fn run_pull_request(
                     // payload names the arm it did not read.
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance)?;
+                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance, false)?;
                     let gitea = crate::cli_arms::try_gitea_client(&gitea_http, debug, instance)?;
                     search_with(
                         &PullRequestClient::new(obs.as_ref(), gitea.as_ref()),
@@ -989,7 +1020,12 @@ pub fn run_pull_request(
                 }
             }
         }
-    }
+    }?;
+    Ok(CommandOutput {
+        payload,
+        text,
+        exit_code,
+    })
 }
 
 /// The OBS client for a Gitea merge's forward, or `None` when
@@ -1042,6 +1078,25 @@ fn with_both<T>(
     let obs = crate::cli_arms::obs_client_from(&http, debug, false, instance)?;
     let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, true)?;
     f(&obs, &gitea)
+}
+
+/// Run `f` with the Gitea arm and the OBS arm when it is
+/// configured: the tree validation resolves its target on the OBS
+/// arm when one is there, and degrades to precommit semantics
+/// without it — so the OBS arm is optional here, unlike the
+/// staging reads, which fail closed without it. A flagged alias
+/// with no OBS credentials degrades the same way: missing OBS
+/// credentials are the absent optional arm, not an
+/// unauthenticated client — malformed credentials still fail.
+fn with_gitea_try_obs<T>(
+    debug: &Debug,
+    instance: Option<&str>,
+    f: impl FnOnce(Option<&ObsClient>, &GiteaClient) -> Result<T, GeectlError>,
+) -> Result<T, GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, true)?;
+    let obs = crate::cli_arms::try_obs_client(&http, debug, instance, true)?;
+    f(obs.as_ref(), &gitea)
 }
 
 /// File a submission from the working copy in the current
@@ -2902,6 +2957,120 @@ fn staging_text(reference: &PullRequestRef, staging: &PrStaging) -> String {
     )
 }
 
+/// The payload for a tree validation: the reference, the head and
+/// base SHAs, the resolved OBS target when one resolves, the
+/// verdict, and the findings and skips.
+fn validate_payload(
+    reference: &PullRequestRef,
+    validation: &GiteaTreeValidation,
+) -> Result<Value, GeectlError> {
+    Ok(json!({
+        "reference": reference.to_string(),
+        "head_sha": validation.head_sha,
+        "base_sha": validation.base_sha,
+        "target_project": validation.target_project,
+        "target_package": validation.target_package,
+        "verdict": validation.verdict.as_str(),
+        "findings": validation
+            .report
+            .findings
+            .iter()
+            .map(|finding| json!({
+                "severity": finding.severity.as_str(),
+                "rule": finding.rule,
+                "message": finding.message,
+            }))
+            .collect::<Vec<_>>(),
+        "skipped": validation.report.skipped,
+    }))
+}
+
+/// The exit code for a tree validation: 24 on a failing
+/// verdict, 0 otherwise. The report is the record and the exit
+/// code is the signal, so a failing run still emits its JSON
+/// payload.
+fn validate_exit_code(verdict: GiteaTreeVerdict) -> u8 {
+    if verdict == GiteaTreeVerdict::Fail {
+        ErrorKind::ValidationFailed.exit_code() as u8
+    } else {
+        0
+    }
+}
+
+/// The text for a tree validation: one header line echoing the
+/// reference and the two SHAs, then the findings and the skips,
+/// then the verdict line. A failing run still renders the
+/// report — the exit code, not an error, carries the failure —
+/// so the JSON report survives for scripting. Finding, skip,
+/// and header lines are sanitized: the payload keeps the raw
+/// values, the text never hands the terminal raw control
+/// characters.
+fn validate_text(
+    reference: &PullRequestRef,
+    validation: &GiteaTreeValidation,
+) -> Result<String, GeectlError> {
+    let mut text = format!(
+        "validation for {} (head {}, base {})",
+        flatten_one_line(&reference.to_string()),
+        flatten_one_line(&validation.head_sha),
+        flatten_one_line(&validation.base_sha)
+    );
+    if let (Some(project), Some(package)) = (&validation.target_project, &validation.target_package)
+    {
+        text.push_str(&format!(
+            " (target {}/{})",
+            flatten_one_line(project),
+            flatten_one_line(package)
+        ));
+    }
+    let finding_lines: Vec<String> = validation
+        .report
+        .findings
+        .iter()
+        .map(|finding| flatten_one_line(&finding.render()))
+        .collect();
+    let skip_lines: Vec<String> = validation
+        .report
+        .skipped
+        .iter()
+        .map(|line| flatten_one_line(line))
+        .collect();
+    match validation.verdict {
+        GiteaTreeVerdict::Pass => {
+            for line in finding_lines.iter().chain(skip_lines.iter()) {
+                text.push_str(&format!("\n{line}"));
+            }
+            text.push_str("\nOK: clean");
+            Ok(text)
+        }
+        GiteaTreeVerdict::Skipped => {
+            for line in finding_lines.iter().chain(skip_lines.iter()) {
+                text.push_str(&format!("\n{line}"));
+            }
+            text.push_str("\nOK: skipped");
+            Ok(text)
+        }
+        GiteaTreeVerdict::Fail => {
+            let errors = validation
+                .report
+                .findings
+                .iter()
+                .filter(|finding| finding.severity == Severity::Error)
+                .count();
+            let mut message = format!(
+                "{text}\n{} finding(s):\n{}",
+                finding_lines.len(),
+                finding_lines.join("\n")
+            );
+            for line in &skip_lines {
+                message.push_str(&format!("\n{line}"));
+            }
+            message.push_str(&format!("\nFAIL: {errors} error finding(s)"));
+            Ok(message)
+        }
+    }
+}
+
 /// The payload for a review request: the reference, the asked
 /// names (`null` in dry-run), the names skipped as already
 /// pending (`null` in dry-run: no read runs, so the pending
@@ -4134,6 +4303,147 @@ mod tests {
                 "build status for gitea:openSUSE/geectl#122 (staging home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF):\nVERDICT: FAILED"
             ),
             "text: {text}"
+        );
+    }
+
+    #[test]
+    fn validate_payload_and_text_carry_the_verdict() {
+        let reference = gitea_reference();
+        let validation = GiteaTreeValidation {
+            reference: reference.clone(),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            target_project: Some("openSUSE:Factory".to_string()),
+            target_package: Some("foo".to_string()),
+            verdict: GiteaTreeVerdict::Pass,
+            report: crate::validators::ValidatorReport::new(
+                vec![crate::validators::Finding::warning(
+                    "copyright-holder-removed",
+                    "foo.spec: base copyright holder \"# Copyright (c) 2024 Jane\" has no line in the new spec".to_string(),
+                )],
+                vec!["skipped: version-downgrade: no submission target known — the downgrade rule runs at filing".to_string()],
+            ),
+        };
+        let payload = validate_payload(&reference, &validation).unwrap();
+        assert_eq!(payload["reference"], "gitea:openSUSE/geectl#122");
+        assert_eq!(
+            payload["head_sha"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            payload["base_sha"],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(payload["target_project"], "openSUSE:Factory");
+        assert_eq!(payload["target_package"], "foo");
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(payload["findings"][0]["severity"], "warning");
+        assert_eq!(payload["findings"][0]["rule"], "copyright-holder-removed");
+        assert_eq!(
+            payload["skipped"][0],
+            "skipped: version-downgrade: no submission target known — the downgrade rule runs at filing"
+        );
+        let text = validate_text(&reference, &validation).unwrap();
+        assert!(
+            text.starts_with("validation for gitea:openSUSE/geectl#122 (head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, base bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb) (target openSUSE:Factory/foo)"),
+            "text: {text}"
+        );
+        assert!(
+            text.contains("warning: copyright-holder-removed: foo.spec: base copyright holder"),
+            "text: {text}"
+        );
+        assert!(text.ends_with("OK: clean"), "text: {text}");
+    }
+
+    #[test]
+    fn validate_text_reports_error_findings_with_a_fail_line() {
+        // A failing run still renders the report: the exit code
+        // carries the failure, and the finding's escape sequence
+        // is stripped from the text while the payload keeps it.
+        let reference = gitea_reference();
+        let validation = GiteaTreeValidation {
+            reference: reference.clone(),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            target_project: None,
+            target_package: None,
+            verdict: GiteaTreeVerdict::Fail,
+            report: crate::validators::ValidatorReport::new(
+                vec![crate::validators::Finding::error(
+                    "source-entry-unresolved",
+                    "foo.spec: Source: foo-2.0.tar.gz\u{1b}[31m resolves to no file in the package"
+                        .to_string(),
+                )],
+                vec![],
+            ),
+        };
+        let text = validate_text(&reference, &validation).unwrap();
+        assert!(text.contains("1 finding(s)"), "text: {text}");
+        assert!(text.contains("FAIL: 1 error finding(s)"), "text: {text}");
+        assert!(
+            text.contains("error: source-entry-unresolved:"),
+            "text: {text}"
+        );
+        assert!(!text.contains('\u{1b}'), "text: {text}");
+        assert!(text.contains('\u{2026}'), "text: {text}");
+        assert_eq!(validate_exit_code(validation.verdict), 24);
+        assert_eq!(validate_exit_code(GiteaTreeVerdict::Pass), 0);
+        assert_eq!(validate_exit_code(GiteaTreeVerdict::Skipped), 0);
+        // The payload keeps the raw message: the text strips it.
+        let payload = validate_payload(&reference, &validation).unwrap();
+        assert!(
+            payload["findings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains('\u{1b}'),
+            "payload: {payload}"
+        );
+    }
+
+    #[test]
+    fn validate_text_flattens_line_breaks_from_repository_data() {
+        // Repository data can carry line breaks: a finding
+        // message and the header SHAs flatten to one line in
+        // the text, so a hostile value cannot forge extra
+        // lines — while the payload keeps the raw values.
+        let reference = gitea_reference();
+        let validation = GiteaTreeValidation {
+            reference: reference.clone(),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nfake: line".to_string(),
+            base_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            target_project: None,
+            target_package: None,
+            verdict: GiteaTreeVerdict::Fail,
+            report: crate::validators::ValidatorReport::new(
+                vec![crate::validators::Finding::error(
+                    "source-entry-unresolved",
+                    "foo.spec: Source: foo-2.0.tar.gz\nresolves to no file in the package"
+                        .to_string(),
+                )],
+                vec![],
+            ),
+        };
+        let text = validate_text(&reference, &validation).unwrap();
+        assert!(
+            text.starts_with("validation for gitea:openSUSE/geectl#122 (head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa fake: line, base bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)"),
+            "text: {text}"
+        );
+        assert!(
+            text.contains("foo.spec: Source: foo-2.0.tar.gz resolves to no file in the package"),
+            "text: {text}"
+        );
+        // The payload keeps the raw values: the text flattens them.
+        let payload = validate_payload(&reference, &validation).unwrap();
+        assert!(
+            payload["head_sha"].as_str().unwrap().contains('\n'),
+            "payload: {payload}"
+        );
+        assert!(
+            payload["findings"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains('\n'),
+            "payload: {payload}"
         );
     }
 

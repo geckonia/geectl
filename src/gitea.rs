@@ -42,7 +42,7 @@ use crate::branch_marker::parse_branch_marker;
 use crate::branch_marker::validate_git_branch_name;
 use crate::branch_marker::BranchMarker;
 use crate::config::{self, DEFAULT_GITEA_URL};
-use crate::debug::{strip_terminal_controls, Debug};
+use crate::debug::{flatten_one_line, strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::http::is_loopback_url;
@@ -70,6 +70,7 @@ use crate::url::percent_decode;
 use crate::url::validate_bare_base;
 use crate::url::UrlBuilder;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -443,6 +444,24 @@ pub struct GiteaTreeEntry {
     pub sha: String,
 }
 
+/// One git blob: its SHA and its base64 content, as the blob
+/// endpoint sends them. Only the fields the read needs are
+/// modelled: the SHA the response is verified against, the
+/// content, and its encoding — anything else the server sends is
+/// ignored, like the tree entries' extra fields.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GiteaBlob {
+    /// The blob SHA.
+    pub sha: String,
+    /// The blob size in bytes, when the server sends one.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// The blob content, base64-encoded.
+    pub content: String,
+    /// The content encoding: `base64`.
+    pub encoding: String,
+}
+
 /// A git tree: its own SHA and its entries. The SHA is the stable
 /// identity of the tree contents: any change anywhere below the
 /// tree changes it, so a truncated listing still stamps exactly.
@@ -451,15 +470,33 @@ pub struct GiteaTree {
     /// The tree SHA.
     pub sha: String,
     /// The entries, in server order: the top level, or the whole
-    /// tree when the read was recursive.
-    #[serde(rename = "tree")]
+    /// tree when the read was recursive. A present `null` is an
+    /// empty tree — Gitea answers `"tree": null` for an empty
+    /// tree — while a missing field still fails the parse, so a
+    /// response that omits the listing never reads as complete.
+    #[serde(rename = "tree", deserialize_with = "empty_when_null")]
     pub entries: Vec<GiteaTreeEntry>,
-    /// Whether the server cut the listing short: a recursive read
-    /// of a large tree. The entries are partial then; the SHA is
-    /// still exact. Required, not defaulted: the server always
-    /// emits it, and a response that omits it must fail the parse
-    /// rather than read a cut listing as complete.
+    /// Whether the server cut the listing short: the read follows
+    /// pagination, so a returned tree is complete and this is
+    /// false — except at the page bound, where the entries are
+    /// partial and the SHA is still exact. Required, not
+    /// defaulted: the server always emits it, and a response that
+    /// omits it must fail the parse rather than read a cut
+    /// listing as complete.
     pub truncated: bool,
+}
+
+/// Deserialize a tree listing: a present `null` is an empty
+/// tree, a present array is its entries. A missing field never
+/// reaches this function — without a `default` serde fails the
+/// parse — so a response that omits the listing cannot read as
+/// an empty tree.
+fn empty_when_null<'de, D>(deserializer: D) -> Result<Vec<GiteaTreeEntry>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Vec<GiteaTreeEntry>>::deserialize(deserializer)
+        .map(|entries| entries.unwrap_or_default())
 }
 
 /// One commit status: the state one CI reported for a commit,
@@ -1322,6 +1359,15 @@ struct PrCreateRequest {
 /// of reading unboundedly or silently truncating.
 const LIST_PAGE_SIZE: u32 = 50;
 const MAX_LIST_PAGES: u32 = 10;
+
+/// The page bound for git-tree reads (`page` on the trees
+/// endpoint): past it the read returns the entries so far with
+/// `truncated` set, instead of reading unboundedly — the
+/// callers refuse a truncated listing, so a partial listing
+/// never reads as complete. Ten pages at the server default of
+/// 1,000 entries a page is 10,000 entries, past any package
+/// directory or walk level.
+const MAX_TREE_PAGES: u32 = 10;
 
 /// The page bound on the instance-wide pull-request search: past
 /// this many full pages the search fails as `SearchTooBroad`
@@ -3866,8 +3912,14 @@ impl<'a> GiteaClient<'a> {
     /// without it only the top level. The SHA is a 40- or
     /// 64-hex-digit commit or tree SHA; a branch name is refused
     /// client-side — resolve it to a head SHA with `branch_head`
-    /// first. A truncated recursive listing still carries the
-    /// exact tree SHA; the entries are partial then.
+    /// first. The endpoint pages (`page`, with `truncated` true
+    /// while more items follow), so the read follows it page by
+    /// page instead of stopping at page one; past the page bound
+    /// the entries so far are returned with `truncated` set, and
+    /// the callers refuse them — a partial listing never reads as
+    /// complete. Every page answers the same tree SHA; a page
+    /// that names another tree is a server error, like a blob
+    /// read that answers for another blob.
     pub fn repo_tree(
         &self,
         owner: &str,
@@ -3885,11 +3937,63 @@ impl<'a> GiteaClient<'a> {
                 ),
             ));
         }
-        let query: Vec<(&str, &str)> = if recursive {
-            vec![("recursive", "1")]
-        } else {
-            vec![]
-        };
+        let mut page: u32 = 1;
+        let mut tree = self.repo_tree_page(owner, repo, sha, recursive, page)?;
+        let tree_sha = tree.sha.clone();
+        let mut entries = std::mem::take(&mut tree.entries);
+        let mut truncated = tree.truncated;
+        while truncated {
+            if page >= MAX_TREE_PAGES {
+                return Ok(GiteaTree {
+                    sha: tree_sha,
+                    entries,
+                    truncated: true,
+                });
+            }
+            page += 1;
+            let next = self.repo_tree_page(owner, repo, sha, recursive, page)?;
+            if next.sha != tree_sha {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea tree response for {owner}/{repo}@{sha}: page {page} names tree {}, the first page named {tree_sha}",
+                        next.sha
+                    ),
+                ));
+            }
+            truncated = next.truncated;
+            entries.extend(next.entries);
+        }
+        Ok(GiteaTree {
+            sha: tree_sha,
+            entries,
+            truncated: false,
+        })
+    }
+
+    /// One page of a git-tree read: the entries at a commit or
+    /// tree SHA for `page` (page 1 is the bare read, no `page`
+    /// query — the existing reads and the server default agree
+    /// on it). No `per_page` is sent, so the server default
+    /// applies to every page alike; an explicit value could
+    /// disagree with the default the first page was read with
+    /// and shift the windows.
+    fn repo_tree_page(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        recursive: bool,
+        page: u32,
+    ) -> Result<GiteaTree, GeectlError> {
+        let page_str = page.to_string();
+        let mut query: Vec<(&str, &str)> = Vec::new();
+        if recursive {
+            query.push(("recursive", "1"));
+        }
+        if page > 1 {
+            query.push(("page", &page_str));
+        }
         let url = build_url(
             &self.base,
             &["api", "v1", "repos", owner, repo, "git", "trees", sha],
@@ -3897,6 +4001,33 @@ impl<'a> GiteaClient<'a> {
         );
         let body = self.http.get_with(&url, &self.credentials)?;
         parse_tree(&body, owner, repo, sha)
+    }
+
+    /// Read one git blob by its SHA (`GET
+    /// /api/v1/repos/{owner}/{repo}/git/blobs/{sha}`): the pinned
+    /// blob's bytes, base64-decoded from the response. The SHA is
+    /// a 40- or 64-hex-digit blob SHA from a tree listing; a branch
+    /// name is refused client-side — the tree pins the blob, so a
+    /// ref-resolving read can never substitute another tree's
+    /// content for it. The response's own SHA is verified against
+    /// the one asked for, like `pr_get`'s number check: a server
+    /// that answers for another blob is a server error.
+    pub fn repo_blob(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+        validate_scmsync_owner_name(owner)?;
+        validate_gitea_name(repo, "repo")?;
+        if !looks_like_full_commit_sha(sha) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid Gitea blob SHA: {sha:?} (expected a 40- or 64-hex-digit SHA)"),
+            ));
+        }
+        let url = build_url(
+            &self.base,
+            &["api", "v1", "repos", owner, repo, "git", "blobs", sha],
+            &[],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_blob(&body, owner, repo, sha)
     }
 
     /// List a commit's statuses (`GET
@@ -6966,6 +7097,48 @@ fn parse_branch(
 /// the server answers with is a checksum, not free text: a value
 /// that is not exactly 40 or 64 hex digits is a malformed
 /// response, never a tree.
+/// Parse a blob response: the SHA must match the one asked
+/// for, the encoding must be `base64`, and the content must
+/// decode. A response for another blob, or in another encoding,
+/// is a server error — the caller asked for this blob's bytes.
+fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
+    let parsed: GiteaBlob = serde_json::from_str(body).map_err(|err| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("unexpected Gitea blob response for {owner}/{repo}@{sha}: {err}"),
+        )
+    })?;
+    if parsed.sha != sha {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected Gitea blob response for {owner}/{repo}@{sha}: the response names blob {}",
+                flatten_one_line(&parsed.sha)
+            ),
+        ));
+    }
+    if parsed.encoding != "base64" {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected Gitea blob response for {owner}/{repo}@{sha}: encoding is {:?}, expected \"base64\"",
+                parsed.encoding
+            ),
+        ));
+    }
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(&parsed.content)
+        .map_err(|err| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea blob response for {owner}/{repo}@{sha}: content is not base64: {err}"
+                ),
+            )
+        })
+}
+
 fn parse_tree(body: &str, owner: &str, repo: &str, sha: &str) -> Result<GiteaTree, GeectlError> {
     let parsed: GiteaTree = serde_json::from_str(body).map_err(|err| {
         GeectlError::new(
@@ -6998,6 +7171,24 @@ pub(crate) fn scmsync_tracking_branch(url: &str) -> Option<String> {
         // `trackingbranch=` query must not hand `git clone
         // --branch ""` an empty branch.
         (key == "trackingbranch" && !value.is_empty()).then(|| percent_decode(value))
+    })
+}
+
+/// The `subdir` query value of a scmsync URL, if any
+/// (`.../repo?subdir=000release-packages#<branch>`),
+/// percent-decoded. The query names the package inside a
+/// project-synced repo; it is read without requiring the URL to
+/// parse as owner/repo, so a single-segment test URL still yields
+/// its subdir.
+pub(crate) fn scmsync_subdir(url: &str) -> Option<String> {
+    let before_fragment = url.split_once('#').map(|(before, _)| before).unwrap_or(url);
+    let query = before_fragment.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        // An empty value names no subdir, like the parse: a
+        // `subdir=` query must not root the view at an empty
+        // directory.
+        (key == "subdir" && !value.is_empty()).then(|| percent_decode(value))
     })
 }
 
@@ -9322,17 +9513,109 @@ mod tests {
     }
 
     #[test]
-    fn repo_tree_truncated_is_carried() {
+    fn repo_tree_follows_pagination_while_truncated() {
+        // Page one is truncated, so the read follows to page two:
+        // the entries join and the returned tree is complete.
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
-        let http = FakeHttp::new().with_get(
-            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-            &tree_json(true),
-        );
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_json(true),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{"path": "extra", "mode": "100644", "type": "blob", "size": 1, "sha": "e9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd"}], "truncated": false}"#,
+            );
+        let tree = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(!tree.truncated);
+        assert_eq!(tree.entries.len(), 4);
+        assert_eq!(tree.entries[3].path, "extra");
+    }
+
+    #[test]
+    fn repo_tree_returns_a_truncated_listing_at_the_page_bound() {
+        // Ten truncated pages: the read stops at the bound with
+        // the entries so far and `truncated` set, and never
+        // fetches page eleven.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let mut http = FakeHttp::new();
+        for page in 1..=10u32 {
+            let url = if page == 1 {
+                format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}")
+            } else {
+                format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page={page}"
+                )
+            };
+            let body = format!(
+                r#"{{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{{"path": "p{page}", "mode": "100644", "type": "blob", "size": 1, "sha": "e9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd"}}], "truncated": true}}"#
+            );
+            http = http.with_get(&url, &body);
+        }
         let tree = client(&http)
             .repo_tree("openSUSE", "Leap", sha, false)
             .unwrap();
         assert!(tree.truncated);
-        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(tree.entries.len(), 10);
+        assert_eq!(http.get_calls().len(), 10);
+    }
+
+    #[test]
+    fn repo_tree_rejects_a_tree_sha_that_changes_across_pages() {
+        // Page two names another tree: a server error, like a
+        // blob read that answers for another blob.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_json(true),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                r#"{"sha": "a0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [], "truncated": false}"#,
+            );
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("page 2"), "{err}");
+    }
+
+    #[test]
+    fn repo_tree_accepts_a_null_tree_as_an_empty_tree() {
+        // Gitea answers `"tree": null` for an empty tree: the
+        // read yields no entries, not a parse error.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": null, "truncated": false}"#,
+        );
+        let tree = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(!tree.truncated);
+        assert!(tree.entries.is_empty());
+    }
+
+    #[test]
+    fn repo_tree_rejects_a_response_without_a_tree_field() {
+        // A missing field is not an empty tree: the parse fails
+        // rather than reading an omitted listing as complete.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "truncated": false}"#,
+        );
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]
@@ -9347,6 +9630,83 @@ mod tests {
             .unwrap();
         assert_eq!(tree.entries.len(), 1);
         assert_eq!(tree.entries[0].size, None);
+    }
+
+    /// A blob JSON body, shaped like Gitea 1.24.7 answers for
+    /// `GET /api/v1/repos/{owner}/{repo}/git/blobs/{sha}`.
+    fn blob_json(sha: &str, content: &str) -> String {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(content);
+        format!(
+            "{{\"sha\": \"{sha}\", \"size\": {}, \"content\": \"{encoded}\", \"encoding\": \"base64\"}}",
+            content.len()
+        )
+    }
+
+    #[test]
+    fn repo_blob_reads_the_pinned_blob_bytes() {
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &blob_json(sha, "Name:           foo\n"),
+        );
+        let bytes = client(&http).repo_blob("openSUSE", "Leap", sha).unwrap();
+        assert_eq!(bytes, b"Name:           foo\n");
+    }
+
+    #[test]
+    fn repo_blob_refuses_a_response_for_another_blob() {
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let other = "e876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &blob_json(other, "Name:           foo\n"),
+        );
+        let err = client(&http)
+            .repo_blob("openSUSE", "Leap", sha)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_blob_mismatch_error_flattens_a_malicious_sha() {
+        // The response names a blob whose SHA carries a line
+        // break: the error text flattens it instead of handing
+        // the terminal a second line.
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let other = "e876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0\\n injected";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &blob_json(other, "Name:           foo\n"),
+        );
+        let err = client(&http)
+            .repo_blob("openSUSE", "Leap", sha)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(!err.to_string().contains('\n'), "{err}");
+        assert!(err.to_string().contains("injected"), "{err}");
+    }
+
+    #[test]
+    fn repo_blob_refuses_a_non_base64_encoding() {
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &format!("{{\"sha\": \"{sha}\", \"size\": 5, \"content\": \"aGVsbG8=\", \"encoding\": \"utf-8\"}}"),
+        );
+        let err = client(&http)
+            .repo_blob("openSUSE", "Leap", sha)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_blob_refuses_a_branch_name() {
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .repo_blob("openSUSE", "Leap", "main")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -13845,6 +14205,37 @@ mod tests {
             "https://src.opensuse.org/pool/systemd?trackingbranch=#main",
         ] {
             assert_eq!(scmsync_tracking_branch(without), None, "{without}");
+        }
+    }
+
+    #[test]
+    fn scmsync_subdir_reads_the_query() {
+        // The query names the package inside a project-synced
+        // repo, and is read without requiring the URL to parse as
+        // owner/repo.
+        assert_eq!(
+            scmsync_subdir(
+                "https://src.opensuse.org/openSUSE/Leap?subdir=000release-packages#leap-16.0"
+            )
+            .as_deref(),
+            Some("000release-packages")
+        );
+        assert_eq!(
+            scmsync_subdir("https://src.opensuse.org/pool/systemd?subdir=foo%2Fbar").as_deref(),
+            Some("foo/bar")
+        );
+        assert_eq!(
+            scmsync_subdir("https://src.opensuse.org/pool/systemd?other=1&subdir=foo#main")
+                .as_deref(),
+            Some("foo")
+        );
+        for without in [
+            "https://src.opensuse.org/pool/systemd#main",
+            "https://src.opensuse.org/pool/systemd?other=1",
+            "https://src.opensuse.org/pool/systemd",
+            "https://src.opensuse.org/pool/systemd?subdir=#main",
+        ] {
+            assert_eq!(scmsync_subdir(without), None, "{without}");
         }
     }
 

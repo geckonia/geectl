@@ -3986,6 +3986,18 @@ _arguments "${_arguments_options[@]}" : \
 ':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`:_default' \
 && ret=0
 ;;
+(validate)
+_arguments "${_arguments_options[@]}" : \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':reference -- The pull-request handle\: `gitea\:<owner>/<repo>#<number>`:_default' \
+&& ret=0
+;;
 (request-review)
 _arguments "${_arguments_options[@]}" : \
 '*--reviewer=[The reviewers to ask, repeatable; \`@team\` names a team (Gitea only)]:REVIEWER:_default' \
@@ -4158,6 +4170,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (pr-staging)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(validate)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5649,6 +5665,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (pr-staging)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(validate)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -7549,6 +7569,7 @@ _geectl__subcmd__help__subcmd__pull-request_commands() {
 'comments:List the comments on a pull request, oldest first. A read, always live' \
 'pr-build-status:Report the build status of a Gitea pull request'\''s staged build\: the judged verdict for the package the staging bot builds in the staging project. A read, always live. An OBS handle is refused\: the staging read is a Gitea pull-request read' \
 'pr-staging:Report the staging-project state of a Gitea pull request\: the staging project and package the staging bot builds the pull request in, with the project'\''s build-results matrix. A read, always live. An OBS handle is refused\: the staging read is a Gitea pull-request read' \
+'validate:Validate a Gitea pull request'\''s git trees with the source-vs-base validator registry\: the head tree against the base tree. Copyright, changelog, and source-files run fully; version-downgrade runs when the target is known; the source-URL check runs scan-only, with no downloads on a tree. A read, always live. An OBS handle is refused\: the tree check is a Gitea pull-request read. The filing check stays authoritative — this run never gates a merge. A failing run still emits the JSON report and exits 24' \
 'request-review:Ask reviewers to review a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the review is asked of each reviewer by user, with \`--comment\` as the required reason; a missing or empty reason is refused before any mutation. A repeated name is asked once, and a reviewer who already has a pending review is skipped — named in the text and in the payload'\''s \`skipped\` list (\`null\` in dry-run, which performs no read); when every named reviewer already has a pending review the ask is refused. A re-ask after an accepted or declined review is a fresh ask. On Gitea the ask is the \`requested_reviewers\` POST, which carries no comment' \
 'cancel-review-request:Cancel pending review requests on a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the cancel fails closed' \
 'merge:Merge a pull request. On OBS this accepts the submit request and forwards it to its link parent; a refused forward is reported and the accepted request stands. On Gitea the forward is resolved and validated before the merge lands, and the merged pull request is forwarded to its link parent too, unless \`--no-forward\` is given. The forwarded request'\''s \`.changes\` entry is the original description on the OBS arm and the pull request'\''s text on the Gitea arm, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -7644,6 +7665,11 @@ _geectl__subcmd__help__subcmd__pull-request__subcmd__show_commands() {
 _geectl__subcmd__help__subcmd__pull-request__subcmd__submit_commands() {
     local commands; commands=()
     _describe -t commands 'geectl help pull-request submit commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__pull-request__subcmd__validate_commands] )) ||
+_geectl__subcmd__help__subcmd__pull-request__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help pull-request validate commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__pull-request__subcmd__withdraw_commands] )) ||
 _geectl__subcmd__help__subcmd__pull-request__subcmd__withdraw_commands() {
@@ -8664,6 +8690,7 @@ _geectl__subcmd__pull-request_commands() {
 'comments:List the comments on a pull request, oldest first. A read, always live' \
 'pr-build-status:Report the build status of a Gitea pull request'\''s staged build\: the judged verdict for the package the staging bot builds in the staging project. A read, always live. An OBS handle is refused\: the staging read is a Gitea pull-request read' \
 'pr-staging:Report the staging-project state of a Gitea pull request\: the staging project and package the staging bot builds the pull request in, with the project'\''s build-results matrix. A read, always live. An OBS handle is refused\: the staging read is a Gitea pull-request read' \
+'validate:Validate a Gitea pull request'\''s git trees with the source-vs-base validator registry\: the head tree against the base tree. Copyright, changelog, and source-files run fully; version-downgrade runs when the target is known; the source-URL check runs scan-only, with no downloads on a tree. A read, always live. An OBS handle is refused\: the tree check is a Gitea pull-request read. The filing check stays authoritative — this run never gates a merge. A failing run still emits the JSON report and exits 24' \
 'request-review:Ask reviewers to review a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the review is asked of each reviewer by user, with \`--comment\` as the required reason; a missing or empty reason is refused before any mutation. A repeated name is asked once, and a reviewer who already has a pending review is skipped — named in the text and in the payload'\''s \`skipped\` list (\`null\` in dry-run, which performs no read); when every named reviewer already has a pending review the ask is refused. A re-ask after an accepted or declined review is a fresh ask. On Gitea the ask is the \`requested_reviewers\` POST, which carries no comment' \
 'cancel-review-request:Cancel pending review requests on a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the cancel fails closed' \
 'merge:Merge a pull request. On OBS this accepts the submit request and forwards it to its link parent; a refused forward is reported and the accepted request stands. On Gitea the forward is resolved and validated before the merge lands, and the merged pull request is forwarded to its link parent too, unless \`--no-forward\` is given. The forwarded request'\''s \`.changes\` entry is the original description on the OBS arm and the pull request'\''s text on the Gitea arm, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -8729,6 +8756,7 @@ _geectl__subcmd__pull-request__subcmd__help_commands() {
 'comments:List the comments on a pull request, oldest first. A read, always live' \
 'pr-build-status:Report the build status of a Gitea pull request'\''s staged build\: the judged verdict for the package the staging bot builds in the staging project. A read, always live. An OBS handle is refused\: the staging read is a Gitea pull-request read' \
 'pr-staging:Report the staging-project state of a Gitea pull request\: the staging project and package the staging bot builds the pull request in, with the project'\''s build-results matrix. A read, always live. An OBS handle is refused\: the staging read is a Gitea pull-request read' \
+'validate:Validate a Gitea pull request'\''s git trees with the source-vs-base validator registry\: the head tree against the base tree. Copyright, changelog, and source-files run fully; version-downgrade runs when the target is known; the source-URL check runs scan-only, with no downloads on a tree. A read, always live. An OBS handle is refused\: the tree check is a Gitea pull-request read. The filing check stays authoritative — this run never gates a merge. A failing run still emits the JSON report and exits 24' \
 'request-review:Ask reviewers to review a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the review is asked of each reviewer by user, with \`--comment\` as the required reason; a missing or empty reason is refused before any mutation. A repeated name is asked once, and a reviewer who already has a pending review is skipped — named in the text and in the payload'\''s \`skipped\` list (\`null\` in dry-run, which performs no read); when every named reviewer already has a pending review the ask is refused. A re-ask after an accepted or declined review is a fresh ask. On Gitea the ask is the \`requested_reviewers\` POST, which carries no comment' \
 'cancel-review-request:Cancel pending review requests on a pull request. Dry-run by default; mutates only with \`--live\`. On OBS the cancel fails closed' \
 'merge:Merge a pull request. On OBS this accepts the submit request and forwards it to its link parent; a refused forward is reported and the accepted request stands. On Gitea the forward is resolved and validated before the merge lands, and the merged pull request is forwarded to its link parent too, unless \`--no-forward\` is given. The forwarded request'\''s \`.changes\` entry is the original description on the OBS arm and the pull request'\''s text on the Gitea arm, overridable with \`-m\` / \`--forward-message\`. Dry-run by default; mutates only with \`--live\`' \
@@ -8831,6 +8859,11 @@ _geectl__subcmd__pull-request__subcmd__help__subcmd__submit_commands() {
     local commands; commands=()
     _describe -t commands 'geectl pull-request help submit commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__pull-request__subcmd__help__subcmd__validate_commands] )) ||
+_geectl__subcmd__pull-request__subcmd__help__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl pull-request help validate commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__pull-request__subcmd__help__subcmd__withdraw_commands] )) ||
 _geectl__subcmd__pull-request__subcmd__help__subcmd__withdraw_commands() {
     local commands; commands=()
@@ -8880,6 +8913,11 @@ _geectl__subcmd__pull-request__subcmd__show_commands() {
 _geectl__subcmd__pull-request__subcmd__submit_commands() {
     local commands; commands=()
     _describe -t commands 'geectl pull-request submit commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__pull-request__subcmd__validate_commands] )) ||
+_geectl__subcmd__pull-request__subcmd__validate_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl pull-request validate commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__pull-request__subcmd__withdraw_commands] )) ||
 _geectl__subcmd__pull-request__subcmd__withdraw_commands() {

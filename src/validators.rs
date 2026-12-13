@@ -1529,6 +1529,16 @@ fn scan_url_sources(
             report.reason = Some("unresolved macro".to_string());
         } else if let Some(expected) = committed.md5(local)? {
             pending.push((reports.len(), url.to_string(), expected.clone()));
+        } else if committed.contains(local) {
+            // Committed, but no md5 to compare against: a caller
+            // whose committed side carries no md5s — a git tree —
+            // reports the download skipped for that reason.
+            // "no committed file" would be wrong here: the file
+            // is committed. Presence is checked before the
+            // service-generated fallback, so a committed
+            // tarball with a matching service artifact reports
+            // the committed reason, not the generated one.
+            report.reason = Some("no committed md5".to_string());
         } else if resolves_via_obscpio_for_name(local, committed) {
             report.reason = Some("service-generated".to_string());
         } else {
@@ -2203,6 +2213,32 @@ mod tests {
     }
 
     #[test]
+    fn source_url_validator_skips_a_committed_file_with_no_md5() {
+        let downloader = FakeDownloader::with(vec![]);
+        // The tarball is committed — its name is in the set — but
+        // no md5 rides with it, like a git tree: the skip names
+        // the missing md5, never a file that is not committed.
+        let committed = MapCommitted::new(&[], &["foo-2.0.tar.gz"]);
+        let view = url_view(URL_SPEC);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a committed file with no md5 is no finding: {findings:?}"
+        );
+        assert!(
+            downloader.seen().is_empty(),
+            "nothing is downloaded without a committed md5"
+        );
+        let skipped = SourceUrlValidator.skipped(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: no committed md5: foo-2.0.tar.gz"),
+            "the missing-md5 skip is recorded: {skipped:?}"
+        );
+    }
+
+    #[test]
     fn source_url_validator_skips_a_package_without_a_spec() {
         let downloader = FakeDownloader::with(vec![]);
         let committed = MapCommitted::new(&[], &[]);
@@ -2533,6 +2569,33 @@ mod tests {
         assert!(
             downloader.seen().is_empty(),
             "no download for a service-generated tarball"
+        );
+    }
+
+    #[test]
+    fn committed_tarball_without_an_md5_reports_no_committed_md5_despite_a_service_artifact() {
+        // The tarball is committed but carries no md5, and a
+        // matching service artifact exists: the report names the
+        // committed reason — the file is committed, so
+        // "service-generated" would misdescribe the skip.
+        let downloader = FakeDownloader::with(vec![]);
+        let mut md5s = HashMap::new();
+        md5s.insert("foo-2.0.obscpio".to_string(), COMMITTED_MD5.to_string());
+        let names: HashSet<String> = ["_service", "foo-2.0.obscpio", "foo-2.0.tar.gz"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let listing = ListingCommitted::new(&md5s, &names);
+        assert!(resolves_via_obscpio_for_name("foo-2.0.tar.gz", &listing));
+        let reports =
+            check_url_sources(&downloader, &source_entries(&url_view(URL_SPEC)), &listing)
+                .expect("the scan runs");
+        assert_eq!(reports.len(), 1, "one report: {reports:?}");
+        assert_eq!(reports[0].status, UrlSourceStatus::Skipped);
+        assert_eq!(reports[0].reason.as_deref(), Some("no committed md5"));
+        assert!(
+            downloader.seen().is_empty(),
+            "no download for a committed tarball without an md5"
         );
     }
 

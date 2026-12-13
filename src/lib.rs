@@ -113,6 +113,7 @@ pub mod version;
 pub mod working_copy;
 
 pub(crate) mod git_runner;
+pub(crate) mod gitea_tree;
 pub(crate) mod plan;
 pub(crate) mod table;
 #[cfg(test)]
