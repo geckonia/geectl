@@ -760,6 +760,13 @@ impl UreqClient {
         require_credentials_transport(url, credentials)?;
         let mut last_error: Option<GeectlError> = None;
         let mut last_desc = String::new();
+        // Whether an earlier attempt already failed ambiguously (a
+        // lost response: a timeout, a 5xx, or a socket error after
+        // connect): the mutation may have applied, and the final
+        // error carries that uncertainty even when it is itself a
+        // definitive refusal — a final 429 must not hide the
+        // earlier ambiguous PUT failure.
+        let mut earlier_ambiguous = false;
         for attempt in 0..=RETRY_POLICY.max_retries {
             let started = std::time::Instant::now();
             let result = make_request()?;
@@ -778,7 +785,11 @@ impl UreqClient {
                                 None,
                             );
                         }
-                        return Err(redirect_error(status, location));
+                        return Err(flag_mutation_uncertainty(
+                            redirect_error(status, location),
+                            earlier_ambiguous,
+                            method,
+                        ));
                     }
                     if resp.status().is_success() {
                         if emit_debug_attempts {
@@ -806,6 +817,9 @@ impl UreqClient {
                         match read_body(resp.into_body(), attempt) {
                             Ok(body) => return Ok(body),
                             Err(e) if retry_body_error(&e) => {
+                                if e.kind() == ErrorKind::Timeout {
+                                    earlier_ambiguous = true;
+                                }
                                 if emit_debug_attempts {
                                     let backoff = RETRY_POLICY.backoff_for(attempt);
                                     self.debug_attempt(
@@ -828,7 +842,16 @@ impl UreqClient {
                                 };
                                 last_error = Some(e);
                             }
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                // The 2xx already arrived: for a PUT
+                                // the server applied the mutation and
+                                // only the confirmation body was lost,
+                                // so the failure itself is ambiguous —
+                                // the signal rides regardless of any
+                                // earlier attempt. The helper gates on
+                                // PUT, so reads keep their plain error.
+                                return Err(flag_mutation_uncertainty(e, true, method));
+                            }
                         }
                     } else {
                         // A non-2xx status arrives as a response (see
@@ -851,9 +874,17 @@ impl UreqClient {
                                         None,
                                     );
                                 }
-                                return Err(err);
+                                return Err(flag_mutation_uncertainty(
+                                    err,
+                                    earlier_ambiguous,
+                                    method,
+                                ));
                             }
                             StatusAction::Retry(err) => {
+                                if matches!(err.kind(), ErrorKind::Timeout | ErrorKind::ServerError)
+                                {
+                                    earlier_ambiguous = true;
+                                }
                                 let outcome =
                                     retry_outcome(status, status_summary(&body).as_deref());
                                 if emit_debug_attempts {
@@ -888,9 +919,10 @@ impl UreqClient {
                             None,
                         );
                     }
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {msg}"),
+                    return Err(flag_mutation_uncertainty(
+                        GeectlError::new(ErrorKind::TlsError, format!("TLS error: {msg}")),
+                        earlier_ambiguous,
+                        method,
                     ));
                 }
                 Err(ureq::Error::Rustls(e)) => {
@@ -904,9 +936,10 @@ impl UreqClient {
                             None,
                         );
                     }
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {e}"),
+                    return Err(flag_mutation_uncertainty(
+                        GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
+                        earlier_ambiguous,
+                        method,
                     ));
                 }
                 Err(ureq::Error::Pem(e)) => {
@@ -920,12 +953,14 @@ impl UreqClient {
                             None,
                         );
                     }
-                    return Err(GeectlError::new(
-                        ErrorKind::TlsError,
-                        format!("TLS error: {e}"),
+                    return Err(flag_mutation_uncertainty(
+                        GeectlError::new(ErrorKind::TlsError, format!("TLS error: {e}")),
+                        earlier_ambiguous,
+                        method,
                     ));
                 }
                 Err(ureq::Error::Timeout(_)) => {
+                    earlier_ambiguous = true;
                     // A timeout is terminal for an in-memory read:
                     // the attempt already consumed the timeout
                     // budget, and retrying it multiplies the
@@ -952,7 +987,7 @@ impl UreqClient {
                         );
                     }
                     if !retry_timeouts {
-                        return Err(err);
+                        return Err(flag_mutation_uncertainty(err, earlier_ambiguous, method));
                     }
                     last_desc = "timeout".to_string();
                     last_error = Some(err);
@@ -970,10 +1005,16 @@ impl UreqClient {
                         );
                     }
                     last_desc = "network error".to_string();
+                    if matches!(io_error_kind, ErrorKind::Timeout | ErrorKind::ServerError) {
+                        earlier_ambiguous = true;
+                    }
                     last_error = Some(GeectlError::new(io_error_kind, e.to_string()));
                 }
                 Err(e) => {
                     let (kind, label) = ureq_other_error(&e);
+                    if matches!(kind, ErrorKind::Timeout | ErrorKind::ServerError) {
+                        earlier_ambiguous = true;
+                    }
                     if emit_debug_attempts {
                         let backoff = RETRY_POLICY.backoff_for(attempt);
                         self.debug_attempt(
@@ -1005,12 +1046,16 @@ impl UreqClient {
         if emit_debug_attempts && last_error.is_some() {
             self.debug_exhausted(method, url, RETRY_POLICY.max_retries + 1, &last_desc);
         }
-        Err(last_error.unwrap_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("{method} failed without an error"),
-            )
-        }))
+        Err(flag_mutation_uncertainty(
+            last_error.unwrap_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InternalError,
+                    format!("{method} failed without an error"),
+                )
+            }),
+            earlier_ambiguous,
+            method,
+        ))
     }
 
     /// One attempt of a non-retryable mutation (POST, PATCH,
@@ -2023,6 +2068,22 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
 /// one. The summary is the cause; a bare code does not say why
 /// the server refused, and the returned error already carries it
 /// — the logged lines must not drop it.
+/// Attach the may-have-applied signal to a failed mutation when an
+/// earlier attempt of the same call already failed ambiguously: a
+/// lost response on an earlier attempt means the mutation may have
+/// applied even when the final error is itself a definitive refusal
+/// (a 429, a redirect, a TLS failure). Only PUT mutates through the
+/// retry executor — GET and HEAD are reads, so the signal never rides
+/// them — and the flag is what the pool-create recovery reads, so it
+/// must survive whatever the last attempt returned.
+fn flag_mutation_uncertainty(err: GeectlError, uncertain: bool, method: &str) -> GeectlError {
+    if uncertain && method == "PUT" {
+        err.with_may_have_applied()
+    } else {
+        err
+    }
+}
+
 fn retry_outcome(status: u16, summary: Option<&str>) -> String {
     match summary {
         Some(summary) => format!("{status}: {summary}"),
@@ -2236,8 +2297,16 @@ fn open_event_stream(
         })?;
     let status = response.status();
     if !(200..300).contains(&status.as_u16()) {
+        // A 429 is the server throttling, not failing: it maps to
+        // RateLimited like every other transport path, so a caller
+        // that backs off on RateLimited does so here too.
+        let kind = if status.as_u16() == 429 {
+            ErrorKind::RateLimited
+        } else {
+            ErrorKind::ServerError
+        };
         return Err(GeectlError::new(
-            ErrorKind::ServerError,
+            kind,
             format!(
                 "event feed {} returned HTTP {}",
                 sanitize_url_for_error(url),
@@ -2809,6 +2878,27 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(err.kind(), ErrorKind::ServerError);
+        let _ = server.request();
+    }
+
+    #[test]
+    fn event_stream_rate_limited_maps_to_rate_limited() {
+        // A 429 on the event feed is the server throttling, not
+        // failing: it maps to RateLimited like every other
+        // transport path, so a caller that backs off on
+        // RateLimited does so here too — and the status rides
+        // along for the retry-after handling.
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let response =
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let server = LoopbackServer::serve_raw(response.as_bytes().to_vec());
+        // Box<dyn BufRead> is not Debug, so no unwrap_err: match.
+        let err = match client.get_event_stream(&server.url(), std::time::Duration::from_secs(5)) {
+            Ok(_) => panic!("a 429 event feed must refuse the stream"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert_eq!(err.status(), Some(429));
         let _ = server.request();
     }
 
@@ -5112,6 +5202,146 @@ mod tests {
         (port, count, handle)
     }
 
+    /// Answer 500 to the first request, then 429 to every retry: the
+    /// server a retrying PUT meets when the first attempt may have
+    /// applied and the server then throttles. Like
+    /// `serve_500_then_ok`, but the idle break is 10s, not 3s: the
+    /// backoffs between the four attempts are 1s, 2s, 4s, and the
+    /// server must survive the 4s gap before the last attempt.
+    fn serve_500_then_429() -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count_clone = count.clone();
+        let handle = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut last_request: Option<std::time::Instant> = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let n = count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        last_request = Some(std::time::Instant::now());
+                        // On macOS/BSD, the accepted stream inherits the
+                        // listener's non-blocking mode: without this
+                        // the read below returns WouldBlock at once
+                        // (and the read timeout is a no-op), so the
+                        // server answers a request it never read.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        // Read the whole request (headers + body):
+                        // a single read can return only the headers
+                        // when the body arrives in a later segment,
+                        // and answering before the body is read resets
+                        // the client's body write, which the client
+                        // reads as a transport failure and retries.
+                        let _ = read_request(&mut stream);
+                        // First request fails ambiguously; the
+                        // retries are throttled.
+                        let response = if n == 0 {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if let Some(last) = last_request {
+                            // 10s: the backoffs between the four
+                            // attempts are 1s, 2s, 4s, so the server
+                            // must survive the 4s gap before the
+                            // last attempt.
+                            if last.elapsed() > std::time::Duration::from_millis(10000) {
+                                break;
+                            }
+                        }
+                        if std::time::Instant::now() > deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, count, handle)
+    }
+
+    /// Answer 500 to the first request, then 409 to every retry: the
+    /// server a retrying PUT meets when the first attempt may have
+    /// applied and the resource then reports a conflict. Like
+    /// `serve_500_then_ok`, but the idle break is 10s, not 3s: the
+    /// backoffs between the four attempts are 1s, 2s, 4s, and the
+    /// server must survive the 4s gap before the last attempt.
+    fn serve_500_then_409() -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count_clone = count.clone();
+        let handle = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut last_request: Option<std::time::Instant> = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let n = count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        last_request = Some(std::time::Instant::now());
+                        // On macOS/BSD, the accepted stream inherits the
+                        // listener's non-blocking mode: without this
+                        // the read below returns WouldBlock at once
+                        // (and the read timeout is a no-op), so the
+                        // server answers a request it never read.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        // Read the whole request (headers + body):
+                        // a single read can return only the headers
+                        // when the body arrives in a later segment,
+                        // and answering before the body is read resets
+                        // the client's body write, which the client
+                        // reads as a transport failure and retries.
+                        let _ = read_request(&mut stream);
+                        // First request fails ambiguously; the
+                        // retries report a conflict.
+                        let response = if n == 0 {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if let Some(last) = last_request {
+                            // 10s: the backoffs between the four
+                            // attempts are 1s, 2s, 4s, so the server
+                            // must survive the 4s gap before the
+                            // last attempt.
+                            if last.elapsed() > std::time::Duration::from_millis(10000) {
+                                break;
+                            }
+                        }
+                        if std::time::Instant::now() > deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, count, handle)
+    }
+
     /// How a download server fails a `get_to_file` download.
     /// `Sever` closes the socket mid-body; `Stall` holds it open
     /// past the client's read timeout, then closes it. `Once` fails
@@ -5367,6 +5597,93 @@ mod tests {
         );
         handle.join().expect("server thread");
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn put_500_then_429_returns_rate_limited_with_mutation_signal() {
+        // A 500 on the first PUT may have applied while its
+        // response was lost; the retries then hit 429s, so the
+        // final error is RateLimited — but the earlier ambiguous
+        // failure must survive on it, or the pool-create recovery
+        // drops the package that may exist.
+        let (port, count, handle) = serve_500_then_429();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/source/home:alice/_meta");
+        let err = client
+            .put(&url, "<project/>", &Credentials::None)
+            .expect_err("a 500 then 429s must fail");
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert!(
+            err.may_have_applied(),
+            "the earlier 500 must survive on the final 429: {err}"
+        );
+        handle.join().expect("server thread");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn put_500_then_409_returns_conflict_with_mutation_signal() {
+        // A 500 on the first PUT may have applied; the retry then
+        // gets a 409 — a definitive refusal, not a retry — so the
+        // final error is AlreadyExists, and it must still carry
+        // the earlier ambiguity: the package may exist.
+        let (port, count, handle) = serve_500_then_409();
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/source/home:alice/_meta");
+        let err = client
+            .put(&url, "<project/>", &Credentials::None)
+            .expect_err("a 500 then a 409 must fail");
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(
+            err.may_have_applied(),
+            "the earlier 500 must survive on the final 409: {err}"
+        );
+        handle.join().expect("server thread");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn put_200_with_invalid_utf8_body_carries_mutation_signal() {
+        // The 2xx already arrived when the body read fails: for a
+        // PUT the server applied the mutation and only the
+        // confirmation body was lost, so the failure carries the
+        // may-have-applied signal even with no earlier attempt.
+        // serve_raw exists for bodies that are not valid UTF-8.
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n\xff\xfe\xfd"
+            .to_vec();
+        let server = LoopbackServer::serve_raw(response);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let err = client
+            .put(&server.url(), "<project/>", &Credentials::None)
+            .expect_err("an invalid-UTF-8 body must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.may_have_applied(),
+            "a 2xx with an unreadable body means the PUT applied: {err}"
+        );
+        let request = server.request().expect("the server records the request");
+        assert!(
+            request.starts_with("PUT "),
+            "the recorded request is a PUT: {request}"
+        );
+    }
+
+    #[test]
+    fn put_persistent_429_returns_rate_limited_without_mutation_signal() {
+        // A 429 on every attempt is a definitive refusal: the
+        // server answered each time, so nothing applied and the
+        // final error carries no may-have-applied signal.
+        let server = CountingServer::serve_status("", 429);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let err = client
+            .put(&server.url(), "<project/>", &Credentials::None)
+            .expect_err("persistent 429s must fail");
+        assert_eq!(err.kind(), ErrorKind::RateLimited);
+        assert!(
+            !err.may_have_applied(),
+            "a pure 429 refusal carries no signal: {err}"
+        );
+        assert_eq!(server.hits(), 4);
     }
 
     #[test]

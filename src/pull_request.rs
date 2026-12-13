@@ -1081,7 +1081,8 @@ impl OpenPrReader for GiteaClient<'_> {
 
 /// Read the open pull requests on the target repo for the base
 /// branch before creating one there. An open pull request by the
-/// caller for the same base refuses — update that one instead —
+/// caller for the same base refuses as AlreadyExists — update that
+/// one instead —
 /// unless `allow_parallel_open` names the second one explicitly.
 /// Any other open pull request for the base, and an overridden
 /// own one, is returned as a warning naming it. A whoami failure
@@ -1110,7 +1111,7 @@ pub fn check_open_pull_requests(
         let ownership = gitea_ownership(me.as_deref(), &pr.user.login);
         if ownership == SubmissionOwnership::Mine && !allow_parallel_open {
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::AlreadyExists,
                 format!(
                     "cannot open a pull request on {owner}/{repo} for {base}: open pull request {owner}/{repo}#{} (\"{}\") by {} already exists for the same base; update that pull request instead of opening a second one, or pass --allow-parallel-open to open one anyway",
                     pr.number,
@@ -10005,7 +10006,7 @@ please fix this</comment></comments>"#,
         let gitea = gitea_client(&http);
         let err = check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false)
             .expect_err("an open pull request by the caller for the base must refuse");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(err.to_string().contains("openSUSE/geectl#45"), "{err}");
         assert!(err.to_string().contains("--allow-parallel-open"), "{err}");
         assert!(http.post_calls().is_empty());

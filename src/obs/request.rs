@@ -5103,6 +5103,7 @@ impl<'a> ObsClient<'a> {
                     if matches!(
                         err.kind(),
                         ErrorKind::ServerError
+                            | ErrorKind::RateLimited
                             | ErrorKind::Timeout
                             | ErrorKind::NetworkError
                             | ErrorKind::NotFound
@@ -5151,7 +5152,7 @@ impl<'a> ObsClient<'a> {
                             // never a duplicate (this path never
                             // re-issues) and never a false success.
                             // Any other read failure keeps the retry:
-                            // a 500 or a timeout means the backend is
+                            // a 500, a 429, or a timeout means the backend is
                             // up but struggling (the POST may have
                             // landed), and a 404 means the request is
                             // not registered yet (the just-filed race
@@ -12113,6 +12114,59 @@ description</description>
         obs.change_state("42", RequestState::Accepted, "looks good", false, &dry)
             .expect("accept retries and lands");
         assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_retries_rate_limited_then_succeeds() {
+        // A 429 is the server throttling, not a verdict: the
+        // command-level retry re-reads the state and re-issues
+        // the POST while the request is still pending, exactly
+        // as for a 500.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::RateLimited],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                &REQUEST1_XML.replace("name=\"accepted\"", "name=\"new\""),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        obs.change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect("accept retries and lands");
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_rate_limited_then_accepted_reads_as_success() {
+        // When the read-back shows the request already accepted,
+        // a 429 on the POST is a success: the change landed
+        // despite the throttled response.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::RateLimited],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                REQUEST1_XML,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        obs.change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect("an already-accepted request reads as success");
+        assert_eq!(http.post_calls().len(), 1);
         assert_eq!(http.get_calls().len(), 1);
     }
 
