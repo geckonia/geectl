@@ -5217,6 +5217,15 @@ impl<'a> SrFiling<'a> {
             return Err(GeectlError::new(ErrorKind::InvalidInput, message));
         }
         if refuse_for_missing_podman(&errors, has_pending_downloads, podman_available) {
+            // The refusal carries its findings on the report too,
+            // like the error refusal above: the report holds the
+            // whole run, not only the refusing half.
+            let mut findings = errors;
+            findings.extend(warnings);
+            *self.validator_report.borrow_mut() = ValidatorReport::new(
+                findings,
+                registry.skipped(&source_view, target_view.as_ref(), ctx),
+            );
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(

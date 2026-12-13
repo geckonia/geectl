@@ -1973,6 +1973,40 @@ mod tests {
     }
 
     #[test]
+    fn resolve_identity_obs_never_forwarded_propagates() {
+        // A never-forwarded credential in the OBS lookup is not
+        // a missing identity either: it is reported instead of
+        // falling through to git, like the missing-credential
+        // refusal.
+        let dir = tempfile::tempdir().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        for (key, value) in [
+            ("user.name", "Git Author"),
+            ("user.email", "git@example.com"),
+        ] {
+            std::process::Command::new("git")
+                .args(["config", "--local", key, value])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+        }
+        let err =
+            resolve_changelog_identity(&Config::default(), &HashMap::new(), dir.path(), || {
+                Err(GeectlError::new(
+                    ErrorKind::CredentialsNotForwarded,
+                    "credentials belong to the default instance",
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::CredentialsNotForwarded);
+        assert!(err.context.contains("default instance"), "{}", err.context);
+    }
+
+    #[test]
     fn resolve_identity_obs_auth_failed_propagates() {
         // An authentication failure in the OBS lookup is not a
         // missing identity: it is reported instead of falling
