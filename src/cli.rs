@@ -6,7 +6,8 @@
 
 use crate::{
     cli_branch, cli_build, cli_changelog, cli_check, cli_gitea, cli_local_build, cli_maintenance,
-    cli_meta, cli_person, cli_prjconf, cli_pull_request, cli_remote, cli_request, cli_service,
+    cli_meta, cli_person, cli_prjconf, cli_ptf, cli_pull_request, cli_remote, cli_request,
+    cli_service,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
@@ -173,6 +174,11 @@ pub enum Command {
     Maintenance {
         #[command(subcommand)]
         command: cli_maintenance::MaintenanceCommand,
+    },
+    /// Program Temporary Fix operations.
+    Ptf {
+        #[command(subcommand)]
+        command: cli_ptf::PtfCommand,
     },
     /// OBS only. Service reads and trigger: list a package's services, their
     /// run state, and trigger a server-side run.

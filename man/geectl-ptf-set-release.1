@@ -1,0 +1,29 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-ptf-set-release 1  "geectl-ptf-set-release 0.4.0" 
+.SH NAME
+geectl\-ptf\-set\-release \- Set the spec Release tag to <CI_CNT>.<base\-build>.PTF.<bug>.<seq>
+.SH SYNOPSIS
+\fBgeectl ptf set\-release\fR [\fB\-\-seq\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-bug\fR> <\fB\-\-base\-build\fR> [\fIDIR\fR] 
+.SH DESCRIPTION
+Set the spec Release tag to <CI_CNT>.<base\-build>.PTF.<bug>.<seq>.
+.PP
+Preview by default; pass \-\-live to write the spec.
+.SH OPTIONS
+.TP
+\fB\-\-bug\fR \fI<BUG>\fR
+Bug number
+.TP
+\fB\-\-base\-build\fR \fI<BASE_BUILD>\fR
+Original build number
+.TP
+\fB\-\-seq\fR \fI<SEQ>\fR [default: 0]
+PTF sequence number
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+[\fIDIR\fR] [default: .]
+Package directory
+.SH VERSION
+v0.4.0
