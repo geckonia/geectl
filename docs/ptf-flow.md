@@ -14,6 +14,29 @@ each step of that workflow to a geectl leaf.
 
 All mutations below dry-run by default; pass `--live` to perform them.
 
+## Create a PTF in one command
+
+```console
+geectl ptf create <update-project> <package> --revision <rev> \
+  --repository <release-repository> --arch <release-arch> --bug <bug-number> \
+  --patch fix.patch --message 'Fix the problem (bsc#12345)' \
+  --author 'Name <name@example.org>' --wait-secs 600 --live
+```
+
+`create` resolves the source pin and build counter, creates or verifies
+`PTF:<bug-number>/<package>`, links with `cicount=copy`, and prepares the
+patch and changelog in a temporary checkout. It runs precommit before
+committing the changed files together, then reports the OBS build verdict.
+The `standard` repository builds for `--arch` against the supplied release
+repository. Without `--wait-secs`, the verdict is checked once and may be
+pending. `--base-build` overrides detection.
+
+The source must have one spec, one `.changes` file, and a simple
+unconditional `%autosetup` that applies all declared patches. A target that
+already has a different link, repository or source change is refused. After
+a partial run, repeat the same command with the same pin and inputs to
+reuse matching setup or check the already-uploaded build.
+
 ## 1. Create the project and package
 
 Create a project in the PTF namespace, named after the bug number, and the

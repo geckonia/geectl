@@ -420,6 +420,8 @@ The `pull-request search` JSON carries the skipped read-backs in `skipped_items`
 
 ## `ptf` — Program Temporary Fix
 
+- `geectl ptf create <SOURCE_PROJECT> <PACKAGE> --revision <REVISION> --repository <REPOSITORY> --arch <ARCH> --bug <BUG> --patch <FILE> --message <MESSAGE> --author <AUTHOR>` — Create a pinned PTF source link, add the patch and changelog, run precommit, upload, and report the OBS build verdict. `--base-build` overrides detection, `--seq` defaults to `0`, and `--wait-secs` defaults to one verdict check. Preview by default; pass `--live` to apply.
+
 - `geectl ptf set-release [DIR] --bug <BUG> [--seq <SEQ>]` — Set the main `Release:` tag in the directory's single spec to `<CI_CNT>.<base-build>.PTF.<bug>.<seq>`. Pass `--repository <REPOSITORY> --arch <ARCH>` to detect the original counter from the released source RPM and the OBS checkout's pinned file-name-to-MD5 manifest. `--release-project <PROJECT>` and `--release-package <PACKAGE>` select release coordinates that differ from the checkout. `--base-build <BASE_BUILD>` overrides detection and needs no OBS access. The tag must be unconditional, unindented, and on one line. `DIR` defaults to the current directory and `--seq` to `0`. Preview by default; pass `--live` to write the spec. JSON includes `dry_run`, `changed`, `old_release`, and `new_release`.
 
 See the [PTF workflow](ptf-flow.md).

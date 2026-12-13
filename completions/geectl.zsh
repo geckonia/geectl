@@ -3210,7 +3210,31 @@ _arguments "${_arguments_options[@]}" : \
         (( CURRENT += 1 ))
         curcontext="${curcontext%:*:*}:geectl-ptf-command-$line[1]:"
         case $line[1] in
-            (set-release)
+            (create)
+_arguments "${_arguments_options[@]}" : \
+'--revision=[OBS revision number or source digest to pin]:REVISION:_default' \
+'--repository=[Released source RPM repository and PTF build path]:REPOSITORY:_default' \
+'--arch=[Released source RPM architecture and PTF build architecture]:ARCH:_default' \
+'--bug=[Bug number]:BUG:_default' \
+'--base-build=[Override auto-detection of the original build counter]:BASE_BUILD:_default' \
+'--seq=[PTF sequence number]:SEQ:_default' \
+'--patch=[Unified source patch to add under %autosetup]:PATCH:_files' \
+'-m+[Changelog and commit message]:MESSAGE:_default' \
+'--message=[Changelog and commit message]:MESSAGE:_default' \
+'--author=[Changelog author as Name <email>]:AUTHOR:_default' \
+'--wait-secs=[Seconds to wait for the verdict; 0 judges once]:WAIT_SECS:_default' \
+'--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
+'--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
+'--debug[Enable the debug channel\: human-readable diagnostic lines on stderr (HTTP attempts, retries, library decisions). Off by default; \`GEECTL_DEBUG=1\` enables it without the flag]' \
+'--debug-body[Also print request and response bodies on the debug channel (capped at 2048 bytes, redacted, never headers). Implies \`--debug\`]' \
+'--live[Actually perform mutations. Without it, only the plan is printed\: dry-run is the default for mutations]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':source_project -- OBS maintenance release project:_default' \
+':package -- Released package:_default' \
+&& ret=0
+;;
+(set-release)
 _arguments "${_arguments_options[@]}" : \
 '--bug=[Bug number]:BUG:_default' \
 '--base-build=[Override the original build number without reading OBS]:BASE_BUILD:_default' \
@@ -3241,7 +3265,11 @@ _arguments "${_arguments_options[@]}" : \
         (( CURRENT += 1 ))
         curcontext="${curcontext%:*:*}:geectl-ptf-help-command-$line[1]:"
         case $line[1] in
-            (set-release)
+            (create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set-release)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -5428,7 +5456,11 @@ _arguments "${_arguments_options[@]}" : \
         (( CURRENT += 1 ))
         curcontext="${curcontext%:*:*}:geectl-help-ptf-command-$line[1]:"
         case $line[1] in
-            (set-release)
+            (create)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(set-release)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -7484,9 +7516,15 @@ _geectl__subcmd__help__subcmd__prjconf__subcmd__validate_commands() {
 (( $+functions[_geectl__subcmd__help__subcmd__ptf_commands] )) ||
 _geectl__subcmd__help__subcmd__ptf_commands() {
     local commands; commands=(
+'create:Create a PTF from a pinned maintenance release and a source patch' \
 'set-release:Set the spec Release tag to <CI_CNT>.<base-build>.PTF.<bug>.<seq>' \
     )
     _describe -t commands 'geectl help ptf commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__help__subcmd__ptf__subcmd__create_commands] )) ||
+_geectl__subcmd__help__subcmd__ptf__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl help ptf create commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__help__subcmd__ptf__subcmd__set-release_commands] )) ||
 _geectl__subcmd__help__subcmd__ptf__subcmd__set-release_commands() {
@@ -8568,18 +8606,30 @@ _geectl__subcmd__prjconf__subcmd__validate_commands() {
 (( $+functions[_geectl__subcmd__ptf_commands] )) ||
 _geectl__subcmd__ptf_commands() {
     local commands; commands=(
+'create:Create a PTF from a pinned maintenance release and a source patch' \
 'set-release:Set the spec Release tag to <CI_CNT>.<base-build>.PTF.<bug>.<seq>' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl ptf commands' commands "$@"
 }
+(( $+functions[_geectl__subcmd__ptf__subcmd__create_commands] )) ||
+_geectl__subcmd__ptf__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl ptf create commands' commands "$@"
+}
 (( $+functions[_geectl__subcmd__ptf__subcmd__help_commands] )) ||
 _geectl__subcmd__ptf__subcmd__help_commands() {
     local commands; commands=(
+'create:Create a PTF from a pinned maintenance release and a source patch' \
 'set-release:Set the spec Release tag to <CI_CNT>.<base-build>.PTF.<bug>.<seq>' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'geectl ptf help commands' commands "$@"
+}
+(( $+functions[_geectl__subcmd__ptf__subcmd__help__subcmd__create_commands] )) ||
+_geectl__subcmd__ptf__subcmd__help__subcmd__create_commands() {
+    local commands; commands=()
+    _describe -t commands 'geectl ptf help create commands' commands "$@"
 }
 (( $+functions[_geectl__subcmd__ptf__subcmd__help__subcmd__help_commands] )) ||
 _geectl__subcmd__ptf__subcmd__help__subcmd__help_commands() {

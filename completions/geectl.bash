@@ -904,6 +904,9 @@ _geectl() {
             geectl__subcmd__help__subcmd__prjconf,validate)
                 cmd="geectl__subcmd__help__subcmd__prjconf__subcmd__validate"
                 ;;
+            geectl__subcmd__help__subcmd__ptf,create)
+                cmd="geectl__subcmd__help__subcmd__ptf__subcmd__create"
+                ;;
             geectl__subcmd__help__subcmd__ptf,set-release)
                 cmd="geectl__subcmd__help__subcmd__ptf__subcmd__set__subcmd__release"
                 ;;
@@ -1396,11 +1399,17 @@ _geectl() {
             geectl__subcmd__prjconf__subcmd__help,validate)
                 cmd="geectl__subcmd__prjconf__subcmd__help__subcmd__validate"
                 ;;
+            geectl__subcmd__ptf,create)
+                cmd="geectl__subcmd__ptf__subcmd__create"
+                ;;
             geectl__subcmd__ptf,help)
                 cmd="geectl__subcmd__ptf__subcmd__help"
                 ;;
             geectl__subcmd__ptf,set-release)
                 cmd="geectl__subcmd__ptf__subcmd__set__subcmd__release"
+                ;;
+            geectl__subcmd__ptf__subcmd__help,create)
+                cmd="geectl__subcmd__ptf__subcmd__help__subcmd__create"
                 ;;
             geectl__subcmd__ptf__subcmd__help,help)
                 cmd="geectl__subcmd__ptf__subcmd__help__subcmd__help"
@@ -6954,8 +6963,22 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__help__subcmd__ptf)
-            opts="set-release"
+            opts="create set-release"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__help__subcmd__ptf__subcmd__create)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -9992,7 +10015,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__ptf)
-            opts="-h --format --debug --debug-body --live --instance --help set-release help"
+            opts="-h --format --debug --debug-body --live --instance --help create set-release help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10013,9 +10036,89 @@ _geectl() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
-        geectl__subcmd__ptf__subcmd__help)
-            opts="set-release help"
+        geectl__subcmd__ptf__subcmd__create)
+            opts="-m -h --revision --repository --arch --bug --base-build --seq --patch --message --author --wait-secs --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --revision)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --repository)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --arch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --bug)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --base-build)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --seq)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --patch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --message)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -m)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --author)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --wait-secs)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --format)
+                    COMPREPLY=($(compgen -W "json text" -- "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__ptf__subcmd__help)
+            opts="create set-release help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        geectl__subcmd__ptf__subcmd__help__subcmd__create)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi

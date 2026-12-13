@@ -2,13 +2,15 @@
 
 use crate::debug::{flatten_one_line, Debug};
 use crate::error::{ErrorKind, GeectlError};
-use crate::{cli_arms, plan, ptf, working_copy};
-use clap::Subcommand;
+use crate::{cli_arms, config, plan, ptf, working_copy};
+use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
 pub enum PtfCommand {
+    /// Create a PTF from a pinned maintenance release and a source patch.
+    Create(Box<CreateArgs>),
     /// Set the spec Release tag to <CI_CNT>.<base-build>.PTF.<bug>.<seq>.
     ///
     /// Preview by default; pass --live to write the spec.
@@ -40,22 +42,73 @@ pub enum PtfCommand {
     },
 }
 
+#[derive(Debug, Args)]
+pub struct CreateArgs {
+    /// OBS maintenance release project.
+    pub source_project: String,
+    /// Released package.
+    pub package: String,
+    /// OBS revision number or source digest to pin.
+    #[arg(long)]
+    pub revision: String,
+    /// Released source RPM repository and PTF build path.
+    #[arg(long)]
+    pub repository: String,
+    /// Released source RPM architecture and PTF build architecture.
+    #[arg(long)]
+    pub arch: String,
+    /// Bug number.
+    #[arg(long)]
+    pub bug: String,
+    /// Override auto-detection of the original build counter.
+    #[arg(long)]
+    pub base_build: Option<String>,
+    /// PTF sequence number.
+    #[arg(long, default_value_t = 0)]
+    pub seq: u32,
+    /// Unified source patch to add under %autosetup.
+    #[arg(long)]
+    pub patch: PathBuf,
+    /// Changelog and commit message.
+    #[arg(short, long)]
+    pub message: String,
+    /// Changelog author as Name <email>.
+    #[arg(long)]
+    pub author: String,
+    /// Seconds to wait for the verdict; 0 judges once.
+    #[arg(long, default_value_t = 0)]
+    pub wait_secs: u64,
+}
+
 pub fn run_ptf(
     command: PtfCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    let PtfCommand::SetRelease {
-        dir,
-        bug,
-        base_build,
-        repository,
-        arch,
-        release_project,
-        release_package,
-        seq,
-    } = command;
+    let (dir, bug, base_build, repository, arch, release_project, release_package, seq) =
+        match command {
+            PtfCommand::Create(args) => return run_create(*args, debug, live, instance),
+            PtfCommand::SetRelease {
+                dir,
+                bug,
+                base_build,
+                repository,
+                arch,
+                release_project,
+                release_package,
+                seq,
+            } => (
+                dir,
+                bug,
+                base_build,
+                repository,
+                arch,
+                release_project,
+                release_package,
+                seq,
+            ),
+        };
     ptf::validate_bug(&bug)?;
     let spec = ptf::find_single_spec(&dir)?;
     let base_build = match (base_build, repository, arch) {
@@ -99,6 +152,66 @@ pub fn run_ptf(
             "changed": change.changed,
         }),
         format!("dir: {}", flatten_one_line(&dir)),
+        result,
+        !live,
+        mode.enabled().then(|| mode.plan()),
+    ))
+}
+
+fn run_create(
+    args: CreateArgs,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let revision = crate::obs::RevisionSpec::parse(&args.revision)?;
+    let file_config = config::load_config_at(&config::config_path()?)?;
+    let effective = config::effective_config(&file_config)?;
+    let mode = plan::dry_run_for(live, debug);
+    let created = cli_arms::with_obs(debug, true, instance, |client| {
+        ptf::create(
+            client,
+            &ptf::CreatePtf {
+                source: ptf::ReleasedBuild {
+                    project: &args.source_project,
+                    package: &args.package,
+                    repository: &args.repository,
+                    arch: &args.arch,
+                },
+                revision: &revision,
+                bug: &args.bug,
+                base_build: args.base_build.as_deref(),
+                seq: args.seq,
+                patch: &args.patch,
+                message: &args.message,
+                author: &args.author,
+                wait_secs: args.wait_secs,
+            },
+            &effective.config,
+            debug,
+            &mode,
+        )
+    })?;
+    let result = created
+        .verdict
+        .as_ref()
+        .map(|verdict| verdict.line.clone())
+        .unwrap_or_else(|| format!("would prepare PTF with Release `{}`", created.release));
+    Ok(plan::mutation_result(
+        json!({
+            "project": created.project,
+            "package": args.package,
+            "source_revision": created.revision,
+            "release": created.release,
+            "build": created.verdict.as_ref().map(|verdict| {
+                crate::cli_build::verdict_payload(&created.project, &args.package, verdict)
+            }),
+        }),
+        format!(
+            "project: {} package: {}",
+            created.project,
+            flatten_one_line(&args.package)
+        ),
         result,
         !live,
         mode.enabled().then(|| mode.plan()),
