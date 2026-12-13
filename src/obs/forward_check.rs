@@ -318,8 +318,9 @@ impl<'a> ObsClient<'a> {
     /// Does the source tree of `project`/`package` at revision `rev` still carry the package's current files?
     /// A revision equal to the current srcmd5 does; any other revision is read at that revision and compared
     /// by expanded files, link-expansion-aware, so a decline against an unchanged tree still applies even
-    /// when the revision number moved. No revision, or an absent package, is not carried. An unparsable
-    /// revision, or a revision the source listing cannot be read at, fails closed instead of guessing.
+    /// when the revision number moved. No revision reads nothing and is not carried; an absent package
+    /// is not carried. An unparsable revision, or a revision the source listing cannot be read at, fails
+    /// closed instead of guessing.
     pub fn source_revision_carries_current(
         &self,
         project: &str,
@@ -334,6 +335,12 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
+        // No revision to compare against: nothing is carried, and
+        // nothing is read — an OBS timeout or a broken link must
+        // not turn the documented `Ok(false)` into an error.
+        let Some(rev) = rev.filter(|rev| !rev.is_empty()) else {
+            return Ok(false);
+        };
         // The comparison never consults the interruption flag or
         // the maintainership reader: only the two tree reads run,
         // so both stay unset here.
@@ -350,7 +357,7 @@ impl<'a> ObsClient<'a> {
         let Some(devel) = checker.expanded_tree(project, package, None)? else {
             return Ok(false);
         };
-        checker.carries(&devel, rev)
+        checker.carries(&devel, Some(rev))
     }
 
     /// The (project, package) pairs your requests were accepted
@@ -1209,7 +1216,10 @@ impl<'a> Checker<'a> {
     /// when the package is absent: a 404 on the listing, with
     /// the meta agreeing it is gone. A package the meta still
     /// names is hidden, not gone, and fails closed instead of
-    /// reading as absent.
+    /// reading as absent. A 404 on a listing read at a revision
+    /// is preserved as an error instead: the revision has no
+    /// listing, which says nothing about whether the package
+    /// exists now.
     fn expanded_tree(
         &self,
         project: &str,
@@ -1219,6 +1229,21 @@ impl<'a> Checker<'a> {
         let listing = match self.obs.list_files(project, package, rev, false) {
             Ok(listing) => listing,
             Err(err) if err.kind() == ErrorKind::NotFound => {
+                // A listing read at a revision 404s when that
+                // revision has no listing — the package may well
+                // exist now, so the failure is preserved instead
+                // of reading as absent (no credentials) or as a
+                // hidden package (credentials, the meta still
+                // names it). Only a current listing 404s into
+                // "absent" or "hidden".
+                if let Some(rev) = rev {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "cannot read the files of {project}/{package} at revision {rev}: the listing is not found"
+                        ),
+                    ));
+                }
                 if self.obs.has_auth() {
                     match self.obs.package_meta_authenticated(project, package) {
                         Ok(_) => {
@@ -3330,15 +3355,90 @@ mod tests {
 
     #[test]
     fn source_revision_carries_current_without_a_revision() {
-        // No revision to compare against: nothing is carried.
-        let listing = format!(
-            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
-        );
-        let http = FakeHttp::new().with_get(&directory_url(PROJECT, PACKAGE), &listing);
+        // No revision to compare against: nothing is carried —
+        // and nothing is read, so an OBS timeout or a broken
+        // link cannot turn the documented `Ok(false)` into an
+        // error. No URL is stubbed: any read would fail on the
+        // unstubbed URL, and the recorded calls prove none
+        // happened.
+        let http = FakeHttp::new();
         let client = obs_client(&http);
         assert!(!client
             .source_revision_carries_current(PROJECT, PACKAGE, None)
             .unwrap());
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn source_revision_carries_current_with_an_absent_package() {
+        // The current listing 404s, and the authenticated meta
+        // agrees the package is gone: the package is absent, so
+        // nothing is carried — `Ok(false)`, not an error. This is
+        // the `Ok(false)` the historical-read failure must not
+        // be confused with.
+        let http = FakeHttp::new()
+            .with_get_error(&directory_url(PROJECT, PACKAGE), ErrorKind::NotFound)
+            .with_get_error(
+                &authed_package_meta_url(PROJECT, PACKAGE),
+                ErrorKind::NotFound,
+            );
+        let client = obs_client(&http);
+        assert!(!client
+            .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
+            .unwrap());
+    }
+
+    #[test]
+    fn source_revision_carries_current_with_a_missing_historical_revision_fails_closed() {
+        // The package exists now, but the revision has no
+        // listing: the historical read fails instead of reading
+        // as not carried — a 404 at the revision says nothing
+        // about whether the decline still applies.
+        let current = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
+        );
+        let http = FakeHttp::new()
+            .with_get(&directory_url(PROJECT, PACKAGE), &current)
+            .with_get_error(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let err = client
+            .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
+            .expect_err("a missing historical revision fails closed");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains(OTHER_MD5));
+    }
+
+    #[test]
+    fn source_revision_carries_current_with_a_missing_historical_revision_is_not_a_hidden_package()
+    {
+        // The same missing revision, with credentials — and the
+        // authenticated meta still names the package, so the old
+        // read reported it as not publicly readable. The failure
+        // stays the historical read's: the package is public, the
+        // revision is what has no listing.
+        let current = format!(
+            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
+        );
+        let http = FakeHttp::new()
+            .with_get(&directory_url(PROJECT, PACKAGE), &current)
+            .with_get_error(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                &authed_package_meta_url(PROJECT, PACKAGE),
+                &package_meta_xml(PROJECT, PACKAGE, None, &[(USER, "maintainer")], &[], None),
+            );
+        let client = obs_client(&http);
+        let err = client
+            .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
+            .expect_err("a missing historical revision fails closed");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains(OTHER_MD5));
+        assert!(!err.to_string().contains("not publicly readable"));
     }
 
     #[test]
