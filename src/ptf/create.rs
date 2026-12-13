@@ -1,0 +1,719 @@
+use super::{detect_base_build, format_release, manifest, release_value_range};
+use crate::changelog::changes::{parse_header, separator_line};
+use crate::changelog::generate::{message_bullets, now_header, prepend_entry};
+use crate::config::Config;
+use crate::debug::{flatten_one_line, Debug};
+use crate::error::{ErrorKind, GeectlError};
+use crate::local_build::LocalBuild;
+use crate::obs::{
+    DevelGuardBypass, DirectoryListing, DryRun, LinkOptions, ObsClient, Repository, RevisionSpec,
+    VerdictOutcome, VerdictScope,
+};
+use crate::validators::ValidatorRegistry;
+use crate::working_copy::{self, ServiceSkips};
+use crate::xml::XmlDoc;
+use std::io::Read;
+use std::path::Path;
+
+use super::ReleasedBuild;
+
+/// Inputs for building one patch against a pinned maintenance release.
+pub struct CreatePtf<'a> {
+    pub source: ReleasedBuild<'a>,
+    pub revision: &'a RevisionSpec,
+    pub bug: &'a str,
+    pub base_build: Option<&'a str>,
+    pub seq: u32,
+    pub patch: &'a Path,
+    pub message: &'a str,
+    pub author: &'a str,
+    pub wait_secs: u64,
+}
+
+/// The PTF coordinates, pinned input, and verdict when started.
+pub struct CreatedPtf {
+    pub project: String,
+    pub revision: String,
+    pub release: String,
+    pub verdict: Option<VerdictOutcome>,
+}
+
+/// Prepare, verify, and upload the PTF. An existing target is reused only
+/// when its link and effective sources agree with this request.
+pub fn create(
+    client: &ObsClient,
+    opts: &CreatePtf<'_>,
+    config: &Config,
+    debug: &Debug,
+    mode: &DryRun,
+) -> Result<CreatedPtf, GeectlError> {
+    format_release(opts.bug, opts.base_build.unwrap_or("0"), opts.seq)?;
+    let project = format!("PTF:{}", opts.bug);
+    if opts.source.project == project || matches!(opts.revision, RevisionSpec::Sha(_)) {
+        return Err(invalid(
+            "PTF source must be a different OBS project and a pinned OBS revision",
+        ));
+    }
+    let package = opts.source.package;
+    if !client
+        .project_meta_authenticated(opts.source.project)?
+        .repositories
+        .iter()
+        .any(|repo| {
+            repo.name == opts.source.repository
+                && repo.arch.iter().any(|arch| arch == opts.source.arch)
+        })
+    {
+        return Err(invalid(
+            "the released repository does not build the requested architecture",
+        ));
+    }
+    let patch = read_patch(opts.patch)?;
+    let patch_name = opts
+        .patch
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let mut bullets = message_bullets(opts.message);
+    if bullets.is_empty() || opts.author.chars().any(char::is_control) {
+        return Err(invalid(
+            "PTF needs a changelog message and a single-line author",
+        ));
+    }
+    if !opts.message.contains(patch_name) {
+        bullets.extend(message_bullets(&format!("Add {patch_name}.")));
+    }
+    let requested = opts.revision.to_string();
+    let raw =
+        client.authed_directory_listing(opts.source.project, package, &[("rev", &requested)])?;
+    let pin = raw
+        .srcmd5
+        .as_deref()
+        .filter(|_| raw.link_error.is_none())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| invalid("OBS did not resolve the pinned PTF source"))?;
+    let pin = pin.as_str();
+    if matches!(opts.revision, RevisionSpec::Md5(_)) && requested != pin {
+        return Err(invalid(
+            "OBS returned a different source digest than requested",
+        ));
+    }
+    let pin_rev = RevisionSpec::parse(pin)?;
+    let source = client.authed_directory_listing(
+        opts.source.project,
+        package,
+        &[("expand", "1"), ("rev", pin)],
+    )?;
+    if source.srcmd5.is_none() || source.link_error.is_some() {
+        return Err(invalid("the pinned PTF source could not be expanded"));
+    }
+    if raw.linkinfo.is_some() || raw.entries.iter().any(|entry| entry.name == "_link") {
+        let link = client.expand_link(opts.source.project, package, Some(&pin_rev))?;
+        if link.levels.len() < 2 || link.levels.iter().any(|level| level.rev.is_none()) {
+            return Err(invalid("the pinned PTF source contains a moving link"));
+        }
+    }
+    let mut source_files = manifest(&source)?;
+    source_files.remove("_link");
+    if source_files.contains_key(patch_name) {
+        return Err(invalid(
+            "a file with the patch name already exists in the pinned source",
+        ));
+    }
+    let spec_name = single_file(&source, ".spec")?;
+    let changes_name = single_file(&source, ".changes")?;
+    let base_build = match opts.base_build {
+        Some(value) => value.to_owned(),
+        None => detect_base_build(client, &opts.source, &source_files)?.to_string(),
+    };
+    let release = format_release(opts.bug, &base_build, opts.seq)?;
+    let read =
+        |file| client.cat_expanded(opts.source.project, package, file, Some(pin_rev.clone()));
+    let spec = read(spec_name)?;
+    let prepared_spec = patch_spec(&spec, patch_name, &release)?;
+    let old_changes = read(changes_name)?;
+    let header = now_header(opts.author);
+    if !header.author_is_full_form() {
+        return Err(invalid("PTF author must be in 'Name <email>' form"));
+    }
+    let header = header
+        .render()
+        .ok_or_else(|| invalid("cannot render PTF changelog header"))?;
+    let entry = format!(
+        "{}\n{}\n\n{}\n\n",
+        separator_line(),
+        header,
+        bullets.join("\n")
+    );
+    let prepared_changes =
+        prepend_entry(old_changes.as_bytes(), &entry).map_err(|why| invalid(&why))?;
+    let mut report = CreatedPtf {
+        project: project.clone(),
+        revision: pin.to_owned(),
+        release,
+        verdict: None,
+    };
+    let repository = Repository {
+        name: "standard".into(),
+        arch: vec![opts.source.arch.into()],
+        paths: vec![(opts.source.project.into(), opts.source.repository.into())],
+        rebuild: None,
+        block: None,
+        linkedbuild: None,
+        downloads: Vec::new(),
+        release_targets: Vec::new(),
+        hostsystem: Vec::new(),
+    };
+    if !mode.allow(&format!(
+        "create or verify {project}/{package} with repository standard"
+    )) {
+        for action in [
+            format!("link {} at {pin} with cicount=copy", opts.source.project),
+            format!("checkout {project}/{package}"),
+            format!("set Release in {spec_name} to {}", report.release),
+            format!("add {patch_name} and update {changes_name}"),
+            "run precommit and upload".into(),
+            "judge the OBS build".into(),
+        ] {
+            mode.note(&format!("would: {}", flatten_one_line(&action)));
+        }
+        return Ok(report);
+    }
+
+    let run = || -> Result<VerdictOutcome, GeectlError> {
+        ensure_project(client, &project, &repository, mode)
+            .map_err(|err| at_step(err, "prepare PTF project and repository"))?;
+        ensure_link(client, &project, &opts.source, pin, mode)
+            .map_err(|err| at_step(err, "prepare PTF package and source link"))?;
+        if client
+            .package_meta_authenticated(&project, package)?
+            .scmsync
+            .is_some()
+        {
+            return Err(invalid("existing PTF package is managed in git"));
+        }
+        let scratch = tempfile::tempdir().map_err(|err| {
+            super::spec_io("create temporary checkout in", &std::env::temp_dir(), err)
+        })?;
+        let mut checkout =
+            working_copy::checkout(client, &project, package, None, scratch.path(), None, mode)
+                .map_err(|err| at_step(err, "check out the PTF package"))?
+                .ok_or_else(|| invalid("PTF checkout produced no working copy"))?;
+        let target_files = working_copy::obs_base_manifest(&checkout)?;
+        let checkout_link = checkout.root.join("_link");
+        let link = std::fs::read_to_string(&checkout_link)
+            .map_err(|err| super::spec_io("read", &checkout_link, err))?;
+        check_link(&link, &opts.source, pin)?;
+        let spec_path = checkout.root.join(spec_name);
+        let changes_path = checkout.root.join(changes_name);
+        let patch_path = checkout.root.join(patch_name);
+        if target_files == source_files {
+            write(&spec_path, prepared_spec.as_bytes())?;
+            write(&changes_path, prepared_changes.content.as_bytes())?;
+            write(&patch_path, &patch)?;
+            let validators = ValidatorRegistry::new();
+            LocalBuild::from_config(client, config)?
+                .with_debug(debug.clone())
+                .with_validators(Some(&validators))
+                .precommit(&checkout.root, Some(&project), 300, false)
+                .map_err(|err| at_step(err, "run PTF precommit before upload"))?;
+            verify_prepared_files(
+                &spec_path,
+                &changes_path,
+                &patch_path,
+                &prepared_spec,
+                &prepared_changes.content,
+                &patch,
+            )?;
+            let changed = [
+                spec_name.to_owned(),
+                changes_name.to_owned(),
+                patch_name.to_owned(),
+            ];
+            if let Some(extra) = working_copy::status(&checkout)?
+                .into_iter()
+                .find(|entry| !changed.contains(&entry.path))
+            {
+                return Err(invalid(&format!(
+                    "precommit changed an unrelated file: {}",
+                    flatten_one_line(&extra.path)
+                )));
+            }
+            working_copy::add(&checkout, &changed, mode)?;
+            working_copy::commit(
+                &mut checkout,
+                client,
+                config,
+                opts.message,
+                ServiceSkips {
+                    local: true,
+                    server: false,
+                },
+                false,
+                false,
+                None,
+                mode,
+                DevelGuardBypass::Enforce,
+            )
+            .map_err(|err| at_step(err, "commit and upload PTF sources"))?;
+        } else {
+            let mut unmodified = target_files;
+            for name in [spec_name, changes_name, patch_name] {
+                unmodified.remove(name);
+            }
+            let mut original = source_files.clone();
+            original.remove(spec_name);
+            original.remove(changes_name);
+            let existing_changes = std::fs::read_to_string(&changes_path)
+                .map_err(|err| super::spec_io("read", &changes_path, err))?;
+            let existing_spec =
+                std::fs::read(&spec_path).map_err(|err| super::spec_io("read", &spec_path, err))?;
+            let existing_patch = std::fs::read(&patch_path)
+                .map_err(|err| super::spec_io("read", &patch_path, err))?;
+            // Timestamps differ across retries; the author, entry body, and
+            // complete previous changelog must still match.
+            if unmodified != original
+                || !same_changelog(&existing_changes, &prepared_changes.content)
+                || existing_spec != prepared_spec.as_bytes()
+                || existing_patch != patch.as_slice()
+            {
+                return Err(invalid("existing PTF sources differ from the requested patch; refusing to overwrite them"));
+            }
+        }
+        let verdict = client
+            .build_verdict(
+                &project,
+                package,
+                &VerdictScope {
+                    repo: Some(repository.name.clone()),
+                    arch: Some(opts.source.arch.into()),
+                    require_all: true,
+                    ..VerdictScope::default()
+                },
+                opts.wait_secs,
+                false,
+            )
+            .map_err(|err| at_step(err, "judge the uploaded PTF build"))?;
+        let (_, expected) = checkout
+            .base
+            .as_obs()
+            .ok_or_else(|| invalid("PTF target is not an OBS working copy"))?;
+        let current = client.authed_directory_listing(&project, package, &[])?;
+        if !current
+            .srcmd5
+            .as_deref()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        {
+            return Err(invalid("PTF sources changed while judging the build"));
+        }
+        Ok(verdict)
+    };
+    report.verdict = Some(run().map_err(|err| {
+        err.with_remediation(format!(
+            "check {project}/{package} for completed steps; retry with the same source pin, patch and message"
+        ))
+    })?);
+    Ok(report)
+}
+
+fn ensure_project(
+    client: &ObsClient,
+    project: &str,
+    repository: &Repository,
+    mode: &DryRun,
+) -> Result<(), GeectlError> {
+    let current = match client.project_meta_authenticated(project) {
+        Ok(meta) if meta.scmsync.is_none() => meta.repositories,
+        Ok(_) => return Err(invalid("existing PTF project is managed in git")),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            client.create_project(project, project, "Program Temporary Fix", mode)?;
+            Vec::new()
+        }
+        Err(err) => return Err(err),
+    };
+    match current.iter().find(|repo| repo.name == repository.name) {
+        Some(repo) if repo == repository => Ok(()),
+        Some(_) => Err(invalid(
+            "existing PTF build repository has a different definition",
+        )),
+        None => client
+            .add_repository(project, repository, false, mode)
+            .map(|_| ()),
+    }
+}
+
+fn ensure_link(
+    client: &ObsClient,
+    project: &str,
+    source: &ReleasedBuild<'_>,
+    pin: &str,
+    mode: &DryRun,
+) -> Result<(), GeectlError> {
+    let package = source.package;
+    match client.authed_cat(project, package, "_link") {
+        Ok(xml) => check_link(&xml, source, pin),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            match client.authed_directory_listing(project, package, &[]) {
+                Ok(listing) if listing.entries.is_empty() => {}
+                Ok(_) => {
+                    return Err(invalid(
+                        "existing PTF package contains files without the requested link",
+                    ))
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            client.link_package(
+                source.project,
+                package,
+                project,
+                package,
+                &LinkOptions {
+                    revision: Some(pin.into()),
+                    cicount: Some("copy".into()),
+                    ..LinkOptions::default()
+                },
+                mode,
+                DevelGuardBypass::Enforce,
+            )
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn check_link(xml: &str, source: &ReleasedBuild<'_>, pin: &str) -> Result<(), GeectlError> {
+    let expected = format!(
+        "<link project=\"{}\" package=\"{}\" rev=\"{}\" cicount=\"copy\"/>",
+        crate::xml::xml_escape(source.project),
+        crate::xml::xml_escape(source.package),
+        pin,
+    );
+    if XmlDoc::parse(xml)? == XmlDoc::parse(&expected)? {
+        Ok(())
+    } else {
+        Err(invalid(
+            "existing PTF link does not match the requested source and pin",
+        ))
+    }
+}
+
+fn single_file<'a>(listing: &'a DirectoryListing, extension: &str) -> Result<&'a str, GeectlError> {
+    let mut names = listing
+        .entries
+        .iter()
+        .filter(|file| file.name.ends_with(extension));
+    match (names.next(), names.next()) {
+        (Some(file), None) => Ok(&file.name),
+        _ => Err(invalid(&format!(
+            "expected one {extension} file in the pinned source"
+        ))),
+    }
+}
+
+fn read_patch(path: &Path) -> Result<Vec<u8>, GeectlError> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !name.ends_with(".patch")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+    {
+        return Err(invalid("PTF patch needs a plain .patch filename"));
+    }
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|err| super::spec_io("inspect", path, err))?;
+    if !metadata.is_file() {
+        return Err(invalid("PTF patch must be a regular file"));
+    }
+    let file = std::fs::File::open(path).map_err(|err| super::spec_io("open", path, err))?;
+    let mut bytes = Vec::new();
+    let limit = crate::http::MAX_BODY_BYTES;
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| super::spec_io("read", path, err))?;
+    let has_file_pair = bytes
+        .split(|&byte| byte == b'\n')
+        .zip(bytes.split(|&byte| byte == b'\n').skip(1))
+        .any(|(old, new)| old.starts_with(b"--- ") && new.starts_with(b"+++ "));
+    let has_hunk = bytes
+        .split(|&byte| byte == b'\n')
+        .any(|line| line.starts_with(b"@@ "));
+    if bytes.len() > limit || !has_file_pair || !has_hunk {
+        return Err(invalid(
+            "PTF patch must be a unified diff within the transport size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn patch_spec(spec: &str, name: &str, release: &str) -> Result<String, GeectlError> {
+    let range = release_value_range(spec.as_bytes())?;
+    let mut max_patch = 0u32;
+    let mut prep = false;
+    let mut in_preamble = true;
+    let mut autosetup = false;
+    let mut conditional_depth = 0usize;
+    let mut macro_depths = [0; 3];
+    let mut insertion = None;
+    let mut offset = 0;
+    if spec.contains('\u{fffd}') {
+        return Err(invalid("cannot place a PTF patch in a non-UTF-8 spec"));
+    }
+    for raw in spec.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim();
+        let nested = macro_depths != [0; 3];
+        if !line.starts_with('#') {
+            super::scan_macro_nesting(line.as_bytes(), &mut macro_depths);
+        }
+        if nested || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let directive = line.split_ascii_whitespace().next().unwrap_or_default();
+        match directive {
+            "%if" | "%ifarch" | "%ifnarch" | "%ifos" | "%ifnos" => conditional_depth += 1,
+            "%endif" => conditional_depth = conditional_depth.saturating_sub(1),
+            "%include" | "%patchlist" => {
+                return Err(invalid(
+                    "cannot place a PTF patch in a spec with %include or %patchlist",
+                ))
+            }
+            _ => {}
+        }
+        let section = super::is_spec_section(directive.as_bytes());
+        if section && insertion.is_none() {
+            if conditional_depth != 0 || range.end > start {
+                return Err(invalid(
+                    "the spec has no unconditional patch declaration boundary",
+                ));
+            }
+            insertion = Some(start);
+        }
+        if directive == "%prep" {
+            if prep || autosetup || conditional_depth != 0 {
+                return Err(invalid(
+                    "conditional or multiple %prep sections make patch placement ambiguous",
+                ));
+            }
+            prep = true;
+            in_preamble = false;
+        } else if section {
+            if prep && !autosetup {
+                return Err(invalid("no unconditional %autosetup applies the PTF patch"));
+            }
+            prep = false;
+            in_preamble = directive == "%package";
+        } else if prep {
+            if directive != "%autosetup"
+                || autosetup
+                || conditional_depth != 0
+                || line
+                    .split_ascii_whitespace()
+                    .skip(1)
+                    .any(|word| !matches!(word, "-p0" | "-p1" | "-q"))
+            {
+                return Err(invalid(
+                    "PTF patch requires a simple %autosetup prep without manual patch commands",
+                ));
+            }
+            autosetup = true;
+        } else if in_preamble {
+            if let Some((key, value)) = line.split_once(':') {
+                let key = key.trim().to_ascii_lowercase();
+                if let Some(number) = key.strip_prefix("patch") {
+                    if value.trim() == name {
+                        return Err(invalid("the spec already names the PTF patch file"));
+                    }
+                    let number = if number.is_empty() {
+                        0
+                    } else {
+                        number
+                            .parse::<u32>()
+                            .map_err(|_| invalid("cannot assign a PTF patch number"))?
+                    };
+                    max_patch = max_patch.max(number);
+                }
+            }
+        }
+    }
+    if !autosetup {
+        return Err(invalid("no unconditional %autosetup applies the PTF patch"));
+    }
+    let patch = max_patch
+        .checked_add(1)
+        .ok_or_else(|| invalid("no unused PTF patch number"))?;
+    let insertion =
+        insertion.ok_or_else(|| invalid("the spec has no patch declaration boundary"))?;
+    let ending = if spec.contains("\r\n") { "\r\n" } else { "\n" };
+    Ok(format!(
+        "{}{release}{}Patch{patch}: {name}{ending}{}",
+        &spec[..range.start],
+        &spec[range.end..insertion],
+        &spec[insertion..]
+    ))
+}
+
+fn same_changelog(current: &str, prepared: &str) -> bool {
+    let header = |text: &str| text.lines().nth(1).and_then(parse_header);
+    current.lines().next() == prepared.lines().next()
+        && header(current).is_some_and(|current| {
+            header(prepared).is_some_and(|prepared| current.author == prepared.author)
+        })
+        && current.lines().skip(2).eq(prepared.lines().skip(2))
+}
+
+fn verify_prepared_files(
+    spec: &Path,
+    changes: &Path,
+    patch: &Path,
+    spec_text: &str,
+    changes_text: &str,
+    patch_bytes: &[u8],
+) -> Result<(), GeectlError> {
+    for (path, expected) in [
+        (spec, spec_text.as_bytes()),
+        (changes, changes_text.as_bytes()),
+        (patch, patch_bytes),
+    ] {
+        let actual = std::fs::read(path).map_err(|err| super::spec_io("read", path, err))?;
+        if actual != expected {
+            return Err(invalid(&format!(
+                "precommit changed the prepared PTF file {}",
+                super::path_text(path)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), GeectlError> {
+    std::fs::write(path, bytes).map_err(|err| super::spec_io("write", path, err))
+}
+
+fn invalid(message: &str) -> GeectlError {
+    GeectlError::new(ErrorKind::InvalidInput, message)
+}
+
+fn at_step(err: GeectlError, step: &str) -> GeectlError {
+    let context = format!("{step}: {}", err.context);
+    err.with_context(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obs::test_support::{basic_credentials, FakeHttp};
+
+    const SPEC: &str = "Name: example\nVersion: 1.0\nRelease: 0\nPatch4: existing.patch\n%description\nExample.\n%prep\n%autosetup -p1\n%build\n%ifarch x86_64\nmake\n%endif\n";
+
+    #[test]
+    fn declares_patch_and_rewrites_release_for_autosetup() {
+        let updated = patch_spec(SPEC, "fix.patch", "<CI_CNT>.4.PTF.100.0").unwrap();
+        assert!(updated.contains("Release: <CI_CNT>.4.PTF.100.0\nPatch4: existing.patch\nPatch5: fix.patch\n%description\n"));
+        assert!(updated.ends_with("%prep\n%autosetup -p1\n%build\n%ifarch x86_64\nmake\n%endif\n"));
+        for ambiguous in [
+            SPEC.replace("%autosetup -p1", "%autosetup -N"),
+            SPEC.replace("%autosetup -p1", "%setup\n%patch -P 4"),
+            SPEC.replace("%autosetup -p1", "%if 0\n%autosetup -p1\n%endif"),
+            SPEC.replace("existing.patch", "fix.patch"),
+        ] {
+            assert!(patch_spec(&ambiguous, "fix.patch", "1").is_err());
+        }
+    }
+
+    #[test]
+    fn previews_pinned_workflow_without_remote_mutations() {
+        let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let md5 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let base = "https://api.opensuse.org/source/Updates/example";
+        let listing = format!(
+            "<directory srcmd5=\"{pin}\"><entry name=\"example.spec\" md5=\"{md5}\"/><entry name=\"example.changes\" md5=\"{md5}\"/></directory>"
+        );
+        let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/Updates/_meta", "<project name=\"Updates\"><repository name=\"product\"><arch>x86_64</arch></repository></project>")
+            .with_get(&format!("{base}?rev={pin}"), &listing.replace(pin, &pin.to_ascii_uppercase()))
+            .with_get(&format!("{base}?expand=1&rev={pin}"), &listing)
+            .with_get_bytes(
+                &format!("{base}/example.spec?expand=1&rev={pin}"),
+                SPEC.as_bytes(),
+            )
+            .with_get_bytes(&format!("{base}/example.changes?expand=1&rev={pin}"), b"");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("fix.patch");
+        std::fs::write(&patch, b"--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
+        let debug = Debug::disabled();
+        let mode = crate::plan::dry_run_for(false, &debug);
+        let out = create(
+            &client,
+            &CreatePtf {
+                source: ReleasedBuild {
+                    project: "Updates",
+                    package: "example",
+                    repository: "product",
+                    arch: "x86_64",
+                },
+                revision: &RevisionSpec::parse(pin).unwrap(),
+                bug: "100",
+                base_build: Some("4"),
+                seq: 0,
+                patch: &patch,
+                message: "Fix the problem (bsc#100)",
+                author: "Example Author <author@example.com>",
+                wait_secs: 0,
+            },
+            &Config::default(),
+            &debug,
+            &mode,
+        )
+        .unwrap();
+        assert_eq!(out.project, "PTF:100");
+        assert_eq!(out.revision, pin);
+        assert_eq!(out.release, "<CI_CNT>.4.PTF.100.0");
+        assert!(out.verdict.is_none());
+        let plan = mode.plan().join("\n");
+        for step in [
+            "cicount=copy",
+            "checkout",
+            "fix.patch",
+            "precommit and upload",
+            "judge",
+        ] {
+            assert!(plan.contains(step), "{plan}");
+        }
+        assert!(http.mutation_calls().is_empty());
+    }
+
+    #[test]
+    fn reuses_only_the_requested_copy_link() {
+        let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let source = ReleasedBuild {
+            project: "Updates",
+            package: "example",
+            repository: "product",
+            arch: "x86_64",
+        };
+        let link = format!(
+            "<link project=\"Updates\" package=\"example\" rev=\"{pin}\" cicount=\"copy\"/>"
+        );
+        for (body, matches) in [
+            (link.clone(), true),
+            (link.replace("cicount=\"copy\"", "cicount=\"add\""), false),
+        ] {
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/PTF:100/example/_link",
+                &body,
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let mode = crate::plan::dry_run_for(true, &Debug::disabled());
+            assert_eq!(
+                ensure_link(&client, "PTF:100", &source, pin, &mode).is_ok(),
+                matches
+            );
+            assert!(http.mutation_calls().is_empty());
+        }
+    }
+}

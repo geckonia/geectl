@@ -1,0 +1,51 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH geectl-ptf-create 1  "geectl-ptf-create 0.4.0" 
+.SH NAME
+geectl\-ptf\-create \- Create a PTF from a pinned maintenance release and a source patch
+.SH SYNOPSIS
+\fBgeectl ptf create\fR [\fB\-\-base\-build\fR] [\fB\-\-seq\fR] [\fB\-\-wait\-secs\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-revision\fR> <\fB\-\-repository\fR> <\fB\-\-arch\fR> <\fB\-\-bug\fR> <\fB\-\-patch\fR> <\fB\-m\fR|\fB\-\-message\fR> <\fB\-\-author\fR> <\fISOURCE_PROJECT\fR> <\fIPACKAGE\fR> 
+.SH DESCRIPTION
+Create a PTF from a pinned maintenance release and a source patch
+.SH OPTIONS
+.TP
+\fB\-\-revision\fR \fI<REVISION>\fR
+OBS revision number or source digest to pin
+.TP
+\fB\-\-repository\fR \fI<REPOSITORY>\fR
+Released source RPM repository and PTF build path
+.TP
+\fB\-\-arch\fR \fI<ARCH>\fR
+Released source RPM architecture and PTF build architecture
+.TP
+\fB\-\-bug\fR \fI<BUG>\fR
+Bug number
+.TP
+\fB\-\-base\-build\fR \fI<BASE_BUILD>\fR
+Override auto\-detection of the original build counter
+.TP
+\fB\-\-seq\fR \fI<SEQ>\fR [default: 0]
+PTF sequence number
+.TP
+\fB\-\-patch\fR \fI<PATCH>\fR
+Unified source patch to add under %autosetup
+.TP
+\fB\-m\fR, \fB\-\-message\fR \fI<MESSAGE>\fR
+Changelog and commit message
+.TP
+\fB\-\-author\fR \fI<AUTHOR>\fR
+Changelog author as Name <email>
+.TP
+\fB\-\-wait\-secs\fR \fI<WAIT_SECS>\fR [default: 0]
+Seconds to wait for the verdict; 0 judges once
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fISOURCE_PROJECT\fR>
+OBS maintenance release project
+.TP
+<\fIPACKAGE\fR>
+Released package
+.SH VERSION
+v0.4.0

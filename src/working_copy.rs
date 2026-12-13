@@ -7605,7 +7605,7 @@ fn sync_meta_after_commit(
 /// decides, and the error names the `branch_package` it needs —
 /// the link target branched into this project and package.
 ///
-/// A branch link is the exception: its patches carry a
+/// A branch link is an exception: its patches carry a
 /// `<branch/>` entry, which means the package already is the
 /// branch of the link target in this project — committing to it
 /// commits to the branch, not to another project.
@@ -7614,7 +7614,7 @@ fn refuse_link_to_other_project(wc: &WorkingCopy) -> Result<(), GeectlError> {
         return Ok(());
     }
     let (link_project, link_package) = read_link_target(wc)?;
-    if link_project != wc.project && !link_is_branch(wc)? {
+    if link_project != wc.project && !link_is_branch(wc)? && !is_pinned_ptf_link(wc)? {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -7624,6 +7624,15 @@ fn refuse_link_to_other_project(wc: &WorkingCopy) -> Result<(), GeectlError> {
         ));
     }
     Ok(())
+}
+
+fn is_pinned_ptf_link(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+    if !crate::obs_name::is_ptf_project(&wc.project) {
+        return Ok(false);
+    }
+    let link = index_content(wc, "_link")?;
+    let doc = XmlDoc::parse(&String::from_utf8_lossy(&link))?;
+    Ok(doc.root_attr("cicount").as_deref() == Some("copy") && parse_staged_link(wc)?.rev.is_some())
 }
 
 /// True when the indexed `_link` carries a `<branch/>` entry
@@ -17245,6 +17254,28 @@ mod tests {
         assert!(posts.iter().any(|(url, _, _)| url == validate_url));
         assert!(posts.iter().any(|(url, _, _)| url == final_url));
         let _ = dir;
+    }
+
+    #[test]
+    fn cross_project_ptf_commit_requires_a_pinned_copy_link() {
+        let dir = TempDirGuard::new("ptf-commit-link");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, "1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let mut wc = open_read(&dir.path).unwrap();
+        wc.project = "PTF:100".into();
+        for (attributes, allowed) in [
+            ("rev=\"5\" cicount=\"copy\"", true),
+            ("rev=\"5\" cicount=\"add\"", false),
+            ("cicount=\"copy\"", false),
+        ] {
+            write_file(
+                &wc.root,
+                "_link",
+                &format!("<link project=\"Updates\" package=\"foo\" {attributes}/>"),
+            );
+            git_ok(&wc.root, &["add", "_link"]);
+            assert_eq!(refuse_link_to_other_project(&wc).is_ok(), allowed);
+        }
     }
 
     #[test]

@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+mod create;
+pub use create::{create, CreatePtf, CreatedPtf};
+
 /// The release location holding the source RPM used as build evidence.
 pub struct ReleasedBuild<'a> {
     pub project: &'a str,
