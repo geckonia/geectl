@@ -6511,7 +6511,7 @@ fn live_maintenance_release_filed_and_dedup_on_server() {
     let err = filing
         .file_maintenance_release(&payload)
         .expect_err("filing the same maintenance release again must refuse");
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
 }
 
 /// Accepting a maintenance release request lands the package in
@@ -6653,7 +6653,7 @@ fn live_file_release_filed_and_dedup_on_server() {
     let err = filing
         .file_release(&payload)
         .expect_err("filing the same release again must refuse");
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
 }
 
 /// Filing a project-level release: the server expands it into one
@@ -6767,12 +6767,12 @@ fn live_file_release_project_level_expands_and_blocks_package_refile() {
     let err = filing
         .file_release(&package_payload)
         .expect_err("filing a per-package release after a project-level one must refuse");
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
     // And the project-level re-file refuses too.
     let err = filing
         .file_release(&payload)
         .expect_err("filing the same project-level release again must refuse");
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
 }
 
 /// The login of the live credentials (the bootstrap admin by

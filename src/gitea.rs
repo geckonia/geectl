@@ -1741,13 +1741,13 @@ impl<'a> GiteaClient<'a> {
             Credentials::Bearer { .. } => credentials,
             Credentials::None => {
                 return Err(GeectlError::new(
-                    ErrorKind::ConfigError,
+                    ErrorKind::MissingCredentials,
                     "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
                 ));
             }
             Credentials::Basic { .. } | Credentials::SshKey { .. } => {
                 return Err(GeectlError::new(
-                    ErrorKind::ConfigError,
+                    ErrorKind::MissingCredentials,
                     "Gitea takes a Bearer token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE), not a username/password or SSH key",
                 ));
             }
@@ -7495,7 +7495,7 @@ mod tests {
         ] {
             match GiteaClient::with_base(&http, BASE, credentials) {
                 Ok(_) => panic!("construction without a Bearer token must fail"),
-                Err(err) => assert_eq!(err.kind(), ErrorKind::ConfigError),
+                Err(err) => assert_eq!(err.kind(), ErrorKind::MissingCredentials),
             }
         }
     }
@@ -7689,7 +7689,7 @@ mod tests {
         match GiteaClient::with_base_resolved(&http, BASE, BASE, &[], &lookup, &files) {
             Ok(_) => panic!("construction without any token must fail"),
             Err(err) => {
-                assert_eq!(err.kind(), ErrorKind::ConfigError);
+                assert_eq!(err.kind(), ErrorKind::MissingCredentials);
                 assert!(err.context.contains(
                     "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
                 ));
