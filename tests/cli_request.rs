@@ -226,59 +226,59 @@ fn request_help_lists_the_subcommands() {
 }
 
 #[test]
-fn request_show_without_credentials_fails_with_config_error() {
+fn request_show_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "show", "42"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
-fn request_search_without_credentials_fails_with_config_error() {
+fn request_search_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "search", "--creator", "alice"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
-fn request_search_with_reviewer_without_credentials_fails_with_config_error() {
+fn request_search_with_reviewer_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "search", "--reviewer", "alice"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
-fn request_list_without_credentials_fails_with_config_error() {
+fn request_list_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "list"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
-fn request_list_with_project_without_credentials_fails_with_config_error() {
+fn request_list_with_project_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "list", "--project", "openSUSE:Factory"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -510,7 +510,7 @@ fn request_forward_check_with_mine_and_batch_fails() {
 }
 
 #[test]
-fn request_forward_check_with_user_without_credentials_fails_with_config_error() {
+fn request_forward_check_with_user_without_credentials_fails_with_missing_credentials_error() {
     // A configuration error is global, not per-package: the
     // pair path fails exit 9 like --mine, instead of degrading
     // to an UNKNOWN row with exit 0.
@@ -526,8 +526,8 @@ fn request_forward_check_with_user_without_credentials_fails_with_config_error()
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -598,9 +598,9 @@ fn request_accept_with_global_live_reaches_the_handler() {
         .args(["--live", "request", "accept", "42"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -612,9 +612,9 @@ fn request_accept_with_global_live_after_the_leaf_reaches_the_handler() {
         .args(["request", "accept", "42", "--live"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -2202,7 +2202,7 @@ fn request_supersede_dry_run_validates_ids_before_planning() {
 }
 
 #[test]
-fn request_supersede_without_credentials_fails_with_config_error() {
+fn request_supersede_without_credentials_fails_with_missing_credentials_error() {
     // With --live the no-dry-run guard passes and the library fails
     // closed: a supersede needs OBS Basic credentials. Without
     // --live the command refuses as invalid input instead (see
@@ -2212,8 +2212,8 @@ fn request_supersede_without_credentials_fails_with_config_error() {
         .args(["--live", "request", "supersede", "42", "43"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 /// Read one request (headers + body) from a loopback connection:
@@ -3693,7 +3693,7 @@ fn request_show_without_credentials_text_error_renders_as_text() {
         .args(["--format", "text", "request", "show", "42"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("error:"), "stderr: {stderr}");
@@ -3863,7 +3863,7 @@ fn request_try_change_state_dry_run_refuses_superseded_target() {
 }
 
 #[test]
-fn request_try_change_state_dry_run_without_credentials_fails_with_config_error() {
+fn request_try_change_state_dry_run_without_credentials_fails_with_missing_credentials_error() {
     // The dry-run reads the request back first, and the read needs
     // credentials: without them the preview fails closed instead of
     // claiming a change it cannot verify.
@@ -3879,9 +3879,9 @@ fn request_try_change_state_dry_run_without_credentials_fails_with_config_error(
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -4016,7 +4016,7 @@ fn request_search_with_zero_limit_fails_before_credentials() {
 }
 
 #[test]
-fn request_search_with_since_and_limit_without_credentials_fails_with_config_error() {
+fn request_search_with_since_and_limit_without_credentials_fails_with_missing_credentials_error() {
     // Valid filters pass validation, so the run reaches credential
     // resolution and fails there, with a ConfigError (exit 9).
     let dir = TempDir::new();
@@ -4024,8 +4024,8 @@ fn request_search_with_since_and_limit_without_credentials_fails_with_config_err
         .args(["request", "search", "--since", "2026-10-01", "--limit", "5"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -4052,8 +4052,8 @@ fn request_search_with_quoted_reviewer_reaches_credentials() {
         .args(["request", "search", "--reviewer", "o'brien"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]

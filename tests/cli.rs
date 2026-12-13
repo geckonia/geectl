@@ -1852,11 +1852,11 @@ fn remote_owners_for_package_needs_credentials() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -3137,10 +3137,10 @@ fn remote_list_files_include_deleted_without_credentials_fails_closed() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(value["error"]["context"]
         .as_str()
         .unwrap()
@@ -3368,7 +3368,7 @@ fn person_search_text_mode_renders_one_unified_table() {
 }
 
 #[test]
-fn person_search_with_no_credentials_fails_with_config_error() {
+fn person_search_with_no_credentials_fails_with_missing_credentials_error() {
     // No arm has credentials: both arms are skipped, so the
     // library fails closed naming the first arm in scope — the
     // OBS credentials.
@@ -3377,15 +3377,15 @@ fn person_search_with_no_credentials_fails_with_config_error() {
         .args(["person", "search", "alice"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(stderr.contains("OBS credentials"), "stderr: {stderr}");
 }
 
 #[test]
-fn person_search_gitea_scoped_with_no_token_fails_with_config_error() {
+fn person_search_gitea_scoped_with_no_token_fails_with_missing_credentials_error() {
     // Scoped to Gitea, the OBS arm never runs: only the missing
     // token fails the search.
     let dir = TempDir::new();
@@ -3395,10 +3395,10 @@ fn person_search_gitea_scoped_with_no_token_fails_with_config_error() {
         .env("GEECTL_OBS_PASSWORD", "test-password")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(stderr.contains("Gitea token"), "stderr: {stderr}");
 }
 
@@ -3556,7 +3556,7 @@ fn person_search_gitea_scoped_returns_only_gitea_entries() {
 }
 
 #[test]
-fn person_search_obs_scoped_with_no_obs_credentials_fails_with_config_error() {
+fn person_search_obs_scoped_with_no_obs_credentials_fails_with_missing_credentials_error() {
     // Scoped to OBS, the Gitea arm never runs: only the missing
     // OBS credentials fail the search.
     let dir = TempDir::new();
@@ -3565,10 +3565,10 @@ fn person_search_obs_scoped_with_no_obs_credentials_fails_with_config_error() {
         .env("GEECTL_GITEA_TOKEN", "test-token")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(stderr.contains("OBS credentials"), "stderr: {stderr}");
 }
 
@@ -3910,11 +3910,11 @@ fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
         "cannot set package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
@@ -4617,7 +4617,7 @@ fn remote_set_package_meta_live_add_person_keeps_scmsync() {
 }
 
 #[test]
-fn remote_set_package_meta_live_without_any_credentials_fails_with_config_error() {
+fn remote_set_package_meta_live_without_any_credentials_fails_with_missing_credentials_error() {
     // The guard fails closed before any read: the stub records zero requests.
     let (addr, rx) = serve_routes_queued(
         "application/xml",
@@ -4654,10 +4654,10 @@ fn remote_set_package_meta_live_without_any_credentials_fails_with_config_error(
         .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
         "cannot set package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
@@ -4670,7 +4670,7 @@ fn remote_set_package_meta_live_without_any_credentials_fails_with_config_error(
 }
 
 #[test]
-fn remote_set_project_meta_live_without_any_credentials_fails_with_config_error() {
+fn remote_set_project_meta_live_without_any_credentials_fails_with_missing_credentials_error() {
     // Same terms as the package half: the stub records zero requests.
     let (addr, rx) = serve_routes_queued(
         "application/xml",
@@ -4706,10 +4706,10 @@ fn remote_set_project_meta_live_without_any_credentials_fails_with_config_error(
         .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert_eq!(
         value["error"]["context"],
         "cannot set project meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
@@ -8943,11 +8943,11 @@ fn meta_set_obs_dry_run_without_credentials_fails() {
     // A dry-run write reads the current meta to say whether the
     // write would happen, so without credentials the plan fails
     // as a configuration error, like the live path.
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -8971,11 +8971,11 @@ fn meta_set_obs_dry_run_with_flagged_instance_fails() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -9002,11 +9002,11 @@ fn meta_set_obs_dry_run_with_flagged_instance_fails_at_the_read_not_at_construct
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         stderr.contains("cannot set meta on an OBS project without OBS credentials"),
         "dry-run meta set with a flagged instance must fail at the merge read, got: {stderr}"
@@ -9051,11 +9051,11 @@ fn meta_set_from_file_dry_run_with_flagged_instance_fails_at_the_write_not_at_co
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         stderr.contains("cannot set project meta without OBS credentials"),
         "dry-run meta set --from-file with a flagged instance must fail at the write prelude, got: {stderr}"
@@ -9186,7 +9186,7 @@ fn request_show_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(
         out.stdout.is_empty(),
         "stdout must carry no plan on a closed failure: {}",
@@ -9194,7 +9194,7 @@ fn request_show_dry_run_with_absent_instance_alias_fails_closed() {
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
         "stderr: {}",
@@ -9226,7 +9226,7 @@ fn request_try_change_state_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(
         out.stdout.is_empty(),
         "stdout must carry no plan on a closed failure: {}",
@@ -9234,7 +9234,7 @@ fn request_try_change_state_dry_run_with_absent_instance_alias_fails_closed() {
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
         "stderr: {}",
@@ -9258,7 +9258,7 @@ fn service_list_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(
         out.stdout.is_empty(),
         "stdout must carry no plan on a closed failure: {}",
@@ -9266,7 +9266,7 @@ fn service_list_dry_run_with_absent_instance_alias_fails_closed() {
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
         "stderr: {}",
@@ -9307,7 +9307,7 @@ fn request_file_factory_target_dry_run_with_absent_instance_alias_fails_closed()
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(
         out.stdout.is_empty(),
         "stdout must carry no plan on a closed failure: {}",
@@ -9315,7 +9315,7 @@ fn request_file_factory_target_dry_run_with_absent_instance_alias_fails_closed()
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
         "stderr: {}",
@@ -9361,7 +9361,7 @@ fn request_file_non_factory_target_dry_run_with_absent_instance_alias_fails_clos
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(
         out.stdout.is_empty(),
         "stdout must carry no plan on a closed failure: {}",
@@ -9369,7 +9369,7 @@ fn request_file_non_factory_target_dry_run_with_absent_instance_alias_fails_clos
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
         "stderr: {}",
@@ -9395,7 +9395,7 @@ fn gitea_cleanup_forks_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(
         out.stdout.is_empty(),
         "stdout must carry no plan on a closed failure: {}",
@@ -9403,7 +9403,7 @@ fn gitea_cleanup_forks_dry_run_with_absent_instance_alias_fails_closed() {
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
         "stderr: {}",
@@ -9581,7 +9581,7 @@ fn prjconf_clean_dry_run_with_absent_instance_alias_fails_closed() {
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(
         out.stdout.is_empty(),
         "stdout must carry no plan on a closed failure: {}",
@@ -9589,7 +9589,7 @@ fn prjconf_clean_dry_run_with_absent_instance_alias_fails_closed() {
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -10079,7 +10079,7 @@ fn pull_request_merge_obs_dry_run_forward_message_names_the_changes_entry() {
 }
 
 #[test]
-fn pull_request_merge_obs_live_without_credentials_fails_with_config_error() {
+fn pull_request_merge_obs_live_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["--live", "pull-request", "merge", "obs:123"])
@@ -10087,11 +10087,11 @@ fn pull_request_merge_obs_live_without_credentials_fails_with_config_error() {
         .unwrap();
     // ConfigError exits 9; a live merge needs OBS Basic
     // credentials and fails loudly without them.
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(value["error"]["context"]
         .as_str()
         .unwrap()
@@ -10380,11 +10380,11 @@ fn pull_request_search_with_reviewer_on_obs_reaches_credentials() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
 }
 
 #[test]
-fn pull_request_search_with_no_credentials_fails_with_config_error() {
+fn pull_request_search_with_no_credentials_fails_with_missing_credentials_error() {
     // No arm has credentials: both arms are skipped, so the
     // library fails closed naming the first arm in scope — the
     // OBS credentials.
@@ -10393,10 +10393,10 @@ fn pull_request_search_with_no_credentials_fails_with_config_error() {
         .args(["pull-request", "search"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(stderr.contains("OBS credentials"), "stderr: {stderr}");
 }
 
@@ -11934,7 +11934,7 @@ fn pull_request_merge_gitea_live_without_obs_credentials_fails_before_the_merge(
         .env("GEECTL_GITEA_TOKEN", "test-token")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(stderr.contains("GEECTL_OBS_USERNAME"), "stderr: {stderr}");
     {
@@ -12530,7 +12530,7 @@ fn pull_request_submit_obs_dry_run_with_instance_and_no_credentials_fails_closed
         .env_remove("GEECTL_OBS_PASSWORD_FILE_OTHER")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(
         out.stdout.is_empty(),
         "stdout must carry no plan on a closed failure: {}",
@@ -12538,7 +12538,7 @@ fn pull_request_submit_obs_dry_run_with_instance_and_no_credentials_fails_closed
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_OTHER"),
         "stderr: {}",
@@ -13439,7 +13439,7 @@ fn pull_request_submit_gitea_missing_base_is_invalid_input() {
 }
 
 #[test]
-fn build_results_without_credentials_fails_with_config_error() {
+fn build_results_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["build", "results", "openSUSE:Factory"])
@@ -13447,11 +13447,11 @@ fn build_results_without_credentials_fails_with_config_error() {
         .unwrap();
     // ConfigError exits 9; the build reads require OBS Basic
     // credentials and fail loudly without them.
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(value["error"]["context"]
         .as_str()
         .unwrap()
@@ -13459,7 +13459,7 @@ fn build_results_without_credentials_fails_with_config_error() {
 }
 
 #[test]
-fn pull_request_show_obs_without_credentials_fails_with_config_error() {
+fn pull_request_show_obs_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["pull-request", "show", "obs:123"])
@@ -13467,11 +13467,11 @@ fn pull_request_show_obs_without_credentials_fails_with_config_error() {
         .unwrap();
     // ConfigError exits 9; an `obs:` read needs OBS Basic
     // credentials and fails loudly without them.
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(value["error"]["context"]
         .as_str()
         .unwrap()
@@ -13479,7 +13479,7 @@ fn pull_request_show_obs_without_credentials_fails_with_config_error() {
 }
 
 #[test]
-fn pull_request_show_gitea_without_credentials_fails_with_config_error() {
+fn pull_request_show_gitea_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["pull-request", "show", "gitea:openSUSE/geectl#122"])
@@ -13487,11 +13487,11 @@ fn pull_request_show_gitea_without_credentials_fails_with_config_error() {
         .unwrap();
     // ConfigError exits 9; a `gitea:` read needs the Bearer token
     // and fails loudly without it.
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(value["error"]["context"]
         .as_str()
         .unwrap()
@@ -13499,7 +13499,7 @@ fn pull_request_show_gitea_without_credentials_fails_with_config_error() {
 }
 
 #[test]
-fn gitea_maintainers_without_credentials_fails_with_config_error() {
+fn gitea_maintainers_without_credentials_fails_with_missing_credentials_error() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["gitea", "maintainers", "pool", "systemd"])
@@ -13507,11 +13507,11 @@ fn gitea_maintainers_without_credentials_fails_with_config_error() {
         .unwrap();
     // ConfigError exits 9; a `gitea:` read needs the Bearer <redacted>
     // and fails loudly without it.
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(value["error"]["context"]
         .as_str()
         .unwrap()
@@ -13525,12 +13525,12 @@ fn build_results_without_credentials_renders_text_error() {
         .args(["--format", "text", "build", "results", "openSUSE:Factory"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     // Text mode renders `error:` + `remediation:` lines, not JSON.
     assert!(stderr.contains("error: reading build state requires OBS credentials"));
-    assert!(stderr.contains("remediation: check the configuration"));
+    assert!(stderr.contains("remediation: configure credentials and retry"));
     assert!(serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err());
 }
 
@@ -13559,7 +13559,7 @@ fn build_results_all_instances_conflicts_with_oldstate() {
 }
 
 #[test]
-fn build_results_all_instances_without_credentials_fails_with_config_error() {
+fn build_results_all_instances_without_credentials_fails_with_missing_credentials_error() {
     // One configured instance only: the merged read reports that
     // instance's own failure unchanged (exit 9, the missing
     // credentials named).
@@ -13568,11 +13568,11 @@ fn build_results_all_instances_without_credentials_fails_with_config_error() {
         .args(["build", "results", "openSUSE:Factory", "--all-instances"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(value["error"]["context"]
         .as_str()
         .unwrap()
@@ -14049,7 +14049,7 @@ fn gitea_build_comment_web_base_override_live_posts_the_loopback_link() {
 }
 
 #[test]
-fn gitea_build_comment_live_without_credentials_fails_with_config_error() {
+fn gitea_build_comment_live_without_credentials_fails_with_missing_credentials_error() {
     // No credentials, live: the Gitea client is built first, so the
     // missing token fails before the OBS results read — no comment
     // is posted. (Dry-run plans without a token; see
@@ -14070,10 +14070,10 @@ fn gitea_build_comment_live_without_credentials_fails_with_config_error() {
         .env_remove("GEECTL_OBS_APIKEY_FILE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         value["error"]["context"]
             .as_str()
@@ -14897,10 +14897,10 @@ fn copy_package_to_apiurl_with_plain_credentials_fails_clearly() {
         .env("GEECTL_OBS_PASSWORD", "plain-secret")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(50));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "credentials_not_forwarded");
     // The specific failure is in `context`; `message` is the kind's
     // one-sentence summary.
     let message = value["error"]["context"].as_str().unwrap();
@@ -14946,10 +14946,10 @@ fn copy_package_to_apiurl_with_alias_defined_but_unset_names_the_alias_vars() {
         .env("GEECTL_OBS_PASSWORD", "plain-secret")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(50));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "credentials_not_forwarded");
     let message = value["error"]["context"].as_str().unwrap();
     assert!(
         message.contains("GEECTL_OBS_USERNAME_TARGET"),
@@ -16173,10 +16173,10 @@ fn changelog_identity_instance_flag_never_borrows_the_plain_obs_credentials() {
         .env_remove("VC_MAILADDR")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     let message = value["error"]["context"].as_str().unwrap();
     assert!(
         message.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
@@ -16636,13 +16636,13 @@ fn prjconf_fails_closed_without_credentials(args: &[&str]) {
     );
     assert_eq!(
         out.status.code(),
-        Some(9),
+        Some(51),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(value["error"]["context"]
         .as_str()
         .unwrap()
@@ -18636,10 +18636,10 @@ fn instance_flag_with_missing_credentials_fails_closed() {
         .env("GEECTL_OBS_PASSWORD_OTHER", "other-secret")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let value: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     let message = value["error"]["context"].as_str().unwrap();
     assert!(message.contains("example"), "stderr: {stderr}");
     assert!(
@@ -19225,7 +19225,11 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             }
             Expected::OperationConfigError => {
                 let (code, error, _) = error_code(out);
-                assert_eq!((code, error.as_str()), (9, "config_error"), "{label}");
+                assert_eq!(
+                    (code, error.as_str()),
+                    (51, "missing_credentials"),
+                    "{label}"
+                );
             }
             Expected::NetworkError => {
                 let (code, error, _) = error_code(out);
@@ -19609,10 +19613,10 @@ fn assert_pull_request_cleanup_polarity(dir: &TempDir, checkout: &std::path::Pat
         .env_remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
+    assert_eq!(out.status.code(), Some(51));
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "config_error");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("GEECTL_OBS_APIKEY_EXAMPLE"),
         "stderr: {}",
