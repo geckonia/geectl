@@ -51,7 +51,14 @@ tempfile = "3"
 time = { version = "0.3.55", default-features = false }
 toml = "1.2"
 unicode-segmentation = "1"
-ureq = { version = "3", features = ["rustls", "socks-proxy"] }
+# `gzip` stays on: the standalone text, byte, and file reads keep
+# ureq's gzip negotiation and decoding — a coded response arrives
+# decoded. The capped read must not depend on decoding being off:
+# it forces identity per request and proves identity itself (see
+# `read_ranged_body` in `src/http.rs`), because ureq decodes a coded
+# response and strips `Content-Encoding` and `Content-Length` before
+# the guard sees it.
+ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy", "gzip"] }
 
 [dev-dependencies]
 # Used only by the #[cfg(test)] test_scan module.

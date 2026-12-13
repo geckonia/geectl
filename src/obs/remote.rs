@@ -3960,6 +3960,68 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Read file `file` of package `package` in project `project`
+    /// as raw bytes with a `max_bytes` byte cap (`GET
+    /// /public/source/<project>/<package>/<file>` with a `Range:
+    /// bytes=0-{max_bytes}` header), optionally at revision `rev`.
+    /// The ranged counterpart of [`ObsClient::cat_bytes`]: same
+    /// validation, same public route, same URL — but the read is
+    /// bounded, so a file larger than the cap refuses with
+    /// [`ErrorKind::ContentTooLarge`] instead of filling memory.
+    /// No UTF-8 check, so the caller decides the decoding — a
+    /// partial file is still bytes. The cap must be between 1 and
+    /// the transport limit (`MAX_BODY_BYTES`); anything else is an
+    /// [`ErrorKind::InvalidInput`].
+    pub fn cat_bytes_capped(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<RevisionSpec>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        validate_project_package(project, package)?;
+        if !valid_obs_filename(file) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS filename: {file:?}"),
+            ));
+        }
+        assert_obs_revision(rev.as_ref())?;
+        if max_bytes == 0 || max_bytes > crate::http::MAX_BODY_BYTES {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "byte cap must be between 1 and {}",
+                    crate::http::MAX_BODY_BYTES
+                ),
+            ));
+        }
+        let mut query: Vec<(&str, &str)> = Vec::new();
+        let rev_text;
+        if let Some(rev) = rev {
+            rev_text = rev.to_string();
+            query.push(("rev", &rev_text));
+        }
+        let url = build_url(
+            &self.base,
+            &["public", "source", project, package, file],
+            &query,
+        );
+        let range = format!("bytes=0-{max_bytes}");
+        self.http
+            .get_bytes_with_headers(&url, &Credentials::None, &[("Range", &range)], max_bytes)
+            .map_err(|e| {
+                if e.kind() == ErrorKind::ContentTooLarge {
+                    e.with_context(format!(
+                        "file {project}/{package}/{file} exceeds the {max_bytes}-byte cap"
+                    ))
+                } else {
+                    e
+                }
+            })
+    }
+
+    /// Read file `file` of package `package` in project `project`
     /// via the authenticated source endpoint
     /// (`GET /source/<project>/<package>/<file>`). Same `_project`
     /// reason as `authed_directory_listing`: the public file route
@@ -15361,6 +15423,90 @@ mod tests {
             )
             .is_err());
         assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
+    fn cat_bytes_capped_reads_first_bytes_with_a_range_header() {
+        // The capped read sends the Range header for the first
+        // max_bytes + 1 bytes on the public source URL, and returns
+        // the bytes as-is when the file fits the cap.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            b"Name: foo\n",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 1024)
+                .unwrap(),
+            b"Name: foo\n"
+        );
+        assert_eq!(
+            http.get_bytes_with_headers_calls(),
+            vec![(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                vec![("Range".to_string(), "bytes=0-1024".to_string())],
+                1024
+            )]
+        );
+    }
+
+    #[test]
+    fn cat_bytes_capped_reads_a_file_exactly_at_the_cap() {
+        // A file exactly at the cap reads whole: the refusal fires
+        // only past the cap, not on it.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            b"12345",
+        );
+        let client = ObsClient::new(&http);
+        assert_eq!(
+            client
+                .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 5)
+                .unwrap(),
+            b"12345"
+        );
+    }
+
+    #[test]
+    fn cat_bytes_capped_refuses_a_file_over_the_cap() {
+        // A file one byte over the cap refuses with the typed kind,
+        // naming the file — the caller falls back or escalates on
+        // the kind, not on the message.
+        let http = FakeHttp::new().with_get_bytes(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            b"123456",
+        );
+        let client = ObsClient::new(&http);
+        let err = client
+            .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 5)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+    }
+
+    #[test]
+    fn cat_bytes_capped_rejects_bad_inputs() {
+        // Same validation as `cat_bytes`, plus the cap itself: a
+        // zero cap and a cap past the transport limit fail before
+        // any request is made.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        assert!(client
+            .cat_bytes_capped("openSUSE:Factory", "foo/bar", "foo.spec", None, 1024)
+            .is_err());
+        assert!(client
+            .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 0)
+            .is_err());
+        assert!(client
+            .cat_bytes_capped(
+                "openSUSE:Factory",
+                "foo",
+                "foo.spec",
+                None,
+                crate::http::MAX_BODY_BYTES + 1
+            )
+            .is_err());
+        assert!(http.get_bytes_with_headers_calls().is_empty());
     }
 
     #[test]

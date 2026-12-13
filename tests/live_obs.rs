@@ -1612,6 +1612,51 @@ fn live_cat_reads_back_uploaded_file() {
     );
 }
 
+/// A spec file uploaded through geectl reads back through the
+/// capped read: a cap past the file returns it whole, byte for
+/// byte, and a cap short of the file refuses with the typed kind.
+/// The read is public: no credentials. The refusal proves the
+/// bound end to end against a real OBS, whether or not the server
+/// honors the Range header — an ignored Range still returns the
+/// whole file, and the client-side cap refuses it.
+#[test]
+fn live_cat_bytes_capped_reads_back_uploaded_file() {
+    let Some(base) = live_url() else {
+        return;
+    };
+    let authed = live_client_authed(&base);
+    let package = live_package();
+    let source_project = create_source_branch(&authed, &package);
+    let v1 = "Name: geectl-live-pkg\nVersion: 1.0\n";
+    authed
+        .upload_file(
+            &source_project,
+            &package,
+            "geectl-live-pkg.spec",
+            v1,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .expect("upload the spec on the live instance");
+    let public = live_client(&base);
+    assert_eq!(
+        public
+            .cat_bytes_capped(
+                &source_project,
+                &package,
+                "geectl-live-pkg.spec",
+                None,
+                1024
+            )
+            .expect("capped read of the uploaded spec on the live instance"),
+        v1.as_bytes()
+    );
+    let err = public
+        .cat_bytes_capped(&source_project, &package, "geectl-live-pkg.spec", None, 4)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+}
+
 /// A binary file uploaded through geectl downloads back through
 /// `download_source_to_file`, at the current revision and at an
 /// earlier one, with the byte count. The download is public: no

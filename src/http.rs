@@ -371,6 +371,36 @@ pub trait HttpClient: Sync {
             "this HTTP client cannot download binary bodies",
         ))
     }
+    /// GET a URL carrying extra request headers and return the raw
+    /// response bytes, capped at `max_bytes`. The byte counterpart
+    /// of [`HttpClient::get_with_headers`]: same extra headers, but
+    /// no UTF-8 check, and the body is bounded — a body over the
+    /// cap fails with [`ErrorKind::ContentTooLarge`] instead of
+    /// filling memory. A ranged read upholds the whole-file
+    /// contract: a `206` must carry a `Content-Range` covering
+    /// the whole file (a confirmed oversize representation is
+    /// [`ErrorKind::ContentTooLarge`], a partial one a server
+    /// error), a `416` with `Content-Range: bytes */0` is an
+    /// empty file, and a `200` is the bounded fallback for a
+    /// server that ignored the range. A capped read asks for
+    /// identity encoding, so the offsets and the cap refer to
+    /// the file bytes. The default implementation refuses: a client that only reads
+    /// text cannot download binary bodies, and a caller that needs
+    /// capped bytes gets an honest error instead of a mojibake
+    /// string. [`UreqClient`] overrides it.
+    fn get_bytes_with_headers(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        let _ = (url, credentials, headers, max_bytes);
+        Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "this HTTP client cannot download capped binary bodies",
+        ))
+    }
     /// GET a URL and stream the response body to a file, without the
     /// `MAX_BODY_BYTES` cap. The byte-download counterpart of
     /// [`HttpClient::get_bytes`]: same transport guard, same retry
@@ -632,6 +662,15 @@ fn build_agent(
         // explicitly — reading the body would return the
         // redirect body as a success.
         .max_redirects(0)
+        // No `Accept-Encoding` is declared here, so ureq's default
+        // applies: the `gzip` feature is enabled for this crate
+        // (see `Cargo.toml`), so ureq negotiates gzip and decodes
+        // a coded response transparently. That is the existing
+        // callers' contract (text, byte, and file reads return
+        // decoded bytes). The capped read does not rely on it: it
+        // asks for identity per request (see
+        // `get_bytes_with_headers`) and proves identity itself
+        // (see `read_ranged_body`).
         // Error statuses arrive as responses, not errors: the
         // body of a 4xx/5xx carries the real cause (a 403 from a
         // search that exceeded the server's result limit names
@@ -653,6 +692,13 @@ fn build_agent(
         .build()
         .into()
 }
+
+/// A non-2xx response claimed as a value instead of an error:
+/// the status and headers in, the value out when the status is
+/// one the caller understands (a ranged read's confirmed-empty
+/// 416), `None` when it stays an error.
+type EmptyOnStatus<'a, T> =
+    Option<&'a mut dyn FnMut(u16, &ureq::http::header::HeaderMap) -> Option<T>>;
 
 impl UreqClient {
     pub fn new(timeout: Timeout) -> Result<Self, GeectlError> {
@@ -736,8 +782,11 @@ impl UreqClient {
     /// attempt — a fresh request per attempt, the builder is
     /// consumed by the send — returning the send outcome, or a
     /// setup failure (authentication) that fails at once, without
-    /// retry. `read_body` reads the response body of a successful
-    /// attempt; `retry_body_error` decides whether a body-read
+    /// retry. `read_body` reads the response of a successful
+    /// attempt — the whole response, not just its body, so a
+    /// reader that must validate the response (a ranged read
+    /// checking `Content-Range`) can see the status and headers;
+    /// `retry_body_error` decides whether a body-read
     /// failure retries (a transport failure on a download) or
     /// fails at once (a response that never decoded).
     /// `io_error_kind` is the kind a lost response carries: a
@@ -747,7 +796,14 @@ impl UreqClient {
     /// scratch, an in-memory read does not — the attempt already
     /// consumed the timeout budget. `emit_debug_attempts` selects
     /// the debug channel's per-attempt lines: text reads emit
-    /// them, binary downloads do not.
+    /// them, binary downloads do not. `empty_on_status` claims a
+    /// non-2xx response as a value instead of an error — a ranged
+    /// read's confirmed-empty 416 — and `None` maps every non-2xx
+    /// status to an error as before. `error_body_cap` bounds the
+    /// error-body read on the non-2xx path: an error body is only
+    /// ever inspected for a short diagnosis, so a caller with a
+    /// small body cap does not buffer the shared transport limit
+    /// to learn a status.
     #[allow(clippy::too_many_arguments)]
     fn execute_with_retries<T>(
         &self,
@@ -762,7 +818,9 @@ impl UreqClient {
             Result<ureq::http::Response<ureq::Body>, ureq::Error>,
             GeectlError,
         >,
-        mut read_body: impl FnMut(ureq::Body, u32) -> Result<T, GeectlError>,
+        mut read_body: impl FnMut(ureq::http::Response<ureq::Body>, u32) -> Result<T, GeectlError>,
+        mut empty_on_status: EmptyOnStatus<'_, T>,
+        error_body_cap: usize,
     ) -> Result<T, GeectlError> {
         // Credentials never travel over cleartext http, except to a
         // loopback host (see require_credentials_transport).
@@ -823,7 +881,7 @@ impl UreqClient {
                         // download retries it instead (see
                         // `retry_timeouts`). Only a transport failure
                         // retries unconditionally.
-                        match read_body(resp.into_body(), attempt) {
+                        match read_body(resp, attempt) {
                             Ok(body) => return Ok(body),
                             Err(e) if retry_body_error(&e) => {
                                 if e.kind() == ErrorKind::Timeout {
@@ -868,8 +926,16 @@ impl UreqClient {
                         // it with its body. The error body is read once,
                         // outside the retry loop: a transient status
                         // retries the whole request, not the error-body
-                        // read.
-                        let body = read_error_body(resp.into_body().into_reader());
+                        // read. A caller that claims a status as a
+                        // value (see `empty_on_status`) is answered
+                        // before the error body is read at all.
+                        if let Some(claim) = empty_on_status.as_deref_mut() {
+                            if let Some(value) = claim(status, resp.headers()) {
+                                return Ok(value);
+                            }
+                        }
+                        let body =
+                            read_error_body_capped(resp.into_body().into_reader(), error_body_cap);
                         let safe_url = sanitize_url_for_error(url);
                         match status_action_with_body(status, &safe_url, &body) {
                             StatusAction::Return(err) => {
@@ -1192,9 +1258,12 @@ impl UreqClient {
     /// attempt already consumed the timeout budget, and retrying
     /// it multiplies the documented total into a multi-minute
     /// stall.
-    // Seven parameters: the loop is shared by every GET shape, and
+    // Nine parameters: the loop is shared by every GET shape, and
     // the timeout-retry flag is a deliberate per-caller policy knob,
-    // not a parameter to bundle away.
+    // not a parameter to bundle away. The last two are the ranged
+    // read's: `empty_on_status` and `error_body_cap` (see
+    // [`Self::execute_with_retries`]); other callers pass `None`
+    // and `MAX_BODY_BYTES`.
     #[allow(clippy::too_many_arguments)]
     fn get_with_body<T>(
         &self,
@@ -1204,7 +1273,9 @@ impl UreqClient {
         extra_headers: &[(&str, &str)],
         emit_debug_attempts: bool,
         retry_timeouts: bool,
-        read_body: impl FnMut(ureq::Body, u32) -> Result<T, GeectlError>,
+        read_body: impl FnMut(ureq::http::Response<ureq::Body>, u32) -> Result<T, GeectlError>,
+        empty_on_status: EmptyOnStatus<'_, T>,
+        error_body_cap: usize,
     ) -> Result<T, GeectlError> {
         self.execute_with_retries(
             "GET",
@@ -1230,6 +1301,8 @@ impl UreqClient {
                 Ok(request.call())
             },
             read_body,
+            empty_on_status,
+            error_body_cap,
         )
     }
 
@@ -1635,11 +1708,13 @@ impl UreqClient {
                 debug_request_body(self);
                 Ok(request.send(body))
             },
-            |resp_body, _attempt| {
-                let body = self.read_response_body(resp_body.into_reader(), "PUT", url)?;
+            |resp, _attempt| {
+                let body = self.read_response_body(resp.into_body().into_reader(), "PUT", url)?;
                 self.debug_body("response", "PUT", url, &body);
                 Ok(body)
             },
+            None,
+            MAX_BODY_BYTES,
         )
     }
 
@@ -1968,18 +2043,474 @@ fn redirect_error(status: u16, location: Option<&str>) -> GeectlError {
 /// error), and an in-cap body that is not valid UTF-8 is a server
 /// error, not a transport failure.
 fn read_body_bytes_capped(reader: impl Read) -> Result<Vec<u8>, GeectlError> {
+    read_body_bytes_capped_at(reader, MAX_BODY_BYTES, ErrorKind::ServerError)
+}
+
+/// Read a response body with a caller-supplied cap: at most
+/// `max_bytes + 1` bytes are pulled from the reader, so a body over
+/// the cap fails with `kind` instead of filling memory — the
+/// bounded-read counterpart of [`read_body_bytes_capped`], which
+/// caps at the transport limit. Precondition: `max_bytes` is between
+/// 1 and `MAX_BODY_BYTES` — the public entry points validate the cap
+/// before calling, so the `+ 1` here cannot overflow.
+fn read_body_bytes_capped_at(
+    reader: impl Read,
+    max_bytes: usize,
+    kind: ErrorKind,
+) -> Result<Vec<u8>, GeectlError> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_BODY_BYTES as u64 + 1)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(body_read_error)?;
-    if bytes.len() > MAX_BODY_BYTES {
+    if bytes.len() > max_bytes {
         return Err(GeectlError::new(
-            ErrorKind::ServerError,
-            format!("response body exceeds the {MAX_BODY_BYTES}-byte limit"),
+            kind,
+            format!("response body exceeds the {max_bytes}-byte limit"),
         ));
     }
     Ok(bytes)
+}
+
+/// Parse a `Content-Range` header: `bytes <first>-<last>/<total>`
+/// or `bytes */<total>` for an unsatisfied range. Returns the
+/// byte range (or `None` for an unsatisfied range) with the
+/// complete length. A `*` total or anything malformed is `None`:
+/// without a total the whole-file contract cannot be checked.
+/// The unit is matched case-insensitively (RFC 9110), and a
+/// satisfied range must be coherent — `last < total` — before
+/// the total can be trusted for the oversize check: a range
+/// like `bytes 0-99/50` claims a total its own bounds
+/// contradict, so it parses as unusable instead of confirming
+/// an oversize representation.
+/// The numbers are ASCII digits only: `u64` parsing accepts a
+/// leading `+`, which the range grammar (`1*DIGIT`) does not
+/// allow, so a `+8` total must not drive the size verdict and a
+/// `+0` total must not confirm an empty 416.
+fn parse_content_range(value: &str) -> Option<(Option<(u64, u64)>, u64)> {
+    let prefix = value.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let rest = &value[6..];
+    let (range, total) = rest.split_once('/')?;
+    let total = parse_range_number(total)?;
+    if range == "*" {
+        return Some((None, total));
+    }
+    let (first, last) = range.split_once('-')?;
+    let first = parse_range_number(first)?;
+    let last = parse_range_number(last)?;
+    if last < first || last >= total {
+        return None;
+    }
+    Some((Some((first, last)), total))
+}
+
+/// Parse a range number: ASCII digits only, no sign, no spaces.
+/// `u64::from_str` accepts a leading `+`, which the range grammar
+/// (RFC 9110 `1*DIGIT`) does not allow.
+fn parse_range_number(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// The single value of a header, or `None` when the response
+/// carries zero or more than one field: a duplicated field is
+/// ambiguous, and neither path may trust the first field alone —
+/// a second `Content-Range` can describe a different range than
+/// the first.
+fn single_header<'a>(
+    headers: &'a ureq::http::header::HeaderMap,
+    name: &str,
+) -> Option<&'a ureq::http::header::HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+/// Whether every `Content-Encoding` field says identity: any
+/// other coding — or a value that cannot be read — means the body
+/// is not the identity representation. All fields are inspected,
+/// not just the first: a second field can carry the coding the
+/// first one hides. An absent field reads as identity here, but
+/// that is only a statement about the headers as seen: it proves
+/// nothing on its own for a chunked response, where a decoded
+/// coded response arrives with no encoding field at all — see
+/// [`declares_identity_encoding`].
+fn is_identity_encoded(headers: &ureq::http::header::HeaderMap) -> bool {
+    headers.get_all("content-encoding").iter().all(|value| {
+        value
+            .to_str()
+            .map(|encoding| encoding.trim().eq_ignore_ascii_case("identity"))
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the response explicitly declares identity encoding:
+/// at least one `Content-Encoding` field is present and every
+/// field says identity. A chunked response needs this declaration:
+/// ureq decodes a coded response and strips its encoding header
+/// before this code sees it, so a coded chunked response arrives
+/// with no encoding field at all — exactly like an unencoded one.
+/// Absence therefore proves nothing on chunked framing, and only
+/// an explicit declaration proves the body arrived as identity.
+fn declares_identity_encoding(headers: &ureq::http::header::HeaderMap) -> bool {
+    headers.get("content-encoding").is_some() && is_identity_encoded(headers)
+}
+
+/// The single `Content-Length` value, or `None` when the response
+/// carries zero, more than one, or an unreadable field: a
+/// duplicated or malformed length proves nothing about the wire
+/// bytes, so it counts as no length at all. The numbers are ASCII
+/// digits only (see [`parse_range_number`]).
+fn single_content_length(headers: &ureq::http::header::HeaderMap) -> Option<u64> {
+    single_header(headers, "content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_range_number)
+}
+
+/// Whether the response is chunked-framed, validating every
+/// `Transfer-Encoding` token: a list containing `chunked` does
+/// not mean every transfer coding was removed — a `gzip` coding
+/// in the same list would arrive as coded bytes, since ureq
+/// decodes content codings, not transfer codings. Only `chunked`
+/// is supported: any other token, or a value that cannot be read
+/// as text, refuses the response.
+fn chunked_transfer(headers: &ureq::http::header::HeaderMap) -> Result<bool, GeectlError> {
+    let mut chunked = false;
+    for value in headers.get_all("transfer-encoding").iter() {
+        let text = value.to_str().map_err(|_| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                "Transfer-Encoding header cannot be read as text",
+            )
+        })?;
+        for token in text.split(',') {
+            let token = token.trim();
+            // An empty token carries no coding — a trailing comma
+            // (`chunked,`) or a doubled one — so it is ignored
+            // rather than refused as an unsupported coding.
+            if token.is_empty() {
+                continue;
+            }
+            if token.eq_ignore_ascii_case("chunked") {
+                chunked = true;
+            } else {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "response uses unsupported transfer coding {token:?}; only chunked is supported"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(chunked)
+}
+
+/// Whether the response framing accounts for the body length,
+/// and the framing is unambiguous: exactly one framing mode,
+/// with only supported transfer codings. A single
+/// `Content-Length` matching the range length — for a `200` any
+/// single length counts, since the capped read bounds the body
+/// itself — or chunked framing with an explicit identity
+/// declaration. Two framing claims conflict: chunked framing
+/// takes precedence over `Content-Length` in ureq, so a response
+/// carrying both cannot prove its length either way and is
+/// refused — and the conflict is the presence of any
+/// `Content-Length` field, not a parseable one: repeated
+/// identical lengths or an unparsable field make
+/// `single_content_length` return `None`, so presence is checked
+/// separately from parsing. A length that survived proves the
+/// response was not decoded: when ureq decodes a coded response
+/// it strips `Content-Encoding` and `Content-Length` before this
+/// code sees it, so a coded length-delimited response arrives
+/// with neither a length nor chunked framing and is refused here.
+/// A coded chunked response is indistinguishable from an
+/// unencoded one once decoded — decoding strips the encoding but
+/// leaves the chunked framing — so chunked framing proves
+/// identity only with the origin's explicit `Content-Encoding:
+/// identity` declaration: a chunked response with no encoding
+/// field is refused, because its coding cannot be proved. A
+/// decoded byte count cannot stand in for that proof: on a `206`
+/// it does not establish that `Content-Range` describes the
+/// returned representation.
+fn framing_proves_identity(
+    headers: &ureq::http::header::HeaderMap,
+    range_len: Option<u64>,
+) -> Result<bool, GeectlError> {
+    let chunked = chunked_transfer(headers)?;
+    if chunked {
+        // With chunked framing, the presence of any
+        // `Content-Length` field is itself the conflict: a
+        // repeated or unparsable field is still a length claim
+        // beside the chunked framing, even though it parses to
+        // no single length.
+        if headers.get("content-length").is_some() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "response uses conflicting framing: Content-Length and chunked Transfer-Encoding",
+            ));
+        }
+        return Ok(declares_identity_encoding(headers));
+    }
+    match single_content_length(headers) {
+        Some(len) => Ok(range_len.is_none_or(|n| len == n)),
+        None => Ok(false),
+    }
+}
+
+/// Read a ranged response body as a whole file, with a
+/// `max_bytes` byte cap. A `206` is a partial response, so the
+/// `Content-Range` must prove the range is the whole file: it
+/// starts at 0, ends at the complete length, and the received
+/// bytes match it. A complete length over the cap is a confirmed
+/// oversize representation — [`ErrorKind::ContentTooLarge`] —
+/// even when the returned slice fits the cap: returning it as
+/// success would present a partial file as whole. A `206`
+/// without a usable `Content-Range`, or a body that does not
+/// match it, is a server error. Only `200` takes the bounded
+/// fallback for a server that ignored the range: the body is
+/// the whole file, read capped at `max_bytes`. Any other 2xx
+/// (a `204` with no body, a `202` that accepted but did not
+/// serve) cannot count as a successful file read. The range
+/// check and the bytes it checks stay on one representation:
+/// the request asks for identity encoding (see
+/// `get_bytes_with_headers`), and a `206` must prove it arrived
+/// that way before the range metadata is used: every
+/// `Content-Encoding` field must say identity, and the framing
+/// must account for the body — a single `Content-Length` equal
+/// to the range length, or chunked framing with an explicit
+/// identity declaration. A `Content-Length` is not required on
+/// its own — a chunked response carries none — but a response
+/// with neither a matching length nor chunked framing with an
+/// identity declaration cannot prove it arrived as identity, so
+/// it is refused; a declared length is never consulted for the
+/// size verdicts, so a framing claim cannot bless or condemn the
+/// body. The encoding header alone cannot prove identity: when
+/// ureq decodes a coded response it strips `Content-Encoding`
+/// and `Content-Length` before this code sees it, so a coded
+/// length-delimited response arrives with neither — the framing
+/// proof refuses it there. A chunked coded response is
+/// indistinguishable from chunked identity once decoded —
+/// decoding strips the encoding but leaves the chunked framing —
+/// so chunked framing proves identity only with the origin's
+/// explicit identity declaration: a chunked response with no
+/// encoding field is refused, because its coding cannot be proved
+/// (see `framing_proves_identity`). A decoded byte count cannot
+/// stand in for that proof: on a `206` it does not establish
+/// that `Content-Range` describes the returned representation.
+/// The `200` fallback upholds the same identity-only rule: a
+/// coded response is refused rather than returned as the file.
+/// The charset a response would be transcoded from, when
+/// `Body::into_reader()` would transcode it: a `text/*`
+/// `Content-Type` with a non-UTF-8 charset. With ureq's
+/// `charset` feature enabled — which a downstream crate can
+/// enable by feature unification — the reader transcodes such a
+/// body to UTF-8, so valid framing and a matching byte count do
+/// not prove the bytes are unchanged. The capped read refuses
+/// these responses instead of returning transcoded bytes as the
+/// file. The trigger mirrors ureq 3.6.0's own parsing exactly
+/// (`split_content_type` + `charset_decoder` in `body/mod.rs`):
+/// mime type starting `text/`, the last `charset=` parameter,
+/// resolved with `Encoding::for_label` — which defaults an
+/// unknown label to UTF-8. A quoted label
+/// (`charset="windows-1252"`) or a non-canonical UTF-8 alias
+/// (`unicode-1-1-utf-8`) therefore passes through unchanged in
+/// ureq and is not refused here. The check is conservative: any
+/// charset resolving to a non-UTF-8 encoding refuses, since the
+/// capped path cannot know whether the feature is enabled in the
+/// final build.
+fn transcoding_charset(headers: &ureq::http::header::HeaderMap) -> Option<String> {
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())?;
+    let mut parts = content_type.split(';');
+    let mime = parts.next().unwrap_or("");
+    if !mime.starts_with("text/") {
+        return None;
+    }
+    // The last parameter wins, as in ureq: a later charset
+    // overrides an earlier one.
+    let mut charset = None;
+    for segment in parts {
+        if let Some(label) = segment.trim().strip_prefix("charset=") {
+            charset = Some(label);
+        }
+    }
+    let label = charset?;
+    // The label is resolved exactly as ureq resolves it: no quote
+    // stripping, no trimming — `for_label` misses a quoted label
+    // and defaults it to UTF-8, so such a response passes through
+    // unchanged and must not be refused.
+    let encoding = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    if encoding == encoding_rs::UTF_8 {
+        return None;
+    }
+    Some(label.to_string())
+}
+
+/// Refuse a raw-byte response whose body ureq would transcode:
+/// the reader would rewrite the bytes, so they cannot be
+/// returned or written as the file. The refusal names the
+/// charset; the status is the response's own. The guard is scoped
+/// to the capped read (`read_ranged_body`): the existing byte
+/// and file reads return the bytes as ureq yields them, so their
+/// callers keep their behavior.
+fn refuse_transcoding_charset(
+    headers: &ureq::http::header::HeaderMap,
+    status: u16,
+) -> Result<(), GeectlError> {
+    if let Some(charset) = transcoding_charset(headers) {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "{status} response declares text charset {charset:?}; ureq transcodes it to UTF-8 when the charset feature is enabled, so the raw-byte path cannot return the bytes as the file"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn read_ranged_body(
+    resp: ureq::http::Response<ureq::Body>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, GeectlError> {
+    let status = resp.status().as_u16();
+    if status == 200 || status == 206 {
+        refuse_transcoding_charset(resp.headers(), status)?;
+    }
+    if status == 206 {
+        // The range metadata is only used once the response has
+        // proved it is identity-encoded: a coded response makes
+        // the total describe the encoded representation while the
+        // body and cap apply to decoded bytes. Every encoding
+        // field is inspected, and a value that cannot be read is
+        // refused rather than treated as absent: the first field
+        // alone cannot prove the body is uncoded. The header
+        // alone cannot prove it either: when a downstream crate
+        // enables ureq's `gzip` feature, ureq decodes a coded
+        // response and strips its encoding and length headers
+        // before this code sees it — so the framing must account
+        // for the body too (see `framing_proves_identity`).
+        if !is_identity_encoded(resp.headers()) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "206 response does not establish identity encoding; ranged reads need identity",
+            ));
+        }
+        // The range must be unambiguous: a second Content-Range
+        // field can describe a different range than the first, so
+        // a duplicated field proves nothing.
+        let range = single_header(resp.headers(), "content-range")
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range);
+        let Some((Some((first, last)), total)) = range else {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "206 response without a usable Content-Range header",
+            ));
+        };
+        // The body is validated against the range, independently
+        // of framing: no Content-Length is required — a chunked
+        // identity response carries none — and a declared length
+        // is never consulted. The read is bounded at the smaller
+        // of the range length and the caller cap, so a lying range
+        // must not drive the allocation. A body over
+        // the cap is ContentTooLarge when the range itself is
+        // over the cap — the total is necessarily over it too;
+        // a body over a shorter range is a length mismatch, a
+        // server error.
+        let range_len = last - first + 1;
+        // The framing must account for the range length before
+        // the body is read: a coded length-delimited response
+        // arrives with its length stripped, so neither a matching
+        // length nor chunked framing leaves the
+        // representation unestablished.
+        if !framing_proves_identity(resp.headers(), Some(range_len))? {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "206 response does not establish identity encoding; ranged reads need identity",
+            ));
+        }
+        let read_cap = range_len.min(max_bytes as u64);
+        let over_cap_kind = if range_len > max_bytes as u64 {
+            ErrorKind::ContentTooLarge
+        } else {
+            ErrorKind::ServerError
+        };
+        let bytes = read_body_bytes_capped_at(
+            resp.into_body().into_reader(),
+            read_cap as usize,
+            over_cap_kind,
+        )?;
+        if bytes.len() as u64 != range_len {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "206 body is {} bytes, Content-Range says {range_len}",
+                    bytes.len()
+                ),
+            ));
+        }
+        // The complete length is checked once the body has proved
+        // the range coherent: a representation over the cap is
+        // confirmed oversize, and it outranks the coverage check
+        // below — a `bytes 0-7/100` range is both partial and
+        // oversize, and the caller must hear the oversize, not a
+        // coverage complaint. A short body never reaches this
+        // check: the body-length check above refuses it first.
+        if total > max_bytes as u64 {
+            return Err(GeectlError::new(
+                ErrorKind::ContentTooLarge,
+                format!("ranged representation is {total} bytes, over the {max_bytes}-byte cap"),
+            ));
+        }
+        if first != 0 || last.checked_add(1) != Some(total) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "206 Content-Range bytes {first}-{last}/{total} does not cover the whole file"
+                ),
+            ));
+        }
+        return Ok(bytes);
+    }
+    if status != 200 {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!("{status} response cannot be read as a file"),
+        ));
+    }
+    // The fallback upholds the same identity-only rule as the
+    // 206 path: a coded 200 is refused, so the fallback can never
+    // return coded bytes as the file. The header alone cannot
+    // prove it — decoding strips a coded response's encoding and
+    // length headers — so the framing must account for the body
+    // too (see `framing_proves_identity`).
+    if !is_identity_encoded(resp.headers()) {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "200 response does not establish identity encoding; ranged reads need identity",
+        ));
+    }
+    if !framing_proves_identity(resp.headers(), None)? {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "200 response does not establish identity encoding; ranged reads need identity",
+        ));
+    }
+    read_body_bytes_capped_at(
+        resp.into_body().into_reader(),
+        max_bytes,
+        ErrorKind::ContentTooLarge,
+    )
 }
 
 /// Read a response body with a cap, transcoding it to UTF-8 (see [`decode_mixed_utf8`]): the transcoding read for a body that is not machine-read, where one bad byte must not fail the whole read. The cap is the same as `read_body_bytes_capped`, so an over-cap body still fails.
@@ -2112,6 +2643,13 @@ const SEARCH_RESULT_LIMIT_CODE: &str = "code=\"search_results_exceed_configured_
 /// The longest `<summary>` kept in an error: a diagnosis, not the body.
 const STATUS_SUMMARY_MAX_CHARS: usize = 1024;
 
+/// The longest error body read for a diagnosis on the capped-read
+/// path: an error body is only inspected for a short diagnosis (see
+/// [`STATUS_SUMMARY_MAX_CHARS`]), so 8 KiB keeps every real status
+/// document whole while bounding the read far below the shared
+/// transport limit.
+const ERROR_BODY_DIAGNOSTIC_CAP: usize = 8 * 1024;
+
 /// The server's own diagnosis from an error body: the `<summary>`
 /// text of an OBS `<status>` document, or the `message` field of a
 /// Gitea JSON error body (`{"message": "..."}`) — whichever parses.
@@ -2186,7 +2724,17 @@ fn status_action_with_body(code: u16, safe_url: &str, body: &str) -> StatusActio
 /// for a marker, never parsed), empty when unreadable or over the
 /// cap — the code-only mapping still applies then.
 fn read_error_body(reader: impl Read) -> String {
-    match read_body_bytes_capped(reader) {
+    read_error_body_capped(reader, MAX_BODY_BYTES)
+}
+
+/// Read an error response body with a caller-supplied cap: the
+/// diagnostic counterpart of [`read_error_body`]. An error body
+/// is only ever inspected for a short diagnosis (see
+/// [`STATUS_SUMMARY_MAX_CHARS`]), so a caller whose body cap is
+/// far below the transport limit bounds the diagnosis read
+/// instead of buffering the shared limit to learn a status.
+fn read_error_body_capped(reader: impl Read, cap: usize) -> String {
+    match read_body_bytes_capped_at(reader, cap, ErrorKind::ServerError) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => String::new(),
     }
@@ -2378,11 +2926,13 @@ impl HttpClient for UreqClient {
             &[],
             true,
             false,
-            |body, _attempt| {
-                let text = self.read_response_body(body.into_reader(), "GET", url)?;
+            |resp, _attempt| {
+                let text = self.read_response_body(resp.into_body().into_reader(), "GET", url)?;
                 self.debug_body("response", "GET", url, &text);
                 Ok(text)
             },
+            None,
+            MAX_BODY_BYTES,
         )
     }
 
@@ -2400,11 +2950,13 @@ impl HttpClient for UreqClient {
             headers,
             true,
             false,
-            |body, _attempt| {
-                let text = self.read_response_body(body.into_reader(), "GET", url)?;
+            |resp, _attempt| {
+                let text = self.read_response_body(resp.into_body().into_reader(), "GET", url)?;
                 self.debug_body("response", "GET", url, &text);
                 Ok(text)
             },
+            None,
+            MAX_BODY_BYTES,
         )
     }
 
@@ -2418,11 +2970,13 @@ impl HttpClient for UreqClient {
             &[],
             true,
             false,
-            |body, _attempt| {
-                let text = read_response_body_transcoded(body.into_reader())?;
+            |resp, _attempt| {
+                let text = read_response_body_transcoded(resp.into_body().into_reader())?;
                 self.debug_body("response", "GET", url, &text);
                 Ok(text)
             },
+            None,
+            MAX_BODY_BYTES,
         )
     }
 
@@ -2434,7 +2988,73 @@ impl HttpClient for UreqClient {
             &[],
             false,
             false,
-            |body, _attempt| read_body_bytes_capped(body.into_reader()),
+            |resp, _attempt| read_body_bytes_capped(resp.into_body().into_reader()),
+            None,
+            MAX_BODY_BYTES,
+        )
+    }
+
+    fn get_bytes_with_headers(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        // The cap is validated here, at the public entry point:
+        // the capped read below adds one to it, so an unchecked
+        // cap overflows for `usize::MAX` (a panic in debug builds,
+        // a silent empty read in release). A cap past the transport
+        // limit is not a bigger read — it is a request the transport
+        // cannot serve.
+        if max_bytes == 0 || max_bytes > MAX_BODY_BYTES {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("byte cap must be between 1 and {MAX_BODY_BYTES}"),
+            ));
+        }
+        // A capped read asks for identity encoding, ranged or
+        // not: a compressed response would make `Content-Range`
+        // and the byte cap refer to the encoded bytes, not the
+        // file — and the `200` fallback requires identity on the
+        // response for either request shape. The encoding is
+        // forced, not merely suggested: a caller-provided
+        // `Accept-Encoding` is dropped, since the range check in
+        // `read_ranged_body` only holds on the identity
+        // representation — and the response side verifies it there
+        // (an origin that codes the response anyway is refused).
+        let mut ranged_headers: Vec<(&str, &str)> = headers.to_vec();
+        ranged_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Accept-Encoding"));
+        ranged_headers.push(("Accept-Encoding", "identity"));
+        self.get_with_body(
+            url,
+            credentials,
+            None,
+            &ranged_headers,
+            false,
+            false,
+            |resp, _attempt| read_ranged_body(resp, max_bytes),
+            Some(
+                &mut |status: u16, response_headers: &ureq::http::header::HeaderMap| {
+                    // A range-aware server answers an empty file with
+                    // 416 and `Content-Range: bytes */0`: the file
+                    // exists and is empty, not an invalid range. Any
+                    // other 416 stays an error (see `status_action`).
+                    if status != 416 {
+                        return None;
+                    }
+                    // The range must be a single unambiguous field:
+                    // a second Content-Range can describe a
+                    // different range than the first, so a
+                    // duplicated field confirms nothing.
+                    let empty = single_header(response_headers, "content-range")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_content_range)
+                        .is_some_and(|(range, total)| range.is_none() && total == 0);
+                    empty.then(Vec::new)
+                },
+            ),
+            ERROR_BODY_DIAGNOSTIC_CAP,
         )
     }
 
@@ -2444,61 +3064,72 @@ impl HttpClient for UreqClient {
         credentials: &Credentials,
         path: &Path,
     ) -> Result<u64, GeectlError> {
-        self.get_with_body(url, credentials, None, &[], false, true, |body, attempt| {
-            let mut file = std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|e| download_io_error(DownloadIoPhase::Create, path, &e))?;
-            // Copy in a loop, not `io::copy`: a read failure is the
-            // network, a write failure is the disk, and the two must
-            // not share one error kind.
-            let mut reader = body.into_reader();
-            let mut buf = [0u8; 65536];
-            let mut bytes: u64 = 0;
-            loop {
-                // `io::copy` retries `Interrupted` reads internally;
-                // the manual loop must do the same, or a transient
-                // EINTR fails the whole download.
-                let n = match reader.read(&mut buf) {
-                    Ok(n) => n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        // A read timeout is a timeout, not a network
-                        // error: a stalled transfer must be
-                        // distinguishable from a severed one. The
-                        // error retries either way (see
-                        // `get_with_body`), but the kind decides what
-                        // the caller sees when the budget runs out
-                        // (see `download_io_error`).
-                        // A retry follows, so the partial file goes
-                        // first: the next attempt creates it
-                        // exclusively, and a stale partial would
-                        // read as a name collision instead. On the
-                        // final attempt the partial stays, as the
-                        // trait documents — the caller deletes it.
-                        // If the delete fails the retry cannot
-                        // proceed, so the read error is reported at
-                        // once instead of being masked behind the
-                        // collision the next attempt would hit.
-                        if attempt < RETRY_POLICY.max_retries && std::fs::remove_file(path).is_err()
-                        {
+        self.get_with_body(
+            url,
+            credentials,
+            None,
+            &[],
+            false,
+            true,
+            |resp, attempt| {
+                let mut file = std::fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|e| download_io_error(DownloadIoPhase::Create, path, &e))?;
+                // Copy in a loop, not `io::copy`: a read failure is the
+                // network, a write failure is the disk, and the two must
+                // not share one error kind.
+                let mut reader = resp.into_body().into_reader();
+                let mut buf = [0u8; 65536];
+                let mut bytes: u64 = 0;
+                loop {
+                    // `io::copy` retries `Interrupted` reads internally;
+                    // the manual loop must do the same, or a transient
+                    // EINTR fails the whole download.
+                    let n = match reader.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            // A read timeout is a timeout, not a network
+                            // error: a stalled transfer must be
+                            // distinguishable from a severed one. The
+                            // error retries either way (see
+                            // `get_with_body`), but the kind decides what
+                            // the caller sees when the budget runs out
+                            // (see `download_io_error`).
+                            // A retry follows, so the partial file goes
+                            // first: the next attempt creates it
+                            // exclusively, and a stale partial would
+                            // read as a name collision instead. On the
+                            // final attempt the partial stays, as the
+                            // trait documents — the caller deletes it.
+                            // If the delete fails the retry cannot
+                            // proceed, so the read error is reported at
+                            // once instead of being masked behind the
+                            // collision the next attempt would hit.
+                            if attempt < RETRY_POLICY.max_retries
+                                && std::fs::remove_file(path).is_err()
+                            {
+                                return Err(download_io_error(DownloadIoPhase::Read, path, &e));
+                            }
                             return Err(download_io_error(DownloadIoPhase::Read, path, &e));
                         }
-                        return Err(download_io_error(DownloadIoPhase::Read, path, &e));
+                    };
+                    if n == 0 {
+                        break;
                     }
-                };
-                if n == 0 {
-                    break;
+                    file.write_all(&buf[..n])
+                        .map_err(|e| download_io_error(DownloadIoPhase::Write, path, &e))?;
+                    bytes += n as u64;
                 }
-                file.write_all(&buf[..n])
-                    .map_err(|e| download_io_error(DownloadIoPhase::Write, path, &e))?;
-                bytes += n as u64;
-            }
-            file.sync_all()
-                .map_err(|e| download_io_error(DownloadIoPhase::Sync, path, &e))?;
-            Ok(bytes)
-        })
+                file.sync_all()
+                    .map_err(|e| download_io_error(DownloadIoPhase::Sync, path, &e))?;
+                Ok(bytes)
+            },
+            None,
+            MAX_BODY_BYTES,
+        )
     }
 
     fn get_event_stream(
@@ -2983,6 +3614,46 @@ mod tests {
     }
 
     #[test]
+    fn get_to_file_does_not_refuse_text_charset_response() {
+        // The charset guard is scoped to the capped read: the
+        // file download returns the bytes as ureq yields them
+        // instead of refusing. What those bytes are depends on
+        // the build — with ureq's `charset` feature off they are
+        // the original bytes, with it on they are the transcoded
+        // bytes — so the test accepts either form, and fails on
+        // anything else (a refusal, a truncation, mojibake).
+        let response = raw_response(
+            "200 OK",
+            &[
+                ("Content-Length", "4"),
+                ("Content-Type", "text/plain; charset=iso-8859-1"),
+            ],
+            b"d\xe9j\xe0",
+        );
+        let server = LoopbackServer::serve_raw(response);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "geectl-get-to-file-charset-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let written = client
+            .get_to_file(&server.url(), &Credentials::None, &path)
+            .unwrap();
+        assert!(
+            written == 4 || written == 6,
+            "the file is written, not refused: {written} bytes"
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes == b"d\xe9j\xe0" || bytes == "déjà".as_bytes(),
+            "the file holds the original or the transcoded text: {bytes:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = server.request();
+    }
+
+    #[test]
     fn get_to_file_refuses_a_pre_existing_destination() {
         // The destination is created exclusively: a pre-existing file
         // is an `AlreadyExists` error, and its contents are left
@@ -3230,6 +3901,1354 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ServerError);
         server.join().expect("server thread");
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn capped_body_read_refuses_over_the_caller_cap() {
+        // The bounded read pulls at most cap + 1 bytes: a body at
+        // the cap reads, a body one byte over refuses with the
+        // typed kind instead of filling memory.
+        let at_cap = std::io::Cursor::new(vec![b'a'; 8]);
+        assert_eq!(
+            read_body_bytes_capped_at(at_cap, 8, ErrorKind::ContentTooLarge).unwrap(),
+            vec![b'a'; 8]
+        );
+        let over_cap = std::io::Cursor::new(vec![b'a'; 9]);
+        let err = read_body_bytes_capped_at(over_cap, 8, ErrorKind::ContentTooLarge).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+    }
+
+    #[test]
+    fn ranged_body_read_refuses_over_the_caller_cap() {
+        // A ranged read over the cap fails with ContentTooLarge on
+        // the first attempt: retrying it would return the same body.
+        let body = vec![b'a'; 9];
+        let (port, count, server) = serve_download(body, DownloadBehavior::AlwaysOk);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/pkg.spec");
+        let err = client
+            .get_bytes_with_headers(&url, &Credentials::None, &[("Range", "bytes=0-8")], 8)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        server.join().expect("server thread");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ranged_body_read_rejects_an_unbounded_cap() {
+        // The cap is validated before any request is made: a cap
+        // past the transport limit — and `usize::MAX`, which would
+        // overflow the `+ 1` in the capped read — refuse as invalid
+        // input instead of issuing a request.
+        let server = LoopbackServer::serve("hello");
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let err = client
+            .get_bytes_with_headers(
+                &server.url(),
+                &Credentials::None,
+                &[("Range", "bytes=0-4")],
+                MAX_BODY_BYTES + 1,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = client
+            .get_bytes_with_headers(
+                &server.url(),
+                &Credentials::None,
+                &[("Range", "bytes=0-4")],
+                usize::MAX,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn ranged_body_read_returns_bytes_at_the_cap() {
+        // A body exactly at the cap reads whole: the refusal fires
+        // only past the cap, not on it.
+        let body = vec![b'a'; 8];
+        let (port, _count, server) = serve_download(body, DownloadBehavior::AlwaysOk);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/pkg.spec");
+        let bytes = client
+            .get_bytes_with_headers(&url, &Credentials::None, &[("Range", "bytes=0-8")], 8)
+            .unwrap();
+        assert_eq!(bytes, vec![b'a'; 8]);
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn ranged_body_read_sends_the_range_header() {
+        // The ranged read carries the Range header the caller
+        // asked for: the server sees the range, the client bounds
+        // the read either way.
+        let server = LoopbackServer::serve("hello");
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let bytes = client
+            .get_bytes_with_headers(
+                &server.url(),
+                &Credentials::None,
+                &[("Range", "bytes=0-4")],
+                5,
+            )
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        let request = server.request().expect("server recorded the request");
+        assert!(
+            request.to_ascii_lowercase().contains("range: bytes=0-4"),
+            "recorded request carries the Range header: {request}"
+        );
+    }
+
+    #[test]
+    fn content_range_parses_whole_and_unsatisfied() {
+        // `bytes <first>-<last>/<total>` and `bytes */<total>` both
+        // parse; a `*` total or anything malformed is unusable — the
+        // whole-file contract cannot be checked without a total.
+        // The unit is case-insensitive, and a satisfied range must
+        // be coherent (`last < total`) before its total is trusted.
+        assert_eq!(parse_content_range("bytes 0-7/8"), Some((Some((0, 7)), 8)));
+        assert_eq!(parse_content_range("BYTES 0-7/8"), Some((Some((0, 7)), 8)));
+        assert_eq!(parse_content_range("Bytes 0-7/8"), Some((Some((0, 7)), 8)));
+        assert_eq!(parse_content_range("bytes */0"), Some((None, 0)));
+        assert_eq!(parse_content_range("bytes */50"), Some((None, 50)));
+        assert_eq!(parse_content_range("bytes 0-7/*"), None);
+        assert_eq!(parse_content_range("bytes 7-3/8"), None);
+        assert_eq!(parse_content_range("bytes 0-99/50"), None);
+        assert_eq!(parse_content_range("bytes 0-7/7"), None);
+        // A multi-byte prefix must not panic: byte 6 falls inside
+        // a multi-byte char here, so the value is malformed, not
+        // a slicing panic.
+        assert_eq!(parse_content_range("\u{1F600}\u{20AC}0-7/8"), None);
+        assert_eq!(parse_content_range("items 0-7/8"), None);
+        assert_eq!(parse_content_range("bytes 0-7"), None);
+        assert_eq!(parse_content_range("bytes 0-7/8 "), None);
+        // A leading `+` is outside the range grammar (`1*DIGIT`):
+        // `u64` parsing accepts it, so the digits check rejects it
+        // — a `+8` total must not drive the size verdict, and a
+        // `+0` total must not confirm an empty 416.
+        assert_eq!(parse_content_range("bytes 0-7/+8"), None);
+        assert_eq!(parse_content_range("bytes +0-7/8"), None);
+        assert_eq!(parse_content_range("bytes 0-+7/8"), None);
+        assert_eq!(parse_content_range("bytes */+0"), None);
+        // Leading zeros are digits, so they still parse.
+        assert_eq!(parse_content_range("bytes 0-7/08"), Some((Some((0, 7)), 8)));
+    }
+
+    /// A reader that counts the bytes pulled from it.
+    struct CountingReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        pulled: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::io::Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.pulled.fetch_add(n, Ordering::SeqCst);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn capped_body_read_stops_at_the_extra_byte() {
+        // The capped read pulls at most cap + 1 bytes: the extra
+        // byte is what distinguishes "at the cap" from "over the
+        // cap", and the reader stops there instead of draining the
+        // body. A body far over the cap still pulls exactly one
+        // byte past it.
+        let pulled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = CountingReader {
+            inner: std::io::Cursor::new(vec![b'a'; 100]),
+            pulled: pulled.clone(),
+        };
+        let err = read_body_bytes_capped_at(reader, 8, ErrorKind::ContentTooLarge).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert_eq!(pulled.load(Ordering::SeqCst), 9);
+    }
+
+    /// Serve one raw response to a ranged read and return the
+    /// outcome with the recorded request.
+    fn ranged_read_raw(
+        response: Vec<u8>,
+        cap: usize,
+    ) -> (Result<Vec<u8>, GeectlError>, Option<String>) {
+        let server = LoopbackServer::serve_raw(response);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let outcome = client.get_bytes_with_headers(
+            &server.url(),
+            &Credentials::None,
+            &[("Range", "bytes=0-8")],
+            cap,
+        );
+        (outcome, server.request())
+    }
+
+    /// One chunked raw HTTP response: status line, headers,
+    /// `Connection: close`, then the body as a single chunk.
+    fn raw_chunked_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        for (name, value) in headers {
+            response.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        response.extend_from_slice(b"Connection: close\r\n\r\n");
+        response.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        response.extend_from_slice(body);
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        response
+    }
+
+    /// One raw HTTP response: status line, headers, `Connection:
+    /// close`, then the body bytes.
+    fn raw_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut response = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        for (name, value) in headers {
+            response.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        response.extend_from_slice(b"Connection: close\r\n\r\n");
+        response.extend_from_slice(body);
+        response
+    }
+
+    #[test]
+    fn ranged_206_whole_file_reads() {
+        let body = b"abcdefgh";
+        let response = raw_response(
+            "206 Partial Content",
+            &[("Content-Range", "bytes 0-7/8"), ("Content-Length", "8")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        assert_eq!(outcome.unwrap(), body);
+    }
+
+    /// gzip of `abcdefgh` (28 bytes): the encoded form of an
+    /// 8-byte file, so a `206` whose total describes the encoded
+    /// representation is 28 bytes for 8 file bytes.
+    const GZIPPED_ABCDEFGH: [u8; 28] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 76, 74, 78, 73, 77, 75, 207, 0, 0, 80, 42, 239, 174,
+        8, 0, 0, 0,
+    ];
+
+    #[test]
+    fn ranged_206_gzip_encoded_response_is_a_server_error() {
+        // The origin ignored the identity request and gzipped the
+        // file: the total (28) describes the encoded bytes while
+        // the body arriving is the 28 raw encoded bytes. Refusing
+        // with ContentTooLarge would read the encoded total as the
+        // file size; an encoded response is a server error — the
+        // range metadata cannot be trusted on a representation the
+        // client never asked for. The guard rejects it for its
+        // coding, before the range is trusted at all.
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-27/28"),
+                ("Content-Length", "28"),
+                ("Content-Encoding", "gzip"),
+            ],
+            &GZIPPED_ABCDEFGH,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_gzip_response_is_rejected_for_its_coding() {
+        // The range, the total and the cap all coincide at 8, and
+        // the wire body is the complete gzip stream — so the length
+        // and coverage checks would both pass on the decoded bytes,
+        // and only the identity guard can reject this response. A
+        // truncated gzip stream would fail in the decoder instead,
+        // so the test uses the complete coded body and asserts the
+        // identity diagnostic: a generic ServerError would not
+        // establish which check refused it.
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Length", "28"),
+                ("Content-Encoding", "gzip"),
+            ],
+            &GZIPPED_ABCDEFGH,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_chunked_truncated_gzip_stream_is_a_server_error() {
+        // A coded chunked response is refused for its coding
+        // before the body is read: the truncation never reaches
+        // the decoder, so the failure is the identity proof, not
+        // a network error.
+        let truncated = &GZIPPED_ABCDEFGH[..20];
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "gzip"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            truncated,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_chunked_gzip_response_is_a_server_error() {
+        // The origin ignored the identity request and gzipped the
+        // file — and the range, the total and the cap all coincide
+        // at 8, so the length and coverage checks would both pass
+        // on the decoded bytes. Only the coding proof can reject
+        // this response: ureq decodes the chunked body and strips
+        // the encoding header, so no identity declaration survives
+        // and the coding cannot be proved. A decoded byte count
+        // does not establish that Content-Range describes the
+        // returned representation.
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "gzip"),
+            ],
+            &GZIPPED_ABCDEFGH,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_unknown_encoding_is_a_server_error() {
+        // A coded response arrives with its encoding in place and
+        // the body as encoded bytes: returning them would present
+        // encoded bytes as the file.
+        let body = b"abcdefgh";
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Length", "8"),
+                ("Content-Encoding", "deflate"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_second_encoding_field_is_not_ignored() {
+        // The identity check inspects every encoding field: a
+        // second field can carry the coding the first one hides.
+        let body = b"abcdefgh";
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Length", "8"),
+                ("Content-Encoding", "identity"),
+                ("Content-Encoding", "gzip"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_unreadable_encoding_is_a_server_error() {
+        // A Content-Encoding value that cannot be read as text is
+        // not identity: treating it as absent would accept a coded
+        // body as the file.
+        let body = b"abcdefgh";
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Length", "8"),
+                ("Content-Encoding", "\u{ff}"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_coded_response_is_a_server_error() {
+        // No encoding is decoded, so a coded response arrives
+        // with its encoding in place: the 200 fallback must refuse
+        // coded bytes instead of returning them as the file.
+        let body = b"hello";
+        let response = raw_response(
+            "200 OK",
+            &[("Content-Length", "5"), ("Content-Encoding", "deflate")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 5);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_gzip_response_is_a_server_error() {
+        // The 200 fallback upholds the same identity-only rule as
+        // the 206 path: a gzipped whole body is refused for its
+        // coding, not returned as the file.
+        let response = raw_response(
+            "200 OK",
+            &[("Content-Length", "28"), ("Content-Encoding", "gzip")],
+            &GZIPPED_ABCDEFGH,
+        );
+        let (outcome, _) = ranged_read_raw(response, 28);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_chunked_gzip_response_is_a_server_error() {
+        // The 200 fallback refuses a coded chunked response the
+        // same way: the origin gzipped the whole body, ureq
+        // decodes it and strips the encoding header, so the
+        // decoded bytes fit the cap but their coding cannot be
+        // proved — and they are not the file bytes.
+        let response = raw_chunked_response(
+            "200 OK",
+            &[
+                ("Content-Encoding", "gzip"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            &GZIPPED_ABCDEFGH,
+        );
+        let (outcome, _) = ranged_read_raw(response, 28);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_without_length_framing_is_a_server_error() {
+        // A 206 with neither a Content-Length nor chunked framing
+        // cannot prove it arrived as identity: in a build where a
+        // downstream crate enables ureq's gzip feature, a coded
+        // length-delimited response arrives exactly like this —
+        // decoded, with both headers stripped — so the framing
+        // proof refuses it instead of trusting the range on bytes
+        // whose representation is unestablished.
+        let body = b"abcdefgh";
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "identity"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_without_length_framing_is_a_server_error() {
+        // The 200 fallback upholds the same framing proof as the
+        // 206 path: a body with neither a Content-Length nor
+        // chunked framing cannot prove it arrived as identity.
+        let body = b"hello";
+        let response = raw_response("200 OK", &[], body);
+        let (outcome, _) = ranged_read_raw(response, 5);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_chunked_without_declaration_is_a_server_error() {
+        // A chunked response with no `Content-Encoding` field
+        // proves nothing about its coding: ureq decodes a coded
+        // response and strips its encoding header, so a coded
+        // chunked response arrives with no declaration at all —
+        // exactly like this unencoded one. Only an explicit
+        // identity declaration proves the body arrived as identity.
+        let body = b"hello";
+        let response = raw_chunked_response("200 OK", &[("Transfer-Encoding", "chunked")], body);
+        let (outcome, _) = ranged_read_raw(response, 5);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_chunked_whole_file_reads() {
+        // A chunked identity response carries no Content-Length:
+        // the body is validated against the range, not the
+        // framing, so a whole-file chunked 206 reads.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        assert_eq!(outcome.unwrap(), body);
+    }
+
+    #[test]
+    fn ranged_206_conflicting_framing_is_a_server_error() {
+        // A response carrying both a Content-Length and chunked
+        // framing cannot prove its length either way: ureq gives
+        // chunked precedence over the length, so the length is
+        // not the framing — the conflict itself is refused.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Length", "8"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("conflicting framing"),
+            "refusal names the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_conflicting_framing_is_a_server_error() {
+        // The 200 fallback refuses conflicting framing the same
+        // way: a length the chunked reader ignores proves
+        // nothing about the body.
+        let body = b"hello";
+        let response = raw_chunked_response(
+            "200 OK",
+            &[("Content-Length", "5"), ("Transfer-Encoding", "chunked")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 5);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("conflicting framing"),
+            "refusal names the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_duplicate_content_length_is_conflicting_framing() {
+        // With chunked framing, the presence of any
+        // `Content-Length` field is itself the conflict — even
+        // two identical lengths, which ureq-proto accepts: the
+        // chunked reader ignores the length either way, so a
+        // duplicated field proves nothing and the response is
+        // refused for the conflict, not for a parse failure.
+        let body = b"hello";
+        let response = raw_chunked_response(
+            "200 OK",
+            &[
+                ("Content-Length", "5"),
+                ("Content-Length", "5"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 5);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("conflicting framing"),
+            "refusal names the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_duplicate_content_length_is_conflicting_framing() {
+        // The 206 path refuses a duplicated length the same way:
+        // the conflict is checked before the range is trusted,
+        // so the duplicated field cannot bless the body.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Length", "8"),
+                ("Content-Length", "8"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("conflicting framing"),
+            "refusal names the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_unparsable_content_length_is_conflicting_framing() {
+        // An unparsable `Content-Length` beside chunked framing
+        // is still a length claim: a comma-separated list in one
+        // field parses in ureq-proto (identical elements) but to
+        // no single length here, so a value check would miss it —
+        // only its presence catches the conflict.
+        let body = b"hello";
+        let response = raw_chunked_response(
+            "200 OK",
+            &[("Content-Length", "5, 5"), ("Transfer-Encoding", "chunked")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 5);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("conflicting framing"),
+            "refusal names the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_unparsable_content_length_is_conflicting_framing() {
+        // The 206 path refuses an unparsable length the same
+        // way: the conflict is checked before the range is
+        // trusted.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Length", "8, 8"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("conflicting framing"),
+            "refusal names the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_chunked_trailing_comma_transfer_encoding_reads() {
+        // An empty Transfer-Encoding token carries no coding: a
+        // trailing comma is ignored rather than refused as an
+        // unsupported transfer coding. The fixture declares
+        // identity, so the framing proof is satisfied and only
+        // the empty token is under test.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "chunked,"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        assert_eq!(outcome.unwrap(), body);
+    }
+
+    #[test]
+    fn ranged_206_unsupported_transfer_coding_is_a_server_error() {
+        // A Transfer-Encoding list containing `chunked` does not
+        // mean every transfer coding was removed: a `gzip`
+        // coding in the same list would arrive as coded bytes,
+        // since ureq decodes content codings, not transfer
+        // codings.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Transfer-Encoding", "gzip, chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("unsupported transfer coding"),
+            "refusal names the coding: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_unsupported_transfer_coding_is_a_server_error() {
+        // A lone unsupported transfer coding is refused even
+        // without chunked framing: the body would arrive coded.
+        let body = b"hello";
+        let response = raw_response(
+            "200 OK",
+            &[("Content-Length", "5"), ("Transfer-Encoding", "deflate")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 5);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("unsupported transfer coding"),
+            "refusal names the coding: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_chunked_gzip_range_over_encoded_body_is_a_server_error() {
+        // The range over the encoded representation is refused
+        // for its coding before the body is read: ureq decodes
+        // the chunked body and strips the encoding header, so no
+        // identity declaration survives. The body-length check
+        // never runs — a range over the encoded representation
+        // cannot reach it on a coded chunked response.
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-27/28"),
+                ("Content-Encoding", "gzip"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            &GZIPPED_ABCDEFGH,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_text_charset_is_a_server_error() {
+        // A text response with a non-UTF-8 charset would be
+        // transcoded to UTF-8 by `Body::into_reader()` when
+        // ureq's `charset` feature is enabled, so the bytes the
+        // reader yields are not the wire bytes: the raw-byte path
+        // refuses instead of returning transcoded bytes as the
+        // file. The body carries a latin-1 byte that transcoding
+        // would expand.
+        let response = raw_response(
+            "200 OK",
+            &[
+                ("Content-Length", "4"),
+                ("Content-Type", "text/plain; charset=iso-8859-1"),
+            ],
+            b"d\xe9j\xe0",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("charset"),
+            "refusal names the charset: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_text_utf8_charset_reads_unchanged() {
+        // A text response with a UTF-8 charset is not
+        // transcoded: the bytes pass through unchanged, in both
+        // builds.
+        let body = "déjà".as_bytes();
+        let response = raw_response(
+            "200 OK",
+            &[
+                ("Content-Length", "6"),
+                ("Content-Type", "text/plain; charset=utf-8"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        assert_eq!(outcome.unwrap(), body);
+    }
+
+    #[test]
+    fn ranged_206_text_charset_is_a_server_error() {
+        // The 206 path refuses a transcoding charset the same
+        // way as the 200 fallback: the range cannot prove bytes
+        // the reader may rewrite.
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-3/4"),
+                ("Content-Length", "4"),
+                ("Content-Type", "text/plain; charset=windows-1252"),
+            ],
+            b"d\xe9j\xe0",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("charset"),
+            "refusal names the charset: {err}"
+        );
+    }
+
+    #[test]
+    fn transcoding_charset_trigger_cases() {
+        // The trigger mirrors ureq 3.6.0's own parsing: text mime,
+        // the last `charset=` parameter, resolved with
+        // `Encoding::for_label` against UTF-8. Non-text bodies and
+        // UTF-8 charsets never transcode; any other resolved
+        // charset refuses. Labels ureq itself resolves to UTF-8 —
+        // quoted, unknown, or a non-canonical UTF-8 alias — pass
+        // through unchanged and are not refused.
+        use ureq::http::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
+        let mut headers = HeaderMap::new();
+        assert_eq!(transcoding_charset(&headers), None);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert_eq!(transcoding_charset(&headers), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        assert_eq!(transcoding_charset(&headers), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=UTF-8"),
+        );
+        assert_eq!(transcoding_charset(&headers), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf8"),
+        );
+        assert_eq!(transcoding_charset(&headers), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=unicode-1-1-utf-8"),
+        );
+        assert_eq!(transcoding_charset(&headers), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=bogus"),
+        );
+        assert_eq!(transcoding_charset(&headers), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=iso-8859-1"),
+        );
+        assert_eq!(transcoding_charset(&headers).as_deref(), Some("iso-8859-1"));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream; charset=iso-8859-1"),
+        );
+        assert_eq!(transcoding_charset(&headers), None);
+        // ureq keeps the quotes when it splits the parameter, so
+        // `for_label` misses and the label defaults to UTF-8: a
+        // quoted charset is not transcoded and not refused.
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=\"windows-1252\""),
+        );
+        assert_eq!(transcoding_charset(&headers), None);
+        // The last charset parameter wins, as in ureq.
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=iso-8859-1; charset=utf-8"),
+        );
+        assert_eq!(transcoding_charset(&headers), None);
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8; charset=iso-8859-1"),
+        );
+        assert_eq!(transcoding_charset(&headers).as_deref(), Some("iso-8859-1"));
+    }
+
+    #[test]
+    fn ranged_206_chunked_whole_file_without_declaration_is_a_server_error() {
+        // A chunked response with no `Content-Encoding` field
+        // proves nothing about its coding: ureq decodes a coded
+        // response and strips its encoding header, so a coded
+        // chunked response arrives with no declaration at all —
+        // exactly like this unencoded one. The range cannot
+        // stand in for that proof: a decoded byte count does not
+        // establish that `Content-Range` describes the returned
+        // representation. Only an explicit identity declaration
+        // proves the body arrived as identity.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_partial_file_is_a_server_error() {
+        // An in-cap 206 that is not the whole file must not return
+        // as success: the caller asked for a whole file, and four
+        // bytes of an eight-byte file is not one.
+        let body = b"abcd";
+        let response = raw_response(
+            "206 Partial Content",
+            &[("Content-Range", "bytes 0-3/8"), ("Content-Length", "4")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn ranged_206_confirmed_oversize_is_content_too_large() {
+        // The complete length is over the cap even though the
+        // returned slice fits it: the representation is oversize,
+        // and the slice is a partial file either way.
+        let body = b"abcdefgh";
+        let response = raw_response(
+            "206 Partial Content",
+            &[("Content-Range", "bytes 0-7/100"), ("Content-Length", "8")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+    }
+
+    #[test]
+    fn ranged_206_range_over_cap_with_a_full_body_is_content_too_large() {
+        // The range itself is longer than the cap and the body
+        // delivers all of it: the representation is confirmed
+        // oversize, so the over-cap read reports ContentTooLarge.
+        let body = vec![b'a'; 100];
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-99/100"),
+                ("Content-Length", "100"),
+            ],
+            &body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+    }
+
+    #[test]
+    fn ranged_206_overlong_body_is_a_server_error() {
+        // The range claims the whole file at 8 bytes and the
+        // body carries 9: the body is longer than the declared
+        // total, so the mismatch is a server error — not
+        // ContentTooLarge, which would claim the representation
+        // is over the cap. The response declares identity over
+        // chunked framing, so the refusal comes from the length
+        // check, not from conflicting framing: a length-delimited
+        // body would deliver only its declared length.
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            b"abcdefghi",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("exceeds the 8-byte limit"),
+            "refusal names the length: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_without_content_range_is_a_server_error() {
+        let body = b"abcdefgh";
+        let response = raw_response("206 Partial Content", &[("Content-Length", "8")], body);
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn ranged_206_duplicate_content_range_is_a_server_error() {
+        // Two Content-Range fields are ambiguous: the first may
+        // describe the whole file while the second describes
+        // another range, so a duplicated field proves nothing.
+        let body = b"abcdefgh";
+        let response = raw_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Length", "8"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn ranged_206_whole_file_range_with_a_short_body_is_a_server_error() {
+        // The range header claims the whole file, but the body is
+        // shorter than the total: the header alone does not prove
+        // the file — the bytes must match it too. The short body
+        // is delivered chunked with no declared length, so the
+        // failure comes from reading the body, not a header check.
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            b"abcde",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("206 body is 5 bytes"),
+            "refusal names the short body: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_short_body_with_an_over_cap_total_is_a_server_error() {
+        // The total is over the cap, but the body does not match
+        // the range either: the body is checked first, so a short
+        // body is a server error, not a confirmed oversize.
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/100"),
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            b"abcde",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("206 body is 5 bytes"),
+            "refusal names the short body: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_incoherent_range_does_not_trust_the_total() {
+        // `bytes 0-99/50` contradicts itself (last past total),
+        // so the total cannot confirm an oversize representation:
+        // this is a malformed range, not a ContentTooLarge.
+        let body = b"abcdefgh";
+        let response = raw_response(
+            "206 Partial Content",
+            &[("Content-Range", "bytes 0-99/50"), ("Content-Length", "8")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn ranged_204_is_not_a_successful_file_read() {
+        // Only 200 takes the bounded fallback: a 204 has no body,
+        // so counting it as success would present an empty file.
+        let response = raw_response("204 No Content", &[("Content-Length", "0")], b"");
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn ranged_202_is_not_a_successful_file_read() {
+        // A 202 accepted the request but did not serve a file:
+        // like a 204, it cannot count as a successful file read.
+        let body = b"queued";
+        let response = raw_response("202 Accepted", &[("Content-Length", "6")], body);
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn ranged_416_confirmed_empty_reads_empty() {
+        let response = raw_response(
+            "416 Range Not Satisfiable",
+            &[("Content-Range", "bytes */0"), ("Content-Length", "0")],
+            b"",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        assert_eq!(outcome.unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn ranged_416_for_a_nonempty_file_stays_an_error() {
+        // `bytes */50` is not a confirmed-empty file: the range is
+        // unsatisfiable for another reason, and the caller must hear
+        // about it instead of reading an empty file.
+        let response = raw_response(
+            "416 Range Not Satisfiable",
+            &[("Content-Range", "bytes */50"), ("Content-Length", "0")],
+            b"",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn ranged_416_plus_total_does_not_confirm_empty() {
+        // `bytes */+0` is not a confirmed-empty file: the `+` is
+        // outside the range grammar, so the total is malformed and
+        // the 416 stays an error instead of reading an empty file.
+        let response = raw_response(
+            "416 Range Not Satisfiable",
+            &[("Content-Range", "bytes */+0"), ("Content-Length", "0")],
+            b"",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn ranged_416_duplicate_content_range_does_not_confirm_empty() {
+        // Two Content-Range fields are ambiguous: the first may
+        // describe an empty file while the second describes
+        // another range, so a duplicated field confirms nothing
+        // and the 416 stays an error.
+        let response = raw_response(
+            "416 Range Not Satisfiable",
+            &[
+                ("Content-Range", "bytes */0"),
+                ("Content-Range", "bytes */0"),
+                ("Content-Length", "0"),
+            ],
+            b"",
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn ranged_read_requests_identity_encoding() {
+        // The offsets and the cap refer to the file bytes, so the
+        // ranged request must not accept a compressed response.
+        let body = b"hello";
+        let response = raw_response("200 OK", &[("Content-Length", "5")], body);
+        let (outcome, request) = ranged_read_raw(response, 5);
+        assert_eq!(outcome.unwrap(), body);
+        let request = request.expect("server recorded the request");
+        assert!(
+            request
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("accept-encoding: identity")),
+            "ranged request must ask for identity encoding; request: {request}"
+        );
+    }
+
+    #[test]
+    fn ranged_read_forces_identity_encoding_over_a_caller_choice() {
+        // A caller that asks for gzip on a ranged read still gets
+        // identity: the range check only holds on the identity
+        // representation, so the caller's encoding choice does not
+        // stand here.
+        let server = LoopbackServer::serve("hello");
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let bytes = client
+            .get_bytes_with_headers(
+                &server.url(),
+                &Credentials::None,
+                &[("Range", "bytes=0-4"), ("Accept-Encoding", "gzip")],
+                5,
+            )
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        let request = server.request().expect("server recorded the request");
+        assert!(
+            request
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("accept-encoding: identity")),
+            "ranged request must force identity encoding; request: {request}"
+        );
+        assert!(
+            !request
+                .to_ascii_lowercase()
+                .contains("accept-encoding: gzip"),
+            "caller gzip choice must not survive; request: {request}"
+        );
+    }
+
+    #[test]
+    fn ranged_read_requests_identity_encoding_without_a_range() {
+        // The 200 fallback requires identity on the response for
+        // either request shape, so the capped read forces identity
+        // even when the request carries no Range: a caller that
+        // asks for gzip on an unranged capped read still gets
+        // identity.
+        let server = LoopbackServer::serve("hello");
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let bytes = client
+            .get_bytes_with_headers(
+                &server.url(),
+                &Credentials::None,
+                &[("Accept-Encoding", "gzip")],
+                5,
+            )
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        let request = server.request().expect("server recorded the request");
+        assert!(
+            request
+                .lines()
+                .any(|l| l.eq_ignore_ascii_case("accept-encoding: identity")),
+            "unranged capped read must ask for identity encoding; request: {request}"
+        );
+        assert!(
+            !request
+                .to_ascii_lowercase()
+                .contains("accept-encoding: gzip"),
+            "caller gzip choice must not survive; request: {request}"
+        );
+    }
+
+    #[test]
+    fn ranged_error_body_is_bounded_for_diagnostics() {
+        // A non-2xx response on the capped path must not buffer the
+        // shared 100 MiB error-body limit: the diagnosis read is
+        // bounded, and a summary past the bound is simply absent —
+        // the code-only mapping still applies. The body is valid
+        // XML with the summary past the bound, so it is the bound
+        // — not a parse failure — that suppresses the summary:
+        // the same document read uncapped would carry it (see
+        // `ranged_error_body_keeps_an_in_bound_summary`).
+        let mut body = b"<status code=\"not_found\">".to_vec();
+        body.extend_from_slice(&vec![b'x'; ERROR_BODY_DIAGNOSTIC_CAP + 1]);
+        body.extend_from_slice(b"<summary>package gone</summary></status>");
+        let response = raw_response(
+            "404 Not Found",
+            &[("Content-Length", &body.len().to_string())],
+            &body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(
+            !err.to_string().contains("package gone"),
+            "a summary past the diagnostic bound must not appear: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_error_body_keeps_an_in_bound_summary() {
+        // The bound is a bound, not a removal: a short error body
+        // still carries its diagnosis.
+        let body = b"<status code=\"not_found\"><summary>package gone</summary></status>";
+        let response = raw_response(
+            "404 Not Found",
+            &[("Content-Length", &body.len().to_string())],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains("package gone"),
+            "an in-bound summary must appear: {err}"
+        );
     }
 
     #[test]
@@ -4472,6 +6491,49 @@ mod tests {
     }
 
     #[test]
+    fn mirror_download_does_not_refuse_text_charset_response() {
+        // The charset guard is scoped to the capped read: the
+        // mirror download returns the bytes as ureq yields them
+        // instead of refusing. What those bytes are depends on
+        // the build — with ureq's `charset` feature off they are
+        // the original bytes, with it on they are the transcoded
+        // bytes — so the test accepts either form, and fails on
+        // anything else (a refusal, a truncation, mojibake).
+        let response = raw_response(
+            "200 OK",
+            &[
+                ("Content-Length", "4"),
+                ("Content-Type", "text/plain; charset=iso-8859-1"),
+            ],
+            b"d\xe9j\xe0",
+        );
+        let server = LoopbackServer::serve_raw(response);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("geectl-mirror-charset-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let downloaded = client
+            .get_to_file_mirror(
+                &server.url(),
+                &Credentials::None,
+                &path,
+                MAX_MIRROR_RPM_BYTES,
+            )
+            .unwrap();
+        assert!(
+            downloaded == 4 || downloaded == 6,
+            "the file is written, not refused: {downloaded} bytes"
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            bytes == b"d\xe9j\xe0" || bytes == "déjà".as_bytes(),
+            "the file holds the original or the transcoded text: {bytes:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = server.request();
+    }
+
+    #[test]
     fn mirror_download_refuses_a_body_over_the_cap() {
         // A Content-Length over the cap fails before the file is
         // created: a hostile mirror cannot make geectl write past
@@ -4908,6 +6970,55 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    #[test]
+    fn get_bytes_does_not_refuse_text_charset_response() {
+        // The charset guard is scoped to the capped read: the
+        // byte read returns the bytes as ureq yields them instead
+        // of refusing. What those bytes are depends on the build
+        // — with ureq's `charset` feature off they are the
+        // original bytes, with it on they are the transcoded
+        // bytes — so the test accepts either form, and fails on
+        // anything else. Either way the callers that self-decode
+        // legacy text keep working.
+        let response = raw_response(
+            "200 OK",
+            &[
+                ("Content-Length", "4"),
+                ("Content-Type", "text/plain; charset=iso-8859-1"),
+            ],
+            b"d\xe9j\xe0",
+        );
+        let server = LoopbackServer::serve_raw(response);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let got = client.get_bytes(&server.url(), &Credentials::None).unwrap();
+        assert!(
+            got == b"d\xe9j\xe0" || got == "déjà".as_bytes(),
+            "the bytes are the original or the transcoded text: {got:?}"
+        );
+        let _ = server.request();
+    }
+
+    #[test]
+    fn get_bytes_returns_quoted_charset_bytes_unchanged() {
+        // A quoted charset label is not transcoded by ureq — its
+        // parser keeps the quotes, so the label resolves to UTF-8
+        // — and the raw-byte path returns the bytes unchanged.
+        let body = b"d\xe9j\xe0";
+        let response = raw_response(
+            "200 OK",
+            &[
+                ("Content-Length", "4"),
+                ("Content-Type", "text/plain; charset=\"windows-1252\""),
+            ],
+            body,
+        );
+        let server = LoopbackServer::serve_raw(response);
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let got = client.get_bytes(&server.url(), &Credentials::None).unwrap();
+        assert_eq!(got, body);
+        let _ = server.request();
     }
 
     #[test]
