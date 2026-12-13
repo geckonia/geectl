@@ -297,9 +297,11 @@ pub fn run_changelog(
 /// characters or pathspec magic is matched literally. Only top-level
 /// regular files; a symlink to one reads through to the blob it
 /// names in the repository, and a symlink with no blob behind it is
-/// absent — the working-tree reader follows symlinks the same way.
-/// A `_service` file reads through a symlink too, through the same
-/// resolved path as the `.spec` and `.changes` reads.
+/// absent — unlike the working-tree reader, which refuses a
+/// symlinked `.spec` or `.changes` instead of following it, and
+/// caps content at the validator cap: git-ref reads have no size
+/// cap. A `_service` file reads through a symlink too, through the
+/// same resolved path as the `.spec` and `.changes` reads.
 /// A `.changes` file is normalized at load like `from_dir`, a `.spec`
 /// file is read lossily, every other file is present by name only.
 /// Returns the snapshot and the ref's `_service` content, when the
@@ -463,8 +465,10 @@ fn load_git_ref_snapshot(
 /// repository — the listing only covers the package directory, so a
 /// target outside it is probed with one `ls-tree`. A chain of links
 /// is followed up to eight hops; a target that is missing, is not a
-/// blob, escapes the repository, or chains too far reads as absent,
-/// the way the working-tree reader skips a broken link.
+/// blob, escapes the repository, or chains too far reads as absent.
+/// (The working-tree reader does not follow links at all: a broken
+/// content link fails the snapshot, and a broken name-only link is
+/// skipped.)
 fn resolve_git_ref_link(
     root: &Path,
     commit: &str,
