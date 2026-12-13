@@ -5535,6 +5535,27 @@ fn apply_engine_patch(
     Ok(text.replacen(anchor, &format!("{anchor}\n{insertion}"), 1))
 }
 
+/// Classify a failed source-directory snapshot read for the
+/// precommit source validators: a refused or oversized file is
+/// expected input, not an internal bug — the gate refuses the
+/// package, naming the offending entry. A missing procfs is an
+/// expected operational failure (the Linux snapshot read needs
+/// procfs mounted at `/proc`), not a bug either. Anything else
+/// is an internal error.
+fn snapshot_read_error(source_dir: &Path, e: std::io::Error) -> GeectlError {
+    let kind = if e.kind() == std::io::ErrorKind::InvalidInput {
+        ErrorKind::InvalidInput
+    } else if crate::changelog::validate::is_missing_procfs(&e) {
+        ErrorKind::ProcfsUnavailable
+    } else {
+        ErrorKind::InternalError
+    };
+    GeectlError::new(
+        kind,
+        format!("cannot read source directory {}: {e}", source_dir.display()),
+    )
+}
+
 impl BuildContainer {
     /// The root the engine builds in: the host root for the
     /// privileged shape (the container bind-mounts it), a fresh
@@ -10301,20 +10322,7 @@ impl<'a> LocalBuild<'a> {
         // disagree about what the package holds.
         let new_view = EffectivePackage::new(
             PackageSnapshot::from_dir(source_dir)
-                .map_err(|e| {
-                    // A refused or oversized file is expected
-                    // input, not an internal bug: the gate refuses
-                    // the package, naming the offending entry.
-                    let kind = if e.kind() == std::io::ErrorKind::InvalidInput {
-                        ErrorKind::InvalidInput
-                    } else {
-                        ErrorKind::InternalError
-                    };
-                    GeectlError::new(
-                        kind,
-                        format!("cannot read source directory {}: {e}", source_dir.display()),
-                    )
-                })?
+                .map_err(|e| snapshot_read_error(source_dir, e))?
                 .files
                 .into_iter()
                 .collect(),
@@ -28276,6 +28284,37 @@ exit 0
                 err.to_string().contains("foo.spec"),
                 "diagnostic names the file: {err}"
             );
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn precommit_classifies_a_missing_procfs_as_operational() {
+            // A missing procfs is an expected operational failure,
+            // not a bug: precommit reports it as
+            // `ProcfsUnavailable`, never `InternalError`. A
+            // refused file stays `InvalidInput`, and any other
+            // read failure stays `InternalError`.
+            let dir = std::path::Path::new("/pkg");
+            let procfs = crate::changelog::validate::proc_fd_listing_error(
+                "/proc/self/fd/3",
+                std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+            );
+            let err = snapshot_read_error(dir, procfs);
+            assert_eq!(err.kind(), ErrorKind::ProcfsUnavailable);
+            assert!(
+                err.context.contains("procfs"),
+                "diagnostic names the dependency: {err}"
+            );
+            let refused = snapshot_read_error(
+                dir,
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "refused"),
+            );
+            assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+            let other = snapshot_read_error(
+                dir,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+            );
+            assert_eq!(other.kind(), ErrorKind::InternalError);
         }
 
         #[test]

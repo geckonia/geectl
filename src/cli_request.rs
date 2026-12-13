@@ -4251,10 +4251,11 @@ fn forward_check_lookup_result(
 /// The process exit code for a forward-check run: 48 when any
 /// result is UNKNOWN or the run was cut off, 49 when the run is
 /// complete but something needs action, 0 otherwise. The codes
-/// sit above the error store's (1–47): they are outcome codes,
-/// not error codes — an UNKNOWN verdict is a result, not a
-/// failure. UNKNOWN wins over action-needed: a cut-off run must
-/// not read as a complete action list.
+/// sit above the error store's low range (1–47) and below its
+/// high range (50+): they are outcome codes, not error codes —
+/// an UNKNOWN verdict is a result, not a failure. UNKNOWN wins
+/// over action-needed: a cut-off run must not read as a complete
+/// action list.
 fn forward_check_exit_code(results: &[ForwardCheckResult], complete: bool) -> u8 {
     if !complete
         || results

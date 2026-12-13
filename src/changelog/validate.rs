@@ -155,6 +155,30 @@ fn read_validator_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         .map(|(_, bytes)| bytes)
 }
 
+/// The phrase the procfs diagnostic carries for a missing
+/// procfs. `is_missing_procfs` classifies on this phrase, not on
+/// the `NotFound` kind, which a file that vanishes between the
+/// listing and the read also carries.
+#[cfg(target_os = "linux")]
+const MISSING_PROCFS_MARKER: &str = "needs procfs mounted at /proc";
+
+/// Whether this read failure is a missing procfs, as reported by
+/// `proc_fd_listing_error`: the `NotFound` kind alone does not say
+/// so, so the caller classifies on the diagnostic phrase the
+/// listing error carries. False on platforms without the procfs
+/// listing, where the snapshot read never produces this failure.
+pub(crate) fn is_missing_procfs(e: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        e.kind() == std::io::ErrorKind::NotFound && e.to_string().contains(MISSING_PROCFS_MARKER)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 /// The diagnostic for a failed `/proc/self/fd` listing on
 /// Linux: the snapshot read resolves the listing against the
 /// opened directory handle, which needs procfs mounted at
@@ -163,13 +187,16 @@ fn read_validator_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// `/proc/self/fd/<fd>` entry exists whenever procfs is
 /// mounted. Any other failure passes through unchanged, so a
 /// permission error is never misreported as a missing procfs.
+/// The caller classifies on `is_missing_procfs`, not on the
+/// kind: a file that vanishes between the listing and the read
+/// fails with `NotFound` too.
 #[cfg(target_os = "linux")]
-fn proc_fd_listing_error(proc_dir: &str, e: std::io::Error) -> std::io::Error {
+pub(crate) fn proc_fd_listing_error(proc_dir: &str, e: std::io::Error) -> std::io::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         std::io::Error::new(
             e.kind(),
             format!(
-                "cannot list directory through {proc_dir}: the snapshot read resolves the listing against the opened directory handle, which needs procfs mounted at /proc ({e})"
+                "cannot list directory through {proc_dir}: the snapshot read resolves the listing against the opened directory handle, which {MISSING_PROCFS_MARKER} ({e})"
             ),
         )
     } else {
@@ -211,11 +238,17 @@ impl PackageSnapshot {
     /// and the read is not closed, only a handle-relative open
     /// would close it, and the crate forbids `unsafe`. On Windows
     /// the identity is (creation time, last write time), which
-    /// does not identify a directory: both timestamps are
+    /// does not identify a directory: the comparison detects a
+    /// replacement only when the replacement's timestamps differ
+    /// from the captured pair. Two directories created within
+    /// the same timestamp quantum have equal timestamps on
+    /// filesystems with coarse resolution, so such a replacement
+    /// is invisible to the check; and both timestamps are
     /// settable, so a crafted replacement can match them. The
     /// check is a best-effort heuristic that catches an
-    /// ordinary swap, not a proof the directory stayed the
-    /// same. std exposes no stable file index or volume serial
+    /// ordinary swap whose replacement lands at a different
+    /// time, not a proof the directory stayed the same. std
+    /// exposes no stable file index or volume serial
     /// on Windows, both nightly-only under `windows_by_handle`.
     #[cfg(all(unix, not(target_os = "linux")))]
     fn check_dir_identity(dir: &std::path::Path, expected: (u64, u64)) -> std::io::Result<()> {
@@ -230,6 +263,10 @@ impl PackageSnapshot {
         Ok(())
     }
 
+    /// The Windows re-check: (creation time, last write time)
+    /// against the captured pair. It detects a replacement only
+    /// when the replacement's timestamps differ — see the doc
+    /// above for what that does and does not catch.
     #[cfg(windows)]
     fn check_dir_identity(dir: &std::path::Path, expected: (u64, u64)) -> std::io::Result<()> {
         use std::os::windows::fs::MetadataExt;
@@ -258,7 +295,10 @@ impl PackageSnapshot {
     /// is used, so an ordinary swap is refused instead of read,
     /// but the check-then-use window stays open. On Windows the
     /// re-check compares creation and last-write timestamps,
-    /// which do not identify a directory: it catches an
+    /// which do not identify a directory: it detects a
+    /// replacement only when the replacement's timestamps
+    /// differ, so a replacement created within the same
+    /// timestamp quantum is invisible to it. It catches an
     /// ordinary swap and nothing more. Only Linux binds the
     /// listing and the reads to the same directory; the other
     /// platforms re-check an identity (macOS) or a heuristic
@@ -5793,32 +5833,57 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(all(unix, not(target_os = "linux")), windows))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn dir_identity_check_refuses_a_replaced_directory() {
         // The non-Linux binding, pinned at the primitive: the
         // identity captured from a directory no longer matches
-        // once the path is rebound to a different directory.
+        // once the path is rebound to a different directory. The
+        // (device, inode) identity is real, so the replacement
+        // always differs.
         let base = tempfile::tempdir().unwrap();
         let path = base.path().join("pkg");
         std::fs::create_dir(&path).unwrap();
         let identity = {
-            #[cfg(all(unix, not(target_os = "linux")))]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let meta = std::fs::metadata(&path).unwrap();
-                (meta.dev(), meta.ino())
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                let meta = std::fs::metadata(&path).unwrap();
-                (meta.creation_time(), meta.last_write_time())
-            }
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&path).unwrap();
+            (meta.dev(), meta.ino())
         };
         PackageSnapshot::check_dir_identity(&path, identity).unwrap();
         std::fs::rename(&path, base.path().join("pkg-old")).unwrap();
         std::fs::create_dir(&path).unwrap();
         let err = PackageSnapshot::check_dir_identity(&path, identity).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_dir_identity_check_refuses_differing_timestamps() {
+        // The Windows check compares (creation, last-write)
+        // timestamps, which detect a replacement only when the
+        // replacement's timestamps differ: two directories
+        // created within the same timestamp quantum have equal
+        // timestamps on filesystems with coarse resolution, so
+        // the test pins the comparison itself with an identity
+        // that differs by construction instead of relying on a
+        // replacement directory landing at a different time.
+        use std::os::windows::fs::MetadataExt;
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("pkg");
+        std::fs::create_dir(&path).unwrap();
+        let identity = {
+            let meta = std::fs::metadata(&path).unwrap();
+            (meta.creation_time(), meta.last_write_time())
+        };
+        PackageSnapshot::check_dir_identity(&path, identity).unwrap();
+        // One tick apart on either component: the comparison
+        // must refuse, whatever the filesystem's resolution.
+        let err =
+            PackageSnapshot::check_dir_identity(&path, (identity.0, identity.1.wrapping_add(1)))
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err =
+            PackageSnapshot::check_dir_identity(&path, (identity.0.wrapping_add(1), identity.1))
+                .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
@@ -5843,6 +5908,25 @@ mod tests {
             proc_fd_listing_error("/proc/self/fd/3", other).to_string(),
             "denied"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn is_missing_procfs_matches_only_the_procfs_diagnostic() {
+        // The predicate is what the caller classifies on: a
+        // procfs listing failure matches, any other `NotFound`
+        // does not — a file that vanishes between the listing
+        // and the read fails with `NotFound` too.
+        let procfs = proc_fd_listing_error(
+            "/proc/self/fd/3",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+        );
+        assert!(is_missing_procfs(&procfs));
+        let vanished =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory");
+        assert!(!is_missing_procfs(&vanished));
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(!is_missing_procfs(&denied));
     }
 
     #[test]
