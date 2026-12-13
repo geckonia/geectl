@@ -556,7 +556,14 @@ pub fn run_pull_request(
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
                 PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, true, instance, |obs| {
-                    show_with(&PullRequestClient::new(Some(obs), None), &reference)
+                    // The target-revision diagnostics live on the
+                    // uniform client's debug sink, so the show path
+                    // wires the CLI sink through — a client built
+                    // with the default disabled sink swallows them.
+                    show_with(
+                        &PullRequestClient::new(Some(obs), None).with_debug(debug.clone()),
+                        &reference,
+                    )
                 }),
                 PullRequestRef::Gitea { .. } => {
                     crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
@@ -3306,7 +3313,9 @@ mod tests {
     use crate::gitea::{GiteaPullRequest, GiteaReview, PrCreateOptions};
     use crate::http::HttpClient;
     use crate::local_build::RootMarker;
-    use crate::obs::test_support::{basic_credentials, FakeHttp};
+    use crate::obs::test_support::{
+        basic_credentials, FakeHttp, RestoreVar, TestTempDir, HOME_ENV_LOCK, OBS_ENV_LOCK,
+    };
     use crate::obs::{
         parse_request, BuildResult, BuildResults, BuildVerdict, FreshnessOutcome,
         PackageBuildStatus, SrPayload, VerdictOutcome,
@@ -6209,5 +6218,215 @@ mod tests {
                 ..
             }) if scmsync_base == Some("http://geectl-gitea-live:3000".to_string())
         ));
+    }
+
+    /// The show read the loopback server answers: a submit whose
+    /// target is `home:foo/bar`.
+    const SHOW_TARGET_REQUEST_XML: &str = r#"<request creator="creator" id="127">
+  <action type="submit">
+    <source package="abc" project="xyz" rev="3" />
+    <target project="home:foo" package="bar" />
+  </action>
+  <state name="review" when="2010-12-27T01:36:29" who="abc" />
+</request>"#;
+
+    /// The malformed target listing the loopback server answers
+    /// with: no `<directory>` element, so the parse fails carrying
+    /// this body as its preview.
+    const MALFORMED_TARGET_BODY: &str = "not-a-directory-marker-7f3a9";
+
+    /// A loopback server answering the show read and one malformed
+    /// target listing, then exiting. Routes by request path;
+    /// anything else gets a 404. Returns the port and the server
+    /// thread. The accept loop is nonblocking with a deadline, so a
+    /// test that never connects does not hang the suite.
+    fn serve_show_with_malformed_target() -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut served = 0;
+            loop {
+                if served >= 2 || std::time::Instant::now() > deadline {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf);
+                        let path = text.split_whitespace().nth(1).unwrap_or("");
+                        let (status, body) = if path.starts_with("/request/127") {
+                            ("200 OK", SHOW_TARGET_REQUEST_XML)
+                        } else if path.starts_with("/source/home:foo/bar")
+                            || path.starts_with("/public/source/home:foo/bar")
+                        {
+                            ("200 OK", MALFORMED_TARGET_BODY)
+                        } else {
+                            ("404 Not Found", "")
+                        };
+                        served += 1;
+                        let mut response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend_from_slice(body.as_bytes());
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    /// Point the CLI at a loopback OBS base with a clean home and
+    /// a dummy credential pair, so the command path runs against
+    /// the test server instead of production OBS. The pair is
+    /// dummy because `show_request` refuses without credentials;
+    /// the loopback server ignores the Authorization header. The
+    /// guards live as long as the caller keeps the returned values.
+    /// The guards keeping the loopback OBS setup alive for a
+    /// test: the locks serialising the environment mutation, the
+    /// temp home, and the environment variables. Held, never read.
+    struct LoopbackObsGuard {
+        _home_lock: std::sync::MutexGuard<'static, ()>,
+        _obs_lock: std::sync::MutexGuard<'static, ()>,
+        _dir: TestTempDir,
+        _home_var: RestoreVar,
+        _xdg_var: RestoreVar,
+        _url_var: RestoreVar,
+        _user_var: RestoreVar,
+        _pass_var: RestoreVar,
+        _clear: Vec<RestoreVar>,
+    }
+
+    fn guard_loopback_obs(port: u16) -> LoopbackObsGuard {
+        let home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestTempDir::new("show-debug");
+        let home = dir.0.join("home");
+        let xdg = dir.0.join("xdg");
+        std::fs::create_dir_all(xdg.join("geectl")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            xdg.join("geectl").join("config.toml"),
+            "[instances]\nexample = \"https://api.example.org\"\n",
+        )
+        .unwrap();
+        let home_var = RestoreVar::set("HOME", home.to_str().unwrap());
+        let xdg_var = RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap());
+        let url_var = RestoreVar::set("GEECTL_OBS_URL", &format!("http://127.0.0.1:{port}"));
+        let user_var = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        let pass_var = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
+        let clear = vec![
+            RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE"),
+            RestoreVar::remove("GEECTL_OBS_APIKEY"),
+            RestoreVar::remove("GEECTL_OBS_APIKEY_FILE"),
+            RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE"),
+            RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE"),
+        ];
+        LoopbackObsGuard {
+            _home_lock: home_lock,
+            _obs_lock: obs_lock,
+            _dir: dir,
+            _home_var: home_var,
+            _xdg_var: xdg_var,
+            _url_var: url_var,
+            _user_var: user_var,
+            _pass_var: pass_var,
+            _clear: clear,
+        }
+    }
+
+    #[test]
+    fn show_obs_command_path_reports_a_failed_target_lookup_in_debug_without_the_body_preview() {
+        // The CLI show arm wires the CLI debug sink into the
+        // uniform client, so a failed target lookup reaches CLI
+        // users — as the error kind only under plain --debug,
+        // never the response-body preview the malformed error
+        // carries.
+        let (port, server) = serve_show_with_malformed_target();
+        let _guard = guard_loopback_obs(port);
+        let (debug, lines) = Debug::captured(true, false);
+        let (value, _text) = run_pull_request(
+            PullRequestCommand::Show {
+                reference: "obs:127".to_string(),
+            },
+            &debug,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(value["target"]["commit"].is_null());
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("home:foo/bar") && line.contains("server_error")),
+            "the failed lookup names its target and its kind in debug output: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains(MALFORMED_TARGET_BODY)),
+            "plain --debug must not carry the response-body preview: {lines:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn show_obs_command_path_reports_the_body_preview_with_debug_body() {
+        // --debug-body is the opt-in for bodies: the same failed
+        // lookup carries the full error, preview included.
+        let (port, server) = serve_show_with_malformed_target();
+        let _guard = guard_loopback_obs(port);
+        let (debug, lines) = Debug::captured(true, true);
+        let (_value, _text) = run_pull_request(
+            PullRequestCommand::Show {
+                reference: "obs:127".to_string(),
+            },
+            &debug,
+            true,
+            None,
+        )
+        .unwrap();
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(MALFORMED_TARGET_BODY)),
+            "with --debug-body the failed lookup carries the body preview: {lines:?}"
+        );
+        server.join().unwrap();
     }
 }

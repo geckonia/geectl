@@ -641,9 +641,23 @@ fn resolve_target_revisions(obs: &ObsClient<'_>, pull_request: &mut PullRequest,
             Ok((_, _, None)) => debug.emit(&format!(
                 "target revision lookup for {project}/{package} returned no srcmd5; target commit stays unknown"
             )),
-            Err(err) => debug.emit(&format!(
-                "target revision lookup for {project}/{package} failed: {err}; target commit stays unknown"
-            )),
+            Err(err) => {
+                // A malformed directory response carries a bounded
+                // preview of the body in the error, so plain --debug
+                // logs the kind only; --debug-body is the opt-in
+                // for bodies.
+                if debug.bodies_enabled() {
+                    debug.emit(&format!(
+                        "target revision lookup for {project}/{package} failed: {err}; target commit stays unknown"
+                    ));
+                } else {
+                    debug.emit(&format!(
+                        "target revision lookup for {project}/{package} failed: {}: {}; target commit stays unknown",
+                        err.kind().code(),
+                        err.kind().message()
+                    ));
+                }
+            }
         }
     }
     for action in &mut pull_request.actions {
