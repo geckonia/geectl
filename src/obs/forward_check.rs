@@ -74,6 +74,7 @@ use super::{MaintainershipReadError, MaintainershipReader};
 use crate::branch_marker::validate_git_branch_name;
 use crate::debug::strip_terminal_controls;
 use crate::error::{ErrorKind, GeectlError};
+use crate::obs::remote::LinkFile;
 use crate::obs_name::{spelling_key, valid_obs_login, valid_obs_name, valid_role_name, RoleKind};
 use crate::url::percent_decode;
 
@@ -1202,10 +1203,18 @@ impl<'a> Checker<'a> {
             Err(err) => return Err(err),
         };
         // Any error from the merge is the server's data, never the caller's input, so it reads as ServerError at this boundary.
-        let files: BTreeMap<String, Option<String>> = listing
+        let files: BTreeMap<String, LinkFile> = listing
             .entries
             .iter()
-            .map(|entry| (entry.name.clone(), entry.md5.clone()))
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    LinkFile {
+                        md5: entry.md5.clone(),
+                        size: entry.size,
+                    },
+                )
+            })
             .collect();
         // The parse stays raw: re-wrapping would print the kind and the prefix twice.
         let link = if files.contains_key("_link") {
@@ -1228,6 +1237,7 @@ impl<'a> Checker<'a> {
             files: files
                 .into_iter()
                 .filter(|(name, _)| !ObsClient::is_scmsync_internal_file(name))
+                .map(|(name, file)| (name, file.md5))
                 .collect(),
         }))
     }
