@@ -7,7 +7,7 @@
 //! offline in an isolated environment, except `try-change-state`,
 //! whose dry run reads the request back first and so needs
 //! credentials and a server. Reads refuse without credentials
-//! before any request, with a ConfigError (exit 9).
+//! before any request, with MissingCredentials (exit 51).
 
 use serde_json::json;
 use std::fs;
@@ -511,8 +511,8 @@ fn request_forward_check_with_mine_and_batch_fails() {
 
 #[test]
 fn request_forward_check_with_user_without_credentials_fails_with_missing_credentials_error() {
-    // A configuration error is global, not per-package: the
-    // pair path fails exit 9 like --mine, instead of degrading
+    // Missing credentials is global, not per-package: the
+    // pair path fails exit 51 like --mine, instead of degrading
     // to an UNKNOWN row with exit 0.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -4018,7 +4018,7 @@ fn request_search_with_zero_limit_fails_before_credentials() {
 #[test]
 fn request_search_with_since_and_limit_without_credentials_fails_with_missing_credentials_error() {
     // Valid filters pass validation, so the run reaches credential
-    // resolution and fails there, with a ConfigError (exit 9).
+    // resolution and fails there, with MissingCredentials (exit 51).
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "search", "--since", "2026-10-01", "--limit", "5"])
@@ -4046,7 +4046,7 @@ fn request_search_with_unknown_type_fails_before_credentials() {
 fn request_search_with_quoted_reviewer_reaches_credentials() {
     // A quoted reviewer is valid now — the filter renders the
     // quote with concat() — so the run reaches credential
-    // resolution and fails there, with a ConfigError (exit 9).
+    // resolution and fails there, with MissingCredentials (exit 51).
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "search", "--reviewer", "o'brien"])

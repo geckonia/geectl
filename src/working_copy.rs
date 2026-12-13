@@ -9400,7 +9400,7 @@ fn explicit_origin_error(err: GeectlError) -> GeectlError {
 /// or the base does not exist — only that the check needs a token.
 pub(crate) fn unverifiable_without_token() -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         "cannot verify the submit target without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private repository too",
     )
 }
@@ -10119,7 +10119,7 @@ fn update_git(
                         // again.
                         let auth = gitea_auth.ok_or_else(|| {
                             GeectlError::new(
-                                ErrorKind::ConfigError,
+                                ErrorKind::MissingCredentials,
                                 "updating a checkout backed by a pull request needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
                             )
                         })?;
@@ -28000,7 +28000,7 @@ mod tests {
         };
         let err =
             refuse_not_submittable_git(&wc, None, Some(&target), &DryRun::new(true)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.to_string().contains("Gitea token"), "err: {err}");
     }
 
