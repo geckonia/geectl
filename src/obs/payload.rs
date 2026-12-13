@@ -5194,17 +5194,27 @@ impl<'a> SrFiling<'a> {
             ));
         }
         if !errors.is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "refusing to submit {source} to {target}: {}",
-                    errors
-                        .iter()
-                        .map(|finding| flatten_one_line(&finding.render()))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                ),
-            ));
+            let message = format!(
+                "refusing to submit {source} to {target}: {}",
+                errors
+                    .iter()
+                    .map(|finding| flatten_one_line(&finding.render()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            // The refusal carries its findings on the report too:
+            // a caller that needs the refusing rule matches on the
+            // typed findings, never on the rendered error string —
+            // the string is the human reading, the report is the
+            // machine one. The warnings ride along: the report
+            // holds the whole run, not only the refusing half.
+            let mut findings = errors;
+            findings.extend(warnings);
+            *self.validator_report.borrow_mut() = ValidatorReport::new(
+                findings,
+                registry.skipped(&source_view, target_view.as_ref(), ctx),
+            );
+            return Err(GeectlError::new(ErrorKind::InvalidInput, message));
         }
         if refuse_for_missing_podman(&errors, has_pending_downloads, podman_available) {
             return Err(GeectlError::new(
@@ -11722,7 +11732,13 @@ mod tests {
             err.to_string().contains("fake-rule"),
             "refusal names the error finding: {err}"
         );
-        assert!(filing.validator_findings().is_empty());
+        // The refusal carries its findings on the report too: a
+        // caller that needs the refusing rule matches on the typed
+        // findings, never on the rendered error string.
+        let findings = filing.validator_findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "fake-rule");
+        assert_eq!(findings[0].severity.as_str(), "error");
     }
 
     #[test]
