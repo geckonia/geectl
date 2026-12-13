@@ -5,12 +5,17 @@ use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 /// A CVE identifier, e.g. `CVE-2026-12345`. Stored in canonical
-/// uppercase form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// uppercase form. Serializes as the plain string; deserializing
+/// validates through [`CveId::parse`], so an invalid id is refused
+/// at the boundary instead of stored.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct CveId(String);
 
 impl CveId {
@@ -43,6 +48,30 @@ impl CveId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl FromStr for CveId {
+    type Err = GeectlError;
+
+    /// Parse a CVE id from its string form; see [`CveId::parse`].
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for CveId {
+    type Error = GeectlError;
+
+    /// Parse a CVE id from an owned string; see [`CveId::parse`].
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<CveId> for String {
+    fn from(value: CveId) -> Self {
+        value.0
     }
 }
 
@@ -1792,6 +1821,22 @@ mod tests {
         assert!(CveId::parse("CVE-2026-abc").is_err());
         assert!(CveId::parse("2026-12345").is_err());
         assert!(CveId::parse("CVE-2026").is_err());
+    }
+
+    #[test]
+    fn cve_id_serde_round_trip_validates() {
+        let cve = CveId::parse("CVE-2026-12345").unwrap();
+        let json = serde_json::to_string(&cve).unwrap();
+        assert_eq!(json, "\"CVE-2026-12345\"");
+        let back: CveId = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cve);
+        // Lowercase input normalizes on the way in.
+        let lower: CveId = serde_json::from_str("\"cve-2026-12345\"").unwrap();
+        assert_eq!(lower.as_str(), "CVE-2026-12345");
+        // Invalid ids are refused at the boundary, not stored.
+        assert!(serde_json::from_str::<CveId>("\"CVE-1998-12345\"").is_err());
+        assert!(serde_json::from_str::<CveId>("\"CVE-2026-123\"").is_err());
+        assert!(serde_json::from_str::<CveId>("\"not-a-cve\"").is_err());
     }
 
     #[test]
