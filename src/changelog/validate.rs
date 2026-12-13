@@ -135,7 +135,7 @@ pub struct PackageSnapshot {
 /// cap refuses on both sides instead of one. Real files stay far
 /// under it: the largest Factory `.changes` file measured,
 /// kernel-source, is ~11 MiB.
-pub const MAX_VALIDATOR_FILE_BYTES: usize = 100 * 1024 * 1024;
+pub const MAX_VALIDATOR_FILE_BYTES: usize = crate::http::MAX_BODY_BYTES;
 
 /// Read one validator content file (`.spec` or `.changes`) from a
 /// package directory, bounded and symlink-safe: the shared guarded
@@ -149,6 +149,7 @@ pub const MAX_VALIDATOR_FILE_BYTES: usize = 100 * 1024 * 1024;
 /// fails with `NotFound`: the snapshot fails, it never reads as an
 /// empty file — the same rule the server side applies to a listed
 /// file that cannot be read.
+#[cfg(not(target_os = "linux"))]
 fn read_validator_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     crate::auth::read_bounded_file_production(path, MAX_VALIDATOR_FILE_BYTES)
         .map(|(_, bytes)| bytes)
@@ -183,9 +184,45 @@ impl PackageSnapshot {
     /// Read a directory into a snapshot.
     pub fn from_dir(dir: &std::path::Path) -> std::io::Result<Self> {
         let mut files = BTreeMap::new();
+        // Open the directory before listing it: on Linux the
+        // content reads below open relative to this handle, so a
+        // directory swapped after the listing cannot redirect a
+        // read to a different file than the one listed. The
+        // listing itself still opens by path, so a swap between
+        // this open and the listing would list the other
+        // directory.
+        #[cfg(target_os = "linux")]
+        let dir_file = std::fs::File::open(dir)?;
+        // Read one validator content file, bounded and
+        // symlink-safe, with the entry name in the diagnostic:
+        // a refused or oversized file names itself instead of
+        // surfacing as a bare read error.
+        // The read opens the entry's exact name, so a non-UTF8
+        // name still resolves; the lossy string below is only the
+        // map key, the suffix check, and the diagnostic.
+        let read_content = |file_name: &std::ffi::OsStr| -> std::io::Result<Vec<u8>> {
+            #[cfg(target_os = "linux")]
+            {
+                crate::auth::read_bounded_file_at(&dir_file, file_name, MAX_VALIDATOR_FILE_BYTES)
+                    .map(|(_, bytes)| bytes)
+                    .map_err(|e| {
+                        std::io::Error::new(
+                            e.kind(),
+                            format!("{}: {e}", file_name.to_string_lossy()),
+                        )
+                    })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                read_validator_file(&dir.join(file_name)).map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("{}: {e}", file_name.to_string_lossy()))
+                })
+            }
+        };
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
             }
@@ -203,21 +240,26 @@ impl PackageSnapshot {
             // reads that decode them.
             //
             // The content reads are bounded and symlink-safe
-            // (`read_validator_file`): a symlinked `.spec` or
-            // `.changes` — including one pointing outside the
-            // package directory — is refused rather than followed,
-            // a non-regular file is refused before any read, and a
+            // (`read_content`): a symlinked `.spec` or `.changes`
+            // — including one pointing outside the package
+            // directory — is refused rather than followed, a
+            // non-regular file is refused before any read, and a
             // file over the cap fails instead of reading whole into
-            // memory. A listed file that cannot be read fails the
-            // snapshot: it never reads as an empty file, and it is
-            // never silently skipped. Every other file is present by
+            // memory. On Linux the reads are bound to the directory
+            // being enumerated (opened once above, resolved through
+            // `/proc/self/fd`), so replacing the directory between
+            // the listing and the read cannot redirect a read to a
+            // different file than the one listed. A refused or oversized file fails
+            // the snapshot with its name in the diagnostic: it
+            // never reads as an empty file, and it is never
+            // silently skipped. Every other file is present by
             // name only when it is a file — a symlink to a file
             // still names the file the spec references.
             let content = if has_suffix_ci(&name, ".changes") {
-                let bytes = read_validator_file(&path)?;
+                let bytes = read_content(&file_name)?;
                 normalize_changes_content(&bytes)
             } else if has_suffix_ci(&name, ".spec") {
-                let bytes = read_validator_file(&path)?;
+                let bytes = read_content(&file_name)?;
                 String::from_utf8_lossy(&bytes).into_owned()
             } else {
                 if !path.is_file() {
@@ -5425,13 +5467,33 @@ mod tests {
     #[cfg(unix)]
     fn from_dir_refuses_a_dangling_symlinked_spec() {
         // A `.spec` symlink with nothing behind it fails the
-        // snapshot with `NotFound`: a listed file that cannot be
+        // snapshot as invalid input: the no-follow open refuses
+        // the link itself, and a dangling symlink is a broken
+        // link, not a missing file. A listed file that cannot be
         // read fails the check, it never reads as an empty file.
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         symlink(dir.path().join("gone.spec"), dir.path().join("foo.spec")).unwrap();
         let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_reads_a_non_utf8_spec_name() {
+        // A `.spec` whose name is not valid UTF-8 still reads:
+        // the content open uses the entry's exact name, not the
+        // lossy string used as the map key.
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let raw = [b'f', b'o', b'o', 0xff, b'.', b's', b'p', b'e', b'c'];
+        let name = std::ffi::OsStr::from_bytes(&raw);
+        std::fs::write(dir.path().join(name), "Name: foo\n").unwrap();
+        let snapshot = PackageSnapshot::from_dir(dir.path()).unwrap();
+        assert_eq!(snapshot.files.len(), 1);
+        let (key, content) = snapshot.files.iter().next().unwrap();
+        assert_eq!(key.as_str(), &*name.to_string_lossy());
+        assert!(content.contains("Name: foo"));
     }
 
     #[test]
@@ -5446,6 +5508,25 @@ mod tests {
         .unwrap();
         let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn from_dir_refusal_names_the_offending_file() {
+        // A refused file names itself in the diagnostic: the
+        // caller reports which entry was refused, not just that
+        // a read failed.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("foo.spec"),
+            vec![b'x'; MAX_VALIDATOR_FILE_BYTES + 1],
+        )
+        .unwrap();
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("foo.spec"),
+            "diagnostic names the file: {err}"
+        );
     }
 
     #[test]

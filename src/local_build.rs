@@ -10302,8 +10302,16 @@ impl<'a> LocalBuild<'a> {
         let new_view = EffectivePackage::new(
             PackageSnapshot::from_dir(source_dir)
                 .map_err(|e| {
+                    // A refused or oversized file is expected
+                    // input, not an internal bug: the gate refuses
+                    // the package, naming the offending entry.
+                    let kind = if e.kind() == std::io::ErrorKind::InvalidInput {
+                        ErrorKind::InvalidInput
+                    } else {
+                        ErrorKind::InternalError
+                    };
                     GeectlError::new(
-                        ErrorKind::InternalError,
+                        kind,
                         format!("cannot read source directory {}: {e}", source_dir.display()),
                     )
                 })?
@@ -28238,6 +28246,35 @@ exit 0
                     .iter()
                     .any(|line| line == "skipped: source-urls: service-generated: foo-1.0.tar.xz"),
                 "skip line recorded: {skipped:?}"
+            );
+        }
+
+        #[test]
+        fn precommit_classifies_a_refused_source_file_as_invalid_input() {
+            // A refused source file (over the validator cap) is
+            // expected input, not an internal bug: the gate refuses
+            // the package, naming the offending entry.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                vec![b'x'; crate::changelog::validate::MAX_VALIDATOR_FILE_BYTES + 1],
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let http = FakeHttp::new();
+            let client = client_with(&http);
+            let registry = ValidatorRegistry::new();
+            let vertical = vertical(&client, dir.path(), PathBuf::from("/nonexistent/podman"));
+            let err = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("foo.spec"),
+                "diagnostic names the file: {err}"
             );
         }
 
