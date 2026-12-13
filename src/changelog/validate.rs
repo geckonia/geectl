@@ -181,18 +181,121 @@ impl PackageSnapshot {
         }
     }
 
+    /// Refuse when the directory at `dir` is no longer the one
+    /// the enumeration started from: the listing and the reads must
+    /// come from the same directory, and without a handle-relative
+    /// open the only binding is this identity re-check before each
+    /// entry is used. A directory that vanishes mid-enumeration fails
+    /// the snapshot instead of reading from whatever replaced it.
+    /// (device, inode) on unix; (volume serial, file index) on
+    /// Windows. Only a handle-relative open would close the
+    /// check-then-use window entirely, and the crate forbids `unsafe`.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn check_dir_identity(dir: &std::path::Path, expected: (u64, u64)) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(dir)?;
+        if (meta.dev(), meta.ino()) != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory replaced during enumeration",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn check_dir_identity(
+        dir: &std::path::Path,
+        expected: (Option<u32>, u64),
+    ) -> std::io::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        let meta = std::fs::metadata(dir)?;
+        if (meta.volume_serial_number(), meta.file_index()) != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory replaced during enumeration",
+            ));
+        }
+        Ok(())
+    }
+
     /// Read a directory into a snapshot.
+    ///
+    /// The enumeration and the entry reads are bound to the same
+    /// directory: it is opened once up front, and the listing and
+    /// the reads both resolve against that opened directory, so
+    /// replacing the directory between the listing and a read
+    /// cannot mix names from one directory with content from
+    /// another. On Linux the listing itself runs through
+    /// `/proc/self/fd` on the opened handle; on macOS and Windows
+    /// the opened directory's identity is captured and re-checked
+    /// before each entry is used, so a swap is refused instead of
+    /// read. On unix the open is non-blocking and opens the path as a
+    /// directory, so a non-directory is refused by the open itself
+    /// before any open handler runs or `read_dir` is reached.
     pub fn from_dir(dir: &std::path::Path) -> std::io::Result<Self> {
         let mut files = BTreeMap::new();
-        // Open the directory before listing it: on Linux the
-        // content reads below open relative to this handle, so a
-        // directory swapped after the listing cannot redirect a
-        // read to a different file than the one listed. The
-        // listing itself still opens by path, so a swap between
-        // this open and the listing would list the other
-        // directory.
+        // Open the directory once, non-blocking, as a directory:
+        // the open itself refuses a non-directory, so a device at
+        // the path never runs its open handler and a FIFO never
+        // blocks. The handle pins the directory: replacing the
+        // path afterwards does not move the reads.
+        #[cfg(unix)]
+        let dir_file = {
+            // `O_DIRECTORY` refuses a non-directory at open time
+            // (ENOTDIR); map that refusal to the invalid-input
+            // result the callers pin for a non-directory path.
+            crate::auth::open_dir_nonblocking(dir).map_err(|e| {
+                if e.raw_os_error() == Some(libc::ENOTDIR) {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a directory")
+                } else {
+                    e
+                }
+            })?
+        };
+        // The identity of the opened directory, re-checked before
+        // each entry on platforms without a handle-relative open
+        // (see `check_dir_identity`): the capture comes from the
+        // opened handle on unix, from the path's own type on
+        // Windows, where a directory cannot be opened at all.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let dir_identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = dir_file.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let dir_identity = {
+            use std::os::windows::fs::MetadataExt;
+            let meta = std::fs::metadata(dir)?;
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a directory",
+                ));
+            }
+            (meta.volume_serial_number(), meta.file_index())
+        };
+        #[cfg(not(any(unix, windows)))]
+        {
+            if !std::fs::metadata(dir)?.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a directory",
+                ));
+            }
+        }
+        // The listing resolves against the opened directory on
+        // Linux; elsewhere it opens by path, and the identity
+        // re-check in the loop below is what binds each entry to
+        // the directory the listing started from.
         #[cfg(target_os = "linux")]
-        let dir_file = std::fs::File::open(dir)?;
+        let entries = {
+            use std::os::unix::io::AsRawFd;
+            std::fs::read_dir(format!("/proc/self/fd/{}", dir_file.as_raw_fd()))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let entries = std::fs::read_dir(dir)?;
         // Read one validator content file, bounded and
         // symlink-safe, with the entry name in the diagnostic:
         // a refused or oversized file names itself instead of
@@ -219,8 +322,21 @@ impl PackageSnapshot {
                 })
             }
         };
-        for entry in std::fs::read_dir(dir)? {
+        for entry in entries {
             let entry = entry?;
+            // Without a handle-relative open, an entry is only
+            // usable while the directory at the path is still the
+            // directory the enumeration started from: refuse the
+            // entry when it was replaced, instead of reading names
+            // from one directory and content from another. On
+            // Linux this cannot happen — the listing and the reads
+            // both resolve through the opened handle — so there is
+            // nothing to re-check here. The check-then-use window
+            // that remains on macOS and Windows is the price of
+            // safe code: only a handle-relative open would close
+            // it entirely, and the crate forbids `unsafe`.
+            #[cfg(any(all(unix, not(target_os = "linux")), windows))]
+            check_dir_identity(dir, dir_identity)?;
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy().into_owned();
             if name.starts_with('.') {
@@ -245,11 +361,11 @@ impl PackageSnapshot {
             // directory — is refused rather than followed, a
             // non-regular file is refused before any read, and a
             // file over the cap fails instead of reading whole into
-            // memory. On Linux the reads are bound to the directory
-            // being enumerated (opened once above, resolved through
-            // `/proc/self/fd`), so replacing the directory between
-            // the listing and the read cannot redirect a read to a
-            // different file than the one listed. A refused or oversized file fails
+            // memory. On Linux the listing and the reads both
+            // resolve through the opened directory handle, so
+            // replacing the directory between the listing and a
+            // read cannot redirect either to a different file than
+            // the one listed. A refused or oversized file fails
             // the snapshot with its name in the diagnostic: it
             // never reads as an empty file, and it is never
             // silently skipped. Every other file is present by
@@ -5547,6 +5663,124 @@ mod tests {
             .expect("mkfifo must be available to create the test FIFO");
         assert!(status.success(), "mkfifo must create the test FIFO");
         let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn from_dir_refuses_a_regular_file_snapshot_path() {
+        // The snapshot path itself must be a directory: a regular
+        // file is not a package directory, and the open must
+        // refuse it instead of listing nothing or reading it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-dir");
+        std::fs::write(&path, "Name: foo\n").unwrap();
+        let err = PackageSnapshot::from_dir(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_refuses_a_fifo_snapshot_path() {
+        // A FIFO as the snapshot path must not block the open:
+        // the directory open refuses it at once, before any read.
+        // If the open ever blocked, this test would hang rather
+        // than fail — that is the signal.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo-dir");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo must be available to create the test FIFO");
+        assert!(status.success(), "mkfifo must create the test FIFO");
+        let err = PackageSnapshot::from_dir(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_refuses_a_device_snapshot_path() {
+        // A device as the snapshot path is refused with invalid
+        // input: the snapshot root must be a directory. The
+        // mechanism — refused by the open itself, before the
+        // device's open handler runs — is pinned at the opener
+        // (`open_dir_nonblocking`); this test pins the result
+        // the snapshot reports.
+        let err = PackageSnapshot::from_dir(std::path::Path::new("/dev/null")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn from_dir_refuses_a_directory_named_spec() {
+        // A directory named `*.spec` (or `*.changes`) is a
+        // directory, not a spec file: on Windows the content open
+        // itself fails with access denied before the non-regular
+        // check can run, so the shared reader must report it as
+        // an input refusal, not a permission error — and precommit
+        // must classify it as expected input, not an internal bug.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("foo.spec")).unwrap();
+        std::fs::create_dir(dir.path().join("foo.changes")).unwrap();
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("foo"), "{err}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dir_listing_through_handle_survives_path_replacement() {
+        // The Linux binding, pinned at the primitive: a directory
+        // listing through `/proc/self/fd` on the opened handle
+        // lists the directory that was opened, even after the
+        // path is rebound to a different directory.
+        use std::os::unix::io::AsRawFd;
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("pkg");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("a.spec"), "Name: a\n").unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        std::fs::rename(&path, base.path().join("pkg-old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("b.spec"), "Name: b\n").unwrap();
+        let listed: Vec<String> =
+            std::fs::read_dir(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(listed, vec!["a.spec".to_string()]);
+        let rebound: Vec<String> = std::fs::read_dir(&path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rebound, vec!["b.spec".to_string()]);
+    }
+
+    #[test]
+    #[cfg(any(all(unix, not(target_os = "linux")), windows))]
+    fn dir_identity_check_refuses_a_replaced_directory() {
+        // The non-Linux binding, pinned at the primitive: the
+        // identity captured from a directory no longer matches
+        // once the path is rebound to a different directory.
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("pkg");
+        std::fs::create_dir(&path).unwrap();
+        let identity = {
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::metadata(&path).unwrap();
+                (meta.dev(), meta.ino())
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                let meta = std::fs::metadata(&path).unwrap();
+                (meta.volume_serial_number(), meta.file_index())
+            }
+        };
+        check_dir_identity(&path, identity).unwrap();
+        std::fs::rename(&path, base.path().join("pkg-old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let err = check_dir_identity(&path, identity).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 

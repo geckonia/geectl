@@ -310,6 +310,22 @@ pub(crate) fn open_file_nonblocking(path: &Path) -> std::io::Result<std::fs::Fil
     }
 }
 
+/// Open `path` as a directory without blocking: `O_DIRECTORY` makes
+/// the open itself refuse anything that is not a directory, so a
+/// device at the path never runs its open handler and a FIFO never
+/// blocks the open — the type is settled by the open, not by a
+/// metadata check afterwards. Unix-only: the only caller opens the
+/// snapshot root under `#[cfg(unix)]`, and a directory cannot be
+/// opened on Windows.
+#[cfg(unix)]
+pub(crate) fn open_dir_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_DIRECTORY)
+        .open(path)
+}
+
 /// Open `path` for the guarded bounded read: non-blocking on unix
 /// like [`open_file_nonblocking`], but without following a symlink
 /// — `O_NOFOLLOW` on unix, `FILE_FLAG_OPEN_REPARSE_POINT` on
@@ -381,6 +397,14 @@ fn symlink_open_error(e: std::io::Error) -> std::io::Error {
 /// file, so it is refused as invalid input. The mode is the opened
 /// file's unix mode (`None` off unix); the bytes are returned
 /// undecoded, so the caller decodes them.
+/// Whether `path` names a directory, from its own type
+/// without opening it: a stat, so a FIFO at the path cannot block
+/// the check. A vanished path reads as not-a-directory and the
+/// caller's original error stands.
+fn path_is_directory(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
 pub fn read_bounded_file_production(
     path: &Path,
     max_bytes: usize,
@@ -390,6 +414,20 @@ pub fn read_bounded_file_production(
     let file = match open_file_nofollow_nonblocking(path) {
         Ok(file) => file,
         Err(e) => {
+            // A directory is never a readable content file: on
+            // Windows the open itself fails with access denied
+            // before the non-regular check below can run, so a
+            // directory named `*.spec` would surface as a
+            // permission error instead of an input refusal. Name
+            // it here, from the path's own type (a stat, not an
+            // open, so it cannot block), and the callers classify
+            // it correctly.
+            if path_is_directory(path) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path is a directory",
+                ));
+            }
             #[cfg(unix)]
             return Err(symlink_open_error(e));
             #[cfg(not(unix))]
@@ -3353,6 +3391,34 @@ mod tests {
         let file = TempSecretFile::write(&vec![b'x'; MAX_SECRET_FILE_BYTES + 1]);
         let err = read_secret_file_production(&file.0).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn open_dir_nonblocking_opens_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(open_dir_nonblocking(dir.path()).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn open_dir_nonblocking_refuses_a_regular_file_at_open() {
+        // The refusal comes from the open itself (ENOTDIR), not
+        // from a later type check: opening the same path as a file
+        // would succeed, so this pins the `O_DIRECTORY` open.
+        let file = TempSecretFile::write(b"Name: foo\n");
+        let err = open_dir_nonblocking(&file.0).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn open_dir_nonblocking_refuses_a_device_at_open() {
+        // A device is refused by the open itself, before its open
+        // handler can run: `/dev/null` opens fine as a file, so
+        // only the directory open refuses it.
+        let err = open_dir_nonblocking(std::path::Path::new("/dev/null")).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR));
     }
 
     #[test]
