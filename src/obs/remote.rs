@@ -5867,7 +5867,7 @@ impl<'a> ObsClient<'a> {
     }
 
     /// (files, link) of a package at a revision: the files as
-    /// `{name: md5}`, and the `_link` coordinates when the listing
+    /// `{name: LinkFile}` (md5 and size), and the `_link` coordinates when the listing
     /// carries one. The `_link` is read at the same revision as
     /// the listing, so the expansion is the link definition at the
     /// revision asked for.
@@ -5882,7 +5882,7 @@ impl<'a> ObsClient<'a> {
         Ok((files, link))
     }
 
-    /// The `{name: md5}` files of a package at a revision, from
+    /// The `{name: LinkFile}` files of a package at a revision, from
     /// its directory listing.
     fn listed_files(
         &self,
