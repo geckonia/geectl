@@ -12734,44 +12734,24 @@ fn collect_root_entries(
 mod tests {
     use super::*;
     use crate::obs::test_support::{basic_credentials, FakeHttp, GITEA_ENV_LOCK};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    /// A temp dir unique per test and per process (tests run in
-    /// parallel threads of one process, so the counter alone is not
-    /// unique across processes: two concurrent test runs share the
-    /// counter's sequence). Removed on drop: a test that leaves files
-    /// behind fails the no-crust assertion in the end-to-end test,
-    /// and this guard keeps the machine clean either way.
-    struct TempDir(PathBuf);
+    /// A temp dir exclusively created per test (`tempfile::tempdir`
+    /// creates with `O_EXCL` under a random name): no two test
+    /// processes sharing `TMPDIR` can collide, and a leftover
+    /// directory from an interrupted run can never satisfy a later
+    /// assertion. Removed on drop: a test that leaves files behind
+    /// fails the no-crust assertion in the end-to-end test, and
+    /// this guard keeps the machine clean either way.
+    struct TempDir(tempfile::TempDir);
 
     impl TempDir {
         fn new() -> Self {
-            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-            let dir = std::env::temp_dir().join(format!(
-                "geectl-local-build-test-{}-{n}",
-                std::process::id()
-            ));
-            // A leftover directory from an interrupted run can
-            // already contain files a test asserts on (e.g. the
-            // engine-entered marker), so the assertion would pass
-            // without this run ever reaching the engine. Remove
-            // it first: the name is unique per process and
-            // counter, so a pre-existing directory is stale.
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
+            TempDir(tempfile::tempdir().unwrap())
         }
 
         fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path()
         }
     }
 
@@ -21446,8 +21426,11 @@ exit 0
             // run time, never interpolated into the shell source:
             // a temporary path containing a literal `$` (via
             // TMPDIR) would be expanded by the shell and the
-            // marker would land elsewhere.
-            let script = "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then touch \"$(dirname \"$0\")/engine-entered\"; sleep 30; fi; exit 0; fi\nexit 0\n";
+            // marker would land elsewhere. The `${0%/*}` redirection
+            // form avoids `dirname` entirely, so a relative
+            // temporary path beginning with a dash cannot be read
+            // as an option.
+            let script = "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then : > \"${0%/*}/engine-entered\"; sleep 30; fi; exit 0; fi\nexit 0\n";
             write_script(&slow_podman, script);
             let setup = Setup::new();
             let client = setup.client();
