@@ -73,6 +73,14 @@ pub enum ErrorKind {
     TlsError,
     /// The configuration is invalid or a required secret is missing.
     ConfigError,
+    /// Credentials are configured for the default instance but the
+    /// call targets another instance, and default credentials are
+    /// never forwarded: a distinct, actionable state — the caller
+    /// configures credentials for the target instance (an
+    /// `[instances]` entry, or the instance's own variables),
+    /// instead of reusing the default's — not a missing credential
+    /// and not a malformed one.
+    CredentialsNotForwarded,
     /// An internal error (a bug). The last resort, never the default.
     InternalError,
     /// A local build failed (non-zero engine exit).
@@ -193,6 +201,7 @@ impl ErrorKind {
             ErrorKind::NetworkError => "network_error",
             ErrorKind::TlsError => "tls_error",
             ErrorKind::ConfigError => "config_error",
+            ErrorKind::CredentialsNotForwarded => "credentials_not_forwarded",
             ErrorKind::InternalError => "internal_error",
             ErrorKind::BuildFailed => "build_failed",
             ErrorKind::BuildTimeout => "build_timeout",
@@ -250,6 +259,9 @@ impl ErrorKind {
             ErrorKind::NetworkError => "a network error occurred",
             ErrorKind::TlsError => "TLS verification failed",
             ErrorKind::ConfigError => "the configuration is invalid",
+            ErrorKind::CredentialsNotForwarded => {
+                "the configured credentials belong to another instance and are never forwarded"
+            }
             ErrorKind::InternalError => "an internal error occurred",
             ErrorKind::BuildFailed => "the local build failed",
             ErrorKind::BuildTimeout => "the local build timed out",
@@ -326,6 +338,9 @@ impl ErrorKind {
             }
             ErrorKind::ConfigError => {
                 "check the configuration (flag, environment variable, or config file) and retry"
+            }
+            ErrorKind::CredentialsNotForwarded => {
+                "configure credentials for this instance — an [instances] entry, or the instance's own variables — never the default instance's"
             }
             ErrorKind::InternalError => "this is a bug; report it with the error code",
             ErrorKind::BuildFailed => {
@@ -432,6 +447,7 @@ impl ErrorKind {
             ErrorKind::NetworkError => 7,
             ErrorKind::TlsError => 8,
             ErrorKind::ConfigError => 9,
+            ErrorKind::CredentialsNotForwarded => 50,
             ErrorKind::AlreadyExists => 10,
             ErrorKind::FiledForeignDuplicate => 47,
             ErrorKind::BuildFailed => 11,
@@ -488,6 +504,7 @@ impl ErrorKind {
             ErrorKind::NetworkError,
             ErrorKind::TlsError,
             ErrorKind::ConfigError,
+            ErrorKind::CredentialsNotForwarded,
             ErrorKind::InternalError,
             ErrorKind::BuildFailed,
             ErrorKind::BuildTimeout,
@@ -918,10 +935,13 @@ mod tests {
     fn exit_codes_reserve_the_forward_check_outcome_codes() {
         // The forward-check outcome codes 48 and 49 live outside
         // the error kinds: no error kind may exit with them, or a
-        // failure would read as a forward-check verdict.
+        // failure would read as a forward-check verdict. The codes
+        // below 48 are exhausted (17 and 29 belonged to removed
+        // kinds and are never reused), so new kinds take 50 and
+        // up — never 48 or 49.
         for kind in ErrorKind::all() {
             assert!(
-                kind.exit_code() < 48,
+                kind.exit_code() != 48 && kind.exit_code() != 49,
                 "error kind {} exits with {}, which is a forward-check outcome code",
                 kind.code(),
                 kind.exit_code()
@@ -939,7 +959,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 45);
+        assert_eq!(ErrorKind::all().len(), 46);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

@@ -7594,7 +7594,7 @@ mod tests {
         ) {
             Ok(_) => panic!("construction for an unmatched URL must fail"),
             Err(err) => {
-                assert_eq!(err.kind(), ErrorKind::ConfigError);
+                assert_eq!(err.kind(), ErrorKind::CredentialsNotForwarded);
                 assert!(err.context.contains("[instances]"));
                 assert!(!err.context.contains("plain-token"));
             }
