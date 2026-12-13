@@ -1825,7 +1825,7 @@ mod tests {
 
     #[test]
     fn cve_id_serde_round_trip_validates() {
-        let cve = CveId::parse("CVE-2026-12345").unwrap();
+        let cve: CveId = "CVE-2026-12345".parse().unwrap();
         let json = serde_json::to_string(&cve).unwrap();
         assert_eq!(json, "\"CVE-2026-12345\"");
         let back: CveId = serde_json::from_str(&json).unwrap();
