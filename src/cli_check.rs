@@ -29,7 +29,7 @@
 //! basename is matched — and `%{name}`/`%{version}` pin to the spec's
 //! own tags, so a Source: naming one version while another is
 //! committed fails instead of passing on the glob. Other macros stay
-//! wildcards, as in changelog validation's FilesReferencedInSpec rule, which this leaf
+//! wildcards, as in changelog validation's files-referenced-in-spec rule, which this leaf
 //! mirrors for the committed package. Which files need no entry is the
 //! shared exemption set in `crate::changelog::files`: the package
 //! itself (`.spec`, `.changes`), OBS state (`_`-prefixed files),

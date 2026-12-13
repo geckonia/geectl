@@ -6381,7 +6381,7 @@ mod tests {
             "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec".to_string(),
         );
         let skipped =
-            "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved".to_string();
+            "skipped: entry-author-matches-submitter: no submitter identity resolved".to_string();
         let result = ForwardResult {
             id: 1398492,
             actions: vec![ForwardActionResult::Forwarded {
@@ -6408,7 +6408,7 @@ mod tests {
             value["validator_skipped"][0]
                 .as_str()
                 .unwrap()
-                .contains("EntryAuthorMatchesSubmitter"),
+                .contains("entry-author-matches-submitter"),
             "{value}"
         );
         let text = forward_text(&result, &dry_run);
@@ -6417,7 +6417,7 @@ mod tests {
             "live text carries the finding: {text}"
         );
         assert!(
-            text.contains("skipped: EntryAuthorMatchesSubmitter:"),
+            text.contains("skipped: entry-author-matches-submitter:"),
             "live text carries the skipped rule: {text}"
         );
         // Dry-run: the would-forward lines stay bare — the
@@ -6899,7 +6899,7 @@ mod tests {
             "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec".to_string(),
         )];
         let skipped = vec![
-            "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved".to_string(),
+            "skipped: entry-author-matches-submitter: no submitter identity resolved".to_string(),
         ];
         let value = file_request_json(
             Some("123"),
@@ -6918,7 +6918,7 @@ mod tests {
             value["validator_skipped"][0]
                 .as_str()
                 .unwrap()
-                .contains("EntryAuthorMatchesSubmitter"),
+                .contains("entry-author-matches-submitter"),
             "JSON carries the skipped lookup rule: {value}"
         );
         assert_eq!(
@@ -6994,7 +6994,7 @@ mod tests {
             "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec".to_string(),
         )];
         let skipped = vec![
-            "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved".to_string(),
+            "skipped: entry-author-matches-submitter: no submitter identity resolved".to_string(),
         ];
         // Live: the finding rides the filed line.
         let text = file_request_text(
@@ -7015,7 +7015,7 @@ mod tests {
             "live text carries the finding: {text}"
         );
         assert!(
-            text.contains("skipped: EntryAuthorMatchesSubmitter:"),
+            text.contains("skipped: entry-author-matches-submitter:"),
             "live text carries the skipped lookup rule: {text}"
         );
         // Dry-run: the would-file line stays bare — the finding
@@ -7038,7 +7038,7 @@ mod tests {
             "dry-run text stays bare: {dry}"
         );
         assert!(
-            !dry.contains("EntryAuthorMatchesSubmitter"),
+            !dry.contains("entry-author-matches-submitter"),
             "dry-run text stays bare of the skipped rule: {dry}"
         );
     }

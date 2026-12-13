@@ -261,7 +261,7 @@ impl Entry {
     }
 
     /// Top-level `-` bullets with their sub-bullets joined, for the
-    /// checks that read a claim with its ids (BugReferences): (first line
+    /// checks that read a claim with its ids (bug-references): (first line
     /// number, joined text).
     pub fn groups(&self) -> Vec<(usize, String)> {
         let mut groups: Vec<(usize, String)> = Vec::new();

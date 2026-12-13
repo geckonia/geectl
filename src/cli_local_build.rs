@@ -2320,7 +2320,7 @@ mod tests {
                 "warning: copyright-holder-removed: foo.spec: base copyright holder \"# Copyright (c) 2016 Ioda-Net Sàrl\" has no line in the new spec".to_string(),
             ],
             skipped: vec![
-                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
             ],
             dry_run: false,
         };
@@ -2328,7 +2328,7 @@ mod tests {
         assert!(render_precommit(&record)
             .contains("warning: copyright-holder-removed: foo.spec: base copyright holder"));
         assert!(render_precommit(&record)
-            .contains("skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved"));
+            .contains("skipped: entry-author-matches-submitter: no submitter identity resolved"));
     }
 
     #[test]

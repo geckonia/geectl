@@ -1,7 +1,7 @@
 //! The `changelog` validation/generation layer for `.changes` entries.
 //!
-//! Validation is deterministic, with no LLM: all rules except EntryNeedsDetail are
-//! exact checks, EntryNeedsDetail a `needs-detail` heuristic. Generation emits the
+//! Validation is deterministic, with no LLM: all rules except entry-needs-detail are
+//! exact checks, entry-needs-detail a `needs-detail` heuristic. Generation emits the
 //! diff-derived skeleton entry in the file's established shape — one
 //! version header (`- Update to version X:`) with the details nested
 //! under it as `* ` sub-bullets, never a tarball rename line, never

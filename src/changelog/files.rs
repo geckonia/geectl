@@ -1,7 +1,7 @@
 //! Files in a package directory that need no `Source:`/`Patch:` line.
 //!
 //! The exemption set is shared by changelog validation's
-//! FilesReferencedInSpec rule and by `check source-files`: one set, one
+//! files-referenced-in-spec rule and by `check source-files`: one set, one
 //! place, so the two checks cannot drift apart again. It is the union of
 //! the server source validator's skip list
 //! (`obs-service-source_validator`, `20-files-present-and-referenced`)

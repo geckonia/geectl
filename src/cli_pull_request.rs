@@ -4397,7 +4397,7 @@ mod tests {
             "dropped copyright holder Ioda-Net Sàrl … Bruno Friedmann from foo.spec".to_string(),
         )];
         submitted.validator_skipped = vec![
-            "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved".to_string(),
+            "skipped: entry-author-matches-submitter: no submitter identity resolved".to_string(),
         ];
         let submitted = Some(submitted);
         let dry_run = DryRun::new(false);
@@ -4410,7 +4410,7 @@ mod tests {
             payload["validator_skipped"][0]
                 .as_str()
                 .unwrap()
-                .contains("EntryAuthorMatchesSubmitter"),
+                .contains("entry-author-matches-submitter"),
             "{payload}"
         );
         let target = obs_submit_target_fixture();
@@ -4420,7 +4420,7 @@ mod tests {
             "live text carries the finding: {text}"
         );
         assert!(
-            text.contains("skipped: EntryAuthorMatchesSubmitter:"),
+            text.contains("skipped: entry-author-matches-submitter:"),
             "live text carries the skipped rule: {text}"
         );
     }

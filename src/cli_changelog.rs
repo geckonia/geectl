@@ -48,19 +48,19 @@ pub enum ChangelogCommand {
     /// Validate the `.changes` entries in a package directory
     /// against the sixteen rules. Local-only by default; with
     /// `--target-project`/`--target-package` the target-relative
-    /// rules (SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence newest-vs-target, ChangesFileFormat older entries, UpstreamReleases
+    /// rules (submission-carries-entry, patches-mentioned-in-changelog, entry-sequence newest-vs-target, changes-file-format older entries, upstream-releases
     /// release coverage) run against the target's current files.
     /// `--target-git-ref` compares against a git ref instead, and
     /// `--target-dir` against a directory holding the target's
     /// files; exactly one target source.
-    /// UpstreamReleases fetches the upstream release list for the local spec's
+    /// upstream-releases fetches the upstream release list for the local spec's
     /// forge or registry, only when a spec's Version moved up to a
     /// non-snapshot release; a failed fetch skips the rule with a
-    /// reason instead of failing the validate. EntryAuthorMatchesSubmitter compares the
+    /// reason instead of failing the validate. entry-author-matches-submitter compares the
     /// newest entry's author with the resolved submitter identity
     /// (the `changelog identity` chain); with no identity resolved
-    /// the rule is skipped with a reason. SpecChangeCoverage checks spec-only
-    /// changes are covered by the new entries (target only); EntryClaimsMatchDiff
+    /// the rule is skipped with a reason. spec-change-coverage checks spec-only
+    /// changes are covered by the new entries (target only); entry-claims-match-diff
     /// checks the new entries' claims against the diff (target
     /// only). Exits non-zero naming the failing rule.
     Validate {
@@ -95,7 +95,7 @@ pub enum ChangelogCommand {
         /// Validate the package as it stands at this git ref (the
         /// head of a PR branch, or the state before a rebase)
         /// instead of the working tree. The NEWS lookup needs the
-        /// tarball on disk, so it is skipped with a ref — EntryNeedsDetail still
+        /// tarball on disk, so it is skipped with a ref — entry-needs-detail still
         /// runs, without the news note.
         #[arg(long)]
         git_ref: Option<String>,
@@ -117,7 +117,7 @@ pub enum ChangelogCommand {
     /// `TODO` slots for a human to fill. A `-m` message carrying
     /// a denylisted signal phrasing is refused outright. `--write` prepends the
     /// draft into the package's `.changes` file, and refuses an
-    /// incomplete draft (EntryNeedsDetail needs-detail).
+    /// incomplete draft (entry-needs-detail needs-detail).
     Generate {
         /// The package directory (default: the current directory).
         #[arg(default_value = ".")]
@@ -303,7 +303,7 @@ pub fn run_changelog(
 /// A `.changes` file is normalized at load like `from_dir`, a `.spec`
 /// file is read lossily, every other file is present by name only.
 /// Returns the snapshot and the ref's `_service` content, when the
-/// ref carries one — the UpstreamReleases upstream lookup reads it instead of
+/// ref carries one — the upstream-releases upstream lookup reads it instead of
 /// the file on disk. A ref starting with `-` is refused: it would
 /// parse as a git option. The ref is resolved once to its commit
 /// SHA before anything is read, so a branch moving mid-run cannot
@@ -613,7 +613,7 @@ fn load_local(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
 /// Fetch the target's current files: the file list, plus the text of
 /// every `.spec` file and the normalized text of every `.changes`
 /// file (fetched as bytes: a legacy-encoded target is not valid
-/// UTF-8, and `cat` would error on it instead of reaching ChangesFileFormat). A
+/// UTF-8, and `cat` would error on it instead of reaching changes-file-format). A
 /// target that does not exist is `None` (a new package), never an
 /// error; any other failure propagates — a failed lookup must never
 /// read as good news.
@@ -785,7 +785,7 @@ fn fetch_target_with_client(
     for file in expanded.files {
         // The content of a `.changes`/`.spec` file; any other file
         // needs its name alone for the file-list rules
-        // (PatchesMentionedInChangelog), and a binary file must
+        // (patches-mentioned-in-changelog), and a binary file must
         // never be read as text.
         let content = if has_suffix_ci(&file.name, ".changes") {
             fetch_target_file(
@@ -825,7 +825,7 @@ fn fetch_target_with_client(
 /// The upstream NEWS section for the local version, when the
 /// tarball is on disk and carries one. The second return value is
 /// the lookup failure, when the lookup failed (as opposed to finding
-/// no section) — the generate path reports it in its payload. EntryNeedsDetail no
+/// no section) — the generate path reports it in its payload. entry-needs-detail no
 /// longer distinguishes the no-news cases: the finding message only
 /// says whether news was found.
 fn lookup_news(dir: &Path, local: &PackageSnapshot) -> (Option<NewsSection>, Option<String>) {
@@ -845,7 +845,7 @@ fn lookup_news(dir: &Path, local: &PackageSnapshot) -> (Option<NewsSection>, Opt
     }
 }
 
-/// What the first spec names for the UpstreamReleases fetch: the fetch runs
+/// What the first spec names for the upstream-releases fetch: the fetch runs
 /// once, for the first spec's upstream, and every pair is ranged
 /// against that list.
 #[derive(Debug)]
@@ -869,7 +869,7 @@ fn first_upstream(local: &PackageSnapshot, service_text: Option<&str>) -> FirstU
     }
 }
 
-/// The upstream release list for the UpstreamReleases rule, when the local
+/// The upstream release list for the upstream-releases rule, when the local
 /// spec names a forge or registry. Runs only when a target is
 /// given and some pair needs a release list: a same-version,
 /// downgrade, or snapshot validate resolves without one, so no
@@ -908,7 +908,7 @@ fn lookup_releases_with(
     }
 }
 
-/// The resolved submitter identity for the EntryAuthorMatchesSubmitter author check, or
+/// The resolved submitter identity for the entry-author-matches-submitter author check, or
 /// `None` when no level yields one. A lookup failure never fails
 /// the validate: the rule is skipped with a reason instead, and the
 /// failure is named on the debug channel.
@@ -928,7 +928,7 @@ fn resolve_validate_identity(debug: &Debug, instance: Option<&str>, dir: &Path) 
         Ok(identity) => identity,
         Err(err) => {
             debug.emit(&format!(
-                "changelog: identity lookup failed ({err}); EntryAuthorMatchesSubmitter skipped"
+                "changelog: identity lookup failed ({err}); entry-author-matches-submitter skipped"
             ));
             None
         }
@@ -978,7 +978,7 @@ fn run_validate(
         _ => None,
     };
     // The NEWS lookup needs the tarball on disk, so a ref
-    // validates without it — EntryNeedsDetail still runs, without the news note.
+    // validates without it — entry-needs-detail still runs, without the news note.
     let (news, news_error) = match &git_ref {
         Some(_) => {
             debug.emit(
@@ -988,7 +988,7 @@ fn run_validate(
         }
         None => lookup_news(dir, &local),
     };
-    // The lookup failure is not an EntryNeedsDetail skip: EntryNeedsDetail runs whether or not
+    // The lookup failure is not an entry-needs-detail skip: entry-needs-detail runs whether or not
     // news was found. Name it on the debug channel so a corrupt or
     // undecodable tarball is visible instead of silent.
     if let Some(reason) = news_error {
@@ -1328,7 +1328,7 @@ fn parse_author(author: &str) -> Result<String, GeectlError> {
             "--author takes 'Name <email>', got a value with no <email>",
         ));
     };
-    // The same form `validate` ChangesFileFormat demands of a header author: a
+    // The same form `validate` changes-file-format demands of a header author: a
     // non-empty name, and an email with no whitespace.
     let email = rest.strip_suffix('>').unwrap_or(rest);
     if name.trim().is_empty()
@@ -1705,7 +1705,7 @@ fn run_generate(
         return Err(GeectlError::new(
             ErrorKind::ValidationFailed,
             format!(
-                "refusing to write an incomplete entry (EntryNeedsDetail needs-detail): {} — fill in the TODO slots and distill the highlights first:\n{}",
+                "refusing to write an incomplete entry (entry-needs-detail needs-detail): {} — fill in the TODO slots and distill the highlights first:\n{}",
                 reasons.join("; "),
                 generation.entry
             ),
@@ -2368,7 +2368,7 @@ mod tests {
 
     #[test]
     fn run_validate_logs_a_failed_news_lookup_on_the_debug_channel() {
-        // A corrupt tarball reads as a plain EntryNeedsDetail finding; the lookup
+        // A corrupt tarball reads as a plain entry-needs-detail finding; the lookup
         // failure itself is named on the debug channel, not silent.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2395,7 +2395,7 @@ mod tests {
             &debug,
             None,
         )
-        .expect_err("a bare update is an EntryNeedsDetail finding");
+        .expect_err("a bare update is an entry-needs-detail finding");
         assert!(err.context.contains("finding(s)"), "{}", err.context);
         let lines = lines.lock().unwrap();
         assert!(

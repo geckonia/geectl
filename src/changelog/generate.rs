@@ -16,7 +16,7 @@
 //! The output is a draft for a human to complete, never a
 //! submission: what the diff cannot supply arrives as explicit
 //! `TODO` slots (`reason:`, `upstream highlights:`), and the entry
-//! is flagged incomplete (EntryNeedsDetail) when upstream news exists for the new
+//! is flagged incomplete (entry-needs-detail) when upstream news exists for the new
 //! version and the draft has no substantive line beyond the version
 //! line. `generate` never files anything; `--write` prepends the
 //! draft into the `.changes` file, and refuses an incomplete draft.
@@ -42,7 +42,7 @@ pub struct Generation {
     /// The full entry text: separator, header, blank line, body,
     /// trailing blank line — ready to prepend.
     pub entry: String,
-    /// EntryNeedsDetail applies: upstream news exists and the draft has no
+    /// entry-needs-detail applies: upstream news exists and the draft has no
     /// substantive line beyond the version line. `--write` refuses
     /// an incomplete draft.
     pub needs_detail: bool,
@@ -94,7 +94,7 @@ fn wrap_bullet(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String>
                 current = format!("{cont_prefix}{word}");
             } else {
                 // A single word too long for the width: it stays on
-                // a line of its own (the ChangesFileFormat exception).
+                // a line of its own (the changes-file-format exception).
                 lines.push(candidate);
                 current = cont_prefix.to_string();
             }
@@ -113,7 +113,7 @@ fn wrap_bullet(text: &str, first_prefix: &str, cont_prefix: &str) -> Vec<String>
 /// and blank lines as paragraph breaks inside it. A leading bullet
 /// marker on any line (`- `, `* `, `+ `, or the bare marker alone)
 /// is stripped first — the entry renders with `- ` throughout —
-/// following the NEWS-line precedent below, and because ChangesFileFormat
+/// following the NEWS-line precedent below, and because changes-file-format
 /// forbids `* ` at the top level and `+ ` anywhere.
 /// Wrapped at 67 columns like every other bullet. A line left
 /// empty by the strip is skipped, never wrapped into a bare
@@ -459,7 +459,7 @@ pub fn generate(
                     slots += 1;
                 }
             }
-            // G5: license change lines, plus the LicenseMatchesSpec cross-check is
+            // G5: license change lines, plus the license-matches-spec cross-check is
             // validation's job.
             if local_spec.license != target_spec.license {
                 let old_license = target_spec.license.as_deref().unwrap_or("(none)");
@@ -519,7 +519,7 @@ pub fn generate(
         }
     } else if version_changed {
         // No NEWS section was found: the human still has to look.
-        // This is a slot, not an EntryNeedsDetail flag — upstream may maintain no
+        // This is a slot, not an entry-needs-detail flag — upstream may maintain no
         // changelog at all.
         bullets.push(
             "  * TODO: summarize the upstream changes, or state '* No user-visible changes' if the release truly has none"
@@ -542,7 +542,7 @@ pub fn generate(
         ));
     }
 
-    // EntryNeedsDetail: upstream news exists and the draft has no substantive line
+    // entry-needs-detail: upstream news exists and the draft has no substantive line
     // beyond the version line. A custom message is substantive
     // human detail by definition: it satisfies the message part,
     // so the flag clears whenever a message was supplied.
@@ -660,7 +660,7 @@ pub struct PrependedEntry {
 /// Prepend an entry to a `.changes` file's content, verifying the
 /// insertion: the old content survives as its normalized form and
 /// the separator count rises by exactly one. Normalization is the
-/// sanctioned rewrite (ChangesFileFormat): trailing whitespace stripped, CRLF→LF,
+/// sanctioned rewrite (changes-file-format): trailing whitespace stripped, CRLF→LF,
 /// legacy encodings transcoded to UTF-8 — so the suffix check runs
 /// on the normalized text, not the raw bytes, and bytes no known
 /// encoding decodes refuse the write instead of being kept as
@@ -688,7 +688,7 @@ pub fn prepend_entry(old_bytes: &[u8], entry: &str) -> Result<PrependedEntry, St
     // A fresh file ends with exactly one newline: the entry's
     // trailing blank line separates it from older entries, and with
     // no older entries there is nothing to separate from — leaving
-    // it would fail the ChangesFileFormat end-of-file check on the file just
+    // it would fail the changes-file-format end-of-file check on the file just
     // written.
     let entry = if old_content.is_empty() && entry.ends_with("\n\n") {
         // Drop the blank line only: the last bullet keeps its
@@ -946,7 +946,7 @@ mod tests {
         // A Meego-style old entry: separator plus a header with no
         // ` - ` separator and no time. Prepend never parses old
         // entries, so the foreign style survives as a suffix — the
-        // commit gate is what judges it (EntrySequence), not the prepend.
+        // commit gate is what judges it (entry-sequence), not the prepend.
         let sep = "-".repeat(67);
         let old = format!(
             "{sep}\nSat Apr 14 2007 Tobias Blomberg <t@example.com>\n\n- Old Meego change\n\n"

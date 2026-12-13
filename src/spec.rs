@@ -13,7 +13,7 @@ pub struct SpecInfo {
     pub name: Option<String>,
     pub version: Option<String>,
     /// The full remainder of the `Version:` line the version came
-    /// from, for the VersionTag rule: rpm rejects a multi-token
+    /// from, for the version-tag rule: rpm rejects a multi-token
     /// `Version:` outright, so the rule flags it — and the rule
     /// can only see it in the raw remainder, since `version`
     /// already holds the first token.
@@ -838,7 +838,7 @@ mod tests {
         // One extractor for filing and changelog: an indented tag
         // counts, a trailing comment never reaches the version, and
         // a `Version:` inside `%changelog` prose is not a version.
-        // The raw remainder stays on the record for the VersionTag
+        // The raw remainder stays on the record for the version-tag
         // rule, which flags a multi-token line rpm would reject.
         let info = parse_spec("Name: foo\n  Version: 1.2.3 # trailing comment\n");
         assert_eq!(info.version.as_deref(), Some("1.2.3"));

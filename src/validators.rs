@@ -485,7 +485,7 @@ impl SourceValidator for CopyrightHolderValidator {
 /// the `changelog validate` leaf is where they run. Skipped
 /// rules are surfaced, never passed silently: see
 /// [`SourceValidator::skipped`].
-/// `FilesReferencedInSpec` is excluded here: the source-files
+/// `files-referenced-in-spec` is excluded here: the source-files
 /// validator owns the file-reference check, so a stray file is
 /// reported once, not twice. Every finding is an error: a
 /// changelog finding refuses the gate and the filing alike.
@@ -532,7 +532,7 @@ impl SourceValidator for ChangelogValidator {
 impl ChangelogValidator {
     /// The scoped changelog report for the file sets: the whole
     /// changelog validation, scoped to the submission. The target
-    /// kind rides in from the call: on Tumbleweed the UpstreamReleases
+    /// kind rides in from the call: on Tumbleweed the upstream-releases
     /// OLDER finding is skipped because a downgrade is allowed, and
     /// on a known release target it is skipped because the version
     /// validator refuses the downgrade there — the one place a
@@ -2597,7 +2597,7 @@ mod tests {
         assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].rule, "copyright-holder-removed");
         assert_eq!(findings[0].severity, Severity::Warning);
-        assert_eq!(findings[1].rule, "SubmissionCarriesEntry");
+        assert_eq!(findings[1].rule, "submission-carries-entry");
         assert_eq!(findings[1].severity, Severity::Error);
         assert_eq!(findings[2].rule, "fake-rule");
         assert_eq!(findings[2].severity, Severity::Error);
@@ -2645,7 +2645,7 @@ mod tests {
         assert_eq!(findings[0].severity, Severity::Error);
         assert_eq!(
             findings[0].render(),
-            "error: SubmissionCarriesEntry: foo.changes:0: no .changes file differs from the target — every submit request carries an entry"
+            "error: submission-carries-entry: foo.changes:0: no .changes file differs from the target — every submit request carries an entry"
         );
     }
 
@@ -2670,14 +2670,14 @@ mod tests {
         assert!(
             skipped
                 .iter()
-                .any(|line| line.starts_with("skipped: EntryAuthorMatchesSubmitter: ")),
+                .any(|line| line.starts_with("skipped: entry-author-matches-submitter: ")),
             "skipped: {skipped:?}"
         );
         let skipped = ChangelogValidator.skipped(&new, None, ValidationCtx::default());
         assert!(
             skipped
                 .iter()
-                .any(|line| line.starts_with("skipped: UpstreamReleases: ")),
+                .any(|line| line.starts_with("skipped: upstream-releases: ")),
             "skipped: {skipped:?}"
         );
     }
@@ -2695,7 +2695,7 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .all(|finding| finding.rule != "FilesReferencedInSpec"),
+                .all(|finding| finding.rule != "files-referenced-in-spec"),
             "findings: {findings:?}"
         );
         assert!(findings.is_empty(), "findings: {findings:?}");
@@ -3726,7 +3726,7 @@ mod tests {
         assert!(
             !findings
                 .iter()
-                .any(|finding| finding.rule == "UpstreamReleases"),
+                .any(|finding| finding.rule == "upstream-releases"),
             "the changelog OLDER finding must defer: {:?}",
             findings
                 .iter()
@@ -3737,8 +3737,9 @@ mod tests {
             registry
                 .skipped(&new, Some(&base), release_ctx())
                 .iter()
-                .any(|line| line.contains("UpstreamReleases")
-                    && line.contains("version validator")),
+                .any(
+                    |line| line.contains("upstream-releases") && line.contains("version validator")
+                ),
             "the deferral is reported skipped"
         );
         let findings = registry.run(&new, Some(&base), ValidationCtx::default());
@@ -3754,7 +3755,7 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .any(|finding| finding.rule == "UpstreamReleases"),
+                .any(|finding| finding.rule == "upstream-releases"),
             "no target named: the changelog still reports OLDER: {:?}",
             findings
                 .iter()
