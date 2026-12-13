@@ -12753,6 +12753,13 @@ mod tests {
                 "geectl-local-build-test-{}-{n}",
                 std::process::id()
             ));
+            // A leftover directory from an interrupted run can
+            // already contain files a test asserts on (e.g. the
+            // engine-entered marker), so the assertion would pass
+            // without this run ever reaching the engine. Remove
+            // it first: the name is unique per process and
+            // counter, so a pre-existing directory is stale.
+            let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
         }
@@ -21435,9 +21442,13 @@ exit 0
             // out at the deadline instead of getting a fresh one.
             let slow_podman = dir.path().join("podman-slow-pull");
             let engine_marker = dir.path().join("engine-entered");
-            let script = "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then touch \"{MARKER}\"; sleep 30; fi; exit 0; fi\nexit 0\n"
-                .replace("{MARKER}", &engine_marker.display().to_string());
-            write_script(&slow_podman, &script);
+            // The marker is derived from the stub's own path at
+            // run time, never interpolated into the shell source:
+            // a temporary path containing a literal `$` (via
+            // TMPDIR) would be expanded by the shell and the
+            // marker would land elsewhere.
+            let script = "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then touch \"$(dirname \"$0\")/engine-entered\"; sleep 30; fi; exit 0; fi\nexit 0\n";
+            write_script(&slow_podman, script);
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
