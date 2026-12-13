@@ -155,7 +155,7 @@ fn missing_obs_arm() -> GeectlError {
 /// The missing-Gitea-arm error: the search needs a Gitea token.
 fn missing_gitea_arm() -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         "cannot search for a person on Gitea without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
     )
 }
@@ -315,7 +315,7 @@ mod tests {
         let err = PersonClient::new(Some(&obs), None)
             .search(&search("alice", Some(PersonBackend::Gitea)))
             .expect_err("a Gitea-scoped search without a Gitea arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains("Gitea token"),
             "the missing-arm error must name the token; got {err}"

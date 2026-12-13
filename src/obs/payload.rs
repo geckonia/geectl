@@ -6863,9 +6863,9 @@ mod tests {
     use crate::debug::Debug;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
-        basic_credentials, payload, warnings_search_url, with_factory_meta_recording_target,
-        with_filing_spec_versions, FakeHttp, FILING_CHANGES_BASE, FILING_CHANGES_NEW,
-        FILING_CHANGES_NEW_DEP,
+        basic_credentials, payload, run_test_in_subprocess, warnings_search_url,
+        with_factory_meta_recording_target, with_filing_spec_versions, FakeHttp,
+        FILING_CHANGES_BASE, FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP,
     };
     use crate::url::build_url;
     use std::cell::Cell;
@@ -11748,6 +11748,102 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule, "fake-rule");
         assert_eq!(findings[0].severity.as_str(), "error");
+    }
+
+    #[test]
+    fn check_source_validators_refuses_without_podman_when_a_download_is_pending() {
+        run_test_in_subprocess(
+            "obs::payload::tests::check_source_validators_refuses_without_podman_when_a_download_is_pending_subprocess_helper",
+            &[("PATH", "/nonexistent"), ("GEectl_PODMAN_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `check_source_validators_refuses_without_podman_when_a_download_is_pending`:
+    /// podman availability is read off PATH, which cannot be
+    /// scrubbed in-process without changing what other tests in
+    /// the shared process resolve. Run directly it does nothing.
+    #[test]
+    fn check_source_validators_refuses_without_podman_when_a_download_is_pending_subprocess_helper()
+    {
+        if std::env::var("GEectl_PODMAN_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        // A clean run with a pending download refuses for the
+        // missing podman — and the refusal carries its findings on
+        // the report too, like the error refusal above: a warning
+        // from a fake validator rides along, so the report holds
+        // the whole run, not only the refusing half.
+        use crate::validators::{SourceValidator, ValidationCtx};
+        struct WarningValidator;
+        impl SourceValidator for WarningValidator {
+            fn name(&self) -> &'static str {
+                "fake-warning"
+            }
+
+            fn validate(
+                &self,
+                _new_files: &EffectivePackage,
+                _base_files: Option<&EffectivePackage>,
+                _ctx: ValidationCtx<'_>,
+            ) -> Vec<Finding> {
+                vec![Finding::warning("fake-warning", "fake warning".to_string())]
+            }
+        }
+        static WARNING_VALIDATOR: WarningValidator = WarningValidator;
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-2.0.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let mut registry = ValidatorRegistry::new();
+        registry.register(&WARNING_VALIDATOR);
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("podman is required to verify URL Source: entries"),
+            "refusal names the missing podman: {err}"
+        );
+        // The refusal carries its findings on the report too: the
+        // warning the run produced is recorded, not dropped.
+        let findings = filing.validator_findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "fake-warning");
+        assert_eq!(findings[0].severity.as_str(), "warning");
+        assert!(
+            filing
+                .validator_skipped()
+                .iter()
+                .any(|line| line == "skipped: source-urls: no downloader"),
+            "no-downloader skip is recorded: {:?}",
+            filing.validator_skipped()
+        );
     }
 
     #[test]

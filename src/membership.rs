@@ -646,7 +646,7 @@ fn missing_obs_arm() -> GeectlError {
 /// The missing-Gitea-arm error: the list needs a Gitea token.
 fn missing_gitea_arm() -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         "cannot list memberships for a person on Gitea without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
     )
 }
@@ -1555,7 +1555,7 @@ mod tests {
         let err = client
             .list(&query)
             .expect_err("a repository list without a Gitea arm must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.to_string().contains("Gitea"));
     }
 
@@ -1619,7 +1619,7 @@ mod tests {
         let err = client
             .list(&query)
             .expect_err("a Gitea-scoped list without a Gitea arm must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.to_string().contains("Gitea"));
     }
 }

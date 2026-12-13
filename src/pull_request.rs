@@ -5072,7 +5072,7 @@ fn missing_obs_arm() -> GeectlError {
 /// The missing-Gitea-arm error: the read needs a Gitea token.
 fn missing_gitea_arm() -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         "cannot read a Gitea pull request without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
     )
 }
@@ -5241,7 +5241,7 @@ fn verify_maintenance_base(
         Ok(_) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound && !gitea.has_auth() => {
             Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot verify the maintenance base without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private repository too",
             ))
         }
@@ -6020,7 +6020,7 @@ mod tests {
         let err = PullRequestClient::new(Some(&obs), None)
             .show(&reference)
             .expect_err("a Gitea read without a Gitea arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         let err = PullRequestClient::new(None, Some(&gitea))
             .show(&PullRequestRef::Obs(1))
             .expect_err("an OBS read without an OBS arm must fail");
@@ -10696,7 +10696,7 @@ please fix this</comment></comments>"#,
                 &DryRun::new(false),
             )
             .expect_err("a Gitea submit without a Gitea arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
@@ -10940,7 +10940,7 @@ please fix this</comment></comments>"#,
                 &DryRun::new(false),
             )
             .expect_err("an unverifiable maintenance base must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string()
                 .contains("cannot verify the maintenance base without a Gitea token"),
@@ -10963,7 +10963,7 @@ please fix this</comment></comments>"#,
                 &DryRun::new(false),
             )
             .expect_err("a Gitea maintenance submission without a Gitea arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
             .submit_maintenance(
@@ -13248,7 +13248,7 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))
             .expect_err("an anonymous fork read that 404s must name the token");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err
             .to_string()
             .contains("cannot verify the submit target without a Gitea token"));

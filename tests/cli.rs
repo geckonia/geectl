@@ -3895,7 +3895,7 @@ fn remote_set_package_meta_devel_package_alone_fails_in_dry_run() {
     // `--devel-package` without `--devel-project` needs a devel
     // project already set on the package, which only the current
     // meta can say — and the dry-run read needs credentials, so
-    // without them the call fails as a configuration error before
+    // without them the call fails with missing credentials before
     // the pair is even checked. (The pair itself is covered by the
     // lib test `merge_package_meta_devel_package_alone_needs_a_devel_project`.)
     let dir = TempDir::new();
@@ -8942,7 +8942,7 @@ fn meta_set_obs_dry_run_without_credentials_fails() {
         .unwrap();
     // A dry-run write reads the current meta to say whether the
     // write would happen, so without credentials the plan fails
-    // as a configuration error, like the live path.
+    // with missing credentials, like the live path.
     assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     let value: serde_json::Value =
@@ -8955,7 +8955,7 @@ fn meta_set_obs_dry_run_with_flagged_instance_fails() {
     // The flagged instance resolves no credentials either: with
     // `[instances] example` configured and no variables anywhere,
     // the dry-run read has nothing to read with, so the plan fails
-    // as a configuration error, like the live path.
+    // with missing credentials, like the live path.
     let dir = TempDir::new();
     write_instances_config(&dir, "[instances]\nexample = \"https://api.example.org\"\n");
     let out = geectl_isolated(&dir)
@@ -10085,7 +10085,7 @@ fn pull_request_merge_obs_live_without_credentials_fails_with_missing_credential
         .args(["--live", "pull-request", "merge", "obs:123"])
         .output()
         .unwrap();
-    // ConfigError exits 9; a live merge needs OBS Basic
+    // MissingCredentials exits 51; a live merge needs OBS Basic
     // credentials and fails loudly without them.
     assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
@@ -13445,7 +13445,7 @@ fn build_results_without_credentials_fails_with_missing_credentials_error() {
         .args(["build", "results", "openSUSE:Factory"])
         .output()
         .unwrap();
-    // ConfigError exits 9; the build reads require OBS Basic
+    // MissingCredentials exits 51; the build reads require OBS Basic
     // credentials and fail loudly without them.
     assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
@@ -13465,7 +13465,7 @@ fn pull_request_show_obs_without_credentials_fails_with_missing_credentials_erro
         .args(["pull-request", "show", "obs:123"])
         .output()
         .unwrap();
-    // ConfigError exits 9; an `obs:` read needs OBS Basic
+    // MissingCredentials exits 51; an `obs:` read needs OBS Basic
     // credentials and fails loudly without them.
     assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
@@ -13485,7 +13485,7 @@ fn pull_request_show_gitea_without_credentials_fails_with_missing_credentials_er
         .args(["pull-request", "show", "gitea:openSUSE/geectl#122"])
         .output()
         .unwrap();
-    // ConfigError exits 9; a `gitea:` read needs the Bearer token
+    // MissingCredentials exits 51; a `gitea:` read needs the Bearer token
     // and fails loudly without it.
     assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
@@ -13505,7 +13505,7 @@ fn gitea_maintainers_without_credentials_fails_with_missing_credentials_error() 
         .args(["gitea", "maintainers", "pool", "systemd"])
         .output()
         .unwrap();
-    // ConfigError exits 9; a `gitea:` read needs the Bearer <redacted>
+    // MissingCredentials exits 51; a `gitea:` read needs the Bearer <redacted>
     // and fails loudly without it.
     assert_eq!(out.status.code(), Some(51));
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
@@ -13561,7 +13561,7 @@ fn build_results_all_instances_conflicts_with_oldstate() {
 #[test]
 fn build_results_all_instances_without_credentials_fails_with_missing_credentials_error() {
     // One configured instance only: the merged read reports that
-    // instance's own failure unchanged (exit 9, the missing
+    // instance's own failure unchanged (exit 51, the missing
     // credentials named).
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
@@ -19152,7 +19152,7 @@ fn update_continue_dry_run_plans_nothing_without_a_rebase() {
 /// (which fails closed without credentials, or on the dead URL
 /// with them) — except the `meta` and `service` rows, whose dry
 /// runs read before planning: the meta merge reads the current
-/// meta (a configuration error without credentials, the dead URL
+/// meta (missing credentials when none are configured, the dead URL
 /// with them) and the trigger validates the `_service` file (the
 /// dead URL in both states). A malformed credential value (a NUL
 /// byte in the password) cannot cross execve, so that state is
@@ -19168,8 +19168,8 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
         /// context names the credential variable).
         ResolutionConfigError,
         /// Resolution passed but the operation needs credentials
-        /// (exit 9, `config_error`).
-        OperationConfigError,
+        /// (exit 51, `missing_credentials`).
+        OperationMissingCredentials,
         /// Resolution passed and the live call hit the dead URL
         /// (exit 7, `network_error`).
         NetworkError,
@@ -19223,7 +19223,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                     "{label}: expected the resolution failure to name the credential variable, got: {context}"
                 );
             }
-            Expected::OperationConfigError => {
+            Expected::OperationMissingCredentials => {
                 let (code, error, _) = error_code(out);
                 assert_eq!(
                     (code, error.as_str()),
@@ -19256,7 +19256,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             args: &["request", "accept", "42", "--comment", "looks good"],
             dry_absent: Expected::Plan,
             dry_valid: Expected::Plan,
-            live_absent: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
         },
@@ -19274,7 +19274,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             ],
             dry_absent: Expected::Plan,
             dry_valid: Expected::Plan,
-            live_absent: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
         },
@@ -19290,7 +19290,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             ],
             dry_absent: Expected::Plan,
             dry_valid: Expected::Plan,
-            live_absent: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
         },
@@ -19305,12 +19305,12 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                 "D",
             ],
             // The dry-run merge reads the current meta first: with
-            // no credentials the read fails as a configuration
-            // error, and with credentials the read hits the dead
+            // no credentials the read fails with missing
+            // credentials, and with credentials the read hits the dead
             // URL.
-            dry_absent: Expected::OperationConfigError,
+            dry_absent: Expected::OperationMissingCredentials,
             dry_valid: Expected::NetworkError,
-            live_absent: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
         },
@@ -19319,7 +19319,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             args: &["pull-request", "merge", "obs:123"],
             dry_absent: Expected::Plan,
             dry_valid: Expected::Plan,
-            live_absent: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
         },
@@ -19331,7 +19331,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             // the plan never prints against a dead server.
             dry_absent: Expected::NetworkError,
             dry_valid: Expected::NetworkError,
-            live_absent: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
         },
@@ -19347,7 +19347,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             ],
             dry_absent: Expected::Plan,
             dry_valid: Expected::Plan,
-            live_absent: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
         },
@@ -19382,7 +19382,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             args: &["maintenance", "maintenance-branch", "--package", "vim"],
             dry_absent: Expected::Plan,
             dry_valid: Expected::Plan,
-            live_absent: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
             live_valid: Expected::NetworkError,
             resolves_obs: true,
         },
@@ -19391,8 +19391,8 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
             args: &["gitea", "repo-create", "newrepo"],
             dry_absent: Expected::Plan,
             dry_valid: Expected::Plan,
-            live_absent: Expected::OperationConfigError,
-            live_valid: Expected::OperationConfigError,
+            live_absent: Expected::OperationMissingCredentials,
+            live_valid: Expected::OperationMissingCredentials,
             resolves_obs: false,
         },
         Row {
@@ -19469,7 +19469,7 @@ fn credentials_resolve_the_same_in_dry_run_and_live_for_every_group() {
                     // dry run plans without a token, a live run
                     // fails closed without one.
                     if live {
-                        Expected::OperationConfigError
+                        Expected::OperationMissingCredentials
                     } else {
                         Expected::Plan
                     }

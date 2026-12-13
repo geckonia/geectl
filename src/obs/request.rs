@@ -5367,7 +5367,7 @@ impl<'a> ObsClient<'a> {
     /// another state, or a read that fails itself (bad credentials
     /// fail the read too), propagates the auth failure. A caller bug
     /// does not get swallowed either: a malformed id or state, and
-    /// missing credentials ([`ErrorKind::ConfigError`]), still return
+    /// missing credentials ([`ErrorKind::MissingCredentials`]), still return
     /// an error. In dry-run no POST happens, so nothing validates the
     /// request: this reads it back first, as [`ObsClient::show_request`]
     /// does. A request that does not exist is `NotFound`; a request
