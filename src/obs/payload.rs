@@ -6725,7 +6725,7 @@ impl<'a> SrFiling<'a> {
             blocking.join(", ")
         ));
         Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::AlreadyExists,
             format!(
                 "an open {action_type} request already targets {display}; not filing a duplicate"
             ),
@@ -19566,7 +19566,7 @@ mod tests {
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(http.post_calls().is_empty());
     }
 
@@ -19599,7 +19599,7 @@ mod tests {
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         // The open-incident search ran; the ownership lookup and
         // the filing never did.
         assert_eq!(http.get_calls().len(), 1);
@@ -19628,7 +19628,7 @@ mod tests {
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(http.post_calls().is_empty());
     }
 
@@ -20344,7 +20344,7 @@ mod tests {
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(
             err.context
                 .contains("decline the open request first, then file again"),
@@ -20468,7 +20468,7 @@ mod tests {
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(
             err.context
                 .contains("decline the open request first, then file again"),
@@ -20707,7 +20707,7 @@ mod tests {
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(
             err.context
                 .contains("openSUSE:Leap:15.6:Update/foo.19707 (1399001)"),
@@ -20878,7 +20878,7 @@ mod tests {
         let payload = ReleasePayload::new("home:alice", &["foo"], "Release foo")
             .expect("test release payload");
         let err = filing.file_release(&payload).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(
             err.context
                 .contains("decline the open request first, then file again"),
@@ -21095,7 +21095,7 @@ mod tests {
         let err = filing
             .file_change_devel(&change_devel_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(http.post_calls().is_empty());
     }
 
@@ -21130,7 +21130,7 @@ mod tests {
         let err = filing
             .file_change_devel(&change_devel_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(http.post_calls().is_empty());
     }
 
@@ -21218,7 +21218,7 @@ mod tests {
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file_add_role(&add_role_payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(http.post_calls().is_empty());
     }
 
@@ -21367,7 +21367,7 @@ mod tests {
         let err = filing
             .file_delete_request(&delete_package_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(http.post_calls().is_empty());
     }
 
@@ -21438,7 +21438,7 @@ mod tests {
         let err = filing
             .file_delete_request(&delete_package_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(err.context.contains("1399004"));
         assert!(http.post_calls().is_empty());
     }
