@@ -1,8 +1,8 @@
 //! PTF command arguments and output.
 
 use crate::debug::{flatten_one_line, Debug};
-use crate::error::GeectlError;
-use crate::{plan, ptf};
+use crate::error::{ErrorKind, GeectlError};
+use crate::{cli_arms, plan, ptf, working_copy};
 use clap::Subcommand;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -19,9 +19,21 @@ pub enum PtfCommand {
         /// Bug number.
         #[arg(long)]
         bug: String,
-        /// Original build number.
+        /// Override the original build number without reading OBS.
         #[arg(long)]
-        base_build: String,
+        base_build: Option<String>,
+        /// Released source RPM repository (required for detection).
+        #[arg(long)]
+        repository: Option<String>,
+        /// Released source RPM architecture (required for detection).
+        #[arg(long)]
+        arch: Option<String>,
+        /// Release project, if different from the checkout project.
+        #[arg(long)]
+        release_project: Option<String>,
+        /// Released package name, if different from the checkout package.
+        #[arg(long)]
+        release_package: Option<String>,
         /// PTF sequence number.
         #[arg(long, default_value_t = 0)]
         seq: u32,
@@ -32,14 +44,38 @@ pub fn run_ptf(
     command: PtfCommand,
     debug: &Debug,
     live: bool,
+    instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let PtfCommand::SetRelease {
         dir,
         bug,
         base_build,
+        repository,
+        arch,
+        release_project,
+        release_package,
         seq,
     } = command;
+    ptf::validate_bug(&bug)?;
     let spec = ptf::find_single_spec(&dir)?;
+    let base_build = match (base_build, repository, arch) {
+        (Some(counter), _, _) => counter,
+        (None, Some(repository), Some(arch)) => cli_arms::with_obs(debug, true, instance, |client| {
+            let checkout = working_copy::open_read_for(client, &dir)?;
+            let pinned = working_copy::obs_base_manifest(&checkout)?;
+            let released = ptf::ReleasedBuild {
+                project: release_project.as_deref().unwrap_or(&checkout.project),
+                package: release_package.as_deref().unwrap_or(&checkout.package),
+                repository: &repository,
+                arch: &arch,
+            };
+            ptf::detect_base_build(client, &released, &pinned).map(|counter| counter.to_string())
+        }).map_err(|err| err.with_remediation("pass --base-build with the original build counter"))?,
+        _ => return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "pass --repository and --arch to detect the original build counter, or pass --base-build",
+        )),
+    };
     let mode = plan::dry_run_for(live, debug);
     let change = ptf::set_release(&spec, &bug, &base_build, seq, &mode)?;
     let name = spec.file_name().unwrap_or_default().to_string_lossy();

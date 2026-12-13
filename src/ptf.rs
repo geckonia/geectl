@@ -2,9 +2,202 @@
 
 use crate::debug::flatten_one_line;
 use crate::error::{ErrorKind, GeectlError};
-use crate::obs::types::DryRun;
+use crate::obs::{BuildHistoryEntry, DirectoryListing, DryRun, ObsClient};
+use crate::obs_name::valid_obs_name;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+/// The release location holding the source RPM used as build evidence.
+pub struct ReleasedBuild<'a> {
+    pub project: &'a str,
+    pub package: &'a str,
+    pub repository: &'a str,
+    pub arch: &'a str,
+}
+
+/// Read an immutable, expanded OBS source tree.
+pub(crate) fn pinned_source(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    srcmd5: &str,
+) -> Result<DirectoryListing, GeectlError> {
+    let listing =
+        client.authed_directory_listing(project, package, &[("expand", "1"), ("rev", srcmd5)])?;
+    if !listing
+        .srcmd5
+        .as_deref()
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(srcmd5))
+        || listing.link_error.is_some()
+    {
+        return Err(detection_error("OBS did not return the pinned source tree"));
+    }
+    Ok(listing)
+}
+
+/// Resolve the original build counter from a released source RPM and its
+/// originating build history. The caller supplies the pinned source tree.
+pub fn detect_base_build(
+    client: &ObsClient,
+    released: &ReleasedBuild<'_>,
+    pinned: &BTreeMap<String, String>,
+) -> Result<u32, GeectlError> {
+    detect_base_build_inner(client, released, pinned)
+        .map_err(|err| err.with_remediation("pass --base-build with the original build counter"))
+}
+
+fn detect_base_build_inner(
+    client: &ObsClient,
+    released: &ReleasedBuild<'_>,
+    pinned: &BTreeMap<String, String>,
+) -> Result<u32, GeectlError> {
+    let files = client.list_binaries(
+        released.project,
+        Some(released.package),
+        released.repository,
+        released.arch,
+    )?;
+    let rpms: Vec<_> = files
+        .iter()
+        .filter(|file| file.name.ends_with(".src.rpm") || file.name.ends_with(".nosrc.rpm"))
+        .collect();
+    let [rpm] = rpms.as_slice() else {
+        return Err(detection_error("expected exactly one released source RPM"));
+    };
+    let info = client.fileinfo(
+        released.project,
+        released.package,
+        released.repository,
+        released.arch,
+        &rpm.name,
+        false,
+    )?;
+    if info.filename != rpm.name {
+        return Err(detection_error("OBS returned metadata for a different RPM"));
+    }
+    let (project, repository, digest, package) = info
+        .disturl
+        .as_deref()
+        .and_then(build_origin)
+        .ok_or_else(|| detection_error("released RPM has no usable OBS build origin"))?;
+    let origin = pinned_source(client, project, package, digest)?;
+    if *pinned != manifest(&origin)? {
+        return Err(detection_error(
+            "released RPM was built from different sources than the pin",
+        ));
+    }
+    let version = info
+        .version
+        .as_deref()
+        .ok_or_else(|| detection_error("released RPM has no version"))?;
+    let release = info
+        .release
+        .as_deref()
+        .ok_or_else(|| detection_error("released RPM has no Release"))?;
+    let history = client.build_history(project, package, repository, released.arch, None)?;
+    let config = client.buildconfig(project, repository)?;
+    match_build_counter(&history, digest, version, release, &config)
+}
+
+fn build_origin(disturl: &str) -> Option<(&str, &str, &str, &str)> {
+    let parts: Vec<_> = disturl.strip_prefix("obs://")?.split('/').collect();
+    let [authority, project, repository, source] = parts.as_slice() else {
+        return None;
+    };
+    let (digest, package) = source.split_once('-')?;
+    if authority.is_empty()
+        || ![project, repository]
+            .into_iter()
+            .all(|name| valid_obs_name(name))
+        || !valid_obs_name(package)
+        || digest.len() != 32
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    // The DISTURL authority is the OBS name, not a URL to connect to.
+    Some((project, repository, digest, package))
+}
+
+fn manifest(listing: &DirectoryListing) -> Result<BTreeMap<String, String>, GeectlError> {
+    let mut files = BTreeMap::new();
+    for file in &listing.entries {
+        let md5 = file
+            .md5
+            .as_deref()
+            .ok_or_else(|| detection_error("source listing is missing a file checksum"))?;
+        if files
+            .insert(file.name.clone(), md5.to_ascii_lowercase())
+            .is_some()
+        {
+            return Err(detection_error("source listing has duplicate file names"));
+        }
+    }
+    if files.is_empty() {
+        return Err(detection_error("source listing is empty"));
+    }
+    Ok(files)
+}
+
+fn match_build_counter(
+    history: &[BuildHistoryEntry],
+    digest: &str,
+    version: &str,
+    release: &str,
+    config: &str,
+) -> Result<u32, GeectlError> {
+    let templates: Vec<_> = config
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case("Release")
+                .then(|| value.trim())
+        })
+        .collect();
+    let template = match templates.as_slice() {
+        [] => "<CI_CNT>.<B_CNT>",
+        [template] if template.matches("<B_CNT>").count() == 1 => template,
+        _ => {
+            return Err(detection_error(
+                "OBS build configuration has no unambiguous build-counter template",
+            ))
+        }
+    };
+    let builds: BTreeSet<_> = history
+        .iter()
+        .filter(|entry| entry.srcmd5.eq_ignore_ascii_case(digest))
+        .filter_map(|entry| {
+            let (built_version, checkin) = entry.versrel.rsplit_once('-')?;
+            if built_version != version {
+                return None;
+            }
+            let rendered = template
+                .replace("<CI_CNT>", checkin)
+                .replace("<B_CNT>", &entry.bcnt.to_string());
+            (rendered == release).then_some(entry.bcnt)
+        })
+        .collect();
+    let mut builds = builds.into_iter();
+    match (builds.next(), builds.next()) {
+        (Some(counter), None) => Ok(counter),
+        (None, _) => Err(detection_error(
+            "no successful build matches the released RPM's source, version and Release",
+        )),
+        _ => Err(detection_error(
+            "more than one original build counter matches the released RPM",
+        )),
+    }
+}
+
+fn detection_error(reason: &str) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!("cannot detect base build: {reason}"),
+    )
+    .with_remediation("pass --base-build with the original build counter")
+}
 
 /// The old and requested Release values and whether they differ.
 #[derive(Debug)]
@@ -156,15 +349,23 @@ fn spec_io(action: &str, path: &Path, err: io::Error) -> GeectlError {
     GeectlError::new(kind, format!("cannot {action} {}: {err}", path_text(path)))
 }
 
-fn format_release(bug: &str, base_build: &str, seq: u32) -> Result<String, GeectlError> {
-    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-    if !digits(bug) {
+fn decimal(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub(crate) fn validate_bug(bug: &str) -> Result<(), GeectlError> {
+    if !decimal(bug) {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "--bug must contain only digits",
         ));
     }
-    if !base_build.split('.').all(digits) {
+    Ok(())
+}
+
+fn format_release(bug: &str, base_build: &str, seq: u32) -> Result<String, GeectlError> {
+    validate_bug(bug)?;
+    if !base_build.split('.').all(decimal) {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "--base-build must be a dot-separated build number",
@@ -369,6 +570,80 @@ fn scan_macro_nesting(line: &[u8], depths: &mut [usize; 3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs::test_support::{basic_credentials, FakeHttp};
+
+    #[test]
+    fn detects_a_copied_release_by_its_origin_and_full_source_manifest() {
+        let origin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let copy = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let file = "cccccccccccccccccccccccccccccccc";
+        let other_file = "dddddddddddddddddddddddddddddddd";
+        let rpm = "example-2.0-product.4.2.7.src.rpm";
+        let build = "https://api.opensuse.org/build";
+        let source = "https://api.opensuse.org/source";
+        let listing = |digest, file| {
+            format!("<directory srcmd5=\"{digest}\"><entry name=\"example.spec\" md5=\"{file}\"/></directory>")
+        };
+        let entry = |count| {
+            format!("<entry rev=\"5\" srcmd5=\"{origin}\" versrel=\"2.0-4.2\" bcnt=\"{count}\" time=\"1\"/>")
+        };
+        for (copy_file, release, history, expected) in [
+            (file, "product.4.2.7", entry(7), Some(7)),
+            (other_file, "product.4.2.7", entry(7), None),
+            (file, "product.4.2.8", entry(7), None),
+            (
+                file,
+                "product.4.2.7",
+                format!("{}{}", entry(7), entry(8)),
+                Some(7),
+            ),
+            (file, "product.4.2.7", String::new(), None),
+        ] {
+            let http = FakeHttp::new()
+                .with_get(&format!("{source}/Updates/example?expand=1&rev={copy}"), &listing(copy, copy_file))
+                .with_get(&format!("{build}/Updates/standard/x86_64/example"), &format!("<binarylist><binary filename=\"{rpm}\"/></binarylist>"))
+                .with_get(&format!("{build}/Updates/standard/x86_64/example/{rpm}?view=fileinfo"), &format!("<fileinfo filename=\"{rpm}\"><version>2.0</version><release>{release}</release><disturl>obs://example.test/Origin/build/{origin}-example</disturl></fileinfo>"))
+                .with_get(&format!("{source}/Origin/example?expand=1&rev={origin}"), &listing(origin, file))
+                .with_get(&format!("{build}/Origin/build/x86_64/example/_history"), &format!("<buildhistory>{history}</buildhistory>"))
+                .with_get(&format!("{build}/Origin/build/_buildconfig"), "Release: product.<CI_CNT>.<B_CNT>");
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let pinned = pinned_source(&client, "Updates", "example", copy).unwrap();
+            let released = ReleasedBuild {
+                project: "Updates",
+                package: "example",
+                repository: "standard",
+                arch: "x86_64",
+            };
+            let result = detect_base_build(&client, &released, &manifest(&pinned).unwrap());
+            match expected {
+                Some(count) => assert_eq!(result.unwrap(), count),
+                None => assert_eq!(result.unwrap_err().kind, ErrorKind::InvalidInput),
+            }
+            assert!(http.mutation_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn refuses_two_counters_rendering_the_same_release() {
+        let entry = |checkin, bcnt| BuildHistoryEntry {
+            srcmd5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            versrel: format!("2.0-{checkin}"),
+            bcnt,
+            rev: "1".into(),
+            time: 1,
+            duration: None,
+        };
+        let first = entry(1, 23);
+        let second = entry(12, 3);
+        assert!(match_build_counter(
+            &[first.clone(), second],
+            &first.srcmd5,
+            "2.0",
+            "123",
+            "Release: <CI_CNT><B_CNT>",
+        )
+        .is_err());
+    }
 
     #[test]
     fn replaces_only_the_main_release_value() {
