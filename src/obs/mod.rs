@@ -140,6 +140,7 @@ pub(crate) mod types;
 
 pub(crate) use self::branch::build_link_meta;
 pub(crate) use self::build::has_url_scheme;
+pub use self::build::is_pending_code;
 pub use self::build::package_show_url;
 pub use self::build::parse_build_log_url;
 pub(crate) use self::build::repository_element;

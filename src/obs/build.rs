@@ -5626,7 +5626,7 @@ fn is_red_code(code: &str) -> bool {
 /// this reads [`WAITING_BUILD_CODES`], the set the wait loop
 /// polls on, so the wait and the verdict can never list
 /// different in-flight codes.
-fn is_pending_code(code: &str) -> bool {
+pub fn is_pending_code(code: &str) -> bool {
     WAITING_BUILD_CODES.contains(&code)
 }
 
@@ -7133,6 +7133,10 @@ mod tests {
                 "{code} is not a waiting code, so it is not pending"
             );
         }
+        // The public surface: callers judge settled cells through the
+        // exported function, never a copied waiting set.
+        assert!(crate::obs::is_pending_code("building"));
+        assert!(!crate::obs::is_pending_code("succeeded"));
     }
 
     #[test]
