@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-ptf\-set\-release \- Set the spec Release tag to <CI_CNT>.<base\-build>.PTF.<bug>.<seq>
 .SH SYNOPSIS
-\fBgeectl ptf set\-release\fR [\fB\-\-seq\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-bug\fR> <\fB\-\-base\-build\fR> [\fIDIR\fR] 
+\fBgeectl ptf set\-release\fR [\fB\-\-base\-build\fR] [\fB\-\-repository\fR] [\fB\-\-arch\fR] [\fB\-\-release\-project\fR] [\fB\-\-release\-package\fR] [\fB\-\-seq\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-bug\fR> [\fIDIR\fR] 
 .SH DESCRIPTION
 Set the spec Release tag to <CI_CNT>.<base\-build>.PTF.<bug>.<seq>.
 .PP
@@ -15,7 +15,19 @@ Preview by default; pass \-\-live to write the spec.
 Bug number
 .TP
 \fB\-\-base\-build\fR \fI<BASE_BUILD>\fR
-Original build number
+Override the original build number without reading OBS
+.TP
+\fB\-\-repository\fR \fI<REPOSITORY>\fR
+Released source RPM repository (required for detection)
+.TP
+\fB\-\-arch\fR \fI<ARCH>\fR
+Released source RPM architecture (required for detection)
+.TP
+\fB\-\-release\-project\fR \fI<RELEASE_PROJECT>\fR
+Release project, if different from the checkout project
+.TP
+\fB\-\-release\-package\fR \fI<RELEASE_PACKAGE>\fR
+Released package name, if different from the checkout package
 .TP
 \fB\-\-seq\fR \fI<SEQ>\fR [default: 0]
 PTF sequence number

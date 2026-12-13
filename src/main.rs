@@ -97,7 +97,7 @@ fn run(
                 .map(CommandOutput::from)?
         }
         Some(Command::Ptf { command }) => {
-            geectl::cli_ptf::run_ptf(command, debug, cli.live).map(CommandOutput::from)?
+            geectl::cli_ptf::run_ptf(command, debug, cli.live, instance).map(CommandOutput::from)?
         }
         Some(Command::Service { command }) => {
             geectl::cli_service::run_service(command, debug, cli.live, instance)

@@ -1842,6 +1842,26 @@ fn ls_tree_entries(
     Ok(entries)
 }
 
+/// Checksums of the effective OBS files recorded at checkout, excluding
+/// the outer link descriptor.
+pub(crate) fn obs_base_manifest(
+    wc: &WorkingCopy,
+) -> Result<std::collections::BTreeMap<String, String>, GeectlError> {
+    if wc.base.as_obs().is_none() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "base-build detection requires an OBS checkout",
+        ));
+    }
+    let base = wc.base_commit()?;
+    let mut blobs = BlobBatch::new(&wc.root)?;
+    ls_tree_entries(&wc.root, &base)?
+        .into_iter()
+        .filter(|(name, _, _, _)| name != "_link")
+        .map(|(name, _, _, sha)| Ok((name, blobs.md5(&sha)?)))
+        .collect()
+}
+
 /// The index's `name -> blob SHA` map: one `ls-files` for the
 /// whole index, so a per-file md5 never re-resolves the base.
 fn ls_files_entries(
@@ -11272,6 +11292,25 @@ mod tests {
             ],
         );
         record_obs(dir, rev, srcmd5);
+    }
+
+    #[test]
+    fn obs_base_manifest_uses_the_checked_out_bytes_without_the_link_descriptor() {
+        let dir = TempDirGuard::new("ptf-base-manifest");
+        init_repo(&dir.path);
+        write_file(&dir.path, "_link", "<link project=\"Updates\" rev=\"5\"/>");
+        base_commit_with(&dir.path, "1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        write_file(&dir.path, "foo.spec", "Name: changed\n");
+        write_file(&dir.path, "other.patch", "untracked\n");
+        let wc = open_read(&dir.path).unwrap();
+        let manifest = obs_base_manifest(&wc).unwrap();
+        assert_eq!(
+            manifest.into_iter().collect::<Vec<_>>(),
+            vec![(
+                "foo.spec".into(),
+                format!("{:x}", md5::compute(b"Name: foo\n"))
+            )],
+        );
     }
 
     /// A `.changes` file from (header, body) pairs, newest first.

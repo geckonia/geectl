@@ -3213,7 +3213,11 @@ _arguments "${_arguments_options[@]}" : \
             (set-release)
 _arguments "${_arguments_options[@]}" : \
 '--bug=[Bug number]:BUG:_default' \
-'--base-build=[Original build number]:BASE_BUILD:_default' \
+'--base-build=[Override the original build number without reading OBS]:BASE_BUILD:_default' \
+'--repository=[Released source RPM repository (required for detection)]:REPOSITORY:_default' \
+'--arch=[Released source RPM architecture (required for detection)]:ARCH:_default' \
+'--release-project=[Release project, if different from the checkout project]:RELEASE_PROJECT:_default' \
+'--release-package=[Released package name, if different from the checkout package]:RELEASE_PACKAGE:_default' \
 '--seq=[PTF sequence number]:SEQ:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \

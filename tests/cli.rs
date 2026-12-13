@@ -42,6 +42,8 @@ fn ptf_set_release_previews_applies_and_skips_an_identical_release() {
             "42",
             "--base-build",
             "3",
+            "--repository",
+            "ignored",
         ]);
         if live {
             cmd.arg("--live");
@@ -81,6 +83,28 @@ fn ptf_set_release_previews_applies_and_skips_an_identical_release() {
     assert_eq!(std::fs::read(&spec).unwrap(), new);
 
     assert_eq!(json(true)["changed"], false);
+}
+
+#[test]
+fn ptf_set_release_validates_bug_before_detecting_base_build() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("widget.spec"), "Release: 1\n").unwrap();
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "ptf",
+            "set-release",
+            "--bug",
+            "invalid",
+            "--repository",
+            "standard",
+            "--arch",
+            "x86_64",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--bug must contain only digits"));
 }
 
 #[cfg(unix)]

@@ -10056,7 +10056,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__ptf__subcmd__set__subcmd__release)
-            opts="-h --bug --base-build --seq --format --debug --debug-body --live --instance --help"
+            opts="-h --bug --base-build --repository --arch --release-project --release-package --seq --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10067,6 +10067,22 @@ _geectl() {
                     return 0
                     ;;
                 --base-build)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --repository)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --arch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --release-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --release-package)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

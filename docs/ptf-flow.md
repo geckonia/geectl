@@ -51,6 +51,16 @@ no longer applies.
 After checking out the linked package, set its spec's Release tag:
 
 ```console
+geectl ptf set-release <DIR> --bug <bug-number> --release-project <update-project> \
+  --repository <release-repository> --arch <release-arch> --live
+```
+
+Detection reads the released source RPM and its originating OBS build history.
+It requires the checkout's pinned files to match that build's sources and the RPM
+Release to agree with the original build counter. Specify that counter directly
+when the evidence is missing or ambiguous:
+
+```console
 geectl ptf set-release <DIR> --bug <bug-number> --base-build 3 --live
 ```
 

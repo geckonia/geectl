@@ -1889,7 +1889,11 @@ complete -c geectl -n "__fish_geectl_using_subcommand ptf; and not __fish_seen_s
 complete -c geectl -n "__fish_geectl_using_subcommand ptf; and not __fish_seen_subcommand_from set-release help" -f -a "set-release" -d 'Set the spec Release tag to <CI_CNT>.<base-build>.PTF.<bug>.<seq>'
 complete -c geectl -n "__fish_geectl_using_subcommand ptf; and not __fish_seen_subcommand_from set-release help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
 complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l bug -d 'Bug number' -r
-complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l base-build -d 'Original build number' -r
+complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l base-build -d 'Override the original build number without reading OBS' -r
+complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l repository -d 'Released source RPM repository (required for detection)' -r
+complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l arch -d 'Released source RPM architecture (required for detection)' -r
+complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l release-project -d 'Release project, if different from the checkout project' -r
+complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l release-package -d 'Released package name, if different from the checkout package' -r
 complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l seq -d 'PTF sequence number' -r
 complete -c geectl -n "__fish_geectl_using_subcommand ptf; and __fish_seen_subcommand_from set-release" -l format -d 'Output format for the result payload. Applies to every command. Default: the `GEECTL_FORMAT` environment variable, else the `format` key in the config file, else `json`' -r -f -a "json\t''
 text\t''"
