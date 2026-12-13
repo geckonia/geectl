@@ -21434,10 +21434,10 @@ exit 0
             // the pull eats the budget, so the engine exec times
             // out at the deadline instead of getting a fresh one.
             let slow_podman = dir.path().join("podman-slow-pull");
-            write_script(
-                &slow_podman,
-                "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then sleep 30; fi; exit 0; fi\nexit 0\n",
-            );
+            let engine_marker = dir.path().join("engine-entered");
+            let script = "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then touch \"{MARKER}\"; sleep 30; fi; exit 0; fi\nexit 0\n"
+                .replace("{MARKER}", &engine_marker.display().to_string());
+            write_script(&slow_podman, &script);
             let setup = Setup::new();
             let client = setup.client();
             let vertical = vertical(&client, dir.path(), slow_podman);
@@ -21453,6 +21453,12 @@ exit 0
             let err = vertical.build(&req).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::BuildTimeout);
             assert!(started.elapsed() < Duration::from_secs(13));
+            // The stub engine must actually have started: a slow
+            // pull or setup that eats the whole budget before the
+            // engine exec would still report `BuildTimeout` and
+            // still pass the elapsed bound, so the timeout alone
+            // does not prove the engine ever ran.
+            assert!(engine_marker.exists(), "engine build arm was never reached");
         }
 
         /// A podman stub whose service runs take 2 s each: the
