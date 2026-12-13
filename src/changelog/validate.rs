@@ -155,6 +155,28 @@ fn read_validator_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         .map(|(_, bytes)| bytes)
 }
 
+/// The diagnostic for a failed `/proc/self/fd` listing on
+/// Linux: the snapshot read resolves the listing against the
+/// opened directory handle, which needs procfs mounted at
+/// `/proc`. A `NotFound` here means the procfs path itself is
+/// missing — the directory handle was just opened, so the
+/// `/proc/self/fd/<fd>` entry exists whenever procfs is
+/// mounted. Any other failure passes through unchanged, so a
+/// permission error is never misreported as a missing procfs.
+#[cfg(target_os = "linux")]
+fn proc_fd_listing_error(proc_dir: &str, e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "cannot list directory through {proc_dir}: the snapshot read resolves the listing against the opened directory handle, which needs procfs mounted at /proc ({e})"
+            ),
+        )
+    } else {
+        e
+    }
+}
+
 impl PackageSnapshot {
     /// Build a snapshot from `(name, content)` pairs, as the
     /// validator registry passes them: the content rules mirror
@@ -182,18 +204,19 @@ impl PackageSnapshot {
     }
 
     /// Refuse when the directory at `dir` is no longer the one
-    /// the enumeration started from: the listing and the reads must
-    /// come from the same directory, and without a handle-relative
-    /// open the only binding is this identity re-check before each
-    /// entry is used. A directory that vanishes mid-enumeration fails
-    /// the snapshot instead of reading from whatever replaced it.
-    /// (device, inode) on unix; (creation time, last write time)
-    /// on Windows: std exposes no stable file index or volume
-    /// serial on Windows, both nightly-only under
-    /// `windows_by_handle`, so the identity is the two
-    /// timestamps; a replaced directory gets a fresh creation
-    /// time. Only a handle-relative open would close the
-    /// check-then-use window entirely, and the crate forbids `unsafe`.
+    /// the enumeration started from — as far as this platform can
+    /// tell. On unix the identity is (device, inode) from the
+    /// opened handle, a real identity, but the re-check still
+    /// leaves a check-then-use window: a swap between the check
+    /// and the read is not closed, only a handle-relative open
+    /// would close it, and the crate forbids `unsafe`. On Windows
+    /// the identity is (creation time, last write time), which
+    /// does not identify a directory: both timestamps are
+    /// settable, so a crafted replacement can match them. The
+    /// check is a best-effort heuristic that catches an
+    /// ordinary swap, not a proof the directory stayed the
+    /// same. std exposes no stable file index or volume serial
+    /// on Windows, both nightly-only under `windows_by_handle`.
     #[cfg(all(unix, not(target_os = "linux")))]
     fn check_dir_identity(dir: &std::path::Path, expected: (u64, u64)) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
@@ -222,16 +245,26 @@ impl PackageSnapshot {
 
     /// Read a directory into a snapshot.
     ///
-    /// The enumeration and the entry reads are bound to the same
-    /// directory: it is opened once up front, and the listing and
-    /// the reads both resolve against that opened directory, so
-    /// replacing the directory between the listing and a read
-    /// cannot mix names from one directory with content from
-    /// another. On Linux the listing itself runs through
-    /// `/proc/self/fd` on the opened handle; on macOS and Windows
-    /// the opened directory's identity is captured and re-checked
-    /// before each entry is used, so a swap is refused instead of
-    /// read. On unix the open is non-blocking and opens the path as a
+    /// What binds the listing to the reads depends on the
+    /// platform. On Linux the directory is opened once and the
+    /// listing and the reads both resolve through that opened
+    /// handle (`/proc/self/fd`), so replacing the directory
+    /// between the listing and a read cannot mix names from one
+    /// directory with content from another — and the read needs
+    /// procfs mounted at `/proc` (see `proc_fd_listing_error`:
+    /// without it the listing fails with a diagnostic naming
+    /// the dependency). On macOS the opened directory's
+    /// (device, inode) identity is re-checked before each entry
+    /// is used, so an ordinary swap is refused instead of read,
+    /// but the check-then-use window stays open. On Windows the
+    /// re-check compares creation and last-write timestamps,
+    /// which do not identify a directory: it catches an
+    /// ordinary swap and nothing more. Only Linux binds the
+    /// listing and the reads to the same directory; the other
+    /// platforms re-check an identity (macOS) or a heuristic
+    /// (Windows) because safe code has no handle-relative open
+    /// (`openat` needs `unsafe`, which the crate forbids). On
+    /// unix the open is non-blocking and opens the path as a
     /// directory, so a non-directory is refused by the open itself
     /// before any open handler runs or `read_dir` is reached.
     pub fn from_dir(dir: &std::path::Path) -> std::io::Result<Self> {
@@ -293,7 +326,8 @@ impl PackageSnapshot {
         #[cfg(target_os = "linux")]
         let entries = {
             use std::os::unix::io::AsRawFd;
-            std::fs::read_dir(format!("/proc/self/fd/{}", dir_file.as_raw_fd()))?
+            let proc_dir = format!("/proc/self/fd/{}", dir_file.as_raw_fd());
+            std::fs::read_dir(&proc_dir).map_err(|e| proc_fd_listing_error(&proc_dir, e))?
         };
         #[cfg(not(target_os = "linux"))]
         let entries = std::fs::read_dir(dir)?;
@@ -328,14 +362,17 @@ impl PackageSnapshot {
             // Without a handle-relative open, an entry is only
             // usable while the directory at the path is still the
             // directory the enumeration started from: refuse the
-            // entry when it was replaced, instead of reading names
-            // from one directory and content from another. On
-            // Linux this cannot happen — the listing and the reads
-            // both resolve through the opened handle — so there is
-            // nothing to re-check here. The check-then-use window
-            // that remains on macOS and Windows is the price of
-            // safe code: only a handle-relative open would close
-            // it entirely, and the crate forbids `unsafe`.
+            // entry when the re-check shows it was replaced,
+            // instead of reading names from one directory and
+            // content from another — on Windows the re-check is a
+            // timestamp heuristic, so it catches an ordinary swap
+            // and nothing more. On Linux this cannot happen — the
+            // listing and the reads both resolve through the
+            // opened handle — so there is nothing to re-check
+            // here. The check-then-use window that remains on
+            // macOS and Windows is the price of safe code: only a
+            // handle-relative open would close it entirely, and
+            // the crate forbids `unsafe`.
             #[cfg(any(all(unix, not(target_os = "linux")), windows))]
             Self::check_dir_identity(dir, dir_identity)?;
             let file_name = entry.file_name();
@@ -5783,6 +5820,29 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let err = PackageSnapshot::check_dir_identity(&path, identity).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn proc_fd_listing_error_names_the_procfs_dependency() {
+        // A missing `/proc/self/fd` path fails the listing with a
+        // diagnostic naming the dependency, not a bare "No such
+        // file or directory" for a directory that exists.
+        let err = proc_fd_listing_error(
+            "/proc/self/fd/3",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+        );
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let message = err.to_string();
+        assert!(message.contains("/proc/self/fd/3"), "{message}");
+        assert!(message.contains("procfs"), "{message}");
+        // Any other failure passes through unchanged, so a
+        // permission error is never misreported as a missing procfs.
+        let other = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            proc_fd_listing_error("/proc/self/fd/3", other).to_string(),
+            "denied"
+        );
     }
 
     #[test]
