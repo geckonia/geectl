@@ -3497,6 +3497,16 @@ impl<'a> ObsClient<'a> {
         if !dry_run.allow(&format!("commit file list for {project}/{package}")) {
             return Ok(None);
         }
+        // Authentication is checked independently of the recorded
+        // username: an explicit file-list user names the commit, it
+        // does not authenticate it - without usable HTTP credentials
+        // the POST would go out unauthenticated.
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "cannot commit a file list without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
+            ));
+        }
         let user = match &options.user {
             Some(user) => user.clone(),
             None => match &self.credentials {
@@ -12764,6 +12774,65 @@ mod tests {
             .expect_err("a credential-less commit without a user must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn commit_filelist_explicit_user_without_credentials_reports_missing_credentials() {
+        // An explicit file-list user names the commit, it does not
+        // authenticate it: with no usable HTTP credentials the
+        // refusal is MissingCredentials and no POST goes out.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let mut options = CommitFilelistOptions::new("");
+        options.user = Some("alice".to_string());
+        let err = client
+            .commit_filelist(
+                "home:alice",
+                "foo",
+                &[CommitFileEntry::new(
+                    "foo",
+                    "0d62ceea6020d75154078a20d8c9f9ba",
+                )],
+                &options,
+                &DryRun::new(false),
+            )
+            .expect_err("an explicit user without credentials must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn commit_filelist_bearer_with_explicit_user_posts() {
+        // A Bearer token with an explicit file-list user authenticates
+        // and records the commit as that user.
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=&user=alice",
+            "<directory name=\"foo\" rev=\"2\" srcmd5=\"2df1eacfe03a3bec2112529e7f4dc39a\" vrev=\"2\" />",
+        );
+        let client = ObsClient::with_credentials(
+            &http,
+            Credentials::Bearer {
+                token: "token".to_string(),
+            },
+        )
+        .unwrap();
+        let mut options = CommitFilelistOptions::new("");
+        options.user = Some("alice".to_string());
+        let answer = client
+            .commit_filelist(
+                "home:alice",
+                "foo",
+                &[CommitFileEntry::new(
+                    "foo",
+                    "0d62ceea6020d75154078a20d8c9f9ba",
+                )],
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.rev, Some(2));
+        assert_eq!(http.post_calls().len(), 1);
     }
 
     #[test]
