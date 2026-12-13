@@ -420,7 +420,7 @@ The `pull-request search` JSON carries the skipped read-backs in `skipped_items`
 
 ## `ptf` — Program Temporary Fix
 
-- `geectl ptf set-release [DIR] --bug <BUG> [--seq <SEQ>]` — Set the main `Release:` tag in the directory's single spec to `<CI_CNT>.<base-build>.PTF.<bug>.<seq>`. Pass `--repository <REPOSITORY> --arch <ARCH>` to detect the original counter from the released source RPM and the OBS checkout's pinned source. `--release-project <PROJECT>` and `--release-package <PACKAGE>` select release coordinates that differ from the checkout. `--base-build <BASE_BUILD>` overrides detection and needs no OBS access. The tag must be unconditional, unindented, and on one line. `DIR` defaults to the current directory and `--seq` to `0`. Preview by default; pass `--live` to write the spec. JSON includes `dry_run`, `changed`, `old_release`, and `new_release`.
+- `geectl ptf set-release [DIR] --bug <BUG> [--seq <SEQ>]` — Set the main `Release:` tag in the directory's single spec to `<CI_CNT>.<base-build>.PTF.<bug>.<seq>`. Pass `--repository <REPOSITORY> --arch <ARCH>` to detect the original counter from the released source RPM and the checkout's pinned file-name-to-MD5 manifest. `--release-project <PROJECT>` and `--release-package <PACKAGE>` select release coordinates that differ from the checkout. `--base-build <BASE_BUILD>` overrides detection and needs no OBS access. The tag must be unconditional, unindented, and on one line. `DIR` defaults to the current directory and `--seq` to `0`. Preview by default; pass `--live` to write the spec. JSON includes `dry_run`, `changed`, `old_release`, and `new_release`.
 
 See the [PTF workflow](ptf-flow.md).
 

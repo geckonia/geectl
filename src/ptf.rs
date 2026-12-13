@@ -37,7 +37,7 @@ pub(crate) fn pinned_source(
 }
 
 /// Resolve the original build counter from a released source RPM and its
-/// originating build history. The caller supplies the pinned source tree.
+/// originating build history. The caller supplies the pinned file-name-to-MD5 manifest.
 pub fn detect_base_build(
     client: &ObsClient,
     released: &ReleasedBuild<'_>,

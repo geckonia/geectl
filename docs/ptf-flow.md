@@ -56,8 +56,12 @@ geectl ptf set-release <DIR> --bug <bug-number> --release-project <update-projec
 ```
 
 Detection reads the released source RPM and its originating OBS build history.
-It requires the checkout's pinned files to match that build's sources and the RPM
-Release to agree with the original build counter. Specify that counter directly
+It takes the checkout's pinned file-name-to-MD5 manifest, not a source tree:
+the manifest's entries must match that build's sources, and the RPM Release
+must agree with the original build counter. The RPM's DISTURL supplies the
+origin coordinates (project, repository, digest, package); its authority is
+an OBS name, not a URL to connect to, and every lookup runs against the
+selected OBS instance. Specify that counter directly
 when the evidence is missing or ambiguous:
 
 ```console
