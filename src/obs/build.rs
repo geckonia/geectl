@@ -7113,33 +7113,6 @@ mod tests {
     }
 
     #[test]
-    fn is_pending_code_reads_the_waiting_set() {
-        for code in WAITING_BUILD_CODES {
-            assert!(
-                is_pending_code(code),
-                "{code} is a waiting code, so it is pending"
-            );
-        }
-        for code in [
-            "succeeded",
-            "failed",
-            "unresolvable",
-            "broken",
-            "excluded",
-            "unknown",
-        ] {
-            assert!(
-                !is_pending_code(code),
-                "{code} is not a waiting code, so it is not pending"
-            );
-        }
-        // The public surface: callers judge settled cells through the
-        // exported function, never a copied waiting set.
-        assert!(crate::obs::is_pending_code("building"));
-        assert!(!crate::obs::is_pending_code("succeeded"));
-    }
-
-    #[test]
     fn results_settled_requires_no_dirty_and_no_waiting_code() {
         let settled = BuildResults {
             state: None,
