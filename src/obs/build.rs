@@ -5623,7 +5623,7 @@ fn is_red_code(code: &str) -> bool {
 /// `scheduled`; a cell can also report `scheduling` while the
 /// scheduler has not assigned it yet, so it waits here too
 /// instead of judging red as an unknown code. One waiting set:
-/// this reads [`WAITING_BUILD_CODES`], the set the wait loop
+/// this reads `WAITING_BUILD_CODES`, the set the wait loop
 /// polls on, so the wait and the verdict can never list
 /// different in-flight codes.
 pub fn is_pending_code(code: &str) -> bool {
