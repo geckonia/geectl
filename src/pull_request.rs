@@ -12,11 +12,12 @@ use crate::debug::{
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    parse_gitea_repo, parse_scmsync_url, scmsync_ref, validate_gitea_base, validate_scmsync_base,
-    GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod, GiteaPullRequest, GiteaPullRequestRef,
-    GiteaPullRequestState, GiteaRepository, GiteaReview, GiteaReviewEvent, PrCreateOptions,
-    ScmsyncRef, ScmsyncUrl,
+    parse_gitea_repo, parse_scmsync_url, scmsync_ref, scmsync_subdir, validate_gitea_base,
+    validate_scmsync_base, GiteaClient, GiteaComment, GiteaIssue, GiteaMergeMethod,
+    GiteaPullRequest, GiteaPullRequestRef, GiteaPullRequestState, GiteaRepository, GiteaReview,
+    GiteaReviewEvent, PrCreateOptions, ScmsyncRef, ScmsyncUrl,
 };
+use crate::gitea_tree::GiteaTreeView;
 use crate::obs::request::{
     validate_comment_body_and_parent, validate_request_id, AcceptCleanup, AcceptCleanupOutcome,
     ForwardActionResult, ForwardResult, Request, RequestAction, RequestSearch, RequestState,
@@ -32,7 +33,10 @@ pub use crate::pull_request_handle::{
     PullRequestEndpoint, PullRequestRef, PullRequestStatus, PullRequestTarget, SubmittedProvenance,
 };
 use crate::text::has_visible_content;
-use crate::validators::{Finding, ValidatorRegistry};
+use crate::validators::{
+    partition_findings, target_kind_for, CommittedFiles, Finding, ValidationCtx, ValidatorRegistry,
+    ValidatorReport,
+};
 use crate::working_copy::{
     current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs,
     unverifiable_without_token, Backend, GitTargetVerification, GiteaAuth, WorkingCopy,
@@ -248,6 +252,60 @@ pub struct PrStaging {
     pub coordinates: StagingCoordinates,
     /// The staging project's build-results matrix.
     pub results: BuildResults,
+}
+
+/// The verdict of a git-tree validation run: clean, refusing,
+/// or not run at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiteaTreeVerdict {
+    /// No error findings: warnings may be present.
+    Pass,
+    /// At least one error finding.
+    Fail,
+    /// The check did not run: a linked package, or a package
+    /// root with no `.spec` file.
+    Skipped,
+}
+
+impl GiteaTreeVerdict {
+    /// The lowercase spelling, as it appears in JSON and text:
+    /// `pass`, `fail`, `skipped`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GiteaTreeVerdict::Pass => "pass",
+            GiteaTreeVerdict::Fail => "fail",
+            GiteaTreeVerdict::Skipped => "skipped",
+        }
+    }
+}
+
+/// The outcome of validating a Gitea pull request's git trees:
+/// the registry's findings and skips over the head tree against
+/// the base tree, with the coordinates the run was over. The
+/// filing check stays authoritative — this is pre-merge signal
+/// on the actual delta, and the two can disagree (link
+/// expansion, subdir mapping); a disagreement resolves in favour
+/// of the filing check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiteaTreeValidation {
+    /// The pull-request handle the run was over.
+    pub reference: PullRequestRef,
+    /// The head commit SHA.
+    pub head_sha: String,
+    /// The base commit SHA.
+    pub base_sha: String,
+    /// The OBS project the pull request forwards to, when one
+    /// resolves; `None` when no OBS package syncs, or no OBS
+    /// arm is configured.
+    pub target_project: Option<String>,
+    /// The OBS package the pull request forwards to, when one
+    /// resolves; `None` when no OBS package syncs, or no OBS
+    /// arm is configured.
+    pub target_package: Option<String>,
+    /// The verdict of the run.
+    pub verdict: GiteaTreeVerdict,
+    /// The registry's report over the two trees.
+    pub report: ValidatorReport,
 }
 
 /// The outcome of a review request: the names actually asked,
@@ -2502,6 +2560,290 @@ impl<'a> PullRequestClient<'a> {
         })
     }
 
+    /// Validate a Gitea pull request's git trees with the
+    /// source-vs-base validator registry: the head tree against
+    /// the base tree, four of five validators fully (copyright,
+    /// changelog, source-files, version-downgrade when the target
+    /// is known); source-urls runs scan-only, with no downloader
+    /// on a tree — its downloads report skipped, never silently
+    /// passed. An OBS ref is refused. The OBS arm is optional:
+    /// with it, the target project resolves (for the target kind
+    /// and the scmsync subdir); without it, or when no OBS
+    /// package syncs, the run degrades to precommit semantics —
+    /// the version-downgrade guard stays quiet. An ambiguous
+    /// lookup degrades the same way when every match shares one
+    /// package path: the target stays unresolved and the run
+    /// reports it as a skip, so the target-independent rules
+    /// still judge the trees at the shared root. When the
+    /// matches disagree on the path, the check skips: no safe
+    /// package root exists. A linked package skips the
+    /// check, as does a head tree whose spec or changes file is a
+    /// symlink — link text is not a spec or changelog — and so
+    /// does a head tree with no `.spec` at the package root:
+    /// without the OBS arm the package root cannot be located on
+    /// a multi-package repo, and with one the resolved root holds
+    /// no spec file — either way a verdict over the wrong files
+    /// would be worse than no verdict. The filing check stays
+    /// authoritative; this run never gates a merge.
+    pub fn validate_gitea(
+        &self,
+        reference: &PullRequestRef,
+    ) -> Result<GiteaTreeValidation, GeectlError> {
+        let (owner, repo, number) = match reference {
+            PullRequestRef::Obs(id) => {
+                return Err(GeectlError::new(
+                    ErrorKind::UnsupportedFlagForBackend,
+                    format!("validate reads a Gitea pull request; {id} is an OBS submit request"),
+                ));
+            }
+            PullRequestRef::Gitea {
+                owner,
+                repo,
+                number,
+            } => (owner, repo, *number),
+        };
+        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+        let pr = gitea.pr_get(owner, repo, number)?;
+        let head_repo = pr.head.repo.as_ref().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("the pull request {reference} names no head repository"),
+            )
+        })?;
+        let (head_owner, head_repo_name) =
+            parse_gitea_full_name(&head_repo.full_name, &reference.to_string())?;
+        let base_repo = pr.base.repo.as_ref().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!("the pull request {reference} names no base repository"),
+            )
+        })?;
+        let (base_owner, base_repo_name) =
+            parse_gitea_full_name(&base_repo.full_name, &reference.to_string())?;
+        // The target resolves through the OBS arm when it is
+        // configured: the resolved project names the target kind,
+        // and its scmsync URL names the package subdir. Without
+        // the arm, or when no OBS package syncs, the run degrades
+        // to precommit semantics — the target-relative rules stay
+        // quiet instead of judging a target they cannot see. An
+        // ambiguous lookup degrades the same way, except the
+        // package path is preserved when every match shares one:
+        // the target stays unresolved and the run reports it as a
+        // skip, so the target-independent rules still judge the
+        // trees at the shared root. When the matches disagree on
+        // the path, the path itself is ambiguous and the check
+        // skips: no safe package root exists.
+        let mut target_note: Option<String> = None;
+        let mut ambiguous_path: Option<String> = None;
+        let (target, subdir) = match self.obs {
+            Some(obs) => {
+                let repo = gitea.repo_get(owner, repo)?;
+                let repo_url = repo
+                    .clone_url
+                    .strip_suffix(".git")
+                    .unwrap_or(&repo.clone_url);
+                let matched = resolve_forward_candidates(
+                    obs,
+                    repo_url,
+                    &base_owner,
+                    &base_repo_name,
+                    &pr.base.branch,
+                    &repo.default_branch,
+                    None,
+                )?;
+                match matched.as_slice() {
+                    [] => (None, None),
+                    [(project, package)] => {
+                        let subdir = match_subdir(obs, project, package)?;
+                        (Some((project.clone(), package.clone())), subdir)
+                    }
+                    _ => {
+                        // Every match roots at the same package
+                        // path: the target stays unresolved, but
+                        // the view still roots at the shared path
+                        // — a verdict over the repo root could
+                        // describe a different package.
+                        let subdirs: Vec<Option<String>> = matched
+                            .iter()
+                            .map(|(project, package)| match_subdir(obs, project, package))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let shared = subdirs
+                            .first()
+                            .cloned()
+                            .filter(|first| subdirs.iter().all(|dir| dir == first));
+                        match shared {
+                            Some(subdir) => {
+                                target_note = Some(format!(
+                                    "skipped: target-relative rules: more than one OBS package is synced from {repo_url}#{}: {}; the target is unresolved, so target-dependent rules stay quiet",
+                                    pr.base.branch,
+                                    matched
+                                        .iter()
+                                        .map(|(project, package)| format!("{project}/{package}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                                (None, subdir)
+                            }
+                            None => {
+                                ambiguous_path = Some(format!(
+                                    "skipped: git-tree check: more than one OBS package is synced from {repo_url}#{} and they disagree on the package path: {}; the target is unresolved and the package path is ambiguous, so the check skips rather than judging the wrong files",
+                                    pr.base.branch,
+                                    matched
+                                        .iter()
+                                        .zip(subdirs.iter())
+                                        .map(|((project, package), subdir)| match subdir {
+                                            Some(dir) => format!(
+                                                "{project}/{package} (subdir {dir})"
+                                            ),
+                                            None => format!("{project}/{package} (repo root)"),
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                                (None, None)
+                            }
+                        }
+                    }
+                }
+            }
+            None => (None, None),
+        };
+        let target_project = target.as_ref().map(|(project, _)| project.clone());
+        let target_package = target.as_ref().map(|(_, package)| package.clone());
+        let head_sha = pr.head.sha.clone();
+        let base_sha = pr.base.sha.clone();
+        let extra_skips: Vec<String> = target_note.into_iter().collect();
+        // A skipped run carries its reason, plus the unresolved
+        // target when one is recorded: the note says why no
+        // target resolved, so the caller does not read a skip as
+        // a missing OBS arm.
+        let skipped_run = {
+            let extra = extra_skips.clone();
+            // The closure is `move`, so it takes what it names:
+            // clone the target pair in first, or the final
+            // construction below could not use them.
+            let target_project = target_project.clone();
+            let target_package = target_package.clone();
+            move |reasons: Vec<String>| {
+                let mut all = extra.clone();
+                all.extend(reasons);
+                GiteaTreeValidation {
+                    reference: reference.clone(),
+                    head_sha: head_sha.clone(),
+                    base_sha: base_sha.clone(),
+                    target_project: target_project.clone(),
+                    target_package: target_package.clone(),
+                    verdict: GiteaTreeVerdict::Skipped,
+                    report: ValidatorReport::new(Vec::new(), all),
+                }
+            }
+        };
+        // An ambiguous package path skips before any tree is
+        // read: no safe package root exists, so the run reports
+        // the ambiguity instead of judging the repo root.
+        if let Some(reason) = ambiguous_path {
+            return Ok(skipped_run(vec![reason]));
+        }
+        // The head view is checked before the base tree is read:
+        // a linked head skips without paying for (or failing on)
+        // the base read.
+        let head_view = GiteaTreeView::build(
+            gitea,
+            &head_owner,
+            &head_repo_name,
+            &pr.head.sha,
+            subdir.as_deref(),
+        )?;
+        if head_view.has_link() {
+            return Ok(skipped_run(vec![
+                "skipped: git-tree check: link expansion needs OBS".to_string(),
+            ]));
+        }
+        // A symlinked spec or changes file is name-only: the
+        // check cannot read link text as a spec or changelog,
+        // so it skips rather than judging without the content.
+        // Both sides share the reason, so a symlinked base spec
+        // skips exactly like a symlinked head spec.
+        let symlink_reason = |names: &[String]| {
+            if names.len() == 1 {
+                format!(
+                    "skipped: git-tree check: {} is a symlink — link text is not a spec or changelog, so the check cannot read it",
+                    names[0]
+                )
+            } else {
+                format!(
+                    "skipped: git-tree check: {} are symlinks — link text is not a spec or changelog, so the check cannot read them",
+                    names.join(", ")
+                )
+            }
+        };
+        if !head_view.symlink_content().is_empty() {
+            return Ok(skipped_run(vec![symlink_reason(
+                head_view.symlink_content(),
+            )]));
+        }
+        // A head tree with no spec skips before the base tree is
+        // read: the base files are data the skip path does not
+        // need, like the linked head above.
+        if !head_view.has_spec() {
+            let reason = if target.is_some() {
+                "skipped: git-tree check: no spec file at the package root — the resolved target's package root holds no spec file"
+            } else {
+                "skipped: git-tree check: no spec file at the package root — the package lives in a subdirectory; configure OBS so the target resolves"
+            };
+            return Ok(skipped_run(vec![reason.to_string()]));
+        }
+        let base_view = GiteaTreeView::build(
+            gitea,
+            &base_owner,
+            &base_repo_name,
+            &pr.base.sha,
+            subdir.as_deref(),
+        )?;
+        if base_view.has_link() {
+            return Ok(skipped_run(vec![
+                "skipped: git-tree check: link expansion needs OBS".to_string(),
+            ]));
+        }
+        if !base_view.symlink_content().is_empty() {
+            return Ok(skipped_run(vec![symlink_reason(
+                base_view.symlink_content(),
+            )]));
+        }
+        let registry = ValidatorRegistry::new();
+        let ctx = ValidationCtx {
+            target_kind: target.as_ref().map(|(project, _)| target_kind_for(project)),
+            downloader: None,
+            committed: Some(&head_view.committed as &(dyn CommittedFiles + Send + Sync)),
+        };
+        // A base tree with no files is a first submission: the
+        // package is new on the base branch, so there is no base
+        // to compare against — the same rule the filing check
+        // applies when the target does not exist yet.
+        let base = if base_view.package.files().is_empty() {
+            None
+        } else {
+            Some(&base_view.package)
+        };
+        let findings = registry.run(&head_view.package, base, ctx);
+        let mut skipped = extra_skips;
+        skipped.extend(registry.skipped(&head_view.package, base, ctx));
+        let (errors, _) = partition_findings(findings.clone());
+        Ok(GiteaTreeValidation {
+            reference: reference.clone(),
+            head_sha: pr.head.sha,
+            base_sha: pr.base.sha,
+            target_project,
+            target_package,
+            verdict: if errors.is_empty() {
+                GiteaTreeVerdict::Pass
+            } else {
+                GiteaTreeVerdict::Fail
+            },
+            report: ValidatorReport::new(findings, skipped),
+        })
+    }
+
     /// Ask reviewers to review a pull request. `reviewers`
     /// names the reviewers to ask (`@team` for a team). On
     /// Gitea the ask is the `requested_reviewers` POST: the
@@ -4124,7 +4466,7 @@ fn obs_ready(obs: &ObsClient) -> bool {
     )
 }
 
-/// Resolve the OBS package synced from a Gitea repo and branch:
+/// The OBS packages synced from a Gitea repo and branch, verified:
 /// search OBS packages by the scmsync repo URL, then verify each
 /// hit against its own scmsync — the search is a prefix match, so
 /// a repo name that prefixes another matches both, and only a hit
@@ -4148,9 +4490,9 @@ fn obs_ready(obs: &ObsClient) -> bool {
 /// with no branch named tracks the repo's default
 /// branch; a hit whose fragment pins a commit still tracks the
 /// branch its `trackingbranch` names, or the default branch when
-/// no tracking branch is named. No hit is `None` (nothing to
-/// forward); more than one distinct package is an error — the
-/// forward must not guess which one the merge targeted. A hit
+/// no tracking branch is named. Every verified hit is returned,
+/// in first-seen order: the caller decides what more than one
+/// means, and the forward wrapper refuses to guess. A hit
 /// whose scmsync does not parse is skipped, not an error: it
 /// cannot be verified as this repo, and the search prefix alone
 /// does not prove it is. A hit whose `_scmsync.obsinfo` is present
@@ -4158,7 +4500,7 @@ fn obs_ready(obs: &ObsClient) -> bool {
 /// this repo either, and one malformed record must not abort the
 /// forward for the other hits. Any other read error aborts the
 /// forward.
-fn resolve_forward_package(
+fn resolve_forward_candidates(
     obs: &ObsClient,
     repo_url: &str,
     owner: &str,
@@ -4166,7 +4508,7 @@ fn resolve_forward_package(
     branch: &str,
     default_branch: &str,
     scmsync_base: Option<&str>,
-) -> Result<Option<(String, String)>, GeectlError> {
+) -> Result<Vec<(String, String)>, GeectlError> {
     // The expected host is parsed before any search: a repo URL
     // that does not parse as owner/repo fails fast, with no
     // wasted reads — and the authority check below then applies
@@ -4247,6 +4589,32 @@ fn resolve_forward_package(
             matched.push(found);
         }
     }
+    Ok(matched)
+}
+
+/// Resolve the OBS package synced from a Gitea repo and branch:
+/// the verified hits of [`resolve_forward_candidates`], exactly
+/// one of which is the package. No hit is `None` (nothing to
+/// forward); more than one distinct package is an error — the
+/// forward must not guess which one the merge targeted.
+fn resolve_forward_package(
+    obs: &ObsClient,
+    repo_url: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    default_branch: &str,
+    scmsync_base: Option<&str>,
+) -> Result<Option<(String, String)>, GeectlError> {
+    let matched = resolve_forward_candidates(
+        obs,
+        repo_url,
+        owner,
+        repo,
+        branch,
+        default_branch,
+        scmsync_base,
+    )?;
     match matched.len() {
         0 => Ok(None),
         1 => Ok(matched.into_iter().next()),
@@ -4262,6 +4630,21 @@ fn resolve_forward_package(
             ),
         )),
     }
+}
+
+/// One matched package's subdir: the scmsync `?subdir=` when
+/// one is set, else the repo root (`None`) — a match without
+/// scmsync roots at the root, like the single-match arm. The
+/// ambiguous-match arm reads it for every match to find the
+/// path they share.
+fn match_subdir(
+    obs: &ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<Option<String>, GeectlError> {
+    let meta = obs.package_meta_authenticated(project, package)?;
+    let scmsync = obs.package_scmsync_for_forward(meta.scmsync, project, package)?;
+    Ok(scmsync.as_deref().and_then(scmsync_subdir))
 }
 
 /// Whether a parsed scmsync URL tracks `branch`: the fragment
@@ -8640,6 +9023,1272 @@ please fix this</comment></comments>"#,
             .unwrap();
         assert_eq!(coords.project, "home:autogits_obs_staging_bot:perl:PR:1305");
         assert_eq!(coords.package, "perl-Font-TTF");
+    }
+
+    /// A pull-request JSON body for the tree-validation tests:
+    /// head `aaaa...` on the fork, base `bbbb...` on the base repo.
+    const TREE_PR_JSON: &str = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "validate me", "body": "A test PR body.", "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:validate-me", "ref": "validate-me", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+
+    const TREE_HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TREE_BASE_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// A spec carrying a third-party copyright holder.
+    const TREE_SPEC_WITH_HOLDER: &str = r#"# Copyright (c) 2024 Jane Packager <jane@example.com>
+#
+Name:           foo
+Version:        2.0
+License:        GPL-3.0-only
+Source0:        foo-2.0.tar.gz
+%changelog
+"#;
+
+    /// The same spec with the holder line dropped.
+    const TREE_SPEC_PLAIN: &str = r#"Name:           foo
+Version:        2.0
+License:        GPL-3.0-only
+Source0:        foo-2.0.tar.gz
+%changelog
+"#;
+
+    /// A spec whose tarball comes from a URL.
+    const TREE_SPEC_URL: &str = r#"Name:           foo
+Version:        2.0
+License:        GPL-3.0-only
+Source0:        https://example.com/foo-2.0.tar.gz
+%changelog
+"#;
+
+    /// The plain spec bumped to 2.1: the head side of a
+    /// version-bump submission.
+    const TREE_SPEC_PLAIN_21: &str = r#"Name:           foo
+Version:        2.1
+License:        GPL-3.0-only
+Source0:        foo-2.1.tar.gz
+%changelog
+"#;
+
+    /// The URL spec bumped to 2.1.
+    const TREE_SPEC_URL_21: &str = r#"Name:           foo
+Version:        2.1
+License:        GPL-3.0-only
+Source0:        https://example.com/foo-2.1.tar.gz
+%changelog
+"#;
+
+    /// The plain spec downgraded to 1.9: the head side of a
+    /// version-downgrade submission.
+    const TREE_SPEC_PLAIN_19: &str = r#"Name:           foo
+Version:        1.9
+License:        GPL-3.0-only
+Source0:        foo-1.9.tar.gz
+%changelog
+"#;
+
+    /// Two `.changes` entries claiming a downgrade to 1.9.
+    const TREE_CHANGES_DOWNGRADE: &str = r#"-------------------------------------------------------------------
+Sun Nov 23 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
+
+- Update to 1.9
+  * No user-visible changes
+
+-------------------------------------------------------------------
+Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
+
+- Initial package
+"#;
+
+    /// The base repo read for the OBS-arm tests: the default
+    /// branch is `main`, matching the PR's base ref, and the
+    /// clone URL is the scmsync URL the OBS target resolves from.
+    const TREE_REPO_JSON: &str = r#"{"owner": {"login": "openSUSE"}, "name": "geectl", "full_name": "openSUSE/geectl", "default_branch": "main", "private": false, "clone_url": "https://src.opensuse.org/openSUSE/geectl.git", "ssh_url": "gitea@src.opensuse.org:openSUSE/geectl.git"}"#;
+
+    /// The three-file package tree on one side with the 1.9
+    /// tarball: the head side of a downgrade submission.
+    fn package_tree_entries_19() -> [(&'static str, &'static str, &'static str); 3] {
+        [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+            (
+                "foo-1.9.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+            ),
+        ]
+    }
+
+    /// The Factory target over `with_obs_target_project`.
+    fn with_obs_target(http: FakeHttp, subdir: Option<&str>) -> FakeHttp {
+        with_obs_target_project(http, subdir, "openSUSE:Factory")
+    }
+
+    /// The repo read plus an ambiguous OBS target resolution:
+    /// two packages sync the PR's base repo and branch, so the
+    /// run degrades to a target-less run instead of aborting.
+    /// Layers onto a `tree_validation_http` client.
+    fn with_obs_ambiguous_target(http: FakeHttp) -> FakeHttp {
+        with_obs_ambiguous_target_subdirs(http, None, None)
+    }
+
+    /// The ambiguous target resolution with each match under its
+    /// own scmsync subdir: the shared path is preserved when
+    /// both agree, and the check skips when they differ.
+    fn with_obs_ambiguous_target_subdirs(
+        http: FakeHttp,
+        foo_subdir: Option<&str>,
+        bar_subdir: Option<&str>,
+    ) -> FakeHttp {
+        let meta_for = |project: &str, subdir: Option<&str>| {
+            let scmsync = match subdir {
+                Some(dir) => format!("https://src.opensuse.org/openSUSE/geectl?subdir={dir}#main"),
+                None => "https://src.opensuse.org/openSUSE/geectl#main".to_string(),
+            };
+            format!(
+                "<package name=\"geectl\" project=\"{project}\"><title>t</title><description>d</description><scmsync>{scmsync}</scmsync></package>"
+            )
+        };
+        http.with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl",
+            TREE_REPO_JSON,
+        )
+        .with_get(
+            "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2FopenSUSE%2Fgeectl%27%29",
+            "<collection matches=\"2\"><package name=\"geectl\" project=\"home:foo\"><title>t</title><description>d</description></package><package name=\"geectl\" project=\"home:bar\"><title>t</title><description>d</description></package></collection>",
+        )
+        .with_get(
+            "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:foo/geectl/_meta",
+            &meta_for("home:foo", foo_subdir),
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:bar/geectl/_meta",
+            &meta_for("home:bar", bar_subdir),
+        )
+    }
+
+    /// The repo read plus the OBS target resolution for the
+    /// `{project}/foo` package synced from the PR's base repo,
+    /// with the scmsync subdir when `subdir` is given. Layers
+    /// onto a `tree_validation_http` client.
+    fn with_obs_target_project(http: FakeHttp, subdir: Option<&str>, project: &str) -> FakeHttp {
+        let scmsync = match subdir {
+            Some(dir) => format!("https://src.opensuse.org/openSUSE/geectl?subdir={dir}"),
+            None => "https://src.opensuse.org/openSUSE/geectl".to_string(),
+        };
+        http.with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl",
+            TREE_REPO_JSON,
+        )
+        .with_get(
+            "https://api.opensuse.org/search/package?match=starts-with%28scmsync%2C%27https%3A%2F%2Fsrc.opensuse.org%2FopenSUSE%2Fgeectl%27%29",
+            &format!(
+                "<collection matches=\"1\"><package name=\"foo\" project=\"{project}\"><title>foo</title></package></collection>"
+            ),
+        )
+        .with_get(
+            "https://api.opensuse.org/search/package?match=%40name%3D%27geectl%27",
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
+            &format!("https://api.opensuse.org/source/{project}/foo/_meta"),
+            &format!(
+                "<package name=\"foo\" project=\"{project}\"><scmsync>{scmsync}</scmsync></package>"
+            ),
+        )
+    }
+
+    /// One `.changes` entry: the initial package.
+    const TREE_CHANGES_ONE: &str = r#"-------------------------------------------------------------------
+Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
+
+- Initial package
+"#;
+
+    /// Two `.changes` entries: an update on top of the initial one.
+    const TREE_CHANGES_TWO: &str = r#"-------------------------------------------------------------------
+Mon Nov 23 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
+
+- Update to 2.1
+  * No user-visible changes
+
+-------------------------------------------------------------------
+Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
+
+- Initial package
+"#;
+
+    /// A tree JSON body over the given entries: `path`, `type`,
+    /// `sha` triples, in server order. Every entry reads as a
+    /// regular file; the modes variant covers other modes.
+    fn tree_json(entries: &[(&str, &str, &str)], truncated: bool) -> String {
+        let with_modes: Vec<(&str, &str, &str, &str)> = entries
+            .iter()
+            .map(|(path, entry_type, sha)| (*path, *entry_type, *sha, "100644"))
+            .collect();
+        tree_json_modes(&with_modes, truncated)
+    }
+
+    /// A tree JSON body over the given entries: `path`, `type`,
+    /// `sha`, `mode` quadruples, in server order.
+    fn tree_json_modes(entries: &[(&str, &str, &str, &str)], truncated: bool) -> String {
+        let mut body =
+            String::from("{\"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"tree\": [");
+        for (index, (path, entry_type, sha, mode)) in entries.iter().enumerate() {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(
+                "{{\"path\": \"{path}\", \"mode\": \"{mode}\", \"type\": \"{entry_type}\", \"sha\": \"{sha}\"}}"
+            ));
+        }
+        body.push_str(&format!("], \"truncated\": {truncated}}}"));
+        body
+    }
+
+    /// A blob JSON body over the given text: the blob SHA, the
+    /// base64 content, and the `base64` encoding, like Gitea
+    /// answers.
+    fn blob_json(sha: &str, content: &str) -> String {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(content);
+        format!(
+            "{{\"sha\": \"{sha}\", \"size\": {}, \"content\": \"{encoded}\", \"encoding\": \"base64\"}}",
+            content.len()
+        )
+    }
+
+    /// A fake HTTP client answering the PR read and the two
+    /// non-recursive tree reads, plus the blob reads for the
+    /// given (path, blob SHA, content) triples on each side.
+    /// The path names the file for the reader; the blob SHA
+    /// names the read.
+    fn tree_validation_http(
+        head_tree: &str,
+        head_files: &[(&str, &str, &str)],
+        base_tree: &str,
+        base_files: &[(&str, &str, &str)],
+    ) -> FakeHttp {
+        let mut http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            TREE_PR_JSON,
+        );
+        http = http.with_get(
+            &format!(
+                "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{TREE_HEAD_SHA}"
+            ),
+            head_tree,
+        );
+        for (_path, sha, content) in head_files {
+            http = http.with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/blobs/{sha}"
+                ),
+                &blob_json(sha, content),
+            );
+        }
+        http = http.with_get(
+            &format!(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{TREE_BASE_SHA}"
+            ),
+            base_tree,
+        );
+        for (_path, sha, content) in base_files {
+            http = http.with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/blobs/{sha}"),
+                &blob_json(sha, content),
+            );
+        }
+        http
+    }
+
+    /// The three-file package tree on one side: the spec, the
+    /// changes file, and the tarball by name.
+    fn package_tree_entries_21() -> [(&'static str, &'static str, &'static str); 3] {
+        [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+            (
+                "foo-2.1.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+            ),
+        ]
+    }
+
+    /// The three-file package tree on one side: the spec, the
+    /// changes file, and the tarball by name.
+    fn package_tree_entries() -> [(&'static str, &'static str, &'static str); 3] {
+        [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+            (
+                "foo-2.0.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+            ),
+        ]
+    }
+
+    #[test]
+    fn validate_gitea_warns_on_a_dropped_copyright_holder() {
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_WITH_HOLDER,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert_eq!(validation.head_sha, TREE_HEAD_SHA);
+        assert_eq!(validation.base_sha, TREE_BASE_SHA);
+        assert!(validation.target_project.is_none());
+        assert!(validation.target_package.is_none());
+        assert!(
+            validation
+                .report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "copyright-holder-removed"),
+            "the dropped holder is reported: {:?}",
+            validation.report.findings
+        );
+    }
+
+    #[test]
+    fn validate_gitea_refuses_an_unresolved_source_entry() {
+        let head_entries: [(&str, &str, &str); 2] = [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+        ];
+        let http = tree_validation_http(
+            &tree_json(&head_entries, false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Fail);
+        assert!(
+            validation
+                .report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "source-entry-unresolved"),
+            "the missing tarball is reported: {:?}",
+            validation.report.findings
+        );
+    }
+
+    #[test]
+    fn validate_gitea_passes_a_clean_pair() {
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert!(
+            validation.report.findings.is_empty(),
+            "a clean pair has no findings: {:?}",
+            validation.report.findings
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_linked_package() {
+        let head_entries: [(&str, &str, &str); 1] =
+            [("_link", "blob", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")];
+        let http = tree_validation_http(
+            &tree_json(&head_entries, false),
+            &[],
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(validation.report.findings.is_empty());
+        assert_eq!(
+            validation.report.skipped,
+            vec!["skipped: git-tree check: link expansion needs OBS".to_string()]
+        );
+    }
+
+    #[test]
+    fn validate_gitea_refuses_a_truncated_tree() {
+        let mut http = tree_validation_http(
+            &tree_json(&[], true),
+            &[],
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        );
+        // The walk follows pagination: ten truncated pages in a
+        // row reach the page bound, and only then is the listing
+        // refused as incomplete.
+        for page in 2..=10 {
+            http = http.with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{TREE_HEAD_SHA}?page={page}"
+                ),
+                &tree_json(&[], true),
+            );
+        }
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("truncated"), "{err}");
+    }
+
+    #[test]
+    fn validate_gitea_reports_source_urls_skipped_without_a_committed_md5() {
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_URL_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_URL,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert!(
+            validation.report.findings.is_empty(),
+            "a URL source with no downloader is no finding: {:?}",
+            validation.report.findings
+        );
+        assert!(
+            validation
+                .report
+                .skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: no committed md5: foo-2.1.tar.gz"),
+            "the uncheckable download is reported skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_resolves_the_target_through_obs() {
+        let http = with_obs_target(
+            tree_validation_http(
+                &tree_json(&package_tree_entries_21(), false),
+                &[
+                    (
+                        "foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN_21,
+                    ),
+                    (
+                        "foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_TWO,
+                    ),
+                ],
+                &tree_json(&package_tree_entries(), false),
+                &[
+                    (
+                        "foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN,
+                    ),
+                    (
+                        "foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_ONE,
+                    ),
+                ],
+            ),
+            None,
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert_eq!(
+            validation.target_project.as_deref(),
+            Some("openSUSE:Factory")
+        );
+        assert_eq!(validation.target_package.as_deref(), Some("foo"));
+        // The target kind is wired: the version-downgrade guard no
+        // longer reports "no submission target known".
+        assert!(
+            !validation
+                .report
+                .skipped
+                .iter()
+                .any(|line| line.contains("no submission target known")),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_refuses_a_downgrade_when_the_target_is_known() {
+        let http = with_obs_target_project(
+            tree_validation_http(
+                &tree_json(&package_tree_entries_19(), false),
+                &[
+                    (
+                        "foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN_19,
+                    ),
+                    (
+                        "foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_DOWNGRADE,
+                    ),
+                ],
+                &tree_json(&package_tree_entries(), false),
+                &[
+                    (
+                        "foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN,
+                    ),
+                    (
+                        "foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_ONE,
+                    ),
+                ],
+            ),
+            None,
+            "openSUSE:Leap:16.0",
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Fail);
+        assert!(
+            validation
+                .report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "version-downgrade"),
+            "findings: {:?}",
+            validation.report.findings
+        );
+    }
+
+    #[test]
+    fn validate_gitea_roots_at_the_scmsync_subdir() {
+        // The walk: each commit tree lists the subdir directory,
+        // and the subdir trees list the package files
+        // root-relative — the recursive read is gone, so the
+        // prefixed paths only name the blob reads now.
+        let subdir = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let http = with_obs_target(
+            tree_validation_http(
+                &tree_json(&[("000release-packages", "tree", subdir)], false),
+                &[
+                    (
+                        "000release-packages/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN_21,
+                    ),
+                    (
+                        "000release-packages/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_TWO,
+                    ),
+                ],
+                &tree_json(&[("000release-packages", "tree", subdir)], false),
+                &[
+                    (
+                        "000release-packages/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN,
+                    ),
+                    (
+                        "000release-packages/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_ONE,
+                    ),
+                ],
+            ),
+            Some("000release-packages"),
+        )
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries_21(), false),
+        )
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries(), false),
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert_eq!(
+            validation.target_project.as_deref(),
+            Some("openSUSE:Factory")
+        );
+        assert_eq!(validation.target_package.as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn validate_gitea_treats_an_empty_base_tree_as_a_first_submission() {
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json(&[], false),
+            &[],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert_eq!(validation.base_sha, TREE_BASE_SHA);
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_package_with_no_spec_at_the_root() {
+        let entries = [(
+            "README.md",
+            "blob",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        )];
+        let http = tree_validation_http(
+            &tree_json(&entries, false),
+            &[],
+            &tree_json(&entries, false),
+            &[],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: git-tree check: no spec file at the package root — the package lives in a subdirectory; configure OBS so the target resolves"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_head_with_no_spec_without_reading_the_base() {
+        // The base tree is never stubbed: a read of it fails the
+        // run, so the test passes only when the head no-spec
+        // skips before the base read.
+        let entries = [(
+            "README.md",
+            "blob",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        )];
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                TREE_PR_JSON,
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{TREE_HEAD_SHA}"
+                ),
+                &tree_json(&entries, false),
+            );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: git-tree check: no spec file at the package root — the package lives in a subdirectory; configure OBS so the target resolves"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_linked_base_package() {
+        let base_entries = [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+            ("_link", "blob", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+        ];
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json(&base_entries, false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation
+                .report
+                .skipped
+                .iter()
+                .any(|line| line == "skipped: git-tree check: link expansion needs OBS"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_degrades_on_an_ambiguous_target() {
+        // Two OBS packages sync the repo and branch: the target
+        // stays unresolved, the run reports it as a skip, and the
+        // target-independent rules still judge the trees.
+        let http = with_obs_ambiguous_target(tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        ));
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert!(validation.target_project.is_none());
+        assert!(validation.target_package.is_none());
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: target-relative rules: more than one OBS package is synced from https://src.opensuse.org/openSUSE/geectl#main: home:foo/geectl, home:bar/geectl; the target is unresolved, so target-dependent rules stay quiet"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_roots_an_ambiguous_target_at_the_shared_subdir() {
+        // Two OBS packages sync the repo and branch under the
+        // same subdir: the target stays unresolved, but the views
+        // root at the shared path instead of the repo root — a
+        // verdict over the root could describe a different
+        // package.
+        let subdir = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let http = with_obs_ambiguous_target_subdirs(
+            tree_validation_http(
+                &tree_json(&[("000release-packages", "tree", subdir)], false),
+                &[
+                    (
+                        "000release-packages/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN_21,
+                    ),
+                    (
+                        "000release-packages/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_TWO,
+                    ),
+                ],
+                &tree_json(&[("000release-packages", "tree", subdir)], false),
+                &[
+                    (
+                        "000release-packages/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN,
+                    ),
+                    (
+                        "000release-packages/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_ONE,
+                    ),
+                ],
+            ),
+            Some("000release-packages"),
+            Some("000release-packages"),
+        )
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries_21(), false),
+        )
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries(), false),
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert!(validation.target_project.is_none());
+        assert!(validation.target_package.is_none());
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: target-relative rules: more than one OBS package is synced from https://src.opensuse.org/openSUSE/geectl#main: home:foo/geectl, home:bar/geectl; the target is unresolved, so target-dependent rules stay quiet"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_an_ambiguous_target_path() {
+        // Two OBS packages sync the repo and branch under
+        // different subdirs: the path itself is ambiguous, so
+        // the check skips before any tree is read — no tree stub
+        // exists, so a read of one would fail the run.
+        let http = with_obs_ambiguous_target_subdirs(
+            FakeHttp::new().with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                TREE_PR_JSON,
+            ),
+            Some("000release-packages"),
+            None,
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: git-tree check: more than one OBS package is synced from https://src.opensuse.org/openSUSE/geectl#main and they disagree on the package path: home:foo/geectl (subdir 000release-packages), home:bar/geectl (repo root); the target is unresolved and the package path is ambiguous, so the check skips rather than judging the wrong files"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_symlinked_head_spec() {
+        // The symlinked spec has no blob stub: the run must skip
+        // without ever reading its content.
+        let head_entries = [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "120000",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+                "100644",
+            ),
+            (
+                "foo-2.0.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+                "100644",
+            ),
+        ];
+        let http = tree_validation_http(
+            &tree_json_modes(&head_entries, false),
+            &[(
+                "foo.changes",
+                "cccccccccccccccccccccccccccccccccccccccc",
+                TREE_CHANGES_ONE,
+            )],
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: git-tree check: foo.spec is a symlink — link text is not a spec or changelog, so the check cannot read it"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_symlinked_base_spec() {
+        // The symlinked base spec has no blob stub: the run must
+        // skip without ever reading its content, exactly like
+        // the head side.
+        let base_entries = [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "120000",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+                "100644",
+            ),
+            (
+                "foo-2.0.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+                "100644",
+            ),
+        ];
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json_modes(&base_entries, false),
+            &[(
+                "foo.changes",
+                "cccccccccccccccccccccccccccccccccccccccc",
+                TREE_CHANGES_ONE,
+            )],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: git-tree check: foo.spec is a symlink — link text is not a spec or changelog, so the check cannot read it"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_linked_head_without_reading_the_base() {
+        // The base tree is never stubbed: a read of it fails the
+        // run, so the test passes only when the head link skips
+        // before the base read.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                TREE_PR_JSON,
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{TREE_HEAD_SHA}"
+                ),
+                &tree_json(
+                    &[(
+                        "_link",
+                        "blob",
+                        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    )],
+                    false,
+                ),
+            );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation
+                .report
+                .skipped
+                .iter()
+                .any(|line| line == "skipped: git-tree check: link expansion needs OBS"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_treats_an_added_subdir_as_a_first_submission() {
+        // The base tree names no such directory: the base side is
+        // the empty view, so the head validates against no base —
+        // a PR that adds the package directory under a scmsync
+        // subdir.
+        let subdir = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let http = with_obs_target(
+            tree_validation_http(
+                &tree_json(&[("000release-packages", "tree", subdir)], false),
+                &[
+                    (
+                        "000release-packages/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN_21,
+                    ),
+                    (
+                        "000release-packages/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_TWO,
+                    ),
+                ],
+                &tree_json(&[], false),
+                &[],
+            ),
+            Some("000release-packages"),
+        )
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries_21(), false),
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert_eq!(
+            validation.target_project.as_deref(),
+            Some("openSUSE:Factory")
+        );
+        assert_eq!(validation.target_package.as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn validate_gitea_refuses_an_obs_handle() {
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .validate_gitea(&obs_ref())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
     }
 
     #[test]
