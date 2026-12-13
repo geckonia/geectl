@@ -78,6 +78,10 @@ pub enum ErrorKind {
     /// username/password pair, or a token) and retries — not a
     /// malformed configuration, which stays `ConfigError`.
     MissingCredentials,
+    /// The server answered 429: it is throttling requests, not
+    /// failing — a retry after a wait may succeed, unlike a
+    /// server fault, which stays `ServerError`.
+    RateLimited,
     /// Credentials are configured for the default instance but the
     /// call targets another instance, and default credentials are
     /// never forwarded: a distinct, actionable state — the caller
@@ -207,6 +211,7 @@ impl ErrorKind {
             ErrorKind::TlsError => "tls_error",
             ErrorKind::ConfigError => "config_error",
             ErrorKind::MissingCredentials => "missing_credentials",
+            ErrorKind::RateLimited => "rate_limited",
             ErrorKind::CredentialsNotForwarded => "credentials_not_forwarded",
             ErrorKind::InternalError => "internal_error",
             ErrorKind::BuildFailed => "build_failed",
@@ -266,6 +271,7 @@ impl ErrorKind {
             ErrorKind::TlsError => "TLS verification failed",
             ErrorKind::ConfigError => "the configuration is invalid",
             ErrorKind::MissingCredentials => "no credentials are configured",
+            ErrorKind::RateLimited => "the server is rate-limiting requests",
             ErrorKind::CredentialsNotForwarded => {
                 "the configured credentials belong to another instance and are never forwarded"
             }
@@ -348,6 +354,9 @@ impl ErrorKind {
             }
             ErrorKind::MissingCredentials => {
                 "configure credentials and retry"
+            }
+            ErrorKind::RateLimited => {
+                "wait and retry"
             }
             ErrorKind::CredentialsNotForwarded => {
                 "configure credentials for this instance — an [instances] entry, or the instance's own variables — never the default instance's"
@@ -458,6 +467,7 @@ impl ErrorKind {
             ErrorKind::TlsError => 8,
             ErrorKind::ConfigError => 9,
             ErrorKind::MissingCredentials => 51,
+            ErrorKind::RateLimited => 52,
             ErrorKind::CredentialsNotForwarded => 50,
             ErrorKind::AlreadyExists => 10,
             ErrorKind::FiledForeignDuplicate => 47,
@@ -516,6 +526,7 @@ impl ErrorKind {
             ErrorKind::TlsError,
             ErrorKind::ConfigError,
             ErrorKind::MissingCredentials,
+            ErrorKind::RateLimited,
             ErrorKind::CredentialsNotForwarded,
             ErrorKind::InternalError,
             ErrorKind::BuildFailed,
@@ -971,7 +982,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 47);
+        assert_eq!(ErrorKind::all().len(), 48);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

@@ -1215,7 +1215,8 @@ impl UreqClient {
                                 "mirror at {} redirected without a Location header",
                                 sanitize_url_for_error(url),
                             ),
-                        ));
+                        )
+                        .with_status(status));
                     };
                     return Ok(MirrorHop::Redirect(location.to_string()));
                 }
@@ -1985,9 +1986,15 @@ fn status_action(code: u16, safe_url: &str, summary: Option<&str>) -> StatusActi
             ErrorKind::NotFound,
             format!("{safe_url} returned 410{suffix}"),
         )),
-        // 429 and 5xx are transient: the server is telling us to wait,
-        // or is itself at fault.
-        429 | 500..=599 => StatusAction::Retry(GeectlError::new(
+        // 429 is the server telling us to slow down: retry it as
+        // a rate limit, not as a server fault, so a caller can
+        // match the throttling specifically.
+        429 => StatusAction::Retry(GeectlError::new(
+            ErrorKind::RateLimited,
+            format!("{safe_url} returned 429{suffix}"),
+        )),
+        // 5xx are transient: the server is itself at fault.
+        500..=599 => StatusAction::Retry(GeectlError::new(
             ErrorKind::ServerError,
             format!("{safe_url} returned {code}{suffix}"),
         )),
@@ -2236,7 +2243,8 @@ fn open_event_stream(
                 sanitize_url_for_error(url),
                 status.as_u16()
             ),
-        ));
+        )
+        .with_status(status.as_u16()));
     }
     let content_type = response
         .headers()
@@ -3318,9 +3326,9 @@ mod tests {
         assert!(
             matches!(status_action(409, "u", None), StatusAction::Return(e) if e.kind() == ErrorKind::AlreadyExists)
         );
-        // 429 and 5xx are transient: retry as ServerError.
+        // 429 retries as a rate limit, 5xx as a server fault.
         assert!(
-            matches!(status_action(429, "u", None), StatusAction::Retry(e) if e.kind() == ErrorKind::ServerError)
+            matches!(status_action(429, "u", None), StatusAction::Retry(e) if e.kind() == ErrorKind::RateLimited)
         );
         assert!(
             matches!(status_action(500, "u", None), StatusAction::Retry(e) if e.kind() == ErrorKind::ServerError)
@@ -3850,14 +3858,15 @@ mod tests {
 
     #[test]
     fn post_json_does_not_retry_transient_failures() {
-        // A 429 or a 500 must surface as ServerError after exactly
-        // one attempt: post_json is documented single-attempt, and a
-        // retried POST could create the resource twice.
+        // A 429 or a 500 must surface after exactly one attempt:
+        // post_json is documented single-attempt, and a retried
+        // POST could create the resource twice. The kind stays
+        // specific: a 429 is a rate limit, a 500 a server fault.
         let client = UreqClient::with_auth(Timeout::default(), None).unwrap();
-        for status in [429, 500] {
+        for (status, kind) in [(429, ErrorKind::RateLimited), (500, ErrorKind::ServerError)] {
             let server = CountingServer::serve_status("error", status);
             let err = client.post_json(&server.url(), "{}").unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::ServerError, "status {status}");
+            assert_eq!(err.kind(), kind, "status {status}");
             assert_eq!(server.hits(), 1, "status {status}: exactly one attempt");
         }
     }
@@ -5886,7 +5895,7 @@ mod tests {
                 429,
                 "Too many requests",
                 "<status code=\"429\"><summary>Too many requests</summary></status>",
-                ErrorKind::ServerError,
+                ErrorKind::RateLimited,
             ),
             (
                 503,
