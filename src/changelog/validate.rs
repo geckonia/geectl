@@ -1,20 +1,20 @@
 //! The validation rules over a package snapshot.
 //!
-//! SpecHasChangesFile, SubmissionCarriesEntry, SpecHasChangelog and
-//! PatchesMentionedInChangelog are the `factory-auto` bot (`check_source.py`,
-//! `detect_mentioned_patches`); EntrySequence, ChangesFileBelongsToPackage,
-//! FilesReferencedInSpec and VersionTag the source validator service;
-//! EntryNeedsDetail, LicenseMatchesSpec, ChangesFileFormat, BugReferences,
-//! UpstreamReleases, EntryAuthorMatchesSubmitter, SpecChangeCoverage and
-//! EntryClaimsMatchDiff the review-team rules. EntryNeedsDetail is a heuristic,
-//! the rest are exact. UpstreamReleases is a port of the skill's
+//! spec-has-changes-file, submission-carries-entry, spec-has-changelog and
+//! patches-mentioned-in-changelog are the `factory-auto` bot (`check_source.py`,
+//! `detect_mentioned_patches`); entry-sequence, changes-file-belongs-to-package,
+//! files-referenced-in-spec and version-tag the source validator service;
+//! entry-needs-detail, license-matches-spec, changes-file-format, bug-references,
+//! upstream-releases, entry-author-matches-submitter, spec-change-coverage and
+//! entry-claims-match-diff the review-team rules. entry-needs-detail is a heuristic,
+//! the rest are exact. upstream-releases is a port of the skill's
 //! `changes-range.py`, simplified where the script prints an undated release as
 //! `None`: here it prints `release`. Where a rule is already owned by the packaging
 //! skill, the rule text here stays minimal and the skill file owns the detail:
 //! format and content in `changelog-rules.md`, mechanics in
 //! `changelog-entry.md`, the mechanical gates in `changes-lint.sh` /
-//! `changes-guard.sh` / `changes-patches.sh` — the PatchesMentionedInChangelog,
-//! ChangesFileFormat and BugReferences checks below are ports of those scripts,
+//! `changes-guard.sh` / `changes-patches.sh` — the patches-mentioned-in-changelog,
+//! changes-file-format and bug-references checks below are ports of those scripts,
 //! simplified where the full script carries attribution logic no deterministic layer
 //! needs (the simplifications are named at each check).
 //!
@@ -55,32 +55,32 @@ pub enum Rule {
 }
 
 impl Rule {
-    /// The id printed in findings (the descriptive rule name).
+    /// The id printed in findings, kebab-case like the other validators' ids.
     pub fn id(self) -> &'static str {
         match self {
-            Rule::SpecHasChangesFile => "SpecHasChangesFile",
-            Rule::SubmissionCarriesEntry => "SubmissionCarriesEntry",
-            Rule::SpecHasChangelog => "SpecHasChangelog",
-            Rule::PatchesMentionedInChangelog => "PatchesMentionedInChangelog",
-            Rule::EntrySequence => "EntrySequence",
-            Rule::ChangesFileBelongsToPackage => "ChangesFileBelongsToPackage",
-            Rule::FilesReferencedInSpec => "FilesReferencedInSpec",
-            Rule::VersionTag => "VersionTag",
-            Rule::EntryNeedsDetail => "EntryNeedsDetail",
-            Rule::LicenseMatchesSpec => "LicenseMatchesSpec",
-            Rule::ChangesFileFormat => "ChangesFileFormat",
-            Rule::BugReferences => "BugReferences",
-            Rule::UpstreamReleases => "UpstreamReleases",
-            Rule::EntryAuthorMatchesSubmitter => "EntryAuthorMatchesSubmitter",
-            Rule::SpecChangeCoverage => "SpecChangeCoverage",
-            Rule::EntryClaimsMatchDiff => "EntryClaimsMatchDiff",
+            Rule::SpecHasChangesFile => "spec-has-changes-file",
+            Rule::SubmissionCarriesEntry => "submission-carries-entry",
+            Rule::SpecHasChangelog => "spec-has-changelog",
+            Rule::PatchesMentionedInChangelog => "patches-mentioned-in-changelog",
+            Rule::EntrySequence => "entry-sequence",
+            Rule::ChangesFileBelongsToPackage => "changes-file-belongs-to-package",
+            Rule::FilesReferencedInSpec => "files-referenced-in-spec",
+            Rule::VersionTag => "version-tag",
+            Rule::EntryNeedsDetail => "entry-needs-detail",
+            Rule::LicenseMatchesSpec => "license-matches-spec",
+            Rule::ChangesFileFormat => "changes-file-format",
+            Rule::BugReferences => "bug-references",
+            Rule::UpstreamReleases => "upstream-releases",
+            Rule::EntryAuthorMatchesSubmitter => "entry-author-matches-submitter",
+            Rule::SpecChangeCoverage => "spec-change-coverage",
+            Rule::EntryClaimsMatchDiff => "entry-claims-match-diff",
         }
     }
 }
 
 /// One finding: the rule, the file, the 1-based line (0 when the
 /// finding is about the file as a whole), and the message. A
-/// descending-order EntrySequence also carries the upper entry's header line
+/// descending-order entry-sequence also carries the upper entry's header line
 /// (`upper_line`); every other finding leaves it `None`, so the
 /// gate reads the attribution structurally and never parses the
 /// message.
@@ -90,7 +90,7 @@ pub struct Finding {
     pub file: String,
     pub line: usize,
     pub message: String,
-    /// For a descending-order EntrySequence finding, the header line of the
+    /// For a descending-order entry-sequence finding, the header line of the
     /// upper entry of the pair — the entry the added entry is dated
     /// against. `None` for every other finding.
     pub upper_line: Option<usize>,
@@ -120,7 +120,7 @@ impl ValidationReport {
 /// A package directory: file name to text content. Content is
 /// carried only for `.spec` and `.changes` files (UTF-8 lossy);
 /// every other file maps to `""` — it is present by name only, which
-/// is all FilesReferencedInSpec needs, and a source tarball is never read into memory
+/// is all files-referenced-in-spec needs, and a source tarball is never read into memory
 /// as text. Only top-level regular files; hidden files (`.`-prefixed)
 /// are skipped by the directory reader.
 #[derive(Debug, Clone, Default)]
@@ -168,11 +168,11 @@ impl PackageSnapshot {
                 continue;
             }
             // Only .spec and .changes files are ever parsed; every
-            // other file is needed by name alone (FilesReferencedInSpec), so its content
+            // other file is needed by name alone (files-referenced-in-spec), so its content
             // stays empty — a source tarball must not be read into
             // memory as text. A `.changes` file is normalized at
             // load (the whole-file normalization `generate --write`
-            // applies), so ChangesFileFormat compares what the target holds after
+            // applies), so changes-file-format compares what the target holds after
             // that normalization instead of a lossy re-decode: a
             // Latin-1 entry and its UTF-8 twin read as the same
             // entry. A `.spec` file is UTF-8 and keeps the lossy
@@ -221,7 +221,7 @@ impl PackageSnapshot {
     /// and the write path must land on the real file, not a
     /// synthesized lowercase twin — else the spec stem with
     /// `.changes`, the fallback the generate leaf and the
-    /// SubmissionCarriesEntry file both use.
+    /// submission-carries-entry file both use.
     pub fn first_spec_changes_name(&self) -> Option<String> {
         let spec = self.first_spec_name()?;
         let wanted = stem(spec, ".spec");
@@ -256,44 +256,44 @@ impl PackageSnapshot {
 
 /// Options for [`validate`].
 pub struct ValidateOptions<'a> {
-    /// Newest N entries to lint for format (ChangesFileFormat), and the number of
+    /// Newest N entries to lint for format (changes-file-format), and the number of
     /// new entries the submission may carry vs the target. Default 1:
     /// one entry per SR.
     pub entries: usize,
     /// The extracted upstream NEWS section for the new version, when
-    /// the tarball has one. `None` means no news was found — the EntryNeedsDetail
+    /// the tarball has one. `None` means no news was found — the entry-needs-detail
     /// finding then says nothing about upstream news, only that the
     /// entry carries no summary of the changes. Whether NEWS exists
     /// only changes the message, never whether the rule fires: the
     /// author, not NEWS, decides there is nothing to say.
     pub news_section: Option<&'a str>,
-    /// The upstream release list for the UpstreamReleases rule, fetched by the
+    /// The upstream release list for the upstream-releases rule, fetched by the
     /// caller. `None` means the caller did not fetch one — the rule
     /// is skipped with a reason, never passed silently.
     pub releases: Option<UpstreamReleases>,
-    /// The resolved submitter identity (`Name <email>`) for the EntryAuthorMatchesSubmitter
+    /// The resolved submitter identity (`Name <email>`) for the entry-author-matches-submitter
     /// author check. `None` means no identity resolved — the rule
     /// is skipped with a reason, never passed silently.
     pub expected_author: Option<&'a str>,
     /// A downgrade is allowed on this target (Tumbleweed): the
-    /// UpstreamReleases OLDER finding is skipped with a reason
+    /// upstream-releases OLDER finding is skipped with a reason
     /// instead of refusing. Default false — a release target, or
     /// an unknown one, refuses a downgrade as before.
     pub downgrade_allowed: bool,
     /// The version validator owns the downgrade verdict on this
-    /// target (a known release target): the UpstreamReleases OLDER
+    /// target (a known release target): the upstream-releases OLDER
     /// finding is skipped with a reason instead of refusing, so
     /// one downgrade is never refused twice. Default false — the
     /// standalone leaf keeps refusing OLDER unless the caller
     /// defers it.
     pub downgrade_deferred: bool,
-    /// Ignored: the EntryNeedsDetail rule reads `news_section` only. Kept so code
+    /// Ignored: the entry-needs-detail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
-    #[deprecated = "ignored; the EntryNeedsDetail rule reads `news_section` only"]
+    #[deprecated = "ignored; the entry-needs-detail rule reads `news_section` only"]
     pub tarball_present: bool,
-    /// Ignored: the EntryNeedsDetail rule reads `news_section` only. Kept so code
+    /// Ignored: the entry-needs-detail rule reads `news_section` only. Kept so code
     /// constructing this struct with the field keeps compiling.
-    #[deprecated = "ignored; the EntryNeedsDetail rule reads `news_section` only"]
+    #[deprecated = "ignored; the entry-needs-detail rule reads `news_section` only"]
     pub news_lookup_failed: bool,
 }
 
@@ -359,7 +359,7 @@ fn stem<'a>(file: &'a str, suffix: &str) -> &'a str {
     // The suffix match is case-insensitive: `spec_names` /
     // `changes_names` already collect `FOO.SPEC` / `FOO.CHANGES`,
     // so the stem of such a file must drop its suffix too —
-    // otherwise SpecHasChangesFile wants a literal
+    // otherwise spec-has-changes-file wants a literal
     // `FOO.SPEC.changes` for a `FOO.SPEC` file. The cut uses
     // `get`, never indexing: a non-ASCII name whose suffix-length
     // cut lands mid-character keeps its suffix instead of panicking.
@@ -375,7 +375,7 @@ fn is_patch_file(name: &str) -> bool {
 }
 
 /// The LCS table is capped: past this many cells the diff falls back
-/// to a count-aware set diff (PatchesMentionedInChangelog only needs membership with
+/// to a count-aware set diff (patches-mentioned-in-changelog only needs membership with
 /// multiplicity, not hunk structure). A `.changes` file pair past
 /// the cap is already absurd; the table would be O(n*m) time and
 /// memory with no bound.
@@ -415,15 +415,15 @@ fn count_diff(from: &[String], to: &[String]) -> Vec<String> {
 
 /// Line-based diff: the added lines (in `new` only) and the removed
 /// lines (in `old` only), via a longest-common-subsequence table.
-/// Only membership with multiplicity matters for PatchesMentionedInChangelog, not hunk
+/// Only membership with multiplicity matters for patches-mentioned-in-changelog, not hunk
 /// structure: a line twice in `new` and once in `old` is one
-/// addition, and the fallback must match the LCS path there, or PatchesMentionedInChangelog
+/// addition, and the fallback must match the LCS path there, or patches-mentioned-in-changelog
 /// misfires on long-lived `.changes` files that reach the cap.
 /// (The two paths still split whenever line order prevents matching
 /// all shared copies — a pure reorder is the simplest case, but any
 /// reorder mixed with additions or removals splits them too. The
 /// fallback's set is always a subset of the LCS set, so past the cap
-/// PatchesMentionedInChangelog can only gain findings, never lose them.)
+/// patches-mentioned-in-changelog can only gain findings, never lose them.)
 fn diff_added_removed(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
     let n = old.len();
     let m = new.len();
@@ -504,7 +504,7 @@ pub fn validate(
         .flat_map(|spec| spec.sources.iter().cloned())
         .collect();
 
-    // SpecHasChangesFile: every spec has a matching `<name>.changes` file.
+    // spec-has-changes-file: every spec has a matching `<name>.changes` file.
     for spec_name in local.spec_names() {
         let wanted = stem(spec_name, ".spec");
         if !local.has_changes_for_spec(spec_name) {
@@ -518,7 +518,7 @@ pub fn validate(
         }
     }
 
-    // SpecHasChangelog: every spec contains a `%changelog` line. VersionTag: `Version:` is
+    // spec-has-changelog: every spec contains a `%changelog` line. version-tag: `Version:` is
     // present and a single token (leading whitespace before the tag is skipped, like rpm).
     for (spec_name, spec) in &parsed.specs {
         if !spec.has_changelog {
@@ -554,15 +554,15 @@ pub fn validate(
         }
     }
 
-    // ChangesFileBelongsToPackage: every `.changes` file matches a subpackage or is referenced
-    // as a `Source:` in the spec. The Source: comparison is the FilesReferencedInSpec
+    // changes-file-belongs-to-package: every `.changes` file matches a subpackage or is referenced
+    // as a `Source:` in the spec. The Source: comparison is the files-referenced-in-spec
     // glob (`%{...}` is a wildcard), over the value's basename, so a
     // macro or URL source exempts its `.changes` file too. The
     // package-name comparison is the same glob: a `Name:` built from
     // macros (a `_multibuild` flavor suffix, `%{origname}%{psuffix}`)
     // matches the `.changes` stem its macros expand to, and is never
     // failed over a macro the leaf cannot resolve — a macro-built
-    // name wildcards, so ChangesFileBelongsToPackage cannot judge a stray `.changes` file for
+    // name wildcards, so changes-file-belongs-to-package cannot judge a stray `.changes` file for
     // such a package, and does not try.
     for changes_name in local.changes_names() {
         let name = stem(changes_name, ".changes");
@@ -587,7 +587,7 @@ pub fn validate(
         }
     }
 
-    // FilesReferencedInSpec: every file in the directory is referenced in the spec as a
+    // files-referenced-in-spec: every file in the directory is referenced in the spec as a
     // source or a patch. The exemption set is the shared one in
     // `super::files`: the server source validator's skip list plus
     // geectl's established exemptions, so the rule cannot drift from
@@ -621,7 +621,7 @@ pub fn validate(
         }
     }
 
-    // EntrySequence (file-global) and ChangesFileFormat (newest N entries, plus the file
+    // entry-sequence (file-global) and changes-file-format (newest N entries, plus the file
     // ending), per `.changes` file.
     for (changes_name, file) in &parsed.changes {
         check_sequence(changes_name, file, &mut report);
@@ -695,7 +695,7 @@ pub fn validate(
         }
     }
 
-    // EntryAuthorMatchesSubmitter: the newest entry's author against the resolved
+    // entry-author-matches-submitter: the newest entry's author against the resolved
     // submitter identity. Without an identity the rule cannot run
     // — skipped with a reason, never passed silently.
     if options.expected_author.is_none() {
@@ -706,7 +706,7 @@ pub fn validate(
         });
     }
 
-    // EntryNeedsDetail, LicenseMatchesSpec, BugReferences, EntryAuthorMatchesSubmitter: the newest entry of each `.changes` file —
+    // entry-needs-detail, license-matches-spec, bug-references, entry-author-matches-submitter: the newest entry of each `.changes` file —
     // the entry this submission adds.
     for (changes_name, file) in &parsed.changes {
         let Some(entry) = newest_entry(file) else {
@@ -731,7 +731,7 @@ pub fn validate(
     report
 }
 
-/// EntrySequence: headers parse as `Day Mon DD HH:MM:SS UTC YYYY` and are
+/// entry-sequence: headers parse as `Day Mon DD HH:MM:SS UTC YYYY` and are
 /// strictly descending; the duplicated-header pair (a full-timestamp
 /// header followed by a short `* Day Mon DD YYYY Name` header for the
 /// same entry, same date and author) is an invalid date the source
@@ -826,13 +826,13 @@ fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut Validatio
     }
 }
 
-/// Whether an EntrySequence finding refuses the submission, given the added-entry
+/// Whether an entry-sequence finding refuses the submission, given the added-entry
 /// spans of its file. A finding inside an added span refuses. A descending-order
-/// EntrySequence refuses when the upper entry of its pair is added — the finding
+/// entry-sequence refuses when the upper entry of its pair is added — the finding
 /// carries that line structurally (`upper_line`), never parsed out of its message,
 /// so rewording the message cannot change the verdict. Anything else is frozen
 /// history: the validator concerns itself only with new entries, so an
-/// unparsable-header EntrySequence on an old line never refuses, whatever the old
+/// unparsable-header entry-sequence on an old line never refuses, whatever the old
 /// header's format — no time, a zone the canonical shape does not know, a garbage
 /// zone, a separator-less Meego form. Old entries change only through the
 /// whole-file normalization, which already ran on the snapshots.
@@ -843,7 +843,7 @@ pub(crate) fn entry_sequence_finding_refuses(finding: &Finding, spans: &[(usize,
     {
         return true;
     }
-    // A descending-order EntrySequence is attributed to the lower entry's
+    // A descending-order entry-sequence is attributed to the lower entry's
     // header line, so when the added entry is the upper one — dated
     // older than the entry below it — the finding lands on the old
     // entry's line, outside all added spans. The finding carries
@@ -881,19 +881,19 @@ struct SubmissionScope {
 /// file-level findings (entries removed, too many new entries, an
 /// empty file) and the line-attributed findings inside its added
 /// entry spans — a format lint on an old entry is frozen history,
-/// even when `--entries` lints it. An EntrySequence finding in an old entry
+/// even when `--entries` lints it. An entry-sequence finding in an old entry
 /// is kept only when `entry_sequence_finding_refuses` says the submission is
 /// responsible (inside an added span, or the upper entry of a
 /// descending pair). A file the target lacks is the submission whole, even
 /// with no parsable entries, so its empty-file/first-line findings
 /// survive. A file the submission deletes counts as touched too:
-/// the report names the deletion (SpecHasChangesFile) instead of passing silently.
-/// Spec-file findings (SpecHasChangesFile/SpecHasChangelog/ChangesFileBelongsToPackage/FilesReferencedInSpec/VersionTag) cannot be
+/// the report names the deletion (spec-has-changes-file) instead of passing silently.
+/// Spec-file findings (spec-has-changes-file/spec-has-changelog/changes-file-belongs-to-package/files-referenced-in-spec/version-tag) cannot be
 /// span-checked; they belong to the submission when it touches a
-/// `.changes` file. SubmissionCarriesEntry and PatchesMentionedInChangelog are submission-level findings,
+/// `.changes` file. submission-carries-entry and patches-mentioned-in-changelog are submission-level findings,
 /// computed from the local/target comparison itself, so scoping
-/// never drops them: SubmissionCarriesEntry is the report that the submission is
-/// empty, PatchesMentionedInChangelog that a patch changed without a changelog mention.
+/// never drops them: submission-carries-entry is the report that the submission is
+/// empty, patches-mentioned-in-changelog that a patch changed without a changelog mention.
 /// Old entries change only through the whole-file normalization,
 /// which already ran on the snapshots, so a unicode-converted old
 /// entry matches its target twin and is not added.
@@ -931,9 +931,9 @@ pub(crate) fn scope_to_submission(
                 .any(|name| !local.files.contains_key(*name))
         });
     report.findings.retain(|finding| {
-        // SubmissionCarriesEntry and PatchesMentionedInChangelog are submission-level findings, computed from
-        // the local/target comparison itself: SubmissionCarriesEntry fires only when
-        // no `.changes` file differs, PatchesMentionedInChangelog when a patch changes
+        // submission-carries-entry and patches-mentioned-in-changelog are submission-level findings, computed from
+        // the local/target comparison itself: submission-carries-entry fires only when
+        // no `.changes` file differs, patches-mentioned-in-changelog when a patch changes
         // without a changelog mention. Neither belongs to one
         // file's added entries, so scoping never drops them.
         if finding.rule == Rule::SubmissionCarriesEntry
@@ -945,7 +945,7 @@ pub(crate) fn scope_to_submission(
             // No scope for this file: a `.changes` file the
             // submission does not touch contributes nothing, while
             // a spec or other file belongs to the submission when
-            // it touches any `.changes` file. ChangesFileBelongsToPackage is a spec-file
+            // it touches any `.changes` file. changes-file-belongs-to-package is a spec-file
             // finding by rule even though its file is a `.changes`
             // name, so it is kept on the same terms.
             return (!has_suffix_ci(finding.file.as_str(), ".changes")
@@ -979,7 +979,7 @@ pub(crate) fn scope_to_submission(
 /// summarise-every-bump rule caps an entry at ~20 lines.
 const MAX_ENTRY_BODY_LINES: usize = 20;
 
-/// ChangesFileFormat, newest N entries: the format port of `changes-lint.sh`
+/// changes-file-format, newest N entries: the format port of `changes-lint.sh`
 /// (separators, blank lines, bullets, line length, author form, no
 /// request/staging/status mentions). Historical entries are out of
 /// scope, as in the script — except the blank line closing the newest
@@ -1078,8 +1078,8 @@ fn check_entry_format(
                 }
             }
         }
-        // Author form: the date part is EntrySequence's; the `Name <email>`
-        // form is ChangesFileFormat's.
+        // Author form: the date part is entry-sequence's; the `Name <email>`
+        // form is changes-file-format's.
         if let Some(header) = &entry.header {
             if !header.author_is_full_form() {
                 report.findings.push(Finding {
@@ -1095,7 +1095,7 @@ fn check_entry_format(
             }
             // Day form: the canonical header writes the day
             // space-padded (`Jul  9`, as `generate` writes it); a
-            // zero-padded day (`Jul 09`) is a ChangesFileFormat finding on the
+            // zero-padded day (`Jul 09`) is a changes-file-format finding on the
             // newest entries only — old entries are never rewritten.
             if header.day_zero_padded {
                 report.findings.push(Finding {
@@ -1735,7 +1735,7 @@ fn unnested_detail_lines(entry: &Entry) -> Vec<(usize, String)> {
     lines
 }
 
-/// SubmissionCarriesEntry, PatchesMentionedInChangelog, EntrySequence-target, ChangesFileFormat-old-entries, and the entry count — the
+/// submission-carries-entry, patches-mentioned-in-changelog, entry-sequence-target, changes-file-format-old-entries, and the entry count — the
 /// rules that compare the local snapshot against the target.
 #[allow(clippy::too_many_arguments)]
 fn check_target_rules(
@@ -1746,7 +1746,7 @@ fn check_target_rules(
     entries: usize,
     report: &mut ValidationReport,
 ) {
-    // SubmissionCarriesEntry: at least one `.changes` file differs from the target
+    // submission-carries-entry: at least one `.changes` file differs from the target
     // (byte-compare; a new or deleted file counts as changed).
     let mut any_changes_differs = false;
     let mut all_changes: BTreeSet<&str> = BTreeSet::new();
@@ -1781,7 +1781,7 @@ fn check_target_rules(
     // the fetch returns None for a missing target, and the
     // no-target arm skips then — so a snapshot here means the
     // target exists. The rules below degrade to their no-pair
-    // skips on an empty target, except PatchesMentionedInChangelog,
+    // skips on an empty target, except patches-mentioned-in-changelog,
     // which flags every added patch, like changes-patches.sh.
     // The pair-based rules below have no target pair to compare
     // on an empty target — record the skips with their no-pair
@@ -1805,7 +1805,7 @@ fn check_target_rules(
         }
     }
 
-    // PatchesMentionedInChangelog: every patch added or removed appears as a substring in an
+    // patches-mentioned-in-changelog: every patch added or removed appears as a substring in an
     // added or removed line of the `.changes` diff. Exempt when the
     // filename appears as a `Source:` value in either spec. This is
     // the `changes-patches.sh` algorithm against the target
@@ -1835,7 +1835,7 @@ fn check_target_rules(
         // removed lines are not mention lines — the script
         // builds its `.changes` diff from new-side files only,
         // so a patch mentioned only in a deleted file counts as
-        // unmentioned. The SubmissionCarriesEntry union above
+        // unmentioned. The submission-carries-entry union above
         // stays untouched: a deleted file counts as changed there.
         let mut plus_minus: Vec<String> = Vec::new();
         let all_changes: BTreeSet<&str> = local.changes_names().into_iter().collect();
@@ -1906,7 +1906,7 @@ fn check_target_rules(
         }
     }
 
-    // EntrySequence target-relative: the newest local entry must be newer than
+    // entry-sequence target-relative: the newest local entry must be newer than
     // the target's newest entry; a stale-base filing surfaces as a
     // sequence failure, and re-filing is the fix.
     for (name, file) in &parsed.changes {
@@ -1951,7 +1951,7 @@ fn check_target_rules(
         }
     }
 
-    // ChangesFileFormat: the number of new entries, and the older entries
+    // changes-file-format: the number of new entries, and the older entries
     // identical to the target's up to the whole-file normalization
     // `generate --write` applies. Sanctioned exceptions (a typo
     // fix, an added bug reference, a header the validator itself
@@ -1959,7 +1959,7 @@ fn check_target_rules(
     for (name, file) in &parsed.changes {
         let Some(target_file) = target_parsed.changes_for(name) else {
             // No target pair for this file: the check cannot run
-            // for it — record the skip, like the EntrySequence
+            // for it — record the skip, like the entry-sequence
             // loop above (the empty-target case is covered by the
             // rule-level skip).
             if !target_parsed.changes.is_empty() {
@@ -2034,19 +2034,19 @@ fn check_target_rules(
     }
 }
 
-/// SpecChangeCoverage — spec-change coverage (target only): a spec change that
+/// spec-change-coverage — spec-change coverage (target only): a spec change that
 /// alters the built package needs coverage in the new entries.
 /// The version bump itself is the coverage for a version change,
 /// so the check runs only when the `Version:` tag is unchanged —
 /// the spec-only change: a `Requires:`/`BuildRequires:` floor, a
-/// `%check` section, or `baselibs.conf`. Patches are PatchesMentionedInChangelog's, the
-/// license is LicenseMatchesSpec's, the version is UpstreamReleases's. A change is covered when
+/// `%check` section, or `baselibs.conf`. Patches are patches-mentioned-in-changelog's, the
+/// license is license-matches-spec's, the version is upstream-releases's. A change is covered when
 /// the new entries name the dependency, the `%check` section, or
 /// `baselibs.conf` — or name dependencies, checks, or 32-bit
 /// libraries generically. `baselibs.conf` is compared by presence
 /// only: the snapshot carries other files by name, never content,
 /// so a modified `baselibs.conf` with the same name is invisible
-/// here. A pair with no new entries is skipped silently: SubmissionCarriesEntry
+/// here. A pair with no new entries is skipped silently: submission-carries-entry
 /// already reports the missing entry.
 fn check_spec_change_coverage(
     local: &PackageSnapshot,
@@ -2232,7 +2232,7 @@ fn entry_covers_requirement(text: &str, label: &str, dep: &str) -> bool {
     }
 }
 
-/// EntryClaimsMatchDiff — entry claims against the diff (target only): the new
+/// entry-claims-match-diff — entry claims against the diff (target only): the new
 /// entries' claims must match what the diff does. An update line
 /// naming a version the spec does not carry, or a version bump
 /// with no `Version:` change behind it, is a finding; so is a
@@ -2242,7 +2242,7 @@ fn entry_covers_requirement(text: &str, label: &str, dep: &str) -> bool {
 /// the entry lists that the patch does not fix — is out of scope:
 /// the snapshot carries patch files by name only, never content,
 /// so no deterministic check can tell what a patch fixes. A pair
-/// with no new entries is skipped silently: SubmissionCarriesEntry already reports
+/// with no new entries is skipped silently: submission-carries-entry already reports
 /// the missing entry.
 fn check_entry_claims(
     local: &PackageSnapshot,
@@ -2379,7 +2379,7 @@ fn component_update_version(text: &str) -> Option<String> {
     }
 }
 
-/// EntryClaimsMatchDiff, version direction: the new entry's update line must name
+/// entry-claims-match-diff, version direction: the new entry's update line must name
 /// the spec's `Version:`, and a version bump needs a `Version:`
 /// change behind it. One finding per entry at most.
 fn check_version_claim(
@@ -2464,7 +2464,7 @@ fn patch_claim_direction(words: &[&str], at: usize) -> Option<&'static str> {
     None
 }
 
-/// EntryClaimsMatchDiff, patch direction: a patch the entry says is added or
+/// entry-claims-match-diff, patch direction: a patch the entry says is added or
 /// dropped must be added or dropped in the file list, and a patch
 /// the entry names with no verb must exist in the package
 /// directory or the spec. One finding per patch per entry.
@@ -2560,7 +2560,7 @@ fn check_patch_claims(
 
 /// A bullet that only names a mechanical file, dependency, or
 /// license operation — it says nothing about what the new version
-/// brings upstream, so it never counts as substantive detail for EntryNeedsDetail.
+/// brings upstream, so it never counts as substantive detail for entry-needs-detail.
 /// Mirrors the lines `generate` emits: patch add/drop (G2), source
 /// add/drop (G4), dependency add/drop (G3), license change (G5).
 /// A file add/drop is a single filename token (it carries an
@@ -2598,11 +2598,11 @@ fn is_unfilled_slot(line: &str) -> bool {
     line.contains("reason: TODO") || line.contains("TODO:")
 }
 
-/// ChangesFileFormat (file-global): the file ends with exactly one newline — the
+/// changes-file-format (file-global): the file ends with exactly one newline — the
 /// skill's `--all` end-of-file checks, in the gate. A missing final
 /// newline and trailing blank lines are findings; a trailing line
 /// holding only whitespace counts as a blank line. An empty file is
-/// already a ChangesFileFormat finding in `check_entry_format`, so it is skipped
+/// already a changes-file-format finding in `check_entry_format`, so it is skipped
 /// here. `lines()` cannot see the ending, so this reads the raw
 /// snapshot text (the load normalization keeps the trailing-newline
 /// state, so the check sees what the file holds).
@@ -2639,7 +2639,7 @@ fn check_file_ending(
     }
 }
 
-/// EntryNeedsDetail: a version update carries more than a bare version line. The
+/// entry-needs-detail: a version update carries more than a bare version line. The
 /// author, not NEWS, decides there is nothing to say: a bare update
 /// with no substantive line and no no-visible-changes statement is
 /// a finding whether or not an upstream NEWS section exists for the
@@ -2802,7 +2802,7 @@ fn update_line(text: &str) -> Option<&str> {
 
 /// A bullet that carries no text: a bare marker (`- ` alone) or a
 /// bare numbered marker (`1. ` alone). It is not substantive detail
-/// for EntryNeedsDetail, and it does not stop a URL-only body from reading as
+/// for entry-needs-detail, and it does not stop a URL-only body from reading as
 /// one — a body of URLs plus one empty bullet is still only URLs.
 fn is_degenerate_bullet(text: &str) -> bool {
     // Only the leading whitespace goes: the trailing space of a
@@ -2819,16 +2819,16 @@ fn is_degenerate_bullet(text: &str) -> bool {
     rest.trim().is_empty()
 }
 
-/// EntryNeedsDetail: an entry whose body is only URLs carries no human-readable
+/// entry-needs-detail: an entry whose body is only URLs carries no human-readable
 /// summary — a link points at detail, it is not the detail. Blank
 /// lines and bullet markers do not count as text: every non-blank
 /// body line must hold nothing but URLs for the finding to fire, so
 /// any human-readable line alongside the URLs passes. A leftover
-/// generation slot fires its own EntryNeedsDetail finding instead — one finding
+/// generation slot fires its own entry-needs-detail finding instead — one finding
 /// per entry.
 fn check_url_only_body(changes_name: &str, entry: &Entry, report: &mut ValidationReport) {
     let lines = entry.body_nonblank();
-    // A leftover generation slot already fires its own EntryNeedsDetail finding
+    // A leftover generation slot already fires its own entry-needs-detail finding
     // in `check_bare_update`: one finding per entry, not two.
     if lines.iter().any(|(_, line)| is_unfilled_slot(line)) {
         return;
@@ -2925,7 +2925,7 @@ fn is_url_token(token: &str) -> bool {
         .is_some_and(|after| !after.is_empty())
 }
 
-/// LicenseMatchesSpec: a license named in the entry matches the spec `License:`
+/// license-matches-spec: a license named in the entry matches the spec `License:`
 /// tag; a license change in the entry without a matching spec change
 /// fails. License tokens are recognised two ways: a token in a line
 /// that names a license (`Change LICENSE: GPLv3 -> SEGV-1.1`), or a
@@ -3131,13 +3131,13 @@ fn license_tokens_in_tag(tag: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// EntryAuthorMatchesSubmitter: the newest entry's author matches the resolved submitter
+/// entry-author-matches-submitter: the newest entry's author matches the resolved submitter
 /// identity. The email identifies the submitter: when both the
 /// entry author and the resolved identity carry an `<email>`, the
 /// emails compare case-insensitively (a name spelled without
 /// diacritics is the same submitter); otherwise the whole author
 /// lines compare case-insensitively. An entry with no parsable
-/// header has no author to compare — EntrySequence already flags it.
+/// header has no author to compare — entry-sequence already flags it.
 fn check_entry_author(
     changes_name: &str,
     entry: &Entry,
@@ -3182,7 +3182,7 @@ fn author_matches_identity(author: &str, expected: &str) -> bool {
     }
 }
 
-/// BugReferences: bug references use the tracker abbreviations (`boo#`,
+/// bug-references: bug references use the tracker abbreviations (`boo#`,
 /// `bsc#`, `CVE-...`). Simplified port of `changes-lint.sh`: the
 /// full script's not-affected attribution (which id a phrase names,
 /// which sub-bullets a header lists) stays in the skill — this check
@@ -3511,7 +3511,7 @@ fn release_pairs<'a>(parsed: &'a Parsed, target_parsed: &'a Parsed) -> Vec<Relea
     out
 }
 
-/// Whether any pair the UpstreamReleases check ranges over needs a release
+/// Whether any pair the upstream-releases check ranges over needs a release
 /// list: readable versions, the checkout newer than the target's,
 /// neither a snapshot, and the local `.changes` has at least one
 /// entry. The gate for the upstream fetch — a same-version
@@ -3534,7 +3534,7 @@ pub(crate) fn has_version_delta(local: &PackageSnapshot, target: &PackageSnapsho
     })
 }
 
-/// UpstreamReleases — upstream-release coverage. A port of the skill's
+/// upstream-releases — upstream-release coverage. A port of the skill's
 /// `changes-range.py`, in the deterministic half only: the versions
 /// the range crosses must each be named in the new entries, a version
 /// heading the new entries describe must not already be in the
@@ -4218,7 +4218,7 @@ mod tests {
         // source validator flags a non-UTC old header wherever it
         // sits — it does not exit clean on pure-ftpd-shaped
         // content. The gate, not the validator, is what passes
-        // pure-ftpd: it scopes EntrySequence to the entries the commit adds.
+        // pure-ftpd: it scopes entry-sequence to the entries the commit adds.
         let sep = "-".repeat(67);
         let changes = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue Jun 17 07:57:50 UTC 2025 - Peter Simons <psimons@suse.com>\n\n- Initial package\n\n{sep}\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n\n{sep}\nFri Jun  5 13:38:32 CEST 2009 - coolo@novell.com\n\n- Initial package\n"
@@ -4255,7 +4255,7 @@ mod tests {
         let report = validate(&local, None, &ValidateOptions::default());
         assert!(report.passed(), "findings: {:?}", report.findings);
         // Local-only mode skips the target-relative rules, plus
-        // EntryAuthorMatchesSubmitter (no identity passed).
+        // entry-author-matches-submitter (no identity passed).
         assert_eq!(report.skipped.len(), 8);
     }
 
@@ -4320,7 +4320,7 @@ mod tests {
         // A canonical entry prepended over a
         // Meego-style old entry (separator, but a header with no
         // ` - ` separator and no time). The prepend succeeds, but
-        // the local-only validate run flags the file: EntrySequence
+        // the local-only validate run flags the file: entry-sequence
         // fires on the old header line, and nothing else fires —
         // the new entry is clean. The strictness is correct: the
         // source validator reads the line after every separator
@@ -4380,7 +4380,7 @@ mod tests {
     fn a_dateless_meego_header_needs_a_time_as_well() {
         // The dateless Meego header cannot be repaired by the
         // separator alone: with ` - ` added but no time it still
-        // does not parse, so EntrySequence still fires. Supplying midnight UTC
+        // does not parse, so entry-sequence still fires. Supplying midnight UTC
         // with the separator clears it.
         let sep = "-".repeat(67);
         let unrepaired = format!(
@@ -4409,7 +4409,7 @@ mod tests {
     fn separator_less_meego_history_is_refused_by_changes_file_format_not_entry_sequence() {
         // The pure Meego shape prepended over: the parser sees a
         // single entry (the new one) whose body is the whole old
-        // file, so no old header exists for EntrySequence to fire on — but ChangesFileFormat
+        // file, so no old header exists for entry-sequence to fire on — but changes-file-format
         // lints the newest entry's body, and the old
         // `* Day Mon DD YYYY Name` lines are top-level `*` bullets
         // with no `-` above them. The gate still refuses; the remedy
@@ -4673,7 +4673,7 @@ mod tests {
     #[allow(deprecated)]
     fn deprecated_option_fields_are_ignored() {
         // The 0.2.2 fields keep compiling for existing struct
-        // literals; they change nothing — EntryNeedsDetail reads `news_section`
+        // literals; they change nothing — entry-needs-detail reads `news_section`
         // alone, so the same input yields the same report whether
         // the fields are set or not.
         let local = snapshot(&[
@@ -4850,7 +4850,7 @@ mod tests {
             ("new.patch", "diff"),
         ]);
         let report = validate(&local, Some(&target), &ValidateOptions::default());
-        // SubmissionCarriesEntry: no .changes differs. PatchesMentionedInChangelog: old.patch dropped and
+        // submission-carries-entry: no .changes differs. patches-mentioned-in-changelog: old.patch dropped and
         // new.patch added, neither named.
         assert!(report
             .findings
@@ -4862,7 +4862,7 @@ mod tests {
             .filter(|f| f.rule == Rule::PatchesMentionedInChangelog)
             .collect();
         assert_eq!(patches_mentioned.len(), 2);
-        // EntrySequence target-relative: the newest local entry is not newer
+        // entry-sequence target-relative: the newest local entry is not newer
         // than the target's (same timestamp).
         assert!(report
             .findings
@@ -5152,7 +5152,7 @@ mod tests {
     #[test]
     fn target_rules_old_entries_match_when_only_normalization_differs() {
         // The older entry differs only by trailing whitespace —
-        // exactly what `generate --write` strips — so ChangesFileFormat stays
+        // exactly what `generate --write` strips — so changes-file-format stays
         // silent. (CRLF never reaches the comparison: `lines()`
         // strips it at parse time.) The local file carries one
         // genuinely new entry on top, so the comparison runs over
@@ -5180,7 +5180,7 @@ mod tests {
         // The target's .changes ends in a blank line, the form the
         // previous client wrote. Trimming that blank line — exactly
         // what `generate --write` does — is the sanctioned repair,
-        // not an altered entry: ChangesFileFormat stays silent over the older
+        // not an altered entry: changes-file-format stays silent over the older
         // entries, and the file-ending check passes on the trimmed
         // file.
         let target = snapshot(&[
@@ -5268,7 +5268,7 @@ mod tests {
     fn target_rules_old_entries_match_when_the_target_ends_in_a_whitespace_only_line() {
         // A trailing whitespace-only line is a blank line once the
         // whole-file normalization trims each line, so it forgives
-        // like a trailing blank line: ChangesFileFormat stays silent over the
+        // like a trailing blank line: changes-file-format stays silent over the
         // older entries, and the local file ends clean.
         let target = snapshot(&[
             ("foo.spec", SPEC),
@@ -5333,7 +5333,7 @@ mod tests {
         // PROBE3: the local older entry is Latin-1 (`- Fix the
         // thé` with a 0xE9 byte) and the target's is UTF-8. The
         // local snapshot is normalized at load, so the two read as
-        // the same entry and ChangesFileFormat stays silent — a lossy re-decode
+        // the same entry and changes-file-format stays silent — a lossy re-decode
         // (U+FFFD) would have flagged it.
         let target = snapshot(&[
             ("foo.spec", SPEC),
@@ -5825,9 +5825,9 @@ mod tests {
             report.findings
         );
         // `Update the docs` is not an update line: a bare `update`
-        // needs a version-like first token, so it fires no EntryNeedsDetail
+        // needs a version-like first token, so it fires no entry-needs-detail
         // finding on its own. `updates the docs` is not one either,
-        // and a substantive bullet alongside the update line clears EntryNeedsDetail.
+        // and a substantive bullet alongside the update line clears entry-needs-detail.
         for body in [
             "- Update the docs",
             "- Updates the docs",
@@ -5897,7 +5897,7 @@ mod tests {
     fn entry_needs_detail_todo_slot_suppresses_the_url_only_finding() {
         // A URL-only line that itself carries a generation-slot
         // marker is both shapes at once: the TODO finding fires and
-        // the URL-only one is suppressed — one EntryNeedsDetail finding per entry.
+        // the URL-only one is suppressed — one entry-needs-detail finding per entry.
         let local = snapshot(&[
             ("foo.spec", SPEC),
             (
@@ -6103,7 +6103,7 @@ mod tests {
     #[test]
     fn changes_file_format_flags_a_missing_newline_at_end_of_file() {
         // The skill's `--all` end-of-file check: a file whose last
-        // line carries no newline is a ChangesFileFormat finding on that line.
+        // line carries no newline is a changes-file-format finding on that line.
         let text = changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
             .trim_end_matches('\n')
             .to_string();
@@ -6121,7 +6121,7 @@ mod tests {
     #[test]
     fn changes_file_format_flags_trailing_blank_lines_at_end_of_file() {
         // The skill's `--all` end-of-file check: blank lines after
-        // the last entry are a ChangesFileFormat finding on the last line.
+        // the last entry are a changes-file-format finding on the last line.
         let text = format!(
             "{}\n",
             changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package")
@@ -6230,10 +6230,10 @@ mod tests {
     #[test]
     fn changes_file_format_flags_a_zero_padded_day_in_the_newest_entry() {
         // the canonical header writes the day space-padded
-        // (`Jul  9`); a zero-padded day (`Jul 09`) is a ChangesFileFormat
+        // (`Jul  9`); a zero-padded day (`Jul 09`) is a changes-file-format
         // finding on the newest entry, while a space-padded
         // single-digit day passes. An old entry keeps its form —
-        // ChangesFileFormat lints the newest entries only.
+        // changes-file-format lints the newest entries only.
         let sep = "-".repeat(67);
         let zero_padded = format!(
             "{sep}\nMon Jun 01 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
@@ -6300,7 +6300,7 @@ mod tests {
             ("J Packager <jane@example.com>", false),
             // No `<email>` on the expected side takes the
             // whole-line fallback: the entry still carries its
-            // email, so the lines differ and EntryAuthorMatchesSubmitter fires — a
+            // email, so the lines differ and entry-author-matches-submitter fires — a
             // name-prefix match must not pass this silently.
             ("Jane Packager", true),
         ] {
@@ -6322,8 +6322,8 @@ mod tests {
         // The no-email fallback: when either side carries no
         // `<email>`, the whole author lines compare. A bare name
         // matches only itself — not by prefix, and not across a
-        // one-sided email. (The bare author also trips ChangesFileFormat's
-        // full-form rule; this assertion only reads EntryAuthorMatchesSubmitter.)
+        // one-sided email. (The bare author also trips changes-file-format's
+        // full-form rule; this assertion only reads entry-author-matches-submitter.)
         let sep = "-".repeat(67);
         let bare_author = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
@@ -6349,7 +6349,7 @@ mod tests {
             );
         }
         // An entry with no parsable header has no author to compare
-        // — EntrySequence flags it, EntryAuthorMatchesSubmitter stays silent.
+        // — entry-sequence flags it, entry-author-matches-submitter stays silent.
         let sep = "-".repeat(67);
         let bad_header = format!(
             "{sep}\nNot a header\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
@@ -6406,7 +6406,7 @@ mod tests {
     #[test]
     fn changes_file_format_flags_a_branch_or_scratch_project_name_in_the_entry() {
         // a branch or scratch-project name in the entry body
-        // is a ChangesFileFormat finding, like an SR number — the entry ships in
+        // is a changes-file-format finding, like an SR number — the entry ships in
         // the RPM and outlives the branch.
         for body in [
             "- Update to 2.0 (from home:scarabeus_iv:branches:foo)",
@@ -6857,7 +6857,7 @@ mod tests {
     #[test]
     fn spec_change_coverage_skips_a_version_bump_a_missing_entry_and_no_target() {
         // a version bump is the coverage for a version change;
-        // with no new entries SubmissionCarriesEntry already reports the missing entry;
+        // with no new entries submission-carries-entry already reports the missing entry;
         // without a target the rule is skipped with a reason.
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
         let target = snapshot(&[
@@ -7061,7 +7061,7 @@ mod tests {
     #[test]
     fn entry_claims_match_diff_version_claim_ignores_a_leading_v() {
         // the claimed version and the spec Version compare by
-        // the script's ordering, like UpstreamReleases — a leading `v` on either
+        // the script's ordering, like upstream-releases — a leading `v` on either
         // side is not a difference, and a spec that only gains a
         // `v` prefix has not changed its Version.
         let target_spec = SPEC.replace("Version:        2.0", "Version:        1.0");
@@ -7320,7 +7320,7 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.rule == Rule::PatchesMentionedInChangelog));
-        // Without the Source: declaration the same file is a PatchesMentionedInChangelog
+        // Without the Source: declaration the same file is a patches-mentioned-in-changelog
         // finding.
         let local_spec = SPEC.replace(
             "Patch0:         fix-crash.patch",
@@ -7419,7 +7419,7 @@ mod tests {
     fn changes_file_belongs_to_package_macro_source_exempts_its_changes_file() {
         // `foo-2.0.changes` matches no subpackage (the spec names
         // only `foo`), but it is the macro Source: value
-        // `%{name}-%{version}.changes` — the FilesReferencedInSpec glob exempts it.
+        // `%{name}-%{version}.changes` — the files-referenced-in-spec glob exempts it.
         let spec = SPEC.replace(
             "Source0:        foo-2.0.tar.gz",
             "Source0:        foo-2.0.tar.gz\nSource1:        %{name}-%{version}.changes",
@@ -7445,8 +7445,8 @@ mod tests {
         // `origname` defined and `psuffix` set by the flavor. For the
         // default flavor the package is `python-uv`; for the `test`
         // flavor it is `python-uv-test`. Both `.changes` files match
-        // the macro-built name through the ChangesFileBelongsToPackage glob, so neither is
-        // flagged — an unresolved macro in `Name:` is never a ChangesFileBelongsToPackage
+        // the macro-built name through the changes-file-belongs-to-package glob, so neither is
+        // flagged — an unresolved macro in `Name:` is never a changes-file-belongs-to-package
         // finding.
         let spec = "%global flavor @BUILD_FLAVOR@%{nil}\n%if \"%{flavor}\" == \"test\"\n%define psuffix -test\n%else\n%define psuffix %{nil}\n%endif\n%define origname python-uv\nName:           %{origname}%{psuffix}\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        python-uv-2.0.tar.gz\n%changelog\n";
         let local = snapshot(&[
@@ -8267,7 +8267,7 @@ mod tests {
         // FOO.SPEC + FOO.CHANGES locally, foo.spec + foo.changes
         // on the target: the pair is the same package, so the
         // OLDER finding fires across the case difference instead
-        // of the no-pair skip, and no SpecHasChangesFile fires
+        // of the no-pair skip, and no spec-has-changes-file fires
         // for the uppercase spec.
         let local = snapshot(&[
             ("FOO.SPEC", &spec_with("1.0")),
@@ -8772,7 +8772,7 @@ mod tests {
     #[test]
     fn submission_ignores_timestamp_shaped_old_headers() {
         // The old CET/CEST headers are frozen history: the
-        // submission adds a valid new entry over them and the EntrySequence
+        // submission adds a valid new entry over them and the entry-sequence
         // findings on the old entries are not reported.
         let sep = "-".repeat(67);
         let local_changes = format!(
@@ -8822,7 +8822,7 @@ mod tests {
     #[test]
     fn submission_reports_nothing_when_nothing_is_added() {
         // Local and target are identical: no entry is added, so a
-        // EntrySequence finding on the old CET header is not part of the
+        // entry-sequence finding on the old CET header is not part of the
         // submission and is not reported — even though validate
         // flags it before scoping.
         let sep = "-".repeat(67);
@@ -8854,8 +8854,8 @@ mod tests {
         // Deleting the newest entry adds nothing — the suffix
         // match yields no added spans — but the file differs from
         // the target, so it is still part of the submission: the
-        // ChangesFileFormat entries-removed finding survives, while the
-        // newest-vs-target EntrySequence does not (that entry is old, and its
+        // changes-file-format entries-removed finding survives, while the
+        // newest-vs-target entry-sequence does not (that entry is old, and its
         // header parses).
         let sep = "-".repeat(67);
         let entry_a = format!(
@@ -8930,7 +8930,7 @@ mod tests {
             scoped.findings
         );
         // And the whole-file span itself: a new file whose second
-        // entry carries a CEST header keeps that EntrySequence — with empty
+        // entry carries a CEST header keeps that entry-sequence — with empty
         // spans the timestamp-shaped header would be frozen
         // history, so this pins the span value, not just the
         // scope's existence.
@@ -8994,7 +8994,7 @@ mod tests {
 
     #[test]
     fn submission_keeps_spec_findings_when_it_touches_changes() {
-        // A spec finding (SpecHasChangelog: no %changelog line) cannot be
+        // A spec finding (spec-has-changelog: no %changelog line) cannot be
         // span-checked, so it belongs to the submission when the
         // submission touches a `.changes` file.
         let sep = "-".repeat(67);
@@ -9034,7 +9034,7 @@ mod tests {
 
     #[test]
     fn submission_keeps_submission_carries_entry_and_drops_spec_findings_when_nothing_is_added() {
-        // Identical trees: no `.changes` file differs, so SubmissionCarriesEntry is the
+        // Identical trees: no `.changes` file differs, so submission-carries-entry is the
         // report that the submission is empty — scoping keeps it —
         // while the spec finding on the untouched package drops.
         let sep = "-".repeat(67);
@@ -9075,7 +9075,7 @@ mod tests {
     fn submission_keeps_spec_has_changes_file_when_the_changes_file_is_deleted() {
         // Deleting the package's `.changes` file touches the
         // submission even though no local file carries a scope:
-        // SpecHasChangesFile (no matching `.changes` file for the spec) survives
+        // spec-has-changes-file (no matching `.changes` file for the spec) survives
         // instead of the scoped report passing silently.
         let sep = "-".repeat(67);
         let changes = format!(
@@ -9111,10 +9111,10 @@ mod tests {
     #[test]
     fn submission_keeps_changes_file_belongs_to_package_when_the_spec_orphans_an_untouched_changes_file(
     ) {
-        // ChangesFileBelongsToPackage is a spec-file finding by rule even though its file is
+        // changes-file-belongs-to-package is a spec-file finding by rule even though its file is
         // a `.changes` name: the spec drops nothing here, but the
         // orphaned `foo-doc.changes` is reported when the submission
-        // touches `foo.changes`, like SpecHasChangesFile/SpecHasChangelog/FilesReferencedInSpec/VersionTag.
+        // touches `foo.changes`, like spec-has-changes-file/spec-has-changelog/files-referenced-in-spec/version-tag.
         let sep = "-".repeat(67);
         let new_entry = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n"
@@ -9160,7 +9160,7 @@ mod tests {
         // the pair is not strictly descending. The finding is
         // attributed to the lower (old) entry's line, but the upper
         // (added) entry's line is carried structurally, so the
-        // submission refuses. The newest-vs-target EntrySequence fires too:
+        // submission refuses. The newest-vs-target entry-sequence fires too:
         // the local newest is not newer than the target's.
         let sep = "-".repeat(67);
         let local_changes = format!(
@@ -9184,7 +9184,7 @@ mod tests {
         // The old entry's body is Latin-1 locally and UTF-8 in the
         // target; the whole-file normalization transcodes it, so the
         // old entry matches its target twin and is not added — the
-        // EntrySequence finding on its CET header is frozen history.
+        // entry-sequence finding on its CET header is frozen history.
         let dir = tempfile::tempdir().unwrap();
         let local_dir = dir.path().join("local");
         let target_dir = dir.path().join("target");

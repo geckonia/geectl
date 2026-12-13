@@ -9927,8 +9927,8 @@ please fix this</comment></comments>"#,
         assert_eq!(
             submitted.validator_skipped,
             vec![
-                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
             ]
         );
     }
@@ -12449,8 +12449,8 @@ please fix this</comment></comments>"#,
                 warnings: vec![],
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
             ],
             })
         );
@@ -12598,8 +12598,8 @@ please fix this</comment></comments>"#,
                 warnings: vec![],
                 validator_findings: Vec::new(),
                 validator_skipped: vec![
-                "skipped: UpstreamReleases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
-                "skipped: EntryAuthorMatchesSubmitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
+                "skipped: upstream-releases: no upstream release list supplied — the validate caller did not fetch one".to_string(),
+                "skipped: entry-author-matches-submitter: no submitter identity resolved — pass the resolved identity to compare the entry author against".to_string(),
             ],
             })
         );

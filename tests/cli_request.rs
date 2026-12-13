@@ -1196,7 +1196,7 @@ fn request_file_live_version_downgrade_refuses() {
         // routes come last so they never shadow the file reads
         // above (route matching is first-needle-wins). Entry
         // md5s are 32-hex: parse_directory rejects shorter ones.
-        // Neither listing carries a .changes file, so the refusal also carries a SubmissionCarriesEntry finding; the assertion below checks only the downgrade part.
+        // Neither listing carries a .changes file, so the refusal also carries a submission-carries-entry finding; the assertion below checks only the downgrade part.
         (
             "/source/science/gsl".to_string(),
             "<directory><entry name=\"gsl.spec\" size=\"1234\" mtime=\"1700000000\" md5=\"deadbeefdeadbeefdeadbeefdeadbeef\"/></directory>".to_string(),

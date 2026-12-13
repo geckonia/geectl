@@ -1,12 +1,12 @@
 //! Upstream NEWS extraction from a source tarball.
 //!
 //! The tarball is on disk in the local checkout (the `changelog generate`
-//! / EntryNeedsDetail source), so the extraction reads it with the `tar` command
+//! / entry-needs-detail source), so the extraction reads it with the `tar` command
 //! instead of a new native dependency: `tar -tf` lists members,
 //! `tar -xOf` extracts one to stdout. Both run under a bounded
 //! timeout; a missing `tar`, a timeout, or an unreadable archive is
 //! an explicit error, never an empty section — a failed lookup must
-//! never read as good news (the caller reports EntryNeedsDetail as skipped with
+//! never read as good news (the caller reports entry-needs-detail as skipped with
 //! the reason, and `generate` notes the missing news).
 
 use crate::changelog::changes::ARCHIVE_SUFFIXES;

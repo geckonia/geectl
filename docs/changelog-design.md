@@ -17,7 +17,7 @@ geectl changelog identity [<dir>]
 working tree (the ref's top-level files; `_service` from the ref
 too), so CI and review tooling can validate a commit rather than
 the checkout. The NEWS lookup needs the tarball on disk, so it is
-skipped with a ref — EntryNeedsDetail still runs, without the news note.
+skipped with a ref — entry-needs-detail still runs, without the news note.
 `--author` wins over the identity chain for `generate`; without it the author resolves from the config `[identity]` section, then `VC_REALNAME`/`VC_MAILADDR`, then the OBS account (a missing credential for the named instance falls through to git only when nothing is configured anywhere — anything set anywhere is a misconfiguration and fails closed naming the alias variables; a half-set or malformed credential and an authentication failure are errors; any other failing lookup falls through to git, warning on stderr), then git identity, refusing when none yields an identity. `identity` prints that resolved author. `changelog` accepts `--live` and runs locally regardless; `--write` is the explicit local-write flag, and the global `--live` counts as `--write`: a live `generate` rewrites the package's `.changes` file.
 
 ## Rules
@@ -37,41 +37,41 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
 1.0.1`), and an upstream release `v1.2` does not match a spec
 `1.2.0` (`1.2 < 1.2.0`, after stripping the prose `v`).
 
-- SpecHasChangesFile — every spec has a matching `<stem>.changes` file. (The
+- spec-has-changes-file — every spec has a matching `<stem>.changes` file. (The
   reverse — every `.changes` file matching a subpackage or a
-  `Source:` — is ChangesFileBelongsToPackage.)
-- SubmissionCarriesEntry — at least one `.changes` differs from the target's (target
+  `Source:` — is changes-file-belongs-to-package.)
+- submission-carries-entry — at least one `.changes` differs from the target's (target
   only).
-- SpecHasChangelog — every spec carries a `%changelog` section.
-- PatchesMentionedInChangelog — a patch added or removed vs the target is named literally on
+- spec-has-changelog — every spec carries a `%changelog` section.
+- patches-mentioned-in-changelog — a patch added or removed vs the target is named literally on
   a `+`/`-` line of the `.changes` diff (LCS diff). Exempt when the
   filename matches a `Source:` value in either spec (glob;
   `%{...}` is a wildcard, over the value's basename).
-- EntrySequence — `.changes` headers parse and run strictly descending, old
+- entry-sequence — `.changes` headers parse and run strictly descending, old
   entries included (the source validator checks every header, so a
   foreign-style old header is repaired, not tolerated); the commit
-  gate applies EntrySequence only to the entries the commit adds, so an old
-  entry's EntrySequence finding is frozen history there and never refuses the
-  commit, except a descending-order EntrySequence whose pair's upper entry is
+  gate applies entry-sequence only to the entries the commit adds, so an old
+  entry's entry-sequence finding is frozen history there and never refuses the
+  commit, except a descending-order entry-sequence whose pair's upper entry is
   added (the finding names the upper entry's line); a
   duplicated header (a short `* Day Mon DD YYYY Name` line matching
   the entry's own header, same date and author) is a finding; the
   newest local entry is newer than the target's newest (target
   only).
-- ChangesFileBelongsToPackage — every `.changes` file matches a subpackage (`%package` in
+- changes-file-belongs-to-package — every `.changes` file matches a subpackage (`%package` in
   the spec) or a `Source:` (glob; `%{...}` is a wildcard, over the
   value's basename).
-- FilesReferencedInSpec — every file in the directory is referenced in the spec as a
+- files-referenced-in-spec — every file in the directory is referenced in the spec as a
   `Source:` or `Patch:` (glob; `%{...}` is a wildcard); files needing
   no entry are the shared exemption set in `src/changelog/files.rs`.
-- VersionTag — `Version:` is present and a single token.
-- EntryNeedsDetail — a bare `Update to <version>` entry with no other substantive
+- version-tag — `Version:` is present and a single token.
+- entry-needs-detail — a bare `Update to <version>` entry with no other substantive
   line is a finding, whether or not the upstream NEWS section for
   the new version exists. A line that only names a file, dependency,
   or license operation counts as non-substantive. When a NEWS section
   was found, the finding names it as the material to distill; without
   one, the finding asks for a summary anyway. A leftover `TODO`
-  slot is also an EntryNeedsDetail finding.
+  slot is also an entry-needs-detail finding.
   An entry whose body is only URLs is also a finding: every
   non-blank body line must hold nothing but URLs (an optional
   bullet marker stripped, one layer of angle brackets and one
@@ -87,12 +87,12 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   so an update line plus only links fires exactly the bare-update
   finding, links not counting as detail. A leftover `TODO`
   slot fires its own finding and
-  suppresses both others, so an entry carries at most one EntryNeedsDetail
+  suppresses both others, so an entry carries at most one entry-needs-detail
   finding. A degenerate empty bullet line (`- ` or `1. ` alone)
   is ignored by both checks: it is neither a URL nor other
   detail, so a body of URLs plus one empty bullet is still only
   URLs.
-- LicenseMatchesSpec — the license tokens in the newest entry match the spec
+- license-matches-spec — the license tokens in the newest entry match the spec
   `License:` (normalised: `GPLv3` → `GPL-3.0`, `-only`/`-or-later`
   stripped; a token must carry a letter and a digit, or be a known
   short name). A license change claimed in the entry while the spec
@@ -101,7 +101,7 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   also a finding: a spec `License:` changed vs the target with an
   entry that never mentions a license change (by word or by a known
   license id).
-- ChangesFileFormat — the newest N entries (default 1) pass the format lint
+- changes-file-format — the newest N entries (default 1) pass the format lint
   (bullets `- ` at indent 0, `* ` nested at indent 2; the header day
   space-padded, `Jul  9` not `Jul 09`; no request numbers, staging
   orders, review status, or branch/scratch project names), the file ends
@@ -133,11 +133,11 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   across lines): it catches repeats of the known-bad phrasing,
   not rewordings, and content judgement stays with the entry
   author and review, not the validator.
-- BugReferences — bug references: a `bnc#` reference (use `boo#`/`bsc#`),
+- bug-references — bug references: a `bnc#` reference (use `boo#`/`bsc#`),
   incomplete CVE ids, a bare `CVE(s)` or
   security claim with no full id, and a CVE named as not fixed /
   not affected with no fix statement elsewhere in the entry.
-- UpstreamReleases — upstream-release coverage (target only): every upstream
+- upstream-releases — upstream-release coverage (target only): every upstream
   release strictly between the target and the checkout `Version:`
   is named in the new entries; a prerelease between them counts
   only when the target or the checkout version is itself a
@@ -156,14 +156,14 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   dotless version counts only as a mention under such a line. A snapshot version and a new version that
   is not an upstream release skip the rule; with no version change
   the rule does not run.
-- EntryAuthorMatchesSubmitter — the newest entry's author matches the resolved submitter
+- entry-author-matches-submitter — the newest entry's author matches the resolved submitter
   identity (the identity chain `changelog identity` prints:
   config `[identity]`, then `VC_REALNAME`/`VC_MAILADDR`, then the
   OBS account, then git identity). The email identifies the
   submitter: matching emails pass whatever the name spelling;
   without an email on either side the whole author lines compare.
   With no identity resolved the rule is skipped with a reason.
-- SpecChangeCoverage — spec-change coverage (target only): when the `Version:` tag
+- spec-change-coverage — spec-change coverage (target only): when the `Version:` tag
   is unchanged, a spec change that alters the built package needs
   coverage in the new entries — a `Requires:`/`BuildRequires:`
   floor, a `%check` section, or `baselibs.conf` (by presence: the
@@ -172,8 +172,8 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   the dependency, the `%check` section, or `baselibs.conf`, or name
   dependencies, checks, or 32-bit libraries generically. A version
   bump is the coverage for a version change; with no new entries
-  SubmissionCarriesEntry already reports the missing entry.
-- EntryClaimsMatchDiff — entry claims against the diff (target only): a new entry's
+  submission-carries-entry already reports the missing entry.
+- entry-claims-match-diff — entry claims against the diff (target only): a new entry's
   update line must name the spec's `Version:`, and a version bump
   needs a `Version:` change behind it; a patch the entry says is
   added or dropped must be added or dropped in the file list, and
@@ -182,7 +182,7 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   carries patch files by name only, never content, so no
   deterministic check can tell what a patch fixes.
 
-Rules skipped for lack of a target are listed in the report with the reason, as is EntryAuthorMatchesSubmitter when no submitter identity resolves. UpstreamReleases's upstream fetch runs only when a target is given and some pair needs a release list (a same-version, downgrade, or snapshot validate needs none); a failed fetch skips UpstreamReleases with the reason, never fails the validate. `validate` exits 0 with verdict
+Rules skipped for lack of a target are listed in the report with the reason, as is entry-author-matches-submitter when no submitter identity resolves. upstream-releases's upstream fetch runs only when a target is given and some pair needs a release list (a same-version, downgrade, or snapshot validate needs none); a failed fetch skips upstream-releases with the reason, never fails the validate. `validate` exits 0 with verdict
 `pass`, or 24 (`validation_failed`) with one
 `file:line: <rule>: message` line per finding in the error context.
 
@@ -238,4 +238,4 @@ an error value.
 
 ## Scope
 
-This layer validates and generates `.changes` entries; filing, OBS mutation, and commit wiring live in their own layers. all rules except EntryNeedsDetail are exact; EntryNeedsDetail is a deterministic heuristic — the NEWS section only changes its message, never whether it fires. Old entries change through the whole-file normalization: `--write` normalizes the whole file (trailing whitespace, CRLF→LF, legacy encodings to UTF-8, BOM stripped) and ChangesFileFormat compares older entries after that normalization, so a difference normalization alone explains counts as no finding.
+This layer validates and generates `.changes` entries; filing, OBS mutation, and commit wiring live in their own layers. all rules except entry-needs-detail are exact; entry-needs-detail is a deterministic heuristic — the NEWS section only changes its message, never whether it fires. Old entries change through the whole-file normalization: `--write` normalizes the whole file (trailing whitespace, CRLF→LF, legacy encodings to UTF-8, BOM stripped) and changes-file-format compares older entries after that normalization, so a difference normalization alone explains counts as no finding.

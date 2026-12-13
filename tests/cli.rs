@@ -15687,14 +15687,14 @@ fn changelog_validate_bare_update_with_news_exits_24() {
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
     assert_eq!(value["error"]["code"], "validation_failed");
     let context = value["error"]["context"].as_str().unwrap();
-    assert!(context.contains("EntryNeedsDetail"), "context: {context}");
+    assert!(context.contains("entry-needs-detail"), "context: {context}");
     assert!(context.contains("foo.changes:4:"), "context: {context}");
 }
 
 #[test]
 fn changelog_validate_author_mismatch_exits_24() {
     // the fixture entry is authored by Jane Packager; an
-    // env-resolved identity for someone else flags EntryAuthorMatchesSubmitter.
+    // env-resolved identity for someone else flags entry-author-matches-submitter.
     let dir = TempDir::new();
     let pkg = changelog_fixture(
         &dir,
@@ -15714,7 +15714,7 @@ fn changelog_validate_author_mismatch_exits_24() {
     assert_eq!(value["error"]["code"], "validation_failed");
     let context = value["error"]["context"].as_str().unwrap();
     assert!(
-        context.contains("EntryAuthorMatchesSubmitter"),
+        context.contains("entry-author-matches-submitter"),
         "context: {context}"
     );
     assert!(context.contains("foo.changes:2:"), "context: {context}");
@@ -15725,7 +15725,7 @@ fn changelog_validate_git_ref_reads_the_committed_tree() {
     // the working tree carries a bare update, but the
     // committed tree is clean — plain validate fails, --git-ref
     // HEAD passes. The repo's git identity is the fixture author,
-    // so EntryAuthorMatchesSubmitter matches on both paths.
+    // so entry-author-matches-submitter matches on both paths.
     let dir = TempDir::new();
     let pkg = changelog_fixture(
         &dir,
@@ -16574,7 +16574,7 @@ fn changelog_validate_entries_flag_lints_older_entries() {
         value["error"]["context"]
             .as_str()
             .unwrap()
-            .contains("ChangesFileFormat"),
+            .contains("changes-file-format"),
         "context: {}",
         value["error"]["context"]
     );

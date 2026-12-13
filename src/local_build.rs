@@ -28184,7 +28184,7 @@ exit 0
                 record
                     .skipped
                     .iter()
-                    .any(|line| line.starts_with("skipped: EntryAuthorMatchesSubmitter: ")),
+                    .any(|line| line.starts_with("skipped: entry-author-matches-submitter: ")),
                 "record carries the skipped lookup rule: {:?}",
                 record.skipped
             );

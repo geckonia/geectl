@@ -6222,20 +6222,20 @@ fn run_service_gate(client: &ObsClient, config: &Config, dir: &Path) -> Result<(
 /// violation in a file the commit does not touch is pre-existing
 /// state, not this commit's entry, and the target-relative rules
 /// are skipped (local-only mode) — the gate validates what this
-/// commit sends, it does not require an entry. EntrySequence is file-global in
+/// commit sends, it does not require an entry. entry-sequence is file-global in
 /// validate, so the gate scopes it to the entries the commit adds:
 /// the staged file's newest entries with no matching entry in the
 /// base file, matched from the end, so a deleted or edited old
-/// entry never hides an added one. An EntrySequence finding in an older entry
+/// entry never hides an added one. An entry-sequence finding in an older entry
 /// is frozen history — old entries change only through the
 /// whole-file normalization, which already ran on the snapshot —
-/// so it does not refuse the commit. A descending-order EntrySequence is the
+/// so it does not refuse the commit. A descending-order entry-sequence is the
 /// exception: check_sequence attributes it to the lower entry's
 /// header line, so when the added entry is the upper one of the
 /// pair the finding lands on the old entry's line — the finding
 /// carries the upper entry's line, and the finding refuses when
 /// that line is added. Every other finding keeps
-/// the file scope: ChangesFileFormat format already lints only the newest
+/// the file scope: changes-file-format format already lints only the newest
 /// entries, and the file-ending check belongs to the file as a
 /// whole. A deletion carries
 /// no content to validate. The gate runs after the service gate,
@@ -6270,7 +6270,7 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
         };
         files.insert(name.clone(), content);
     }
-    // The EntrySequence scope, per staged file: the line spans of the entries
+    // The entry-sequence scope, per staged file: the line spans of the entries
     // the commit adds, against the base file. A file absent from
     // the base is all added; a base read failure fails the gate
     // instead of guessing the scope.
@@ -6316,7 +6316,7 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
             if finding.rule != Rule::EntrySequence {
                 return true;
             }
-            // An EntrySequence finding refuses only inside an added entry's
+            // An entry-sequence finding refuses only inside an added entry's
             // span. Every staged file has a scope computed above, so the
             // lookup always hits.
             entry_sequence_finding_refuses(finding, &added_spans[finding.file.as_str()])
@@ -11504,7 +11504,7 @@ mod tests {
 
     #[test]
     fn changelog_gate_refuses_a_cet_header_in_the_added_entry() {
-        // EntrySequence requires UTC on new entries: a CET header on the
+        // entry-sequence requires UTC on new entries: a CET header on the
         // added entry refuses the commit.
         let dir = TempDirGuard::new("changelog-gate-added-cet");
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
@@ -11521,7 +11521,7 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
         assert!(
-            message.contains("foo.changes:2: EntrySequence"),
+            message.contains("foo.changes:2: entry-sequence"),
             "message: {message}"
         );
     }
@@ -11537,7 +11537,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
-            message.contains("foo.changes:8: EntrySequence"),
+            message.contains("foo.changes:8: entry-sequence"),
             "message: {message}"
         );
     }
@@ -11577,7 +11577,7 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
         assert!(
-            message.contains("FOO.CHANGES:8: EntrySequence"),
+            message.contains("FOO.CHANGES:8: entry-sequence"),
             "message: {message}"
         );
     }
@@ -11585,7 +11585,7 @@ mod tests {
     #[test]
     fn changelog_gate_passes_a_removal_only_change() {
         // Deleting the newest old entry adds nothing, so the
-        // remaining old entry's EntrySequence finding does not refuse.
+        // remaining old entry's entry-sequence finding does not refuse.
         let dir = TempDirGuard::new("changelog-gate-removal");
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (CET_2012, OLD_BODY)]);
         let staged = changes_file_entries(&[(CET_2012, OLD_BODY)]);
@@ -11615,7 +11615,7 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
         assert!(
-            message.contains("foo.changes:8: EntrySequence"),
+            message.contains("foo.changes:8: entry-sequence"),
             "message: {message}"
         );
         assert!(
@@ -11716,7 +11716,7 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
         assert!(
-            message.contains("foo.changes:8: EntrySequence"),
+            message.contains("foo.changes:8: entry-sequence"),
             "message: {message}"
         );
         assert!(
@@ -11739,7 +11739,7 @@ mod tests {
 
     #[test]
     fn entry_sequence_attribution_is_structured_not_parsed_from_the_message() {
-        // A descending-order EntrySequence whose message carries no English
+        // A descending-order entry-sequence whose message carries no English
         // descending text at all still attributes to its upper
         // line: the gate reads `upper_line`, never the message.
         // If the gate went back to parsing the message, the
@@ -17464,7 +17464,7 @@ mod tests {
     }
 
     /// A violating staged `.changes` entry: a 20-dash separator
-    /// where ChangesFileFormat demands exactly 67.
+    /// where changes-file-format demands exactly 67.
     fn violating_changes() -> String {
         let sep = "-".repeat(20);
         format!(
@@ -17500,7 +17500,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
-            message.contains("foo.changes") && message.contains("ChangesFileFormat"),
+            message.contains("foo.changes") && message.contains("changes-file-format"),
             "message: {message}"
         );
         assert!(http.post_calls().is_empty());
@@ -17541,7 +17541,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
-            message.contains("foo.changes:7: EntrySequence")
+            message.contains("foo.changes:7: entry-sequence")
                 && message.contains("source validator"),
             "message: {message}"
         );
@@ -17635,7 +17635,7 @@ mod tests {
 
     #[test]
     fn commit_obs_refuses_an_empty_changes_entry() {
-        // An empty staged `.changes` file: ChangesFileFormat fires at line 0.
+        // An empty staged `.changes` file: changes-file-format fires at line 0.
         let http = checkout_http();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
@@ -17659,7 +17659,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
-            message.contains("foo.changes:0: ChangesFileFormat"),
+            message.contains("foo.changes:0: changes-file-format"),
             "message: {message}"
         );
         assert!(http.post_calls().is_empty());
@@ -18205,7 +18205,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
-            message.contains("foo.changes") && message.contains("ChangesFileFormat"),
+            message.contains("foo.changes") && message.contains("changes-file-format"),
             "message: {message}"
         );
         // Nothing was pushed: the origin still sits on its initial head.
