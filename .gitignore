@@ -4,7 +4,13 @@
 # The disposable Gitea instance's token, written by tests/gitea/provision.sh
 # (0600). Never committed; removed by tests/gitea/teardown.sh.
 /tests/gitea/.gitea-token
-# The OBS source checkout for the live instance (cloned by
-# tests/live/provision.sh). It is a throwaway copy of the OBS
+# The OBS source checkouts for the live instance (cloned by
+# tests/live/provision.sh, e.g. tests/live/obs-2 for a second
+# concurrent run). They are throwaway copies of the OBS
 # repository, never part of geectl.
 tests/live/obs/
+tests/live/obs-*/
+# The download-on-demand cache provisioned by
+# tests/live/provision.sh (default DOD_CACHE_DIR).
+# Throwaway, never part of geectl.
+tests/live/dod-cache/
