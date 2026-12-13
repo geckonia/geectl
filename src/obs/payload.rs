@@ -3709,7 +3709,7 @@ impl<'a> SrFiling<'a> {
                 continue;
             }
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::AlreadyExists,
                 format!(
                     "cannot file a forward from {}/{} to {}/{}: open forward {} by {} already exists for the same hop; file against it or wait for it to resolve instead of filing a duplicate",
                     payload.source_project,
@@ -21799,7 +21799,7 @@ mod tests {
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file_forward(&payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(err.context.contains("1365356"), "{}", err.context);
         assert!(err.context.contains("alice"), "{}", err.context);
         // The guard search ran; nothing was filed.
@@ -21829,7 +21829,7 @@ mod tests {
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file_forward(&payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(err.context.contains("1365356"), "{}", err.context);
         assert!(err.context.contains("alice"), "{}", err.context);
         // The guard search ran; nothing was filed.
@@ -21889,7 +21889,7 @@ mod tests {
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.refuse_foreign_open_forward(&payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(err.context.contains("1365356"), "{}", err.context);
     }
 
