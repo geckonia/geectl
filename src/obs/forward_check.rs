@@ -243,6 +243,11 @@ struct Checker<'a> {
     /// decision steps, so a signal during a lookup stops it at the
     /// next step instead of waiting for the whole decision.
     interrupted: &'a AtomicBool,
+    /// Whether a listing 404 at a revision fails closed: the new
+    /// decline-carried API reads a missing historical listing as
+    /// an error, while forward-check keeps the base behavior —
+    /// a missing revision means the revision did not carry.
+    missing_historical_listing_fails_closed: bool,
 }
 
 /// A package's sources, expanded: the source md5 of the listing
@@ -311,6 +316,7 @@ impl<'a> ObsClient<'a> {
             package,
             rev_trees: HashMap::new(),
             interrupted,
+            missing_historical_listing_fails_closed: false,
         };
         checker.decide()
     }
@@ -353,6 +359,7 @@ impl<'a> ObsClient<'a> {
             package,
             rev_trees: HashMap::new(),
             interrupted: &interrupted,
+            missing_historical_listing_fails_closed: true,
         };
         let Some(devel) = checker.expanded_tree(project, package, None)? else {
             return Ok(false);
@@ -1217,9 +1224,12 @@ impl<'a> Checker<'a> {
     /// the meta agreeing it is gone. A package the meta still
     /// names is hidden, not gone, and fails closed instead of
     /// reading as absent. A 404 on a listing read at a revision
-    /// is preserved as an error instead: the revision has no
-    /// listing, which says nothing about whether the package
-    /// exists now.
+    /// is preserved as an error instead when the caller asks for
+    /// it — the new decline-carried API does, since the revision
+    /// has no listing, which says nothing about whether the
+    /// package exists now; forward-check keeps the base behavior,
+    /// where the missing revision means the revision did not
+    /// carry.
     fn expanded_tree(
         &self,
         project: &str,
@@ -1231,18 +1241,23 @@ impl<'a> Checker<'a> {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 // A listing read at a revision 404s when that
                 // revision has no listing — the package may well
-                // exist now, so the failure is preserved instead
-                // of reading as absent (no credentials) or as a
-                // hidden package (credentials, the meta still
-                // names it). Only a current listing 404s into
+                // exist now. The new decline-carried API preserves
+                // the failure instead of reading as absent (no
+                // credentials) or as a hidden package
+                // (credentials, the meta still names it);
+                // forward-check keeps the base behavior, where a
+                // missing revision means the revision did not
+                // carry. Only a current listing 404s into
                 // "absent" or "hidden".
-                if let Some(rev) = rev {
-                    return Err(GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!(
-                            "cannot read the files of {project}/{package} at revision {rev}: the listing is not found"
-                        ),
-                    ));
+                if self.missing_historical_listing_fails_closed {
+                    if let Some(rev) = rev {
+                        return Err(GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "cannot read the files of {project}/{package} at revision {rev}: the listing is not found"
+                            ),
+                        ));
+                    }
                 }
                 if self.obs.has_auth() {
                     match self.obs.package_meta_authenticated(project, package) {
@@ -2563,6 +2578,69 @@ mod tests {
     }
 
     #[test]
+    fn forward_check_open_forward_missing_historical_revision_is_stale() {
+        // A forward whose revision has no listing: forward-check
+        // keeps the base behavior, where the revision did not
+        // carry — the missing historical read is not the new
+        // API's fail-closed. The package reads stale, never
+        // UNKNOWN. The authenticated meta agrees the package is
+        // gone at the revision, so the revision is absent, not
+        // hidden.
+        let http = factory_meta_absent(base_http())
+            .with_get(
+                &open_forwards_url(),
+                &collection(&[open_forward(1005, "bob", OTHER_MD5)]),
+            )
+            .with_get_error(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                &authed_package_meta_url(PROJECT, PACKAGE),
+                ErrorKind::NotFound,
+            );
+        let result = check(&http);
+        assert_eq!(result.verdict, ForwardCheckVerdict::Forwarded);
+        assert_eq!(result.detail, "1005 by bob review stale");
+        assert_eq!(result.request_id, Some(1005));
+        assert_eq!(result.current, Some(false));
+    }
+
+    #[test]
+    fn carries_without_credentials_missing_historical_revision_is_not_carried() {
+        // The same missing revision without credentials, at the
+        // `carries` level: no meta read runs, and the revision
+        // did not carry — the base behavior forward-check keeps.
+        // (The public forward-check cannot run without
+        // credentials at all: the request search refuses first.)
+        let http = FakeHttp::new()
+            .with_get(
+                &directory_url(PROJECT, PACKAGE),
+                &directory_xml(DEVEL_SRCMD5, &[("python-foo.spec", SPEC_MD5)]),
+            )
+            .with_get_error(
+                &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
+                ErrorKind::NotFound,
+            );
+        let client = ObsClient::new(&http);
+        let mut checker = Checker {
+            obs: &client,
+            reader: None,
+            user: USER,
+            project: PROJECT,
+            package: PACKAGE,
+            rev_trees: HashMap::new(),
+            interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
+        };
+        let devel = checker
+            .expanded_tree(PROJECT, PACKAGE, None)
+            .expect("expansion succeeds")
+            .expect("package present");
+        assert!(!checker.carries(&devel, Some(OTHER_MD5)).unwrap());
+    }
+
+    #[test]
     fn forward_check_open_forward_unparsable_rev_is_server_error() {
         // A request `rev` no revision parses from is an unreadable
         // source revision, same as an unreadable base: the library
@@ -3283,6 +3361,7 @@ mod tests {
             package: PACKAGE,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
         };
         let devel = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -3465,6 +3544,7 @@ mod tests {
             package: PACKAGE,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
         };
         let err = match checker.expanded_tree(PROJECT, PACKAGE, None) {
             Ok(_) => panic!("an unreadable _link must fail the expansion"),
@@ -3963,6 +4043,7 @@ mod tests {
             package: PACKAGE,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
         };
         let tree = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -4029,6 +4110,7 @@ mod tests {
             package: PACKAGE,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
         };
         let tree = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -4083,6 +4165,7 @@ mod tests {
             package: PACKAGE,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
         };
         let tree = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -4131,6 +4214,7 @@ mod tests {
             package: PACKAGE,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
         };
         let err = checker
             .expanded_tree(PROJECT, PACKAGE, None)
@@ -4176,6 +4260,7 @@ mod tests {
             package: PACKAGE,
             rev_trees: HashMap::new(),
             interrupted: &AtomicBool::new(false),
+            missing_historical_listing_fails_closed: false,
         };
         let err = match checker.expanded_tree(PROJECT, PACKAGE, None) {
             Ok(_) => panic!("a failing target listing must fail the expansion"),
