@@ -43,6 +43,11 @@ pub enum ErrorKind {
     /// state: the caller narrows the search, like the server's
     /// result limit — the credentials are fine.
     SearchTooBroad,
+    /// The content exceeds the byte cap the caller set on a
+    /// bounded read. A distinct, actionable state: the caller
+    /// asked for at most N bytes and the content holds more, so
+    /// the caller raises the cap or reads the content another way.
+    ContentTooLarge,
     /// The caller's input is invalid (bad package/project name, bad flag).
     InvalidInput,
     /// A flag the target backend does not support: a per-arm flag
@@ -214,6 +219,7 @@ impl ErrorKind {
             ErrorKind::Redirect => "redirect",
             ErrorKind::ResultLimitExceeded => "result_limit_exceeded",
             ErrorKind::SearchTooBroad => "search_too_broad",
+            ErrorKind::ContentTooLarge => "content_too_large",
             ErrorKind::InvalidInput => "invalid_input",
             ErrorKind::UnsupportedFlagForBackend => "unsupported_flag_for_backend",
             ErrorKind::AlreadyExists => "already_exists",
@@ -273,6 +279,7 @@ impl ErrorKind {
             ErrorKind::SearchTooBroad => {
                 "the search matches more results than the bounded read allows"
             }
+            ErrorKind::ContentTooLarge => "the content exceeds the requested byte cap",
             ErrorKind::InvalidInput => "the input is invalid",
             ErrorKind::UnsupportedFlagForBackend => "the flag is not supported on this backend",
             ErrorKind::AlreadyExists => "the resource already exists",
@@ -347,6 +354,9 @@ impl ErrorKind {
             }
             ErrorKind::SearchTooBroad => {
                 "narrow the search (fewer states, a creator, or a reviewer) and retry"
+            }
+            ErrorKind::ContentTooLarge => {
+                "the file is larger than the requested cap; raise the cap or read the file another way"
             }
             ErrorKind::InvalidInput => "fix the input and retry; see --help for the expected form",
             ErrorKind::UnsupportedFlagForBackend => {
@@ -480,6 +490,11 @@ impl ErrorKind {
             ErrorKind::Redirect => 45,
             ErrorKind::ResultLimitExceeded => 23,
             ErrorKind::SearchTooBroad => 39,
+            // Exit 48 and 49 are the forward-check outcome codes
+            // (see the reserve test below) and 17 and 29 belonged
+            // to removed kinds and are never reused: 54 is the
+            // next free code.
+            ErrorKind::ContentTooLarge => 54,
             ErrorKind::NetworkError => 7,
             ErrorKind::TlsError => 8,
             ErrorKind::ConfigError => 9,
@@ -535,6 +550,7 @@ impl ErrorKind {
             ErrorKind::Redirect,
             ErrorKind::ResultLimitExceeded,
             ErrorKind::SearchTooBroad,
+            ErrorKind::ContentTooLarge,
             ErrorKind::InvalidInput,
             ErrorKind::UnsupportedFlagForBackend,
             ErrorKind::AlreadyExists,
@@ -1001,7 +1017,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 49);
+        assert_eq!(ErrorKind::all().len(), 50);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));
