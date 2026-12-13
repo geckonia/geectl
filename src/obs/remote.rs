@@ -650,7 +650,29 @@ pub(crate) fn expanded_files_uncertain(
             .any(|(_, md5)| md5.is_none())
 }
 
-type RawLinkFiles = (BTreeMap<String, Option<String>>, Option<LinkRef>);
+type RawLinkFiles = (BTreeMap<String, LinkFile>, Option<LinkRef>);
+
+/// One file as the link merge carries it: the md5 the merge
+/// compares, and the size the listing carries for it. The merge
+/// picks the winning file's entry whole, so the winner's size
+/// rides along with its md5; a listing without a size leaves it
+/// absent rather than a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkFile {
+    /// md5 of the file content, when the listing carries one.
+    pub(crate) md5: Option<String>,
+    /// File size in bytes, when the listing carries it.
+    pub(crate) size: Option<u64>,
+}
+
+/// The md5s of a merge map, for the per-level listings: levels
+/// record md5s only, like the listing the merge is computed from.
+fn link_file_md5s(files: &BTreeMap<String, LinkFile>) -> BTreeMap<String, Option<String>> {
+    files
+        .iter()
+        .map(|(name, file)| (name.clone(), file.md5.clone()))
+        .collect()
+}
 
 /// A `_link`'s coordinates; the shared target_rev pin rules every target read.
 #[derive(Debug)]
@@ -5720,16 +5742,16 @@ impl<'a> ObsClient<'a> {
             project: project.to_string(),
             package: package.to_string(),
             rev: rev.cloned(),
-            files: listing.clone(),
+            files: link_file_md5s(&listing),
         }];
         let files = self
             .expand_link_merged(listing, link, project, package, 0, &mut levels)?
             .into_iter()
-            .map(|(name, md5)| SourceFile {
+            .map(|(name, file)| SourceFile {
                 name,
-                size: None,
+                size: file.size,
                 mtime: None,
-                md5,
+                md5: file.md5,
             })
             .collect();
         Ok(ExpandedLink {
@@ -5749,13 +5771,13 @@ impl<'a> ObsClient<'a> {
     /// base, not a step of the chain.
     pub(crate) fn expand_link_merged(
         &self,
-        listing: BTreeMap<String, Option<String>>,
+        listing: BTreeMap<String, LinkFile>,
         link: Option<LinkRef>,
         project: &str,
         package: &str,
         depth: usize,
         levels: &mut Vec<ExpandedLinkLevel>,
-    ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
+    ) -> Result<BTreeMap<String, LinkFile>, GeectlError> {
         let Some(link_ref) = link else {
             return Ok(listing
                 .into_iter()
@@ -5784,7 +5806,7 @@ impl<'a> ObsClient<'a> {
             target_at,
             levels,
         )?;
-        let own: BTreeMap<String, Option<String>> = listing
+        let own: BTreeMap<String, LinkFile> = listing
             .into_iter()
             .filter(|(name, _)| name.as_str() != "_link")
             .collect();
@@ -5828,7 +5850,7 @@ impl<'a> ObsClient<'a> {
         what: &str,
         at: &str,
         levels: &mut Vec<ExpandedLinkLevel>,
-    ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
+    ) -> Result<BTreeMap<String, LinkFile>, GeectlError> {
         let files = self.listed_files(project, package, rev).map_err(|err| {
             let pinned = rev.map(|rev| format!(" at {at} {rev}")).unwrap_or_default();
             let context = format!("cannot read the {what} of {project}/{package}{pinned}: {err}");
@@ -5838,7 +5860,7 @@ impl<'a> ObsClient<'a> {
             project: project.to_string(),
             package: package.to_string(),
             rev: rev.cloned(),
-            files: files.clone(),
+            files: link_file_md5s(&files),
         });
         let link = self.read_link_ref(project, package, rev, &files)?;
         self.expand_link_merged(files, link, project, package, depth, levels)
@@ -5867,11 +5889,17 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         rev: Option<&RevisionSpec>,
-    ) -> Result<BTreeMap<String, Option<String>>, GeectlError> {
+    ) -> Result<BTreeMap<String, LinkFile>, GeectlError> {
         let listing = self.list_files(project, package, rev, false)?;
         let mut files = BTreeMap::new();
         for entry in listing.entries {
-            files.insert(entry.name, entry.md5);
+            files.insert(
+                entry.name,
+                LinkFile {
+                    md5: entry.md5,
+                    size: entry.size,
+                },
+            );
         }
         Ok(files)
     }
@@ -5882,7 +5910,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
         rev: Option<&RevisionSpec>,
-        files: &BTreeMap<String, Option<String>>,
+        files: &BTreeMap<String, LinkFile>,
     ) -> Result<Option<LinkRef>, GeectlError> {
         if files.contains_key("_link") {
             let text = self.cat(project, package, "_link", rev.cloned())?;
@@ -5894,31 +5922,33 @@ impl<'a> ObsClient<'a> {
 
     /// Merge a branch link three ways against its `baserev`, as OBS does.
     pub(crate) fn merge_branch_files(
-        local: &BTreeMap<String, Option<String>>,
-        base: &BTreeMap<String, Option<String>>,
-        target: &BTreeMap<String, Option<String>>,
-    ) -> BTreeMap<String, Option<String>> {
+        local: &BTreeMap<String, LinkFile>,
+        base: &BTreeMap<String, LinkFile>,
+        target: &BTreeMap<String, LinkFile>,
+    ) -> BTreeMap<String, LinkFile> {
         let mut names: BTreeSet<&String> = BTreeSet::new();
         names.extend(local.keys());
         names.extend(base.keys());
         names.extend(target.keys());
-        let mut merged: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut merged: BTreeMap<String, LinkFile> = BTreeMap::new();
         for name in names {
+            // The merge compares md5s only; the winning file's entry
+            // is taken whole, so its size rides along with its md5.
             match (local.get(name), base.get(name)) {
-                (Some(local_md5), Some(base_md5)) if local_md5 != base_md5 => {
-                    merged.insert(name.clone(), local_md5.clone());
+                (Some(local_file), Some(base_file)) if local_file.md5 != base_file.md5 => {
+                    merged.insert(name.clone(), local_file.clone());
                 }
-                (Some(local_md5), None) => {
-                    merged.insert(name.clone(), local_md5.clone());
+                (Some(local_file), None) => {
+                    merged.insert(name.clone(), local_file.clone());
                 }
                 (Some(_), Some(_)) => {
-                    if let Some(target_md5) = target.get(name) {
-                        merged.insert(name.clone(), target_md5.clone());
+                    if let Some(target_file) = target.get(name) {
+                        merged.insert(name.clone(), target_file.clone());
                     }
                 }
                 (None, None) => {
-                    if let Some(target_md5) = target.get(name) {
-                        merged.insert(name.clone(), target_md5.clone());
+                    if let Some(target_file) = target.get(name) {
+                        merged.insert(name.clone(), target_file.clone());
                     }
                 }
                 // The branch removed the file: absent, whatever the
@@ -19703,14 +19733,34 @@ mod tests {
             expanded
                 .files
                 .iter()
-                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .map(|f| (f.name.as_str(), f.md5.as_deref(), f.size))
                 .collect::<Vec<_>>(),
             vec![
-                ("foo-2.0.tar.gz", Some("22222222222222222222222222222222")),
-                ("foo.changes", Some("66666666666666666666666666666666")),
-                ("foo.conf", Some("88888888888888888888888888888888")),
-                ("foo.spec", Some("11111111111111111111111111111111")),
-                ("newfile", Some("77777777777777777777777777777777")),
+                (
+                    "foo-2.0.tar.gz",
+                    Some("22222222222222222222222222222222"),
+                    Some(200)
+                ),
+                (
+                    "foo.changes",
+                    Some("66666666666666666666666666666666"),
+                    Some(300)
+                ),
+                (
+                    "foo.conf",
+                    Some("88888888888888888888888888888888"),
+                    Some(150)
+                ),
+                (
+                    "foo.spec",
+                    Some("11111111111111111111111111111111"),
+                    Some(100)
+                ),
+                (
+                    "newfile",
+                    Some("77777777777777777777777777777777"),
+                    Some(400)
+                ),
             ]
         );
         // The levels are the two chain steps, outermost first: the
@@ -19811,12 +19861,24 @@ mod tests {
             expanded
                 .files
                 .iter()
-                .map(|f| (f.name.as_str(), f.md5.as_deref()))
+                .map(|f| (f.name.as_str(), f.md5.as_deref(), f.size))
                 .collect::<Vec<_>>(),
             vec![
-                ("foo.changes", Some("33333333333333333333333333333333")),
-                ("foo.patch", Some("22222222222222222222222222222222")),
-                ("foo.spec", Some("11111111111111111111111111111111")),
+                (
+                    "foo.changes",
+                    Some("33333333333333333333333333333333"),
+                    Some(300)
+                ),
+                (
+                    "foo.patch",
+                    Some("22222222222222222222222222222222"),
+                    Some(200)
+                ),
+                (
+                    "foo.spec",
+                    Some("11111111111111111111111111111111"),
+                    Some(100)
+                ),
             ]
         );
     }
@@ -19836,12 +19898,33 @@ mod tests {
             expanded
                 .files
                 .iter()
-                .map(|f| f.name.as_str())
+                .map(|f| (f.name.as_str(), f.size))
                 .collect::<Vec<_>>(),
-            vec!["foo.changes", "foo.spec"]
+            vec![("foo.changes", Some(567)), ("foo.spec", Some(1234))]
         );
         // Only the listing is read: no _link, so no cat.
         assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn expand_link_leaves_size_absent_when_the_listing_carries_none() {
+        // A listing entry without a size attribute carries no size
+        // to forward: the merged file leaves it absent rather than
+        // guessing one.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"nosize.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>",
+        );
+        let client = ObsClient::new(&http);
+        let expanded = client.expand_link("openSUSE:Factory", "foo", None).unwrap();
+        assert_eq!(
+            expanded
+                .files
+                .iter()
+                .map(|f| (f.name.as_str(), f.size))
+                .collect::<Vec<_>>(),
+            vec![("foo.spec", Some(1234)), ("nosize.spec", None)]
+        );
     }
 
     #[test]
@@ -20932,28 +21015,31 @@ mod tests {
 
     #[test]
     fn merge_branch_files_is_three_way() {
-        let md5 = |n: u32| Some(format!("{n:032}"));
-        let local: BTreeMap<String, Option<String>> = [
-            ("changed.spec".to_string(), md5(2)),
-            ("stable.spec".to_string(), md5(3)),
-            ("added.spec".to_string(), md5(4)),
-            ("gone.spec".to_string(), md5(9)),
+        let file = |n: u32, size: u64| LinkFile {
+            md5: Some(format!("{n:032}")),
+            size: Some(size),
+        };
+        let local: BTreeMap<String, LinkFile> = [
+            ("changed.spec".to_string(), file(2, 20)),
+            ("stable.spec".to_string(), file(3, 30)),
+            ("added.spec".to_string(), file(4, 40)),
+            ("gone.spec".to_string(), file(9, 90)),
         ]
         .into_iter()
         .collect();
-        let base: BTreeMap<String, Option<String>> = [
-            ("changed.spec".to_string(), md5(1)),
-            ("removed.spec".to_string(), md5(5)),
-            ("stable.spec".to_string(), md5(3)),
-            ("gone.spec".to_string(), md5(9)),
+        let base: BTreeMap<String, LinkFile> = [
+            ("changed.spec".to_string(), file(1, 10)),
+            ("removed.spec".to_string(), file(5, 50)),
+            ("stable.spec".to_string(), file(3, 30)),
+            ("gone.spec".to_string(), file(9, 90)),
         ]
         .into_iter()
         .collect();
-        let target: BTreeMap<String, Option<String>> = [
-            ("changed.spec".to_string(), md5(6)),
-            ("removed.spec".to_string(), md5(5)),
-            ("stable.spec".to_string(), md5(7)),
-            ("target-added.spec".to_string(), md5(8)),
+        let target: BTreeMap<String, LinkFile> = [
+            ("changed.spec".to_string(), file(6, 60)),
+            ("removed.spec".to_string(), file(5, 50)),
+            ("stable.spec".to_string(), file(7, 70)),
+            ("target-added.spec".to_string(), file(8, 80)),
         ]
         .into_iter()
         .collect();
@@ -20962,11 +21048,11 @@ mod tests {
         // removed is absent even though the target still holds it;
         // an untouched file is the target's newer copy; a file the
         // target added since baserev is the target's.
-        assert_eq!(merged.get("changed.spec"), Some(&md5(2)));
-        assert_eq!(merged.get("added.spec"), Some(&md5(4)));
+        assert_eq!(merged.get("changed.spec"), Some(&file(2, 20)));
+        assert_eq!(merged.get("added.spec"), Some(&file(4, 40)));
         assert_eq!(merged.get("removed.spec"), None);
-        assert_eq!(merged.get("stable.spec"), Some(&md5(7)));
-        assert_eq!(merged.get("target-added.spec"), Some(&md5(8)));
+        assert_eq!(merged.get("stable.spec"), Some(&file(7, 70)));
+        assert_eq!(merged.get("target-added.spec"), Some(&file(8, 80)));
         // Unchanged by the branch and gone from the target: absent.
         assert_eq!(merged.get("gone.spec"), None);
     }

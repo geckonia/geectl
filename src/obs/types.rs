@@ -465,7 +465,9 @@ pub struct DirectoryListing {
 /// link carries its own files, no target, and `branch` false.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedLink {
-    /// The merged files, sorted by name. Sizes and mtimes are
+    /// The merged files, sorted by name. Each file carries the
+    /// size the listing of the level it merged from carries for
+    /// it; a listing without a size leaves it absent. Mtimes are
     /// absent: the merge compares md5s only, like the listing it
     /// is computed from.
     pub files: Vec<SourceFile>,
