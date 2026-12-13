@@ -46,13 +46,15 @@ it was built against. Omit `--revision` for a moving-target PTF, which
 rebuilds automatically when a new maintenance update lands, unless the patch
 no longer applies.
 
-## 3. Rewrite the Release tag (hand-edit)
+## 3. Rewrite the Release tag
 
-Set the spec's Release tag to the PTF scheme:
+After checking out the linked package, set its spec's Release tag:
 
-```spec
-Release: <CI_CNT>.3.PTF.<bug-number>.0
+```console
+geectl ptf set-release <DIR> --bug <bug-number> --base-build 3 --live
 ```
+
+The resulting tag is `Release: <CI_CNT>.3.PTF.<bug-number>.0`.
 
 `<CI_CNT>` is a literal macro, expanded at build time from the link's
 cicount. `3` is the original build number of the source package, `<bug-number>`

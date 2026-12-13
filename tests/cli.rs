@@ -25,6 +25,90 @@ fn help_exits_zero() {
 }
 
 #[test]
+fn ptf_set_release_previews_applies_and_skips_an_identical_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("widget.SPEC");
+    let old = b"Name: widget\r\n# legacy byte: \xe9\r\nRelease:  1%{?dist}\r\n";
+    let new = b"Name: widget\r\n# legacy byte: \xe9\r\nRelease:  <CI_CNT>.3.PTF.42.0\r\n";
+    std::fs::write(&spec, old).unwrap();
+    let run = |live, format| {
+        let mut cmd = geectl_isolated(dir.path());
+        cmd.current_dir(dir.path()).args([
+            "--format",
+            format,
+            "ptf",
+            "set-release",
+            "--bug",
+            "42",
+            "--base-build",
+            "3",
+        ]);
+        if live {
+            cmd.arg("--live");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let json = |live| serde_json::from_slice::<serde_json::Value>(&run(live, "json")).unwrap();
+
+    let preview = json(false);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["changed"], true);
+    assert_eq!(preview["old_release"], "1%{?dist}");
+    assert_eq!(preview["new_release"], "<CI_CNT>.3.PTF.42.0");
+    assert!(preview["plan"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("[dry-run] would:"));
+    let text = String::from_utf8(run(false, "text")).unwrap();
+    assert_eq!(text.lines().next(), Some("dir: ."));
+    assert!(text.contains(&format!(
+        "{}: would set Release `{}` to `{}`",
+        preview["spec"].as_str().unwrap(),
+        preview["old_release"].as_str().unwrap(),
+        preview["new_release"].as_str().unwrap(),
+    )));
+    assert_eq!(std::fs::read(&spec).unwrap(), old);
+
+    let applied = json(true);
+    assert_eq!(applied["dry_run"], false);
+    assert_eq!(applied["changed"], true);
+    assert_eq!(std::fs::read(&spec).unwrap(), new);
+
+    assert_eq!(json(true)["changed"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn ptf_set_release_refuses_a_symlink_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::write(&target, "Release: 1\n").unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("widget.spec")).unwrap();
+    let out = geectl_isolated(dir.path())
+        .current_dir(dir.path())
+        .args([
+            "ptf",
+            "set-release",
+            "--bug",
+            "42",
+            "--base-build",
+            "3",
+            "--live",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a regular spec file"));
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "Release: 1\n");
+}
+
+#[test]
 fn version_flag_exits_zero() {
     let out = geectl().arg("--version").output().unwrap();
     assert!(out.status.success());

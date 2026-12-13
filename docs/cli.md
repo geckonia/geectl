@@ -418,6 +418,12 @@ The `pull-request search` JSON carries the skipped read-backs in `skipped_items`
 
 - `geectl meta set` — Set the meta of an OBS project, an OBS package, or a Gitea repository: the description and/or URL. The target selects the backend: `--project` (with `--package` for a package) writes OBS meta, `--repo` writes Gitea repo settings. A mutation: dry-run is the default (only the plan is printed); `--live` performs the write. Only the given fields change; the rest of the meta is kept as it is. Clear a field with `--clear description` / `--clear url` instead of setting it; key flags: --project <PROJECT>, --package <PACKAGE>, --repo <REPO>, --description <DESCRIPTION>, --url <URL>, --clear <CLEAR>, --force; on the OBS package arm, with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 
+## `ptf` — Program Temporary Fix
+
+- `geectl ptf set-release [DIR] --bug <BUG> --base-build <BASE_BUILD> [--seq <SEQ>]` — Set the main `Release:` tag in the directory's single spec to `<CI_CNT>.<base-build>.PTF.<bug>.<seq>`. The tag must be unconditional, unindented, and on one line. `DIR` defaults to the current directory and `--seq` to `0`. Preview by default; pass `--live` to write the spec. JSON includes `dry_run`, `changed`, `old_release`, and `new_release`.
+
+See the [PTF workflow](ptf-flow.md).
+
 ## `changelog` — `.changes` validation and generation
 
 - `geectl changelog validate [DIR]` — Validate the `.changes` entries in a package directory against the sixteen rules; key flags: --target-project <TARGET_PROJECT>, --target-package <TARGET_PACKAGE>, --target-git-ref <TARGET_GIT_REF>, --target-dir <TARGET_DIR>, --entries <ENTRIES>, --git-ref <GIT_REF>; --submission scopes the report to the entries the submission adds over the target, so frozen history never refuses; the target flags take the values `changelog resolve-target` prints for the same directory when the target is not named explicitly
@@ -492,9 +498,6 @@ geectl request file --source-project home:alice:branches:openSUSE:Factory --sour
 # Maintenance
 geectl maintenance maintained-instances --package vim
 geectl maintenance maintenance-branch --package vim
-
-Program Temporary Fixes (PTFs) follow the leaf sequence in
-[docs/ptf-flow.md](ptf-flow.md).
 
 # Services
 geectl service list openSUSE:Factory vim
