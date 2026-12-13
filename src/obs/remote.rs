@@ -3501,7 +3501,21 @@ impl<'a> ObsClient<'a> {
             Some(user) => user.clone(),
             None => match &self.credentials {
                 Credentials::Basic { username, .. } => username.clone(),
-                _ => {
+                // A Bearer token authenticates but names no user:
+                // the missing input is the username, not the
+                // credential, so this stays a ConfigError per the
+                // MissingCredentials boundary in error.rs. The
+                // override is the file-list user, or a
+                // username/password pair.
+                Credentials::Bearer { .. } => {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)",
+                    ));
+                }
+                // No usable HTTP credential at all: an SSH key alone
+                // cannot authenticate HTTP either.
+                Credentials::None | Credentials::SshKey { .. } => {
                     return Err(GeectlError::new(
                         ErrorKind::MissingCredentials,
                         "cannot commit a file list without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
@@ -7419,7 +7433,11 @@ impl<'a> ObsClient<'a> {
         // DNS, connection, and proxy failures there — so the
         // request never left and nothing applied. A definitive
         // refusal — a 4xx the server answered, a TLS failure —
-        // proves nothing applied, so it carries no signal. A
+        // proves nothing applied, so it carries no signal. A 429
+        // is a definitive refusal on its own, but an earlier
+        // ambiguous attempt already left the outcome unknown: the
+        // transport carries that uncertainty onto the final error,
+        // so a RateLimited final error can carry the signal too. A
         // redirect splits two ways: a ureq-level redirect failure
         // (too many redirects, a 307/308 with a body) maps to a
         // server error and carries the signal, while a 3xx
@@ -12689,6 +12707,63 @@ mod tests {
             "<directory><entry name=\"foo\" md5=\"0d62ceea6020d75154078a20d8c9f9ba\" /><entry name=\"nochange\" md5=\"382588b92f5976de693f44c4d6df27b7\" /></directory>"
         );
         assert!(posts[0].2);
+    }
+
+    #[test]
+    fn commit_filelist_bearer_without_user_reports_the_missing_username() {
+        // A Bearer token authenticates but names no user: the
+        // missing input is the username, not the credential, so
+        // the refusal is a ConfigError naming the override —
+        // the file-list user, or a username/password pair.
+        let http = FakeHttp::new();
+        let client = ObsClient::with_credentials(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let options = CommitFilelistOptions::new("");
+        let err = client
+            .commit_filelist(
+                "home:alice",
+                "foo",
+                &[CommitFileEntry::new(
+                    "foo",
+                    "0d62ceea6020d75154078a20d8c9f9ba",
+                )],
+                &options,
+                &DryRun::new(false),
+            )
+            .expect_err("a Bearer commit without a user must refuse");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.to_string().contains("username"), "{err}");
+        assert!(err.to_string().contains("GEECTL_OBS_USERNAME"), "{err}");
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn commit_filelist_without_any_credentials_reports_missing_credentials() {
+        // No credential at all: the refusal is MissingCredentials,
+        // the same kind the Bearer case used to return — the two
+        // failures differ, and the kind says which input is missing.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let options = CommitFilelistOptions::new("");
+        let err = client
+            .commit_filelist(
+                "home:alice",
+                "foo",
+                &[CommitFileEntry::new(
+                    "foo",
+                    "0d62ceea6020d75154078a20d8c9f9ba",
+                )],
+                &options,
+                &DryRun::new(false),
+            )
+            .expect_err("a credential-less commit without a user must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]

@@ -52,10 +52,10 @@ pub enum ErrorKind {
     /// the call to that backend — not a malformed value, which
     /// stays `InvalidInput`.
     UnsupportedFlagForBackend,
-    /// A resource with that name already exists (a fork, a repo). A
-    /// distinct, actionable state: reuse the existing resource, or
-    /// pick another name — not an invalid input and not a server
-    /// error.
+    /// A resource with that name already exists (a fork, a repo,
+    /// an open pull request for the same base). A distinct,
+    /// actionable state: reuse the existing resource, or pick
+    /// another name — not an invalid input and not a server error.
     AlreadyExists,
     /// A filing succeeded but a foreign duplicate stands next to
     /// the filed request: the post-create sweep found an open

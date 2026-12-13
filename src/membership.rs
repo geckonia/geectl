@@ -1088,6 +1088,17 @@ mod tests {
             .list(&query("alice"))
             .expect_err("a list without credentials must fail closed");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        // A --kind repository query with no backend named reaches
+        // the same fail-closed refusal: equivalent credential
+        // failures return the same kind (and exit code) on both
+        // arms, not ConfigError on one and MissingCredentials on
+        // the other.
+        let mut repository_query = query("alice");
+        repository_query.kind = Some(MembershipKind::Repository);
+        let err = client
+            .list(&repository_query)
+            .expect_err("a repository list without credentials must fail closed");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
