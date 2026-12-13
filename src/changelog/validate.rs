@@ -187,8 +187,12 @@ impl PackageSnapshot {
     /// open the only binding is this identity re-check before each
     /// entry is used. A directory that vanishes mid-enumeration fails
     /// the snapshot instead of reading from whatever replaced it.
-    /// (device, inode) on unix; (volume serial, file index) on
-    /// Windows. Only a handle-relative open would close the
+    /// (device, inode) on unix; (creation time, last write time)
+    /// on Windows: std exposes no stable file index or volume
+    /// serial on Windows, both nightly-only under
+    /// `windows_by_handle`, so the identity is the two
+    /// timestamps; a replaced directory gets a fresh creation
+    /// time. Only a handle-relative open would close the
     /// check-then-use window entirely, and the crate forbids `unsafe`.
     #[cfg(all(unix, not(target_os = "linux")))]
     fn check_dir_identity(dir: &std::path::Path, expected: (u64, u64)) -> std::io::Result<()> {
@@ -204,13 +208,10 @@ impl PackageSnapshot {
     }
 
     #[cfg(windows)]
-    fn check_dir_identity(
-        dir: &std::path::Path,
-        expected: (Option<u32>, u64),
-    ) -> std::io::Result<()> {
+    fn check_dir_identity(dir: &std::path::Path, expected: (u64, u64)) -> std::io::Result<()> {
         use std::os::windows::fs::MetadataExt;
         let meta = std::fs::metadata(dir)?;
-        if (meta.volume_serial_number(), meta.file_index()) != expected {
+        if (meta.creation_time(), meta.last_write_time()) != expected {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "directory replaced during enumeration",
@@ -274,7 +275,7 @@ impl PackageSnapshot {
                     "not a directory",
                 ));
             }
-            (meta.volume_serial_number(), meta.file_index())
+            (meta.creation_time(), meta.last_write_time())
         };
         #[cfg(not(any(unix, windows)))]
         {
@@ -336,7 +337,7 @@ impl PackageSnapshot {
             // safe code: only a handle-relative open would close
             // it entirely, and the crate forbids `unsafe`.
             #[cfg(any(all(unix, not(target_os = "linux")), windows))]
-            check_dir_identity(dir, dir_identity)?;
+            Self::check_dir_identity(dir, dir_identity)?;
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy().into_owned();
             if name.starts_with('.') {
@@ -5774,13 +5775,13 @@ mod tests {
             {
                 use std::os::windows::fs::MetadataExt;
                 let meta = std::fs::metadata(&path).unwrap();
-                (meta.volume_serial_number(), meta.file_index())
+                (meta.creation_time(), meta.last_write_time())
             }
         };
-        check_dir_identity(&path, identity).unwrap();
+        PackageSnapshot::check_dir_identity(&path, identity).unwrap();
         std::fs::rename(&path, base.path().join("pkg-old")).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let err = check_dir_identity(&path, identity).unwrap_err();
+        let err = PackageSnapshot::check_dir_identity(&path, identity).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
