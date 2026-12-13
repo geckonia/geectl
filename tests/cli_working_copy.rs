@@ -582,6 +582,12 @@ fn checkout_with_instance_proceeds_without_the_alias_token() {
         "exit code: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_ne!(
+        out.status.code(),
+        Some(51),
+        "exit code: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("GEECTL_GITEA_TOKEN_FOO"),
         "stderr: {}",

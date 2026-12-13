@@ -4218,7 +4218,8 @@ fn forward_check_lookups(
 }
 
 /// Map one forward-check lookup outcome: a caller fault
-/// (InvalidInput, ConfigError) aborts the run, like the
+/// (InvalidInput, ConfigError, MissingCredentials,
+/// CredentialsNotForwarded) aborts the run, like the
 /// single-package path; any other lookup failure is that
 /// package's UNKNOWN row, so one unreadable package never
 /// fails the batch. The names are validated up front
@@ -4234,7 +4235,8 @@ fn forward_check_lookup_result(
         Err(err)
             if err.kind() == ErrorKind::InvalidInput
                 || err.kind() == ErrorKind::ConfigError
-                || err.kind() == ErrorKind::MissingCredentials =>
+                || err.kind() == ErrorKind::MissingCredentials
+                || err.kind() == ErrorKind::CredentialsNotForwarded =>
         {
             Err(err)
         }
@@ -8261,6 +8263,18 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        for kind in [
+            ErrorKind::MissingCredentials,
+            ErrorKind::CredentialsNotForwarded,
+        ] {
+            let err = forward_check_lookup_result(
+                Err(GeectlError::new(kind, "no usable credential")),
+                "home:foo",
+                "bar",
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
     }
 
     #[test]
