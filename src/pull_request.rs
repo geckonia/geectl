@@ -2761,7 +2761,7 @@ impl<'a> PullRequestClient<'a> {
                                 preflight_skipped = true;
                             } else {
                                 return Err(GeectlError::new(
-                                    ErrorKind::ConfigError,
+                                    ErrorKind::MissingCredentials,
                                     format!("cannot merge a Gitea pull request without OBS credentials {OBS_CREDENTIALS_HINT}: the forward cannot be validated before the merge")
                                 ));
                             }
@@ -2948,7 +2948,7 @@ impl<'a> PullRequestClient<'a> {
         if !obs_ready(obs) {
             self.debug.emit("decision: skipping the merge-time branch cleanup: no OBS credentials in dry-run, so the home package cannot be resolved");
             return not_run(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot clean up the branch home without OBS credentials {OBS_CREDENTIALS_HINT}")
             ));
         }
@@ -3571,7 +3571,7 @@ impl<'a> PullRequestClient<'a> {
         let parts = git_submit_parts(None, filing, base_url)?;
         if !dry_run.enabled() && !gitea.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "a git-backed submit needs a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
             ));
         }
@@ -5064,7 +5064,7 @@ fn refuse_obs_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
 /// The missing-OBS-arm error: the read needs OBS credentials.
 fn missing_obs_arm() -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         format!("cannot read an OBS pull request without OBS credentials {OBS_CREDENTIALS_HINT}"),
     )
 }
@@ -6011,7 +6011,7 @@ mod tests {
         let err = PullRequestClient::new(None, None)
             .show(&PullRequestRef::Obs(1))
             .expect_err("an OBS read without an OBS arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         let reference = PullRequestRef::Gitea {
             owner: "openSUSE".to_string(),
             repo: "geectl".to_string(),
@@ -6024,7 +6024,7 @@ mod tests {
         let err = PullRequestClient::new(None, Some(&gitea))
             .show(&PullRequestRef::Obs(1))
             .expect_err("an OBS read without an OBS arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
@@ -6708,7 +6708,7 @@ mod tests {
         let err = PullRequestClient::new(None, None)
             .search(&query)
             .expect_err("a search without arms must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains("OBS credentials"),
             "the missing-arm error must name the credentials; got {err}"
@@ -8325,7 +8325,7 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .build_status(&gitea_ref(), &VerdictScope::default(), 0)
             .expect_err("a missing OBS arm must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         // The coordinates resolve first; only the verdict read is
         // missing its arm.
         assert_eq!(http.get_calls().len(), 1);
@@ -8372,7 +8372,7 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .staging(&gitea_ref())
             .expect_err("a missing OBS arm must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert_eq!(http.get_calls().len(), 1);
     }
 
@@ -10701,7 +10701,7 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .submit(&SubmitTarget::Obs(sr_payload()), &[], &DryRun::new(false))
             .expect_err("an OBS submit without an OBS arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     fn incident_payload() -> MaintenanceIncidentPayload {
@@ -10971,7 +10971,7 @@ please fix this</comment></comments>"#,
                 &DryRun::new(false),
             )
             .expect_err("an OBS maintenance submission without an OBS arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
@@ -11795,7 +11795,7 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .merge_with_forward(&gitea_ref(), &merge_options(), &DryRun::new(false))
             .expect_err("a Gitea merge with a forward and no OBS arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err
             .to_string()
             .contains("cannot merge a Gitea pull request without OBS credentials"));
@@ -12672,7 +12672,7 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .submit_from_checkout(&wc, &gitea_submit_filing(), None, None, &DryRun::new(false))
             .expect_err("a live git-backed filing without a token must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err
             .to_string()
             .contains("a git-backed submit needs a Gitea token"));
@@ -13262,7 +13262,7 @@ please fix this</comment></comments>"#,
         let err = act_client(None, Some(&gitea))
             .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(false))
             .expect_err("a live flags-only filing without a token must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.to_string().contains("needs a Gitea token"));
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());

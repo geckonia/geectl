@@ -571,7 +571,7 @@ impl ObsClient<'_> {
         // Live only: credentials first, so a hidden package's public 404 cannot mask the configuration error.
         if !dry_run.enabled() && !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot trigger services without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -1897,7 +1897,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
                 .unwrap_err()
                 .kind(),
-            ErrorKind::ConfigError
+            ErrorKind::MissingCredentials
         );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());
@@ -1921,7 +1921,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 )
                 .unwrap_err()
                 .kind(),
-            ErrorKind::ConfigError
+            ErrorKind::MissingCredentials
         );
         assert!(http.post_calls().is_empty());
         assert!(http.get_calls().is_empty());

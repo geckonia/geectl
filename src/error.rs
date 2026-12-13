@@ -73,6 +73,11 @@ pub enum ErrorKind {
     TlsError,
     /// The configuration is invalid or a required secret is missing.
     ConfigError,
+    /// No credentials are configured for the operation: a distinct,
+    /// actionable state — the caller sets them (an API key, a
+    /// username/password pair, or a token) and retries — not a
+    /// malformed configuration, which stays `ConfigError`.
+    MissingCredentials,
     /// Credentials are configured for the default instance but the
     /// call targets another instance, and default credentials are
     /// never forwarded: a distinct, actionable state — the caller
@@ -201,6 +206,7 @@ impl ErrorKind {
             ErrorKind::NetworkError => "network_error",
             ErrorKind::TlsError => "tls_error",
             ErrorKind::ConfigError => "config_error",
+            ErrorKind::MissingCredentials => "missing_credentials",
             ErrorKind::CredentialsNotForwarded => "credentials_not_forwarded",
             ErrorKind::InternalError => "internal_error",
             ErrorKind::BuildFailed => "build_failed",
@@ -259,6 +265,7 @@ impl ErrorKind {
             ErrorKind::NetworkError => "a network error occurred",
             ErrorKind::TlsError => "TLS verification failed",
             ErrorKind::ConfigError => "the configuration is invalid",
+            ErrorKind::MissingCredentials => "no credentials are configured",
             ErrorKind::CredentialsNotForwarded => {
                 "the configured credentials belong to another instance and are never forwarded"
             }
@@ -338,6 +345,9 @@ impl ErrorKind {
             }
             ErrorKind::ConfigError => {
                 "check the configuration (flag, environment variable, or config file) and retry"
+            }
+            ErrorKind::MissingCredentials => {
+                "configure credentials and retry"
             }
             ErrorKind::CredentialsNotForwarded => {
                 "configure credentials for this instance — an [instances] entry, or the instance's own variables — never the default instance's"
@@ -447,6 +457,7 @@ impl ErrorKind {
             ErrorKind::NetworkError => 7,
             ErrorKind::TlsError => 8,
             ErrorKind::ConfigError => 9,
+            ErrorKind::MissingCredentials => 51,
             ErrorKind::CredentialsNotForwarded => 50,
             ErrorKind::AlreadyExists => 10,
             ErrorKind::FiledForeignDuplicate => 47,
@@ -504,6 +515,7 @@ impl ErrorKind {
             ErrorKind::NetworkError,
             ErrorKind::TlsError,
             ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             ErrorKind::CredentialsNotForwarded,
             ErrorKind::InternalError,
             ErrorKind::BuildFailed,
@@ -959,7 +971,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 46);
+        assert_eq!(ErrorKind::all().len(), 47);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));

@@ -584,7 +584,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot branch a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -768,7 +768,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot fork a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -1096,7 +1096,7 @@ impl<'a> ObsClient<'a> {
             // `[instances]` entry to add; the CLI resolver names the
             // concrete variables once the alias exists.
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "no credentials configured for {}; add an [instances] entry for it in the config file and set GEECTL_OBS_APIKEY[_FILE]_<ALIAS>, or GEECTL_OBS_USERNAME_<ALIAS> and GEECTL_OBS_PASSWORD[_FILE]_<ALIAS> for that alias — the source instance's credentials are never forwarded to the target",
                     target.base,
@@ -1297,7 +1297,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot copy a project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -1357,7 +1357,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot copy a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -1447,7 +1447,7 @@ impl<'a> ObsClient<'a> {
         // instead of printing a change it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot set a devel project without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -1636,7 +1636,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot link a package without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -1956,7 +1956,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot repair a link without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -2164,7 +2164,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot set a link revision without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -2318,7 +2318,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot set a link revision without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -2553,7 +2553,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot convert a link to a branch without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -2643,7 +2643,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot detach a branch without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -4539,7 +4539,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.context.contains("[instances]"), "{}", err.context);
         assert!(
             err.context.contains("GEECTL_OBS_USERNAME_<ALIAS>"),

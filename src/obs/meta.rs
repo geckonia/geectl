@@ -1032,7 +1032,7 @@ impl<'a> ObsClient<'a> {
     fn require_meta_write_credentials(&self, what: &str) -> Result<(), GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot {what} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
                 ),
@@ -1602,7 +1602,7 @@ impl<'a> ObsClient<'a> {
         // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot {verb} a repository for package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
                 ),
@@ -1752,7 +1752,7 @@ impl<'a> ObsClient<'a> {
     pub fn read_project_meta(&self, project: &str) -> Result<(String, ProjectMeta), GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot read project meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -1774,7 +1774,7 @@ impl<'a> ObsClient<'a> {
     ) -> Result<(String, PackageMeta), GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot read package meta without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -1823,7 +1823,7 @@ impl<'a> ObsClient<'a> {
         // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot add a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
             ));
         }
@@ -1903,7 +1903,7 @@ impl<'a> ObsClient<'a> {
         // instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot add a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
             ));
         }
@@ -2008,7 +2008,7 @@ impl<'a> ObsClient<'a> {
         // instead of printing a removal it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot remove a role on project {project} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
             ));
         }
@@ -2104,7 +2104,7 @@ impl<'a> ObsClient<'a> {
         // instead of printing a removal it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!("cannot remove a role on package {project}/{package} without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
             ));
         }
@@ -4223,7 +4223,7 @@ mod tests {
         let err = client
             .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -5043,7 +5043,7 @@ mod tests {
                 )
                 .unwrap_err()
                 .kind(),
-            ErrorKind::ConfigError
+            ErrorKind::MissingCredentials
         );
     }
 
@@ -5713,7 +5713,7 @@ mod tests {
                 DevelGuardBypass::Enforce,
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -6455,7 +6455,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -6473,7 +6473,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -6490,7 +6490,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -6508,7 +6508,7 @@ mod tests {
                 &DryRun::new(false),
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 

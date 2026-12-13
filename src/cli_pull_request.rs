@@ -1380,7 +1380,7 @@ fn gitea_token_for(
         Credentials::Bearer { token } => Ok(Some(token)),
         Credentials::None if !live => Ok(None),
         _ => Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
         )),
     }

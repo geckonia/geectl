@@ -638,7 +638,7 @@ impl Membership {
 /// The missing-OBS-arm error: the list needs OBS credentials.
 fn missing_obs_arm() -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         format!("cannot list memberships for a person on OBS without OBS credentials {OBS_CREDENTIALS_HINT}"),
     )
 }
@@ -1087,7 +1087,7 @@ mod tests {
         let err = client
             .list(&query("alice"))
             .expect_err("a list without credentials must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
@@ -1605,7 +1605,7 @@ mod tests {
         let err = client
             .list(&query)
             .expect_err("an OBS-scoped list without an OBS arm must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.to_string().contains("OBS credentials"));
     }
 

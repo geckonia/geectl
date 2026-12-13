@@ -4579,7 +4579,7 @@ impl<'a> SrFiling<'a> {
     /// alike: a dry-run plan never prints "would file" for a
     /// submission the check refuses, and the plan records the
     /// check outcome. Without OBS credentials the check fails
-    /// closed with a ConfigError before any request — except a
+    /// closed with a MissingCredentials before any request — except a
     /// non-Factory dry-run, which plans with a note instead: the
     /// read is only meaningful authenticated, and an anonymous
     /// 404 reads as "no record yet".
@@ -4692,7 +4692,7 @@ impl<'a> SrFiling<'a> {
                 return Ok(TargetDevelCheck::SkippedDryRunWithoutCredentials);
             }
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -4769,7 +4769,7 @@ impl<'a> SrFiling<'a> {
                 return Ok(TargetDevelCheck::SkippedDryRunWithoutCredentials);
             }
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "verifying the devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -6136,7 +6136,7 @@ impl<'a> SrFiling<'a> {
                     // on its own, but it runs after the listing.
                     if !self.obs.has_auth() {
                         return Err(GeectlError::new(
-                            ErrorKind::ConfigError,
+                            ErrorKind::MissingCredentials,
                             format!(
                                 "filing a maintenance release requires OBS credentials {OBS_CREDENTIALS_HINT}"
                             ),
@@ -7507,7 +7507,7 @@ mod tests {
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context
                 .contains("verifying the devel record requires OBS credentials"),
@@ -14891,7 +14891,7 @@ mod tests {
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let err = filing.file(&factory_payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains(
                 "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
@@ -14907,14 +14907,14 @@ mod tests {
     #[test]
     fn file_live_factory_target_without_credentials_fails_closed() {
         // The same guard covers the live path: no credentials, no
-        // request, a ConfigError naming the credential env vars.
+        // request, a MissingCredentials naming the credential env vars.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&factory_payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains(
                 "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
@@ -15755,14 +15755,14 @@ mod tests {
     fn file_live_devel_target_without_credentials_fails_closed() {
         // The same guard covers the live path: a live filing could
         // not file without credentials anyway, so it fails closed
-        // with a ConfigError naming the credential env vars.
+        // with a MissingCredentials naming the credential env vars.
         let http = FakeHttp::new();
         let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&devel_payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains(
                 "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
@@ -16478,7 +16478,7 @@ mod tests {
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         let err = filing.file(&payload()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains(
                 "verifying the devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
@@ -19947,7 +19947,7 @@ mod tests {
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(
             err.to_string().contains("1399003"),
             "the error must name the foreign incident: {err}",
@@ -20431,7 +20431,7 @@ mod tests {
         )
         .expect("test release payload");
         let err = filing.file_maintenance_release(&payload).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(
             err.context
                 .contains("decline the open request first, then file again"),
@@ -20534,7 +20534,7 @@ mod tests {
         let err = filing
             .file_maintenance_release(&release_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains("requires OBS credentials"),
             "refusal names the missing credentials: {err}"
@@ -20667,7 +20667,7 @@ mod tests {
         )
         .expect("test release payload");
         let err = filing.file_maintenance_release(&payload).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(
             err.context
                 .contains("openSUSE:Leap:15.6:Update/foo.bar.19707 (1399001)"),
@@ -21487,7 +21487,7 @@ mod tests {
         let err = filing
             .file_delete_request(&delete_project_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(http.post_calls().is_empty());
     }
 
@@ -21720,7 +21720,7 @@ mod tests {
         let err = filing
             .file_maintenance_incident(&incident_payload())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         let got: Vec<String> = lines.lock().unwrap().clone();
         assert_eq!(
             got,

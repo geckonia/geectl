@@ -93,7 +93,7 @@ pub(crate) fn refuse_maintained_product_target(
     if !client.has_auth() {
         if route == GuardRoute::GitBacked && !dry_run.enabled() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot verify {project} is not a maintained product without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -587,7 +587,7 @@ impl<'a> ObsClient<'a> {
         );
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "listing maintained instances requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -728,7 +728,7 @@ impl<'a> ObsClient<'a> {
         );
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "branching a maintained package requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -820,7 +820,7 @@ impl<'a> ObsClient<'a> {
         };
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "creating a maintenance incident requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -886,7 +886,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot create patchinfo in {project} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -992,7 +992,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot update patchinfo for {project}/{package} without OBS credentials {OBS_CREDENTIALS_HINT}"
                 ),
@@ -1317,7 +1317,7 @@ mod tests {
         let err = client
             .maintained_instances("foo", &MaintenanceBranchOptions::new())
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -1558,7 +1558,7 @@ mod tests {
         let err = client
             .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &dry)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -1928,7 +1928,7 @@ mod tests {
                 &dry,
             )
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -2258,7 +2258,7 @@ mod tests {
             GuardRoute::GitBacked,
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(err.to_string().contains("without OBS credentials"));
         assert!(refuse_maintained_product_target(
             &client,
@@ -3141,13 +3141,13 @@ mod tests {
     }
 
     #[test]
-    fn patchinfo_create_without_credentials_is_a_config_error() {
+    fn patchinfo_create_without_credentials_is_a_missing_credentials_error() {
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
         let err = client
             .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }

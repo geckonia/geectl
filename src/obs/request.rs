@@ -3227,7 +3227,7 @@ impl<'a> ObsClient<'a> {
         let url = self.search_url(package)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -3370,7 +3370,7 @@ impl<'a> ObsClient<'a> {
         );
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "checking for open requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -3460,7 +3460,7 @@ impl<'a> ObsClient<'a> {
         );
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "checking for open requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -3610,7 +3610,7 @@ impl<'a> ObsClient<'a> {
     ) -> Result<(String, String), GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "cannot file a {kind} request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
                 ),
@@ -3661,7 +3661,7 @@ impl<'a> ObsClient<'a> {
         let (old, new) = validate_supersede_ids(old_id, new_id)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot supersede a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -3712,7 +3712,7 @@ impl<'a> ObsClient<'a> {
         let url = self.package_requests_search_url(project, package)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "searching for requests involving a package requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -4991,7 +4991,7 @@ impl<'a> ObsClient<'a> {
         let id = validate_request_id(id)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot read a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -5276,7 +5276,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot change a submit request's state without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -5502,7 +5502,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot add a review to a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -5613,7 +5613,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot change the state of a review on a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -5660,7 +5660,7 @@ impl<'a> ObsClient<'a> {
         let id = validate_request_id(id)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot list a submit request's comments without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -5710,7 +5710,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot comment on a submit request without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -5754,7 +5754,7 @@ impl<'a> ObsClient<'a> {
         let id = validate_request_id(id)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot read a submit request's diff without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -5794,7 +5794,7 @@ impl<'a> ObsClient<'a> {
         }
         if !self.has_auth() {
             return Err(GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 "cannot search submit requests without OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
             ));
         }
@@ -6033,7 +6033,7 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::new(&http);
         let err = client.has_open_sr("foo").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -9066,7 +9066,7 @@ mod tests {
         let err = client
             .open_requests_for_package("home:scarabeus_iv", "foo")
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -11397,7 +11397,7 @@ description</description>
                 shape: ActionShape::Any,
             })
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
@@ -11905,7 +11905,7 @@ description</description>
         let http = FakeHttp::new();
         let obs = ObsClient::new(&http);
         let err = obs.show_request("42").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -12068,7 +12068,7 @@ description</description>
         let err = obs
             .change_state("42", RequestState::Accepted, "ok", false, &dry)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -12432,7 +12432,7 @@ description</description>
         let err = obs
             .try_change_state("42", RequestState::Accepted, "ok", false, &dry)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -12540,7 +12540,7 @@ description</description>
         let err = obs
             .try_change_state("42", RequestState::Accepted, "ok", false, &dry)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }
@@ -12717,7 +12717,7 @@ description</description>
         let err = obs
             .add_review("42", &target, "please review", &dry)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -12859,7 +12859,7 @@ description</description>
         let err = obs
             .change_review_state("42", ReviewState::Accepted, &target, "looks good", &dry)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -12995,7 +12995,7 @@ description</description>
         let http = FakeHttp::new();
         let obs = ObsClient::new(&http);
         let err = obs.list_comments("42").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -13090,7 +13090,7 @@ description</description>
         let err = obs
             .add_comment("42", "looks good to me", None, &dry)
             .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -13144,7 +13144,7 @@ description</description>
         let http = FakeHttp::new();
         let obs = ObsClient::new(&http);
         let err = obs.request_diff("42", false).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
 
@@ -13246,7 +13246,7 @@ description</description>
         let http = FakeHttp::new();
         let obs = ObsClient::new(&http);
         let err = obs.search_requests(&RequestSearch::new()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 

@@ -8107,7 +8107,7 @@ fn require_gitea_auth_for_origin<'a, 'b>(
         .filter(|auth| auth.token.is_some() || auth.ssh_key.is_some())
         .ok_or_else(|| {
             GeectlError::new(
-                ErrorKind::ConfigError,
+                ErrorKind::MissingCredentials,
                 format!(
                     "a git-backed {operation} needs a Gitea token or SSH key: {authenticates} with one of them"
                 ),
@@ -8122,7 +8122,7 @@ fn require_gitea_auth_for_origin<'a, 'b>(
         .is_some_and(|key| key.starts_with("http://") || key.starts_with("https://"));
     if http_origin && auth.token.is_none() {
         return Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             format!(
                 "a git-backed {operation} against an http(s) origin needs a Gitea token: the configured SSH key cannot authenticate it — {authenticates} with the token header, not the key"
             ),
@@ -19622,7 +19622,7 @@ mod tests {
             Ok(_) => panic!("key-only auth must not clear the gate for an http(s) origin"),
             Err(err) => err,
         };
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains("needs a Gitea token"),
             "{}",
@@ -19638,7 +19638,7 @@ mod tests {
                 "commit",
                 "the push authenticates",
             ),
-            Err(err) if err.kind() == ErrorKind::ConfigError
+            Err(err) if err.kind() == ErrorKind::MissingCredentials
         ));
         // A token clears the gate for either scheme, and no
         // credential at all fails for either.
@@ -30482,7 +30482,7 @@ mod tests {
             &test_pr_target(&http, None),
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         let _ = origin;
     }
 

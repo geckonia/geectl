@@ -147,7 +147,7 @@ impl<'a> PersonClient<'a> {
 /// The missing-OBS-arm error: the search needs OBS credentials.
 fn missing_obs_arm() -> GeectlError {
     GeectlError::new(
-        ErrorKind::ConfigError,
+        ErrorKind::MissingCredentials,
         format!("cannot search for a person on OBS without OBS credentials {OBS_CREDENTIALS_HINT}"),
     )
 }
@@ -299,7 +299,7 @@ mod tests {
         let err = PersonClient::new(None, None)
             .search(&search("alice", None))
             .expect_err("a search without arms must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains("OBS credentials"),
             "the missing-arm error must name the credentials; got {err}"
@@ -329,7 +329,7 @@ mod tests {
         let err = PersonClient::new(None, Some(&gitea))
             .search(&search("alice", Some(PersonBackend::Obs)))
             .expect_err("an OBS-scoped search without an OBS arm must fail");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains("OBS credentials"),
             "the missing-arm error must name the credentials; got {err}"
