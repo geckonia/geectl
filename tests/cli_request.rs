@@ -1802,7 +1802,7 @@ fn rendered_change_devel_command_dry_run_refuses_without_credentials() {
     );
     let value: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
-    assert_eq!(value["error"]["code"], "invalid_input");
+    assert_eq!(value["error"]["code"], "missing_credentials");
     assert!(
         value["error"]["context"]
             .as_str()
