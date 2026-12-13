@@ -119,6 +119,11 @@ pub enum ErrorKind {
     /// The container runtime could not apply the cgroup limits:
     /// the memory controller is not delegated to this cgroup tree.
     CgroupUnavailable,
+    /// The Linux snapshot read needs procfs mounted at `/proc`,
+    /// and it is not mounted. A missing runtime dependency on
+    /// the host: the gate cannot read the package, but nothing
+    /// is wrong with the package or the code.
+    ProcfsUnavailable,
     /// A cached package failed its hdrmd5 check after re-download.
     CacheCorrupt,
     /// A destructive operation was refused: the build root is in use.
@@ -230,6 +235,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedOs => "unsupported_os",
             ErrorKind::ImageUnavailable => "image_unavailable",
             ErrorKind::CgroupUnavailable => "cgroup_unavailable",
+            ErrorKind::ProcfsUnavailable => "procfs_unavailable",
             ErrorKind::CacheCorrupt => "cache_corrupt",
             ErrorKind::BuildRootInUse => "build_root_in_use",
             ErrorKind::NotAGeectlBuildRoot => "not_a_geectl_build_root",
@@ -296,6 +302,7 @@ impl ErrorKind {
             ErrorKind::CgroupUnavailable => {
                 "the container runtime could not apply the cgroup limits"
             }
+            ErrorKind::ProcfsUnavailable => "procfs is not mounted at /proc",
             ErrorKind::CacheCorrupt => "a cached package failed its hdrmd5 check",
             ErrorKind::BuildRootInUse => "the build root is in use",
             ErrorKind::NotAGeectlBuildRoot => "the directory is not a geectl build root",
@@ -396,6 +403,9 @@ impl ErrorKind {
             ErrorKind::CgroupUnavailable => {
                 "enable the memory controller for the user slice (systemctl set-property user.slice MemoryAccounting=yes), then retry; the memory limit is skipped when the controller is not delegated"
             }
+            ErrorKind::ProcfsUnavailable => {
+                "mount procfs at /proc (mount -t proc proc /proc) and retry"
+            }
             ErrorKind::CacheCorrupt => {
                 "the file is re-downloaded once, then refused; delete the cache file and retry"
             }
@@ -488,6 +498,7 @@ impl ErrorKind {
             // is never reused.
             ErrorKind::ImageUnavailable => 18,
             ErrorKind::CgroupUnavailable => 44,
+            ErrorKind::ProcfsUnavailable => 53,
             ErrorKind::CacheCorrupt => 19,
             ErrorKind::BuildRootInUse => 20,
             ErrorKind::NotAGeectlBuildRoot => 21,
@@ -544,6 +555,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedArch,
             ErrorKind::ImageUnavailable,
             ErrorKind::CgroupUnavailable,
+            ErrorKind::ProcfsUnavailable,
             ErrorKind::CacheCorrupt,
             ErrorKind::BuildRootInUse,
             ErrorKind::NotAGeectlBuildRoot,
@@ -989,7 +1001,7 @@ mod tests {
         // The count is the tripwire: `all()` is hand-maintained,
         // so a variant added to the enum but forgotten there would
         // silently escape the pin below. Bump it with the variant.
-        assert_eq!(ErrorKind::all().len(), 48);
+        assert_eq!(ErrorKind::all().len(), 49);
         for kind in ErrorKind::all() {
             let serialized = serde_json::to_string(kind).unwrap();
             assert_eq!(serialized, format!("\"{}\"", kind.code()));
