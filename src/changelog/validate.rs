@@ -5479,7 +5479,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    // APFS rejects a non-UTF-8 name at creation (EILSEQ), so this
+    // behaviour cannot be exercised on macOS at all.
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn from_dir_reads_a_non_utf8_spec_name() {
         // A `.spec` whose name is not valid UTF-8 still reads:
         // the content open uses the entry's exact name, not the
