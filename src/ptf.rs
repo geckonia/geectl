@@ -180,6 +180,10 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
     let mut macro_depths = [0; 3];
     let mut conditional_depth = 0usize;
     let mut inactive_depth = None;
+    // A section directive inside a live conditional poisons the scan for good:
+    // when the conditional is true, a Release after its %endif belongs to
+    // the subpackage, not the main package, and the scanner cannot tell
+    // which branch rpm takes, so the refusal stays fail-closed.
     let mut conditional_section = false;
     for raw in content.split_inclusive(|&byte| byte == b'\n') {
         let line = raw.trim_ascii_end();
@@ -241,7 +245,13 @@ fn release_value_range(content: &[u8]) -> Result<std::ops::Range<usize>, GeectlE
         if !tag.trim_ascii().eq_ignore_ascii_case(b"release") {
             continue;
         }
-        if conditional_depth != 0 || conditional_section {
+        if conditional_section {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "cannot identify an unconditional Release: tag after a conditional section",
+            ));
+        }
+        if conditional_depth != 0 {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "cannot identify an unconditional Release: tag in the spec preamble",
@@ -388,6 +398,60 @@ mod tests {
                 ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn refuses_release_after_a_conditional_section_closes() {
+        // The conditional may be true, in which case the Release after its
+        // %endif belongs to the subpackage, so the refusal stays fail-closed.
+        for spec in [
+            "Name: foo\nVersion: 1\n%if %{with bar}\n%package bar\nSummary: bar\n%endif\nRelease: 1\n",
+            "Name: foo\nVersion: 1\n%if %{with bar}\n%description bar\nSummary: bar\n%endif\nRelease: 1\n",
+        ] {
+            let err = release_value_range(spec.as_bytes()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("tag after a conditional section"),
+                "unexpected refusal: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_release_while_a_conditional_section_is_open() {
+        let inside_section = release_value_range(
+            b"Name: foo\n%if %{with bar}\n%package bar\nRelease: 2\n%endif\n".as_slice(),
+        )
+        .unwrap_err();
+        assert_eq!(inside_section.kind(), ErrorKind::InvalidInput);
+        assert!(
+            inside_section
+                .to_string()
+                .contains("tag after a conditional section"),
+            "unexpected refusal: {inside_section}"
+        );
+        // The inner conditional closed, but the section poison never lifts.
+        let inside_outer = release_value_range(
+            b"Name: foo\n%if %{with a}\n%if %{with b}\n%package sub\n%endif\nRelease: 2\n%endif\n"
+                .as_slice(),
+        )
+        .unwrap_err();
+        assert_eq!(inside_outer.kind(), ErrorKind::InvalidInput);
+        assert!(
+            inside_outer
+                .to_string()
+                .contains("tag after a conditional section"),
+            "unexpected refusal: {inside_outer}"
+        );
+        let plain_conditional =
+            release_value_range(b"%if %{with a}\nRelease: 2\n%endif\n".as_slice()).unwrap_err();
+        assert_eq!(plain_conditional.kind(), ErrorKind::InvalidInput);
+        assert!(
+            plain_conditional
+                .to_string()
+                .contains("tag in the spec preamble"),
+            "unexpected refusal: {plain_conditional}"
+        );
     }
 
     #[test]
