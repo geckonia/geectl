@@ -51,7 +51,7 @@ use crate::gitea::{
     CleanupForkOutcome, CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient,
     GiteaCommitStatus, GiteaOwner, GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry,
     GiteaUser, PoolResolution, RepoCreateFromTemplateOptions, RepoCreateOptions,
-    ShippedHistoryGuardBypass, POOL_ORG,
+    ShippedHistoryGuardBypass, TruncationReason, POOL_ORG,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::maintainership::{MaintainerInfo, Maintainership};
@@ -232,7 +232,8 @@ pub enum GiteaCommand {
     /// it only the top level. A truncated recursive listing still
     /// carries the exact tree SHA. A later-page failure returns
     /// the entries so far with `truncated` set, like a truncated
-    /// listing.
+    /// listing. A truncated listing names why it stopped, so a
+    /// failed fetch reads differently from the page cap.
     RepoTree {
         /// The repository owner.
         owner: String,
@@ -832,6 +833,7 @@ pub fn run_gitea(
                 "sha": sha,
                 "tree_sha": tree.sha,
                 "truncated": tree.truncated,
+                "truncated_reason": truncation_reason_json(tree.truncated_reason.as_ref()),
                 "recursive": recursive,
                 "entries": tree
                     .entries
@@ -2243,9 +2245,30 @@ fn gitea_tree_entry_json(entry: &GiteaTreeEntry) -> Value {
     })
 }
 
+/// The truncation reason of a `gitea repo-tree` listing as JSON:
+/// `null` when the listing is complete or the server cut it
+/// itself, otherwise the reason code, the page, and — when a page
+/// failed to fetch — the fetch error's kind.
+fn truncation_reason_json(reason: Option<&TruncationReason>) -> Value {
+    match reason {
+        None => Value::Null,
+        Some(reason) => {
+            let mut object = json!({
+                "reason": reason.code(),
+                "page": reason.page(),
+            });
+            if let TruncationReason::PageFetchFailed { kind, .. } = reason {
+                object["error_kind"] = json!(kind.code());
+            }
+            object
+        }
+    }
+}
+
 /// A tree as text: the tree SHA first — the stable identity of
 /// the contents — then the entries as a table. A truncated
-/// listing says so: the entries are partial then, the SHA exact.
+/// listing says so, and names why it stopped when the read knows:
+/// the entries are partial then, the SHA exact.
 /// An empty tree reads `no entries`. Paths, modes, types, and
 /// entry SHAs are server free text: terminal controls are stripped
 /// at the render, leaving a marker where characters were removed,
@@ -2253,7 +2276,10 @@ fn gitea_tree_entry_json(entry: &GiteaTreeEntry) -> Value {
 fn render_tree(tree: &GiteaTree) -> Result<String, GeectlError> {
     let mut text = format!("tree: {}", tree.sha);
     if tree.truncated {
-        text.push_str("\ntruncated: yes");
+        match &tree.truncated_reason {
+            Some(reason) => text.push_str(&format!("\ntruncated: yes ({})", reason.describe())),
+            None => text.push_str("\ntruncated: yes"),
+        }
     }
     if tree.entries.is_empty() {
         text.push_str("\nno entries");
@@ -5583,6 +5609,7 @@ mod tests {
                 },
             ],
             truncated: false,
+            truncated_reason: None,
         }
     }
 
@@ -5638,11 +5665,40 @@ mod tests {
     }
 
     #[test]
+    fn repo_tree_text_names_the_truncation_reason() {
+        let mut tree = tree_fixture();
+        tree.truncated = true;
+        tree.truncated_reason = Some(TruncationReason::PageFetchFailed {
+            page: 2,
+            kind: ErrorKind::ServerError,
+        });
+        let text = render_tree(&tree).expect("table renders");
+        assert!(text.contains("truncated: yes (page 2 fetch failed: server_error)"));
+    }
+
+    #[test]
+    fn repo_tree_payload_carries_the_truncation_reason() {
+        assert_eq!(
+            truncation_reason_json(Some(&TruncationReason::PageFetchFailed {
+                page: 2,
+                kind: ErrorKind::AuthFailed,
+            })),
+            json!({
+                "reason": "page_fetch_failed",
+                "page": 2,
+                "error_kind": "auth_failed",
+            })
+        );
+        assert_eq!(truncation_reason_json(None), Value::Null);
+    }
+
+    #[test]
     fn repo_tree_text_of_an_empty_tree() {
         let tree = GiteaTree {
             sha: "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d".to_string(),
             entries: vec![],
             truncated: false,
+            truncated_reason: None,
         };
         assert_eq!(
             render_tree(&tree).expect("table renders"),
@@ -5663,6 +5719,7 @@ mod tests {
                     .to_string(),
             }],
             truncated: false,
+            truncated_reason: None,
         };
         let text = render_tree(&tree).expect("table renders");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
