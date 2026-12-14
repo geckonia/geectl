@@ -6443,6 +6443,10 @@ mod tests {
             diagnostic, preview,
             "the diagnostic and the body preview are separate lines: {lines:?}"
         );
+        assert!(
+            !lines[diagnostic.unwrap()].contains(MALFORMED_TARGET_BODY),
+            "the diagnostic stays kind-only: the body preview rides its own line, never the diagnostic: {lines:?}"
+        );
         server.join().unwrap();
     }
 }
