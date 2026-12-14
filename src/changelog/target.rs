@@ -572,17 +572,21 @@ mod tests {
     /// A sandbox dir with a fake HOME, so the process-wide git
     /// config cannot leak into the fixture. The HOME lock is held
     /// for the test's duration: the variables are process-global.
-    /// The fake home is returned alongside the sandbox dir and kept
+    /// The fake home is populated and retained BEFORE `HOME`
+    /// points at it, so no git child can inherit a path that a
+    /// later unwind deletes. The lock is first in the returned
+    /// tuple so it drops last, after the HOME restore guard. The
+    /// fake home is returned alongside the sandbox dir and kept
     /// alive by the caller: HOME points at it for the whole test,
     /// so dropping it early would leave git children reading a
     /// directory that no longer exists.
     fn sandbox(
         tag: &str,
     ) -> (
+        std::sync::MutexGuard<'static, ()>,
         TestTempDir,
         TestTempDir,
         RestoreVar,
-        std::sync::MutexGuard<'static, ()>,
     ) {
         let home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TestTempDir::new("target-home");
@@ -591,8 +595,11 @@ mod tests {
             "[user]\n\tname = geectl\n\temail = geectl@localhost\n",
         )
         .unwrap();
+        // Retain before exposing: the populated home must outlive
+        // the test even if an assertion below unwinds.
+        home.keep();
         let home_var = RestoreVar::set("HOME", home.0.to_str().unwrap());
-        (TestTempDir::new(tag), home, home_var, home_lock)
+        (home_lock, TestTempDir::new(tag), home, home_var)
     }
 
     fn git(dir: &Path, args: &[&str]) {
@@ -640,7 +647,7 @@ mod tests {
 
     #[test]
     fn sandbox_keeps_fake_home_alive_for_the_test() {
-        let (_dir, fake_home, _home, _lock) = sandbox("target-home-kept");
+        let (_lock, _dir, fake_home, _home) = sandbox("target-home-kept");
         assert!(fake_home.0.is_dir(), "fake HOME was removed");
         assert!(
             fake_home.0.join(".gitconfig").is_file(),
@@ -650,6 +657,37 @@ mod tests {
             std::env::var("HOME").unwrap(),
             fake_home.0.to_str().unwrap(),
             "HOME does not point at the fake home"
+        );
+    }
+
+    #[test]
+    fn sandbox_keeps_fake_home_gitconfig_readable_after_teardown() {
+        // The populated fake home must stay readable after the
+        // sandbox scope ends: a git child that captured HOME
+        // while the test ran reads the global config after the
+        // teardown, and deleting the home would leave #1168's
+        // stale-child race open (see the review findings on
+        // merged #1172). The scope end IS the teardown, so the
+        // read after it only passes when the fixture retained
+        // the home.
+        let home_path = {
+            let (_lock, _dir, fake_home, _home) = sandbox("target-home-teardown");
+            fake_home.0.clone()
+        };
+        assert!(
+            home_path.join(".gitconfig").is_file(),
+            "the kept home's gitconfig survives the teardown"
+        );
+        let out = std::process::Command::new("git")
+            .args(["config", "--global", "--get", "user.name"])
+            .env("HOME", &home_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git config --global failed");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "geectl",
+            "the kept home's global user.name is still readable after teardown"
         );
     }
 
@@ -778,7 +816,7 @@ mod tests {
         // A dangling `.git` symlink is a checkout git cannot read,
         // not a non-checkout: `symlink_metadata` succeeds on the
         // link itself where `exists` follows it to nothing.
-        let (dir, _fake_home, _home, _lock) = sandbox("target-dangling-git");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-dangling-git");
         #[cfg(unix)]
         std::os::unix::fs::symlink("does-not-exist", dir.0.join(".git")).unwrap();
         #[cfg(windows)]
@@ -797,7 +835,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_a_maintenance_link_resolves_to_the_origin() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-maint");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-maint");
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/public/source/home:bob/foo",
             "<directory><linkinfo project=\"openSUSE:Maintenance:123\" package=\"foo\"/></directory>",
@@ -818,7 +856,7 @@ mod tests {
 
     #[test]
     fn working_copy_resolves_to_the_devel_project() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-devel");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-devel");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -841,7 +879,7 @@ mod tests {
 
     #[test]
     fn working_copy_without_commits_resolves_to_its_own_project_for_a_new_package() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-new-pkg");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-new-pkg");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -868,7 +906,7 @@ mod tests {
 
     #[test]
     fn misspelled_package_fails_closed_with_the_factory_spelling() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-spelling");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-spelling");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -897,7 +935,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_a_failing_link_read_fails_closed() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-link-server-error");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-link-server-error");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -915,7 +953,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_a_failing_factory_meta_read_fails_closed() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-meta-server-error");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-meta-server-error");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -938,7 +976,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_a_failing_factory_list_fails_closed() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-list-server-error");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-list-server-error");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -965,7 +1003,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_a_base_commit_resolves_to_its_first_commit() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-root");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-root");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -1160,7 +1198,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_an_unknown_backend_is_refused() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-bad-backend");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-bad-backend");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -1187,7 +1225,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_an_invalid_server_devel_name_fails_closed() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-bad-devel");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-bad-devel");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -1209,7 +1247,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_an_invalid_server_link_origin_in_the_fallback_fails_closed() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-bad-fallback-origin");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-bad-fallback-origin");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
@@ -1231,7 +1269,7 @@ mod tests {
 
     #[test]
     fn working_copy_with_an_invalid_server_link_origin_and_no_factory_package_fails_closed() {
-        let (dir, _fake_home, _home, _lock) = sandbox("target-bad-fallback-origin-no-factory");
+        let (_lock, dir, _fake_home, _home) = sandbox("target-bad-fallback-origin-no-factory");
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
         git(&pkg, &["init", "--quiet"]);
