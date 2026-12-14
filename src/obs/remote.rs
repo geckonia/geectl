@@ -3520,7 +3520,7 @@ impl<'a> ObsClient<'a> {
                 Credentials::Bearer { .. } => {
                     return Err(GeectlError::new(
                         ErrorKind::ConfigError,
-                        "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)",
+                        "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
                     ));
                 }
                 // No usable HTTP credential at all: an SSH key alone
@@ -12749,6 +12749,14 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.to_string().contains("username"), "{err}");
         assert!(err.to_string().contains("GEECTL_OBS_USERNAME"), "{err}");
+        assert!(
+            err.to_string().contains("unset the OBS API key first"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("GEECTL_OBS_PASSWORD_FILE"),
+            "{err}"
+        );
         assert!(http.post_calls().is_empty());
     }
 
