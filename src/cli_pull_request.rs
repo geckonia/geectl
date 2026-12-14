@@ -566,8 +566,7 @@ pub struct SearchArgs {
 /// text rendering: the entry every other arm's shape matches.
 /// The validate arm's exit code rides only in
 /// [`run_pull_request_output`]; this entry reports the outcome
-/// in the payload and exits 0. A search with `--reviewer-group`
-/// goes through [`run_pull_request_with_reviewer_groups`].
+/// in the payload and exits 0.
 pub fn run_pull_request(
     command: PullRequestCommand,
     debug: &Debug,
@@ -578,37 +577,15 @@ pub fn run_pull_request(
     Ok((output.payload, output.text))
 }
 
-/// Run one `pull-request` subcommand with a reviewer-group
-/// filter: only pull requests with an open review addressed to
-/// one of `reviewer_group` (OBS only).
-pub fn run_pull_request_with_reviewer_groups(
+/// Run a pull-request leaf with its process exit code: the
+/// validate arm exits 24 on a failing verdict, every other leaf
+/// exits 0. A search with `--reviewer-group` filters on the flag
+/// on the search itself (OBS only).
+pub fn run_pull_request_output(
     command: PullRequestCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-    reviewer_group: Vec<String>,
-) -> Result<(Value, String), GeectlError> {
-    let output = run_pull_request_output_with_reviewer_groups(
-        command,
-        debug,
-        live,
-        instance,
-        reviewer_group,
-    )?;
-    Ok((output.payload, output.text))
-}
-/// Run a pull-request leaf with its process exit code and a
-/// reviewer-group filter: only pull requests with an open review
-/// addressed to one of `reviewer_group` (OBS only). The validate
-/// arm exits 24 on a failing verdict, every other leaf exits 0.
-/// The binary calls this entry; the no-filter form is
-/// [`run_pull_request_output`].
-pub fn run_pull_request_output_with_reviewer_groups(
-    command: PullRequestCommand,
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-    reviewer_group: Vec<String>,
 ) -> Result<CommandOutput, GeectlError> {
     // The exit code is the validate outcome's; every other leaf
     // exits 0. The validate arm assigns it from inside its
@@ -1018,24 +995,20 @@ pub fn run_pull_request_output_with_reviewer_groups(
                 reviewer: args.reviewer.clone(),
                 repo,
             };
-            // The group filter rides the top-level global flag
-            // as well as the search's own flag: both spellings feed
-            // the same filter, so they merge here, before the
-            // validation that runs ahead of any credential lookup.
-            let reviewer_groups = merge_reviewer_groups(reviewer_group, &args.reviewer_group);
+            let reviewer_groups = &args.reviewer_group;
             // The group values validate here, before any
             // credential resolution, so an invalid group gets
             // the same diagnostic with or without credentials —
             // as `request search` validates its filters.
-            query.validate_with_reviewer_groups(&reviewer_groups)?;
-            let coordinates = search_args_coordinates(&args, &reviewer_groups);
+            query.validate_with_reviewer_groups(reviewer_groups)?;
+            let coordinates = search_args_coordinates(&args, reviewer_groups);
             match query.backend {
                 Some(PullRequestBackend::Obs) => {
                     crate::cli_arms::with_obs(debug, true, instance, |obs| {
                         search_with(
                             &PullRequestClient::new(Some(obs), None),
                             &query,
-                            &reviewer_groups,
+                            reviewer_groups,
                             &coordinates,
                         )
                     })
@@ -1045,7 +1018,7 @@ pub fn run_pull_request_output_with_reviewer_groups(
                         search_with(
                             &PullRequestClient::new(None, Some(gitea)),
                             &query,
-                            &reviewer_groups,
+                            reviewer_groups,
                             &coordinates,
                         )
                     })
@@ -1066,7 +1039,7 @@ pub fn run_pull_request_output_with_reviewer_groups(
                     search_with(
                         &PullRequestClient::new(obs.as_ref(), gitea.as_ref()),
                         &query,
-                        &reviewer_groups,
+                        reviewer_groups,
                         &coordinates,
                     )
                 }
@@ -1078,22 +1051,6 @@ pub fn run_pull_request_output_with_reviewer_groups(
         text,
         exit_code,
     })
-}
-
-/// Run a pull-request leaf with its process exit code and no
-/// reviewer-group filter: the validate arm exits 24 on a failing
-/// verdict, every other leaf exits 0. A search with
-/// `--reviewer-group` goes through
-/// [`run_pull_request_output_with_reviewer_groups`]; library
-/// callers that need only the payload and text use
-/// [`run_pull_request`].
-pub fn run_pull_request_output(
-    command: PullRequestCommand,
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-) -> Result<CommandOutput, GeectlError> {
-    run_pull_request_output_with_reviewer_groups(command, debug, live, instance, Vec::new())
 }
 
 /// The OBS client for a Gitea merge's forward, or `None` when
@@ -3441,18 +3398,6 @@ fn endpoint_text(endpoint: &PullRequestEndpoint) -> Option<String> {
     Some(parts.join(" "))
 }
 
-/// Merge the top-level `--reviewer-group` values with the
-/// search's own flag: global first, then each subcommand value not
-/// already listed, so one group given both ways filters once.
-fn merge_reviewer_groups(mut reviewer_groups: Vec<String>, args: &[String]) -> Vec<String> {
-    for group in args {
-        if !reviewer_groups.contains(group) {
-            reviewer_groups.push(group.clone());
-        }
-    }
-    reviewer_groups
-}
-
 /// The coordinate echo for one `pull-request search` invocation:
 /// every given filter, repeated flags comma-joined.
 fn search_args_coordinates(args: &SearchArgs, reviewer_groups: &[String]) -> String {
@@ -4146,6 +4091,39 @@ mod tests {
     }
 
     #[test]
+    fn top_level_parser_keeps_repeated_reviewer_groups() {
+        // The same repeated groups, through the actual top-level
+        // parser: the flag lives on the search leaf, so both
+        // values reach the leaf args.
+        use clap::Parser;
+        let cli = crate::cli::Cli::try_parse_from([
+            "geectl",
+            "pull-request",
+            "search",
+            "--reviewer-group",
+            "factory-maintainers",
+            "--reviewer-group",
+            "python-maintainers",
+        ])
+        .expect("repeated groups parse through the top-level parser");
+        match cli.command {
+            Some(crate::cli::Command::PullRequest { command }) => match command {
+                PullRequestCommand::Search(args) => {
+                    assert_eq!(
+                        args.reviewer_group,
+                        vec![
+                            "factory-maintainers".to_string(),
+                            "python-maintainers".to_string()
+                        ]
+                    );
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
     fn search_empty_reviewer_group_fails_before_credential_lookup() {
         // The group values validate in the preflight, so the
         // diagnostic is the request-search one whether or not
@@ -4159,64 +4137,13 @@ mod tests {
             reviewer_group: vec![String::new()],
             repo: None,
         };
-        let err = run_pull_request_with_reviewer_groups(
+        let err = run_pull_request_output(
             PullRequestCommand::Search(args),
             &Debug::disabled(),
             true,
             None,
-            Vec::new(),
         )
         .expect_err("an empty reviewer group must fail in the preflight");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("an XPath reviewer group value must not be empty"));
-    }
-
-    #[test]
-    fn reviewer_groups_merge_global_first_and_dedup() {
-        assert_eq!(
-            merge_reviewer_groups(
-                vec!["factory-maintainers".to_string()],
-                &[
-                    "python-maintainers".to_string(),
-                    "factory-maintainers".to_string(),
-                ],
-            ),
-            vec!["factory-maintainers", "python-maintainers"]
-        );
-        assert_eq!(
-            merge_reviewer_groups(Vec::new(), &["factory-maintainers".to_string()]),
-            vec!["factory-maintainers"]
-        );
-        assert_eq!(
-            merge_reviewer_groups(vec!["factory-maintainers".to_string()], &[]),
-            vec!["factory-maintainers"]
-        );
-    }
-
-    #[test]
-    fn search_global_reviewer_group_validates_before_credential_lookup() {
-        // The global flag merges into the validated set: an empty
-        // global group fails in the preflight even when the search's
-        // own flag carries a valid group, so dropping the global
-        // side of the merge changes this diagnostic.
-        let args = SearchArgs {
-            backend: Some("obs".to_string()),
-            state: Vec::new(),
-            creator: None,
-            reviewer: None,
-            reviewer_group: vec!["factory-maintainers".to_string()],
-            repo: None,
-        };
-        let err = run_pull_request_with_reviewer_groups(
-            PullRequestCommand::Search(args),
-            &Debug::disabled(),
-            true,
-            None,
-            vec![String::new()],
-        )
-        .expect_err("an empty global reviewer group must fail in the preflight");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err
             .to_string()

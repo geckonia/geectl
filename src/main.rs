@@ -31,33 +31,6 @@ fn run(
     format_source: &'static str,
 ) -> Result<(String, u8), GeectlError> {
     let instance = cli.instance.as_deref();
-    // `--reviewer-group` is a top-level global flag, parsed apart
-    // from the `request search` variant so that variant keeps its
-    // exact shape. It only applies to the two searches: any other
-    // command carrying it is refused here, before dispatch, so the
-    // flag is never silently ignored.
-    let reviewer_group = cli.reviewer_group;
-    let is_search = match &cli.command {
-        Some(Command::Request { command }) => {
-            matches!(
-                **command,
-                geectl::cli_request::RequestCommand::Search { .. }
-            )
-        }
-        Some(Command::PullRequest { command }) => {
-            matches!(
-                *command,
-                geectl::cli_pull_request::PullRequestCommand::Search(_)
-            )
-        }
-        _ => false,
-    };
-    if !reviewer_group.is_empty() && !is_search {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "--reviewer-group goes with `request search` or `pull-request search`",
-        ));
-    }
     let output = match cli.command {
         Some(Command::Version) | None => {
             let payload = json!({
@@ -67,13 +40,9 @@ fn run(
             let text = format!("geectl {}", env!("CARGO_PKG_VERSION"));
             CommandOutput::from((payload, text))
         }
-        Some(Command::Request { command }) => geectl::cli_request::run_with_reviewer_groups(
-            *command,
-            debug,
-            cli.live,
-            instance,
-            reviewer_group,
-        )?,
+        Some(Command::Request { command }) => {
+            geectl::cli_request::run(*command, debug, cli.live, instance)?
+        }
         Some(Command::Build { command }) => {
             geectl::cli_build::run_build(debug, command, cli.live, instance)
                 .map(CommandOutput::from)?
@@ -139,13 +108,7 @@ fn run(
                 .map(CommandOutput::from)?
         }
         Some(Command::PullRequest { command }) => {
-            geectl::cli_pull_request::run_pull_request_output_with_reviewer_groups(
-                command,
-                debug,
-                cli.live,
-                instance,
-                reviewer_group,
-            )?
+            geectl::cli_pull_request::run_pull_request_output(command, debug, cli.live, instance)?
         }
         Some(Command::Person { command }) => {
             geectl::cli_person::run_person(command, debug, cli.live, instance)
@@ -1523,21 +1486,65 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_group_on_a_non_search_command_is_refused() {
-        // The flag only goes with the two searches: on any other
-        // command it is refused here, never silently ignored.
-        let cli = Cli::parse_from([
+    fn reviewer_group_split_across_levels_is_rejected_at_parse() {
+        // Clap keeps the deeper match for a global argument ID, so
+        // a group given at the root and again on the search leaf
+        // would silently lose the root values before dispatch. The
+        // flag lives on the search leaves only, so the split
+        // spelling is a parse error, never a silent loss.
+        assert!(Cli::try_parse_from([
+            "geectl",
+            "--reviewer-group",
+            "factory-maintainers",
+            "pull-request",
+            "search",
+            "--reviewer-group",
+            "python-maintainers",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "geectl",
+            "--reviewer-group",
+            "factory-maintainers",
+            "request",
+            "search",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
             "geectl",
             "version",
             "--reviewer-group",
             "factory-maintainers",
-        ]);
-        let err = run(cli, &Debug::disabled(), Format::Json, "default")
-            .expect_err("a reviewer group outside a search must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("--reviewer-group goes with `request search`"));
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn reviewer_group_repeated_on_the_request_search_leaf_parses() {
+        // Repeated groups parse on the request search leaf,
+        // through the actual top-level parser.
+        let cli = Cli::try_parse_from([
+            "geectl",
+            "request",
+            "search",
+            "--reviewer-group",
+            "factory-maintainers",
+            "--reviewer-group",
+            "python-maintainers",
+        ])
+        .expect("repeated groups on the request search parse");
+        match cli.command {
+            Some(Command::Request { command }) => match *command {
+                geectl::cli_request::RequestCommand::Search { reviewer_group, .. } => {
+                    assert_eq!(
+                        reviewer_group,
+                        vec!["factory-maintainers", "python-maintainers"]
+                    );
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

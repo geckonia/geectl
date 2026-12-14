@@ -150,6 +150,11 @@ pub enum RequestCommand {
         /// With no `--state`, only new and review requests are listed.
         #[arg(long)]
         reviewer: Vec<String>,
+        /// Only requests with an open review addressed to one of
+        /// these groups. With no `--state`, only new and review
+        /// requests are listed.
+        #[arg(long)]
+        reviewer_group: Vec<String>,
         /// Only requests in these states. When none are given, only
         /// new, review and declined requests are listed; `--reviewer`
         /// or `--reviewer-group` narrows this to new and review.
@@ -701,28 +706,14 @@ pub struct ReleaseArgs {
 /// Run one `request` subcommand, returning the command output:
 /// the JSON payload, a human rendering of the same data, and the
 /// exit code the outcome asks for (0 except `forward-check`,
-/// whose outcome codes are `forward_check_exit_code`).
-/// Run one `request` subcommand with no global reviewer-group filter:
-/// a search with `--reviewer-group` goes through
-/// [`run_with_reviewer_groups`].
+/// whose outcome codes are `forward_check_exit_code`). A search
+/// with `--reviewer-group` filters on the flag on the search
+/// itself (OBS only).
 pub fn run(
     command: RequestCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
-) -> Result<CommandOutput, GeectlError> {
-    run_with_reviewer_groups(command, debug, live, instance, Vec::new())
-}
-
-/// Run one `request` subcommand with a reviewer-group filter:
-/// only requests with an open review addressed to one of
-/// `reviewer_group` (OBS only).
-pub fn run_with_reviewer_groups(
-    command: RequestCommand,
-    debug: &Debug,
-    live: bool,
-    instance: Option<&str>,
-    reviewer_group: Vec<String>,
 ) -> Result<CommandOutput, GeectlError> {
     // The exit code is the forward-check outcome's; every other
     // leaf exits 0. The forward-check arm assigns it from inside
@@ -760,6 +751,7 @@ pub fn run_with_reviewer_groups(
             creator,
             who,
             reviewer,
+            reviewer_group,
             state,
             types,
             exclude_target_project,
@@ -5261,9 +5253,10 @@ mod tests {
 
     #[test]
     fn clap_parses_the_search_flags() {
-        // `--reviewer-group` rides the top-level global flag, not
-        // the `Search` variant: the variant keeps its exact shape,
-        // and the flag is parsed with the rest of the CLI.
+        // `--reviewer-group` is a flag on the `Search` variant
+        // itself, so repeated groups parse there, through the
+        // top-level parser — never a global the deeper match
+        // could shadow.
         let cli = crate::cli::Cli::try_parse_from([
             "geectl",
             "request",
@@ -5281,20 +5274,21 @@ mod tests {
             "--with-history",
         ])
         .expect("search parses");
-        assert_eq!(
-            cli.reviewer_group,
-            vec!["factory-maintainers", "python-maintainers"]
-        );
         match cli.command {
             Some(crate::cli::Command::Request { command }) => match *command {
                 RequestCommand::Search {
                     state,
                     creator,
+                    reviewer_group,
                     with_history,
                     ..
                 } => {
                     assert_eq!(state, vec!["new", "review"]);
                     assert_eq!(creator, vec!["alice"]);
+                    assert_eq!(
+                        reviewer_group,
+                        vec!["factory-maintainers", "python-maintainers"]
+                    );
                     assert!(with_history);
                 }
                 other => panic!("unexpected command: {other:?}"),
@@ -7759,10 +7753,9 @@ mod tests {
     }
 
     #[test]
-    fn run_without_reviewer_groups_refuses_a_zero_limit_before_credential_lookup() {
-        // The plain entry point delegates to the group entry point
-        // with an empty list: a zero limit still fails in the
-        // preflight, before any credential lookup.
+    fn run_refuses_a_zero_limit_before_credential_lookup() {
+        // A zero limit fails in the preflight, before any
+        // credential lookup.
         let cli =
             TestCli::try_parse_from(["geectl", "search", "--limit", "0"]).expect("search parses");
         let err = run(cli.command, &Debug::disabled(), true, None)
