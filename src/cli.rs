@@ -9,7 +9,7 @@ use crate::{
     cli_meta, cli_person, cli_prjconf, cli_ptf, cli_pull_request, cli_remote, cli_request,
     cli_service,
 };
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Arg, ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -397,9 +397,72 @@ pub enum ConfigCommand {
 }
 
 /// The clap `Command` for the shipped binary, shared with the `geectl-gen`
-/// generator.
+/// generator: the derive tree plus the leaf-scoped `--reviewer-group` on
+/// `request search`. The flag is parsed apart from the public
+/// `RequestCommand::Search` variant — the variant keeps its exact shape —
+/// and rides the parse layer instead: [`try_parse_cli`] reads it back out
+/// of the matches for dispatch.
 pub fn cli_command() -> clap::Command {
-    Cli::command()
+    // `mut_subcommand` removes and re-pushes the subcommand, which
+    // would move `request` and `search` to the end of their lists in
+    // help and completions. The order is captured first and restored
+    // after the mutation, so the tree keeps its declaration order.
+    let cmd = Cli::command();
+    let top_order = subcommand_names(&cmd);
+    let cmd = cmd.mut_subcommand("request", |request| {
+        let request_order = subcommand_names(&request);
+        let request = request.mut_subcommand("search", |search| {
+            search.arg(
+                Arg::new("reviewer-group")
+                    .long("reviewer-group")
+                    .help("Only requests with an open review addressed to one of these groups. With no `--state`, only new and review requests are listed")
+                    .action(ArgAction::Append)
+                    .value_name("REVIEWER_GROUP"),
+            )
+        });
+        restore_subcommand_order(request, &request_order)
+    });
+    restore_subcommand_order(cmd, &top_order)
+}
+
+/// The subcommand names of `cmd`, in declaration order.
+fn subcommand_names(cmd: &clap::Command) -> Vec<String> {
+    cmd.get_subcommands()
+        .map(|sub| sub.get_name().to_owned())
+        .collect()
+}
+
+/// Move each named subcommand to the end in turn. Applied in
+/// declaration order, the moves restore the list a `mut_subcommand`
+/// call disturbed: each move appends to the end, so replaying them
+/// in order puts every subcommand back where it was.
+fn restore_subcommand_order(mut cmd: clap::Command, order: &[String]) -> clap::Command {
+    for name in order {
+        cmd = cmd.mut_subcommand(name, |sub| sub);
+    }
+    cmd
+}
+
+/// Parse the CLI the way the shipped binary does: the shared command
+/// tree ([`cli_command`]) plus the separately-parsed `--reviewer-group`
+/// filter for `request search`. The flag lives in the tree, not on the
+/// public `RequestCommand::Search` variant, so it is returned apart from
+/// the parsed [`Cli`] for dispatch; it is empty unless the command is
+/// `request search` carrying the flag.
+pub fn try_parse_cli<I, T>(args: I) -> Result<(Cli, Vec<String>), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = cli_command().try_get_matches_from(args)?;
+    let cli = Cli::from_arg_matches(&matches)?;
+    let reviewer_group = matches
+        .subcommand_matches("request")
+        .and_then(|request| request.subcommand_matches("search"))
+        .and_then(|search| search.get_many::<String>("reviewer-group"))
+        .map(|groups| groups.cloned().collect())
+        .unwrap_or_default();
+    Ok((cli, reviewer_group))
 }
 
 #[cfg(test)]
