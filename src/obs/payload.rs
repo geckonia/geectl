@@ -4848,38 +4848,6 @@ impl<'a> SrFiling<'a> {
         }
     }
 
-    /// Refuse a filing to openSUSE:Factory whose source spec adds
-    /// a hard dependency (`Requires:`, any qualifier) the target
-    /// spec does not carry and Factory does not hold as a package:
-    /// a version bump that introduces a new mandatory dep must not
-    /// commit to an update Factory cannot install. The check runs
-    /// only on Factory targets — refusal is keyed to Factory
-    /// absence, so a filing to any other target (a Leap or
-    /// backports target, or a devel project feeding one) is never
-    /// refused for a dep correctly absent from Factory; the
-    /// devel -> Factory hop and the accept-forward to Factory are
-    /// where the absence actually blocks. Presence is a
-    /// same-named source package in Factory or a published binary
-    /// of that name in Factory's published repository: a
-    /// dependency on a subpackage built from another source
-    /// package resolves there. The OBS search index carries no
-    /// provides, so a dep satisfiable only as a virtual provide
-    /// (no same-named Factory package and no published binary of
-    /// that name) is refused with the flag that allows it by name.
-    /// Deps the submitted package itself
-    /// provides (its own name, its subpackages) are exempt: a new
-    /// subpackage is not in Factory until this submission lands.
-    /// Capability, file and boolean deps (`pkgconfig(foo)`,
-    /// `/usr/bin/foo`, `(foo or bar)`, a bare soname `libfoo.so.1`)
-    /// name no package and are skipped, as are macro names that do
-    /// not resolve. A source with no spec skips the check — there
-    /// is nothing to diff — and a missing target package reads as
-    /// no target deps, so a first submission checks every hard dep.
-    /// The check runs on the dry-run path too, before the plan
-    /// prints - a dry-run plan refuses a filing the live check
-    /// would refuse - and live as the last gate before the
-    /// filing POST: see the call sites in
-    /// [`SrFiling::file_with_supersede`].
     /// Whether `name` is a published binary in Factory's published
     /// repository (`standard`): a dependency on a subpackage built
     /// from another source package resolves here, so it is not a
@@ -4919,6 +4887,38 @@ impl<'a> SrFiling<'a> {
         Ok(binaries.iter().any(|binary| binary.is_installable()))
     }
 
+    /// Refuse a filing to openSUSE:Factory whose source spec adds
+    /// a hard dependency (`Requires:`, any qualifier) the target
+    /// spec does not carry and Factory does not hold as a package:
+    /// a version bump that introduces a new mandatory dep must not
+    /// commit to an update Factory cannot install. The check runs
+    /// only on Factory targets — refusal is keyed to Factory
+    /// absence, so a filing to any other target (a Leap or
+    /// backports target, or a devel project feeding one) is never
+    /// refused for a dep correctly absent from Factory; the
+    /// devel -> Factory hop and the accept-forward to Factory are
+    /// where the absence actually blocks. Presence is a
+    /// same-named source package in Factory or a published binary
+    /// of that name in Factory's published repository: a
+    /// dependency on a subpackage built from another source
+    /// package resolves there. The OBS search index carries no
+    /// provides, so a dep satisfiable only as a virtual provide
+    /// (no same-named Factory package and no published binary of
+    /// that name) is refused with the flag that allows it by name.
+    /// Deps the submitted package itself
+    /// provides (its own name, its subpackages) are exempt: a new
+    /// subpackage is not in Factory until this submission lands.
+    /// Capability, file and boolean deps (`pkgconfig(foo)`,
+    /// `/usr/bin/foo`, `(foo or bar)`, a bare soname `libfoo.so.1`)
+    /// name no package and are skipped, as are macro names that do
+    /// not resolve. A source with no spec skips the check — there
+    /// is nothing to diff — and a missing target package reads as
+    /// no target deps, so a first submission checks every hard dep.
+    /// The check runs on the dry-run path too, before the plan
+    /// prints - a dry-run plan refuses a filing the live check
+    /// would refuse - and live as the last gate before the
+    /// filing POST: see the call sites in
+    /// [`SrFiling::file_with_supersede`].
     fn check_new_factory_dependencies(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         if payload.target_project != FACTORY_PROJECT {
             self.debug.emit(&format!(
