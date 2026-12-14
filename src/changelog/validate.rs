@@ -5917,98 +5917,166 @@ mod tests {
         assert_eq!(rebound, vec!["b.spec".to_string()]);
     }
 
-    #[test]
+    /// Where this platform lists the process's open descriptors:
+    /// the loader's directory handle shows up here once `from_dir`
+    /// opens it.
+    #[cfg(target_os = "linux")]
+    fn open_fd_dir() -> &'static str {
+        "/proc/self/fd"
+    }
+
+    /// Where this platform lists the process's open descriptors:
+    /// the loader's directory handle shows up here once `from_dir`
+    /// opens it.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn open_fd_dir() -> &'static str {
+        "/dev/fd"
+    }
+
+    /// The (device, inode) identity of a directory, for matching
+    /// an open descriptor to the directory it refers to.
     #[cfg(unix)]
-    fn from_dir_binds_listing_and_reads_to_the_opened_directory() {
-        // The production binding, driven through `from_dir`
-        // itself rather than the primitives: while the snapshot
-        // loads, a second thread rebinds the path to a different
-        // directory and back in a loop. The listing and the reads
-        // resolve through the directory `from_dir` opened, so the
-        // snapshot holds entries from exactly one directory — the
-        // opened one, or the replacement when the swap lands
-        // before the open — never a mix of the two. A swap that
-        // lands while the path is briefly absent fails the open
-        // as `NotFound`; a swap the identity re-check catches
-        // fails as invalid input. Both are legitimate outcomes
-        // of a concurrent swap, not a broken binding.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
+    fn dir_identity(dir: &std::path::Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(dir).unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    /// The descriptor referring to the directory with this
+    /// identity, if any thread of this process currently holds it
+    /// open. Descriptors are matched by the identity of the
+    /// directory they refer to, not by path, so a rebound path
+    /// cannot confuse the match; descriptors that vanish mid-scan
+    /// are skipped.
+    #[cfg(unix)]
+    fn open_dir_fd(identity: (u64, u64)) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::fs::MetadataExt;
+        let entries = std::fs::read_dir(open_fd_dir()).ok()?;
+        for entry in entries.flatten() {
+            let Ok(fd) = entry
+                .file_name()
+                .to_string_lossy()
+                .parse::<std::os::unix::io::RawFd>()
+            else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            if (meta.dev(), meta.ino()) == identity {
+                return Some(fd);
+            }
+        }
+        None
+    }
+
+    /// Wait until the production loader has opened the directory
+    /// with this identity: the descriptor appears once `from_dir`
+    /// opens it, so a replacement after this point lands mid-load
+    /// instead of before it. Fails the test when the loader
+    /// finishes first — without the overlap the test would pass
+    /// vacuously, so a missed open is a failure, not a skip.
+    #[cfg(unix)]
+    fn wait_for_loader_open(
+        identity: (u64, u64),
+        loader: &std::thread::JoinHandle<std::io::Result<PackageSnapshot>>,
+    ) -> std::os::unix::io::RawFd {
+        loop {
+            if let Some(fd) = open_dir_fd(identity) {
+                return fd;
+            }
+            if loader.is_finished() {
+                panic!("production loader finished before its open was observed");
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Load a symlinked package directory while its path is
+    /// rebound to a populated replacement: the replacement lands
+    /// after the loader opened its directory and while the load
+    /// is still in progress, proved by the loader still holding
+    /// the opened directory afterwards. The rebind replaces one
+    /// symlink with another by rename, which is atomic, so the
+    /// path always names a populated directory — no instant where
+    /// it is absent, so no failure can come from the gap instead
+    /// of from the replacement. Returns the load result and the
+    /// opened directory's exact contents.
+    #[cfg(unix)]
+    fn load_with_replacement_after_open(
+    ) -> (std::io::Result<PackageSnapshot>, BTreeMap<String, String>) {
+        use std::os::unix::fs::MetadataExt;
         let base = tempfile::tempdir().unwrap();
-        let path = base.path().join("pkg");
-        // Two fully populated directories, swapped in whole: the
-        // path always names one populated directory or nothing —
-        // never a freshly created empty one — so a snapshot holds
-        // one directory's entries or the open fails, never a mix.
         let dir_a = base.path().join("pkg-a");
         let dir_b = base.path().join("pkg-b");
         std::fs::create_dir(&dir_a).unwrap();
         std::fs::create_dir(&dir_b).unwrap();
-        let mut original = Vec::new();
-        for i in 0..200 {
-            let name = format!("f{i:03}.spec");
-            std::fs::write(dir_a.join(&name), format!("Name: f{i:03}\n")).unwrap();
-            original.push(name);
+        // Enough entries that the load outlasts the open detection
+        // and the rebind by orders of magnitude.
+        let mut expected = BTreeMap::new();
+        for i in 0..2000 {
+            let name = format!("f{i:04}.spec");
+            let content = format!("Name: f{i:04}\n");
+            std::fs::write(dir_a.join(&name), &content).unwrap();
+            expected.insert(name, content);
         }
         std::fs::write(dir_b.join("replacement.spec"), "Name: replacement\n").unwrap();
-        std::fs::rename(&dir_a, &path).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let swapping = Arc::new(AtomicBool::new(false));
-        let swap = {
+        let path = base.path().join("pkg");
+        std::os::unix::fs::symlink(&dir_a, &path).unwrap();
+        let replacement_link = base.path().join("pkg-replacement");
+        std::os::unix::fs::symlink(&dir_b, &replacement_link).unwrap();
+        let identity = dir_identity(&path);
+        let loader = std::thread::spawn({
             let path = path.clone();
-            let stop = Arc::clone(&stop);
-            let swapping = Arc::clone(&swapping);
-            std::thread::spawn(move || {
-                let mut staged = dir_b;
-                let mut old = base.path().join("pkg-old");
-                while !stop.load(Ordering::Relaxed) {
-                    if std::fs::rename(&path, &old).is_ok() {
-                        swapping.store(true, Ordering::Relaxed);
-                        if std::fs::rename(&staged, &path).is_ok() {
-                            std::mem::swap(&mut staged, &mut old);
-                        } else {
-                            let _ = std::fs::rename(&old, &path);
-                        }
-                    }
-                }
-            })
-        };
-        // Let the swap loop get going, so the replacement lands
-        // while the snapshot loads rather than only before it.
-        // Best-effort: if the loop never starts within the budget,
-        // the load still reads the un-swapped directory and the
-        // test passes without exercising the swap — it never fails
-        // spuriously for that.
-        for _ in 0..10_000 {
-            if swapping.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        let snapshot = PackageSnapshot::from_dir(&path);
-        stop.store(true, Ordering::Relaxed);
-        swap.join().unwrap();
-        match snapshot {
-            Ok(snapshot) => {
-                let names = snapshot.spec_names();
-                let only_replacement = names == ["replacement.spec"];
-                let all_original = names.len() == original.len()
-                    && original.iter().all(|name| names.contains(&name.as_str()));
-                assert!(
-                    all_original || only_replacement,
-                    "snapshot mixes the opened directory with its replacement: {names:?}"
-                );
-            }
-            Err(e) => {
-                assert!(
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
-                    ),
-                    "unexpected failure during a concurrent swap: {e}"
-                );
-            }
-        }
+            move || PackageSnapshot::from_dir(&path)
+        });
+        let fd = wait_for_loader_open(identity, &loader);
+        std::fs::rename(&replacement_link, &path).unwrap();
+        let still_open = std::fs::metadata(format!("{}/{}", open_fd_dir(), fd))
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == identity);
+        assert!(
+            still_open,
+            "production loader finished before the replacement landed"
+        );
+        let result = loader.join().unwrap();
+        (result, expected)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn from_dir_binds_listing_and_reads_to_the_opened_directory() {
+        // The production binding, driven through `from_dir`
+        // itself: the replacement lands after the loader opened
+        // its directory and while the load is still in progress,
+        // so the listing and the reads resolve through the opened
+        // handle. The snapshot holds the opened directory exactly
+        // — names and contents — never the replacement: either
+        // side switching to the replacement changes the map.
+        let (snapshot, expected) = load_with_replacement_after_open();
+        let snapshot = snapshot.expect("a replacement after the open cannot fail the bound load");
+        assert_eq!(
+            snapshot.files, expected,
+            "snapshot mixes the opened directory with its replacement"
+        );
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn from_dir_swap_after_open_is_refused() {
+        // The same replacement, refused instead of read: without
+        // a handle-relative open the identity re-check before each
+        // entry is what binds the snapshot, so a directory rebound
+        // after the open fails as invalid input. Only the re-check
+        // refusal is legitimate: a `NotFound` would mean a read
+        // resolved against the replacement after the binding was
+        // lost, and the rebind never leaves the path absent.
+        let (snapshot, _expected) = load_with_replacement_after_open();
+        let err = snapshot.expect_err("a replacement after the open must be refused");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "unexpected failure for a replaced directory: {err}"
+        );
     }
 
     #[test]
