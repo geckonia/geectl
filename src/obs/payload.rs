@@ -4893,9 +4893,9 @@ impl<'a> SrFiling<'a> {
     /// Architecture scope is every installable architecture the
     /// `standard` repository publishes for, not `x86_64` alone: a
     /// binary published only for another architecture (an i586-only
-    /// binary, for example) still resolves the dependency. A `src`
-    /// entry is a source RPM, not an installable binary, so it does
-    /// not count. Factory's `ports` repository publishes nothing
+    /// binary, for example) still resolves the dependency. A `src` or
+    /// `nosrc` entry is a source RPM, not an installable binary, so it
+    /// does not count. Factory's `ports` repository publishes nothing
     /// through the published route, so the lookup is `standard`
     /// only. A lookup failure is an error, never absent: the caller
     /// refuses fail-closed and says the lookup failed, so a
@@ -4913,7 +4913,7 @@ impl<'a> SrFiling<'a> {
                     ),
                 )
             })?;
-        Ok(binaries.iter().any(|binary| binary.arch != "src"))
+        Ok(binaries.iter().any(|binary| binary.is_installable()))
     }
 
     fn check_new_factory_dependencies(&self, payload: &SrPayload) -> Result<(), GeectlError> {
@@ -11633,12 +11633,12 @@ mod tests {
     }
 
     #[test]
-    fn new_dep_src_only_published_binary_still_refuses() {
+    fn new_dep_source_only_published_binary_still_refuses() {
         // The source adds `Requires: alts` over the target and no
         // same-named source package exists in Factory. The search
-        // returns only a `src` entry: a source RPM is not an
-        // installable binary, so it does not resolve the dependency
-        // and the filing is still refused.
+        // returns only a `src` and a `nosrc` entry: source RPMs are
+        // not installable binaries, so neither resolves the
+        // dependency and the filing is still refused.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
@@ -11662,7 +11662,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
-                "<collection matches=\"1\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/></collection>",
+                "<collection matches=\"2\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"nosrc\"/></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
