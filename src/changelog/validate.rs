@@ -6008,6 +6008,10 @@ mod tests {
         };
         // Let the swap loop get going, so the replacement lands
         // while the snapshot loads rather than only before it.
+        // Best-effort: if the loop never starts within the budget,
+        // the load still reads the un-swapped directory and the
+        // test passes without exercising the swap — it never fails
+        // spuriously for that.
         for _ in 0..10_000 {
             if swapping.load(Ordering::Relaxed) {
                 break;
