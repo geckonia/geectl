@@ -744,7 +744,11 @@ fn resolve_target_revisions(
 
 /// One endpoint of a Gitea pull request: the repo the branch lives
 /// in (empty when the fork is deleted), the branch, and the head
-/// commit SHA.
+/// commit SHA. The commit is `None` when the server reports no
+/// revision for the endpoint: the server serializes an empty SHA
+/// for an endpoint whose branch was deleted, so the empty value
+/// reads as an unavailable revision and a metadata read still
+/// works — only an operation that consumes the SHA refuses it.
 fn gitea_endpoint(endpoint: &GiteaPullRequestRef) -> PullRequestEndpoint {
     PullRequestEndpoint {
         repository: endpoint
@@ -753,7 +757,11 @@ fn gitea_endpoint(endpoint: &GiteaPullRequestRef) -> PullRequestEndpoint {
             .map(|repo| repo.full_name.clone())
             .unwrap_or_default(),
         branch: Some(endpoint.branch.clone()),
-        commit: Some(endpoint.sha.clone()),
+        commit: if endpoint.sha.is_empty() {
+            None
+        } else {
+            Some(endpoint.sha.clone())
+        },
     }
 }
 
@@ -2060,7 +2068,8 @@ impl<'a> PullRequestClient<'a> {
     /// the token owner. With `commit` the approval is pinned to
     /// that head commit (Gitea only): the review is recorded
     /// against it server-side, and is refused when the head has
-    /// moved. The pin is best-effort: the head is read just before
+    /// moved or when the server reports no head revision. The pin
+    /// is best-effort: the head is read just before
     /// the review posts, so a push landing between the read and
     /// the post is not caught; on an OBS ref a commit is refused.
     /// Whether a pin is supported for a handle is
@@ -3920,6 +3929,20 @@ impl<'a> PullRequestClient<'a> {
                 if let Some(commit) = commit {
                     validate_commit_sha(commit)?;
                     let head = gitea.pr_get(owner, repo, *number)?.head.sha;
+                    if head.is_empty() {
+                        // The pin consumes the head SHA: the server
+                        // reports no head revision when the source
+                        // branch was deleted, so the pin cannot be
+                        // checked against a current head — refuse
+                        // naming the missing revision, not a
+                        // mismatch against an empty head.
+                        return Err(GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "refusing to record the review on pull request {owner}/{repo}#{number}: the server reports no head revision for this pull request — the source branch was deleted, so --commit {commit} cannot be checked against the current head"
+                            ),
+                        ));
+                    }
                     if head != commit {
                         return Err(GeectlError::new(
                             ErrorKind::InvalidInput,
@@ -6741,6 +6764,42 @@ mod tests {
     }
 
     #[test]
+    fn search_gitea_keeps_a_deleted_target_branch_read_back() {
+        // A read-back whose target branch was deleted answers an
+        // empty base SHA: the read succeeds with the revision
+        // unavailable, so the search keeps the item instead of
+        // aborting — only a not-found read-back skips, and only a
+        // systemic failure aborts.
+        let deleted_target = PR_JSON.replace(
+            "\"base\": {\"label\": \"main\", \"ref\": \"main\", \"sha\": \"e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa\"",
+            "\"base\": {\"label\": \"main\", \"ref\": \"main\", \"sha\": \"\"",
+        );
+        assert_ne!(deleted_target, PR_JSON);
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50",
+                &format!("[{}]", issue_json(122, "open", false, "scarabeusiv")),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &deleted_target,
+            );
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            states: vec![PullRequestStatus::Open, PullRequestStatus::Merged],
+            ..Default::default()
+        };
+        let result = client.search(&query).unwrap();
+        assert_eq!(result.summaries.len(), 1);
+        assert_eq!(result.skipped_items.len(), 0);
+        assert_eq!(result.summaries[0].target.repository, "openSUSE/geectl");
+        assert_eq!(result.summaries[0].target.branch.as_deref(), Some("main"));
+        assert_eq!(result.summaries[0].target.commit, None);
+    }
+
+    #[test]
     fn search_gitea_propagates_a_systemic_read_back_failure() {
         // Only a not-found read-back skips: a server failure
         // aborts the search instead of landing in `skipped_items`
@@ -7517,6 +7576,37 @@ mod tests {
         let calls = http.post_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, r#"{"event":"APPROVED","body":"Looks good."}"#);
+    }
+
+    #[test]
+    fn approve_gitea_pin_refuses_when_the_head_revision_is_unavailable() {
+        // The pin consumes the head SHA: when the server reports
+        // no head revision (the source branch was deleted), the
+        // pin cannot be checked — refuse naming the missing
+        // revision, not a mismatch against an empty head, and
+        // post nothing.
+        let deleted_head = PR_JSON.replace(
+            "\"head\": {\"label\": \"scarabeusiv:change-review-state\", \"ref\": \"change-review-state\", \"sha\": \"e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa\"",
+            "\"head\": {\"label\": \"scarabeusiv:change-review-state\", \"ref\": \"change-review-state\", \"sha\": \"\"",
+        );
+        assert_ne!(deleted_head, PR_JSON);
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &deleted_head,
+        );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .approve(
+                &gitea_ref(),
+                None,
+                Some("Looks good."),
+                Some(HEAD_SHA),
+                &DryRun::new(false),
+            )
+            .expect_err("a --commit pin with no head revision to check against must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("no head revision"));
+        assert_eq!(http.post_calls().len(), 0);
     }
 
     #[test]
