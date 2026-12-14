@@ -5246,7 +5246,8 @@ impl<'a> SrFiling<'a> {
     /// and `.changes` files — matched case-insensitively, like the
     /// reads that decode them, so a `FOO.SPEC`-only package is
     /// read, not skipped — read on the route the credentials
-    /// allow, expanded when the listing is one; every other file
+    /// allow, expanded when the listing is one and pinned to the
+    /// listing's revision; every other file
     /// maps to `""` — present by name only, which is all the
     /// file-reference checks need, and a source tarball is never
     /// read over the API. A listed file that cannot be read fails
@@ -5265,11 +5266,21 @@ impl<'a> SrFiling<'a> {
             .map(|entry| entry.name.as_str())
             .collect();
         names.sort_unstable();
+        // Expanded reads ride the listing's revision — the same pin
+        // spec_info_from_listing uses — so the files the listing
+        // advertised are the files the check compares, never a
+        // newer revision a concurrent update landed between the
+        // listing and the read.
+        let revision = if expanded {
+            self.expanded_revision(project, package, listing)
+        } else {
+            None
+        };
         let mut files = Vec::new();
         for name in names {
             let text = if has_suffix_ci(name, ".spec") || has_suffix_ci(name, ".changes") {
                 if expanded {
-                    self.spec_text_expanded(project, package, name, None)?
+                    self.spec_text_expanded(project, package, name, revision.as_ref())?
                 } else {
                     self.spec_text(project, package, name)?
                 }
@@ -5379,16 +5390,7 @@ impl<'a> SrFiling<'a> {
             .collect();
         specs.sort_unstable();
         let revision = if expanded {
-            match listing.srcmd5.as_deref().map(RevisionSpec::parse) {
-                Some(Ok(revision)) => Some(revision),
-                Some(Err(err)) => {
-                    self.debug.emit(&format!(
-                        "decision: expanded listing of {project}/{package} carries an unparsable srcmd5 ({err}); reading the expanded specs unpinned"
-                    ));
-                    None
-                }
-                None => None,
-            }
+            self.expanded_revision(project, package, listing)
         } else {
             None
         };
@@ -5545,6 +5547,31 @@ impl<'a> SrFiling<'a> {
         rev: Option<&RevisionSpec>,
     ) -> Result<String, GeectlError> {
         self.obs.cat_expanded(project, package, file, rev.cloned())
+    }
+
+    /// The revision an expanded read pins to: the listing's srcmd5
+    /// parsed as a revision specifier, so the read sees the files
+    /// the listing advertised and a concurrent update cannot change
+    /// the comparison the read feeds. A listing with no srcmd5, or
+    /// one whose srcmd5 does not parse, reads unpinned — the
+    /// unparsable case recorded on the debug channel, since the
+    /// listing did name a revision the read could not use.
+    fn expanded_revision(
+        &self,
+        project: &str,
+        package: &str,
+        listing: &DirectoryListing,
+    ) -> Option<RevisionSpec> {
+        match listing.srcmd5.as_deref().map(RevisionSpec::parse) {
+            Some(Ok(revision)) => Some(revision),
+            Some(Err(err)) => {
+                self.debug.emit(&format!(
+                    "decision: expanded listing of {project}/{package} carries an unparsable srcmd5 ({err}); reading the expanded files unpinned"
+                ));
+                None
+            }
+            None => None,
+        }
     }
 
     /// The file set a filing check reads a package through, and
@@ -10811,15 +10838,11 @@ mod tests {
             "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
         )
         .with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1",
-            "Name: foo\nVersion: 1.0\nRequires: baz\nRelease: 1\n%changelog\n",
-        )
-        .with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "Name: foo\nVersion: 1.0\nRequires: baz\nRelease: 1\n%changelog\n",
         )
         .with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?expand=1",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             FILING_CHANGES_BASE,
         )
         .with_get_error(
@@ -10855,7 +10878,7 @@ mod tests {
         // already carries it, so it is not a new dependency.
         assert!(
             http.get_bytes_calls().iter().any(|(url, _)| url
-                == "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1"),
+                == "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             "expanded target spec read: {:?}",
             http.get_bytes_calls()
         );
@@ -12638,11 +12661,11 @@ mod tests {
                 "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1",
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
             )
             .with_get(
-                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1",
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 CHANGES_NEW,
             )
             .with_get(
@@ -12675,10 +12698,172 @@ mod tests {
         );
         assert!(
             http.get_bytes_calls().iter().any(|(url, _)| url
-                == "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1"),
+                == "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             "expanded spec read: {:?}",
             http.get_bytes_calls()
         );
+        assert!(
+            http.get_bytes_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "expanded changes read: {:?}",
+            http.get_bytes_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_pins_expanded_spec_and_changes_reads_to_the_listing_revision() {
+        // The expanded listing carries a srcmd5 that differs from
+        // every entry md5: both the spec and the changes read ride
+        // it as `?rev=`, so validation sees the one snapshot the
+        // listing advertised — not the spec from one revision and
+        // the changes from another.
+        let srcmd5 = "cccccccccccccccccccccccccccccccc";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                &format!(
+                    "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"{srcmd5}\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>"
+                ),
+            )
+            .with_get(
+                &format!(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1&rev={srcmd5}"
+                ),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                &format!(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1&rev={srcmd5}"
+                ),
+                CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing.check_source_validators(&factory_payload()).unwrap();
+        let findings = filing.validator_findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "copyright-holder-removed");
+        assert!(
+            http.get_bytes_calls().iter().any(|(url, _)| url
+                == &format!(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1&rev={srcmd5}"
+                )),
+            "pinned spec read: {:?}",
+            http.get_bytes_calls()
+        );
+        assert!(
+            http.get_bytes_calls().iter().any(|(url, _)| url
+                == &format!(
+                    "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1&rev={srcmd5}"
+                )),
+            "pinned changes read: {:?}",
+            http.get_bytes_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_reads_expanded_files_unpinned_when_the_listing_carries_no_srcmd5() {
+        // The expanded listing names no revision: there is nothing
+        // to pin the reads to, so the spec and the changes read
+        // unpinned and the check still runs on the expanded file
+        // set instead of failing the filing.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1",
+                CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing.check_source_validators(&factory_payload()).unwrap();
+        let findings = filing.validator_findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "copyright-holder-removed");
+        assert!(
+            http.get_bytes_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1"),
+            "unpinned spec read: {:?}",
+            http.get_bytes_calls()
+        );
+        assert!(
+            http.get_bytes_calls().iter().any(|(url, _)| {
+                url
+                == "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes?expand=1"
+            }),
+            "unpinned changes read: {:?}",
+            http.get_bytes_calls()
+        );
+    }
+
+    #[test]
+    fn check_source_validators_fails_when_the_expanded_listing_carries_a_malformed_srcmd5() {
+        // The expanded listing carries a srcmd5 that is not a
+        // 32-hex md5: the listing itself is malformed, so the
+        // check fails instead of validating against unpinned
+        // reads — a listing that names no usable revision is a
+        // broken server answer, not a degraded read. (A listing
+        // with no srcmd5 at all reads unpinned; see the test
+        // above.)
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"not-a-revision\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_source_validators(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]
@@ -12711,11 +12896,11 @@ mod tests {
                 "<directory name=\"devel:other/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/source/devel:other/foo/foo.spec?expand=1",
+                "https://api.opensuse.org/source/devel:other/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
             )
             .with_get(
-                "https://api.opensuse.org/source/devel:other/foo/foo.changes?expand=1",
+                "https://api.opensuse.org/source/devel:other/foo/foo.changes?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 CHANGES_BASE,
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
