@@ -6465,6 +6465,16 @@ mod tests {
             preview.is_some(),
             "with --debug-body the failed listing read carries its body preview on its own transport line: {lines:?}"
         );
+        let marker_lines: Vec<&str> = lines
+            .iter()
+            .filter(|line| line.contains(MALFORMED_TARGET_BODY))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            marker_lines,
+            [FAILED_LOOKUP_BODY_PREVIEW],
+            "the transport preview is the only captured line containing the body marker: {lines:?}"
+        );
         assert_ne!(
             diagnostic, preview,
             "the diagnostic and the body preview are separate lines: {lines:?}"
