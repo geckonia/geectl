@@ -10110,13 +10110,14 @@ mod tests {
         assert_eq!(tree.entries[0].path, ".gitea");
     }
 
-    /// A git-tree JSON body with `count` entries and the advertised
-    /// `total_count`, for the paged-read tests: the entries are
+    /// A git-tree JSON body with `count` entries and, when
+    /// `total` is set, the advertised `total_count`, for the
+    /// paged-read tests: the entries are
     /// named `e{start}`, `e{start + 1}`, ... in server order, so
     /// successive pages name distinct paths like a real listing.
     /// The parse only checks each SHA is a full hex SHA, so every
     /// entry carries the same fixed blob SHA.
-    fn tree_page_json(start: usize, count: usize, truncated: bool, total: u64) -> String {
+    fn tree_page_json(start: usize, count: usize, truncated: bool, total: Option<u64>) -> String {
         let mut body = String::from(
             "{\"sha\": \"d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d\", \"tree\": [",
         );
@@ -10128,9 +10129,12 @@ mod tests {
                 "{{\"path\": \"e{index}\", \"mode\": \"100644\", \"type\": \"blob\", \"size\": 1, \"sha\": \"e9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd\"}}"
             ));
         }
-        body.push_str(&format!(
-            "], \"truncated\": {truncated}, \"total_count\": {total}}}"
-        ));
+        match total {
+            Some(total) => body.push_str(&format!(
+                "], \"truncated\": {truncated}, \"total_count\": {total}}}"
+            )),
+            None => body.push_str(&format!("], \"truncated\": {truncated}}}")),
+        }
         body
     }
 
@@ -10145,13 +10149,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(0, 0, false, 4),
+                &tree_page_json(0, 0, false, Some(4)),
             );
         let err = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10173,13 +10177,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(0, 0, false, 4),
+                &tree_page_json(0, 0, false, Some(4)),
             );
         let tree = client(&http)
             .repo_tree_all("openSUSE", "Leap", sha, false)
@@ -10200,19 +10204,19 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(3, 1, true, 4),
+                &tree_page_json(3, 1, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=3"
                 ),
-                &tree_page_json(0, 0, false, 4),
+                &tree_page_json(0, 0, false, Some(4)),
             );
         let tree = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10236,7 +10240,7 @@ mod tests {
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-            &tree_page_json(0, 0, false, 0),
+            &tree_page_json(0, 0, false, Some(0)),
         );
         let tree = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10255,7 +10259,7 @@ mod tests {
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-            &tree_page_json(0, 1, false, 3),
+            &tree_page_json(0, 1, false, Some(3)),
         );
         let err = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10276,7 +10280,7 @@ mod tests {
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-            &tree_page_json(0, 1, false, 3),
+            &tree_page_json(0, 1, false, Some(3)),
         );
         let tree = client(&http)
             .repo_tree_all("openSUSE", "Leap", sha, false)
@@ -10296,13 +10300,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(0, 0, false, 3),
+                &tree_page_json(0, 0, false, Some(3)),
             );
         let err = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10324,13 +10328,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(0, 0, false, 3),
+                &tree_page_json(0, 0, false, Some(3)),
             );
         let tree = client(&http)
             .repo_tree_all("openSUSE", "Leap", sha, false)
@@ -10354,13 +10358,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(2, 1, false, 4),
+                &tree_page_json(2, 1, false, Some(4)),
             );
         let err = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10382,13 +10386,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(2, 1, false, 4),
+                &tree_page_json(2, 1, false, Some(4)),
             );
         let tree = client(&http)
             .repo_tree_all("openSUSE", "Leap", sha, false)
@@ -10412,13 +10416,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(3, 2, false, 4),
+                &tree_page_json(3, 2, false, Some(4)),
             );
         let err = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10440,13 +10444,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(0, 3, true, 4),
+                &tree_page_json(0, 3, true, Some(4)),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(3, 2, false, 4),
+                &tree_page_json(3, 2, false, Some(4)),
             );
         let tree = client(&http)
             .repo_tree_all("openSUSE", "Leap", sha, false)
@@ -10461,7 +10465,7 @@ mod tests {
         // A tree lists each path once: page one naming e0 twice
         // is inconsistent even when the count matches the total.
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
-        let body = tree_page_json(0, 2, false, 2).replace("\"e1\"", "\"e0\"");
+        let body = tree_page_json(0, 2, false, Some(2)).replace("\"e1\"", "\"e0\"");
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
             &body,
@@ -10482,7 +10486,7 @@ mod tests {
         // The same duplicate first page, leniently: the distinct
         // prefix before the repeat returns flagged truncated.
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
-        let body = tree_page_json(0, 2, false, 2).replace("\"e1\"", "\"e0\"");
+        let body = tree_page_json(0, 2, false, Some(2)).replace("\"e1\"", "\"e0\"");
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
             &body,
@@ -10494,6 +10498,137 @@ mod tests {
         assert_eq!(tree.entries.len(), 1);
         assert_eq!(tree.entries[0].path, "e0");
         assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_a_duplicate_within_a_later_page() {
+        // Page two names e3 twice: the repeat is inside one
+        // page, not across pages, and the strict read refuses
+        // it the same way.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let page_two = tree_page_json(3, 2, false, Some(5)).replace("\"e4\"", "\"e3\"");
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, Some(5)),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &page_two,
+            );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("page 2 repeats entry path"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_all_keeps_the_prefix_on_a_duplicate_within_a_later_page() {
+        // The same within-page duplicate, leniently: the
+        // verified first page returns flagged truncated.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let page_two = tree_page_json(3, 2, false, Some(5)).replace("\"e4\"", "\"e3\"");
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, Some(5)),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &page_two,
+            );
+        let tree = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_a_larger_terminal_total() {
+        // A later total that grows is as inconsistent as one
+        // that shrinks: the first advertised total stands.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, Some(4)),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(3, 1, false, Some(5)),
+            );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("page 2 advertises 5 entries, an earlier page advertised 4"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_complete_accepts_a_total_first_advertised_on_a_later_page() {
+        // Page one advertises no total; page two establishes
+        // it, and the distinct entries read match it.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, None),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(3, 1, false, Some(4)),
+            );
+        let tree = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(!tree.truncated);
+        assert_eq!(tree.entries.len(), 4);
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_complete_keeps_the_established_total_when_a_later_page_omits_it() {
+        // Page two omits the total: the established total from
+        // page one still governs the completeness check, and
+        // the entries read match it.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, Some(4)),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(3, 1, false, None),
+            );
+        let tree = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(!tree.truncated);
+        assert_eq!(tree.entries.len(), 4);
+        assert_eq!(http.get_calls().len(), 2);
     }
 
     #[test]
