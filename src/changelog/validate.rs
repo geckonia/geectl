@@ -381,7 +381,7 @@ impl PackageSnapshot {
     /// proves the binding instead of observing it from outside.
     /// `from_dir` passes no hook, so the call below never runs on
     /// the normal path.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn from_dir_with_post_open_hook(
         dir: &std::path::Path,
         mut hook: impl FnMut(),
