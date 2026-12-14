@@ -2755,6 +2755,20 @@ impl<'a> PullRequestClient<'a> {
         // The head listing is classified before any blob is read:
         // a linked head skips without paying for (or failing on)
         // the base read.
+        // An empty head SHA is an unavailable revision, not a
+        // caller error: pr_get accepts it for metadata reads, but
+        // the tree read needs a real revision — refuse as a server
+        // error naming the missing head revision instead of
+        // passing the empty value to the tree reader, which would
+        // blame the caller for a revision the server supplied.
+        if pr.head.sha.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the pull request {reference} reports no head revision: an empty head SHA is an unavailable revision, so the head tree cannot be read"
+                ),
+            ));
+        }
         let mut head_view = GiteaTreeView::build_listing(
             gitea,
             &head_owner,
@@ -2805,6 +2819,18 @@ impl<'a> PullRequestClient<'a> {
         // blobs are fetched: a head blob error must never mask
         // the skip for a linked or symlinked base, so both
         // listings are read before the first blob.
+        // The base check sits after the head skips: a linked,
+        // symlinked, or spec-less head still skips when the base
+        // revision is unavailable, exactly as it would when the
+        // base tree fails to read.
+        if pr.base.sha.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the pull request {reference} reports no base revision: an empty base SHA is an unavailable revision, so the base tree cannot be read"
+                ),
+            ));
+        }
         let mut base_view = GiteaTreeView::build_listing(
             gitea,
             &base_owner,
@@ -9301,9 +9327,33 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         base_tree: &str,
         base_files: &[(&str, &str, &str)],
     ) -> FakeHttp {
+        tree_validation_http_with_pr(TREE_PR_JSON, head_tree, head_files, base_tree, base_files)
+    }
+
+    /// A pull-request JSON body with the given head and base SHAs:
+    /// the `TREE_PR_JSON` shape with the revisions replaced, so a
+    /// test can answer an empty (unavailable) revision on either
+    /// side. Each revision string occurs once in the const, so the
+    /// replacement is exact.
+    fn tree_pr_json(head_sha: &str, base_sha: &str) -> String {
+        TREE_PR_JSON
+            .replace(TREE_HEAD_SHA, head_sha)
+            .replace(TREE_BASE_SHA, base_sha)
+    }
+
+    /// The same canned validation run, with the pull-request body
+    /// parameterized: a test can answer an empty (unavailable)
+    /// revision on either side by passing its own PR JSON.
+    fn tree_validation_http_with_pr(
+        pr_json: &str,
+        head_tree: &str,
+        head_files: &[(&str, &str, &str)],
+        base_tree: &str,
+        base_files: &[(&str, &str, &str)],
+    ) -> FakeHttp {
         let mut http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-            TREE_PR_JSON,
+            pr_json,
         );
         http = http.with_get(
             &format!(
@@ -9698,6 +9748,80 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("truncated"), "{err}");
+    }
+
+    #[test]
+    fn validate_gitea_reports_an_unavailable_head_revision_as_a_server_error() {
+        // pr_get accepts an empty head SHA for metadata reads,
+        // but the tree read needs a real revision: the run
+        // refuses as a server error naming the head endpoint
+        // instead of passing the empty value to the tree reader,
+        // which would blame the caller for a revision the server
+        // supplied.
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &tree_pr_json("", TREE_BASE_SHA),
+        );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("head revision"), "{err}");
+    }
+
+    #[test]
+    fn validate_gitea_reports_an_unavailable_base_revision_as_a_server_error() {
+        let http = tree_validation_http_with_pr(
+            &tree_pr_json(TREE_HEAD_SHA, ""),
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json(&package_tree_entries(), false),
+            &[],
+        );
+        let gitea = gitea_client(&http);
+        let err = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("base revision"), "{err}");
+    }
+
+    #[test]
+    fn validate_gitea_still_skips_a_linked_head_when_the_base_revision_is_unavailable() {
+        // The base check sits after the head skips: a linked head
+        // still skips when the base revision is unavailable,
+        // exactly as it would when the base tree fails to read.
+        let head_entries: [(&str, &str, &str); 1] =
+            [("_link", "blob", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")];
+        let http = tree_validation_http_with_pr(
+            &tree_pr_json(TREE_HEAD_SHA, ""),
+            &tree_json(&head_entries, false),
+            &[],
+            &tree_json(&package_tree_entries(), false),
+            &[],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(validation.report.findings.is_empty());
+        assert_eq!(
+            validation.report.skipped,
+            vec!["skipped: git-tree check: link expansion needs OBS".to_string()]
+        );
     }
 
     #[test]
