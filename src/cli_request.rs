@@ -5259,6 +5259,10 @@ mod tests {
             "review",
             "--creator",
             "alice",
+            "--reviewer-group",
+            "factory-maintainers",
+            "--reviewer-group",
+            "python-maintainers",
             "--with-history",
         ])
         .expect("search parses");
@@ -5266,11 +5270,16 @@ mod tests {
             RequestCommand::Search {
                 state,
                 creator,
+                reviewer_group,
                 with_history,
                 ..
             } => {
                 assert_eq!(state, vec!["new", "review"]);
                 assert_eq!(creator, vec!["alice"]);
+                assert_eq!(
+                    reviewer_group,
+                    vec!["factory-maintainers", "python-maintainers"]
+                );
                 assert!(with_history);
             }
             other => panic!("unexpected command: {other:?}"),
