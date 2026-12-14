@@ -700,6 +700,7 @@ fn resolve_target_revisions(
             Ok((_, _, Some(srcmd5))) => {
                 revisions.push(((project.clone(), package.clone()), srcmd5));
             }
+            // The names interpolate raw: both lookup routes validate them before any Ok.
             Ok((_, _, None)) => debug.emit(&format!(
                 "target revision lookup for {project}/{package} returned no srcmd5; target commit stays unknown"
             )),
