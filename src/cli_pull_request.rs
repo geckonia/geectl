@@ -1000,8 +1000,7 @@ pub fn run_pull_request_output(
             // as well as the search's own flag: both spellings feed
             // the same filter, so they merge here, before the
             // validation that runs ahead of any credential lookup.
-            let mut reviewer_groups = reviewer_group;
-            reviewer_groups.extend(args.reviewer_group.iter().cloned());
+            let reviewer_groups = merge_reviewer_groups(reviewer_group, &args.reviewer_group);
             // The group values validate here, before any
             // credential resolution, so an invalid group gets
             // the same diagnostic with or without credentials —
@@ -3404,6 +3403,18 @@ fn endpoint_text(endpoint: &PullRequestEndpoint) -> Option<String> {
     Some(parts.join(" "))
 }
 
+/// Merge the top-level `--reviewer-group` values with the
+/// search's own flag: global first, then each subcommand value not
+/// already listed, so one group given both ways filters once.
+fn merge_reviewer_groups(mut reviewer_groups: Vec<String>, args: &[String]) -> Vec<String> {
+    for group in args {
+        if !reviewer_groups.contains(group) {
+            reviewer_groups.push(group.clone());
+        }
+    }
+    reviewer_groups
+}
+
 /// The coordinate echo for one `pull-request search` invocation:
 /// every given filter, repeated flags comma-joined.
 fn search_args_coordinates(args: &SearchArgs, reviewer_groups: &[String]) -> String {
@@ -4118,6 +4129,56 @@ mod tests {
             Vec::new(),
         )
         .expect_err("an empty reviewer group must fail in the preflight");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("an XPath reviewer group value must not be empty"));
+    }
+
+    #[test]
+    fn reviewer_groups_merge_global_first_and_dedup() {
+        assert_eq!(
+            merge_reviewer_groups(
+                vec!["factory-maintainers".to_string()],
+                &[
+                    "python-maintainers".to_string(),
+                    "factory-maintainers".to_string(),
+                ],
+            ),
+            vec!["factory-maintainers", "python-maintainers"]
+        );
+        assert_eq!(
+            merge_reviewer_groups(Vec::new(), &["factory-maintainers".to_string()]),
+            vec!["factory-maintainers"]
+        );
+        assert_eq!(
+            merge_reviewer_groups(vec!["factory-maintainers".to_string()], &[]),
+            vec!["factory-maintainers"]
+        );
+    }
+
+    #[test]
+    fn search_global_reviewer_group_validates_before_credential_lookup() {
+        // The global flag merges into the validated set: an empty
+        // global group fails in the preflight even when the search's
+        // own flag carries a valid group, so dropping the global
+        // side of the merge changes this diagnostic.
+        let args = SearchArgs {
+            backend: Some("obs".to_string()),
+            state: Vec::new(),
+            creator: None,
+            reviewer: None,
+            reviewer_group: vec!["factory-maintainers".to_string()],
+            repo: None,
+        };
+        let err = run_pull_request(
+            PullRequestCommand::Search(args),
+            &Debug::disabled(),
+            true,
+            None,
+            vec![String::new()],
+        )
+        .expect_err("an empty global reviewer group must fail in the preflight");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err
             .to_string()
