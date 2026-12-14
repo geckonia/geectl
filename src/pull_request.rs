@@ -642,21 +642,16 @@ fn resolve_target_revisions(obs: &ObsClient<'_>, pull_request: &mut PullRequest,
                 "target revision lookup for {project}/{package} returned no srcmd5; target commit stays unknown"
             )),
             Err(err) => {
-                // A malformed directory response carries a bounded
-                // preview of the body in the error, so plain --debug
-                // logs the kind only; --debug-body is the opt-in
-                // for bodies.
-                if debug.bodies_enabled() {
-                    debug.emit(&format!(
-                        "target revision lookup for {project}/{package} failed: {err}; target commit stays unknown"
-                    ));
-                } else {
-                    debug.emit(&format!(
-                        "target revision lookup for {project}/{package} failed: {}: {}; target commit stays unknown",
-                        err.kind().code(),
-                        err.kind().message()
-                    ));
-                }
+                // The diagnostic stays kind-only: the error's
+                // Display can carry header-derived context, not
+                // only the scrubbed body preview, and the preview
+                // already reaches --debug-body through the HTTP
+                // body logger.
+                debug.emit(&format!(
+                    "target revision lookup for {project}/{package} failed: {}: {}; target commit stays unknown",
+                    err.kind().code(),
+                    err.kind().message()
+                ));
             }
         }
     }
