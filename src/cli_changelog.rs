@@ -26,7 +26,7 @@ use crate::changelog::news::{extract_news_section, find_tarball, NewsSection};
 use crate::changelog::target::{resolve_changelog_target, resolve_target, Target};
 use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
 use crate::changelog::validate::{
-    has_version_delta, scope_to_submission, validate, PackageSnapshot, ValidateOptions,
+    has_version_delta, scope_to_submission, validate, PackageSnapshot, Rule, ValidateOptions,
 };
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
 use crate::debug::{strip_terminal_controls, Debug};
@@ -940,7 +940,8 @@ fn resolve_validate_identity(debug: &Debug, instance: Option<&str>, dir: &Path) 
         Ok(identity) => identity,
         Err(err) => {
             debug.emit(&format!(
-                "changelog: identity lookup failed ({err}); entry-author-matches-submitter skipped"
+                "changelog: identity lookup failed ({err}); {} skipped",
+                Rule::EntryAuthorMatchesSubmitter.id()
             ));
             None
         }
@@ -1717,7 +1718,8 @@ fn run_generate(
         return Err(GeectlError::new(
             ErrorKind::ValidationFailed,
             format!(
-                "refusing to write an incomplete entry (entry-needs-detail needs-detail): {} — fill in the TODO slots and distill the highlights first:\n{}",
+                "refusing to write an incomplete entry ({} needs-detail): {} — fill in the TODO slots and distill the highlights first:\n{}",
+                Rule::EntryNeedsDetail.id(),
                 reasons.join("; "),
                 generation.entry
             ),
