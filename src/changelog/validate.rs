@@ -5886,6 +5886,96 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn from_dir_binds_listing_and_reads_to_the_opened_directory() {
+        // The production binding, driven through `from_dir`
+        // itself rather than the primitives: while the snapshot
+        // loads, a second thread rebinds the path to a different
+        // directory and back in a loop. The listing and the reads
+        // resolve through the directory `from_dir` opened, so the
+        // snapshot holds entries from exactly one directory — the
+        // opened one, or the replacement when the swap lands
+        // before the open — never a mix of the two. A swap that
+        // lands while the path is briefly absent fails the open
+        // as `NotFound`; a swap the identity re-check catches
+        // fails as invalid input. Both are legitimate outcomes
+        // of a concurrent swap, not a broken binding.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("pkg");
+        // Two fully populated directories, swapped in whole: the
+        // path always names one populated directory or nothing —
+        // never a freshly created empty one — so a snapshot holds
+        // one directory's entries or the open fails, never a mix.
+        let dir_a = base.path().join("pkg-a");
+        let dir_b = base.path().join("pkg-b");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        let mut original = Vec::new();
+        for i in 0..200 {
+            let name = format!("f{i:03}.spec");
+            std::fs::write(dir_a.join(&name), format!("Name: f{i:03}\n")).unwrap();
+            original.push(name);
+        }
+        std::fs::write(dir_b.join("replacement.spec"), "Name: replacement\n").unwrap();
+        std::fs::rename(&dir_a, &path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapping = Arc::new(AtomicBool::new(false));
+        let swap = {
+            let path = path.clone();
+            let stop = Arc::clone(&stop);
+            let swapping = Arc::clone(&swapping);
+            std::thread::spawn(move || {
+                let mut staged = dir_b;
+                let mut old = base.path().join("pkg-old");
+                while !stop.load(Ordering::Relaxed) {
+                    if std::fs::rename(&path, &old).is_ok() {
+                        swapping.store(true, Ordering::Relaxed);
+                        if std::fs::rename(&staged, &path).is_ok() {
+                            std::mem::swap(&mut staged, &mut old);
+                        } else {
+                            let _ = std::fs::rename(&old, &path);
+                        }
+                    }
+                }
+            })
+        };
+        // Let the swap loop get going, so the replacement lands
+        // while the snapshot loads rather than only before it.
+        for _ in 0..10_000 {
+            if swapping.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let snapshot = PackageSnapshot::from_dir(&path);
+        stop.store(true, Ordering::Relaxed);
+        swap.join().unwrap();
+        match snapshot {
+            Ok(snapshot) => {
+                let names = snapshot.spec_names();
+                let only_replacement = names == ["replacement.spec"];
+                let all_original = names.len() == original.len()
+                    && original.iter().all(|name| names.contains(&name.as_str()));
+                assert!(
+                    all_original || only_replacement,
+                    "snapshot mixes the opened directory with its replacement: {names:?}"
+                );
+            }
+            Err(e) => {
+                assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                    ),
+                    "unexpected failure during a concurrent swap: {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[cfg(all(unix, not(target_os = "linux")))]
     fn dir_identity_check_refuses_a_replaced_directory() {
         // The non-Linux binding, pinned at the primitive: the
