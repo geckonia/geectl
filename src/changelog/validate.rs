@@ -5787,43 +5787,10 @@ mod tests {
     }
 
     #[test]
-    fn from_dir_refuses_an_over_cap_spec() {
-        // A `.spec` over the validator cap fails instead of reading
-        // whole into memory.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("foo.spec"),
-            vec![b'x'; MAX_VALIDATOR_FILE_BYTES + 1],
-        )
-        .unwrap();
-        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn from_dir_refusal_names_the_offending_file() {
-        // A refused file names itself in the diagnostic: the
-        // caller reports which entry was refused, not just that
-        // a read failed.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("foo.spec"),
-            vec![b'x'; MAX_VALIDATOR_FILE_BYTES + 1],
-        )
-        .unwrap();
-        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(
-            err.to_string().contains("foo.spec"),
-            "diagnostic names the file: {err}"
-        );
-    }
-
-    #[test]
-    fn from_dir_refusal_keeps_the_underlying_read_cause() {
-        // The filename diagnostic keeps the read failure as its
-        // cause: the kind still classifies the refusal, and the
-        // chain still reaches the underlying I/O error.
+    fn from_dir_over_cap_refusal_names_file_and_keeps_cause() {
+        // One fixture write covers the whole refusal: the kind
+        // still classifies it, the diagnostic names the file, and
+        // the underlying read failure stays the cause.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("foo.spec"),
