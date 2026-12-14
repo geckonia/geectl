@@ -6137,7 +6137,7 @@ fn resolve_whois_login(
                 // boundary in error.rs. The override is the whois login.
                 Credentials::Bearer { .. } => Err(GeectlError::new(
                     ErrorKind::ConfigError,
-                    "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)",
+                    "remote whois with no login and a Bearer token names no user - pass the login (`geectl remote whois [LOGIN]`), or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
                 )),
                 // No usable HTTP credential at all: an SSH key alone
                 // cannot authenticate HTTP either.
@@ -8745,6 +8745,14 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.to_string().contains("[LOGIN]"), "{err}");
         assert!(err.to_string().contains("GEECTL_OBS_USERNAME"), "{err}");
+        assert!(
+            err.to_string().contains("unset the OBS API key first"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("GEECTL_OBS_PASSWORD_FILE"),
+            "{err}"
+        );
     }
 
     #[test]
