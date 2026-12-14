@@ -993,30 +993,21 @@ pub fn run_pull_request_output(
                 states,
                 creator: args.creator.clone(),
                 reviewer: args.reviewer.clone(),
-                reviewer_groups: args.reviewer_group.clone(),
                 repo,
             };
-            query.validate()?;
-            let backend_values: Vec<String> = args.backend.clone().into_iter().collect();
-            let creator_values: Vec<String> = args.creator.clone().into_iter().collect();
-            let reviewer_values: Vec<String> = args.reviewer.clone().into_iter().collect();
-            let reviewer_group_values: Vec<String> =
-                args.reviewer_group.clone().into_iter().collect();
-            let repo_values: Vec<String> = args.repo.clone().into_iter().collect();
-            let coordinates = search_coordinates(&[
-                ("backend", &backend_values),
-                ("state", &args.state),
-                ("creator", &creator_values),
-                ("reviewer", &reviewer_values),
-                ("reviewer-group", &reviewer_group_values),
-                ("repo", &repo_values),
-            ]);
+            // The group values validate here, before any
+            // credential resolution, so an invalid group gets
+            // the same diagnostic with or without credentials —
+            // as `request search` validates its filters.
+            query.validate_with_reviewer_groups(&args.reviewer_group)?;
+            let coordinates = search_args_coordinates(&args);
             match query.backend {
                 Some(PullRequestBackend::Obs) => {
                     crate::cli_arms::with_obs(debug, true, instance, |obs| {
                         search_with(
                             &PullRequestClient::new(Some(obs), None),
                             &query,
+                            &args.reviewer_group,
                             &coordinates,
                         )
                     })
@@ -1026,6 +1017,7 @@ pub fn run_pull_request_output(
                         search_with(
                             &PullRequestClient::new(None, Some(gitea)),
                             &query,
+                            &args.reviewer_group,
                             &coordinates,
                         )
                     })
@@ -1046,6 +1038,7 @@ pub fn run_pull_request_output(
                     search_with(
                         &PullRequestClient::new(obs.as_ref(), gitea.as_ref()),
                         &query,
+                        &args.reviewer_group,
                         &coordinates,
                     )
                 }
@@ -3238,9 +3231,10 @@ fn show_with(
 fn search_with(
     client: &PullRequestClient,
     query: &PullRequestSearch,
+    reviewer_groups: &[String],
     coordinates: &str,
 ) -> Result<(Value, String), GeectlError> {
-    let result = client.search(query)?;
+    let result = client.search_with_reviewer_groups(query, reviewer_groups)?;
     let summaries = result.summaries;
     let skipped = result.skipped;
     let skipped_items = result.skipped_items;
@@ -3401,6 +3395,23 @@ fn endpoint_text(endpoint: &PullRequestEndpoint) -> Option<String> {
         parts.push(commit.clone());
     }
     Some(parts.join(" "))
+}
+
+/// The coordinate echo for one `pull-request search` invocation:
+/// every given filter, repeated flags comma-joined.
+fn search_args_coordinates(args: &SearchArgs) -> String {
+    let backend_values: Vec<String> = args.backend.clone().into_iter().collect();
+    let creator_values: Vec<String> = args.creator.clone().into_iter().collect();
+    let reviewer_values: Vec<String> = args.reviewer.clone().into_iter().collect();
+    let repo_values: Vec<String> = args.repo.clone().into_iter().collect();
+    search_coordinates(&[
+        ("backend", &backend_values),
+        ("state", &args.state),
+        ("creator", &creator_values),
+        ("reviewer", &reviewer_values),
+        ("reviewer-group", &args.reviewer_group),
+        ("repo", &repo_values),
+    ])
 }
 
 /// The coordinate filters as one echo string: ` backend=obs
@@ -3904,7 +3915,7 @@ mod tests {
             backend: Some(PullRequestBackend::Gitea),
             ..Default::default()
         };
-        let (payload, text) = search_with(&client, &query, " backend=gitea").unwrap();
+        let (payload, text) = search_with(&client, &query, &[], " backend=gitea").unwrap();
         assert_eq!(payload["count"], 1);
         assert_eq!(payload["pull_requests"].as_array().unwrap().len(), 1);
         assert_eq!(payload["skipped_items"].as_array().unwrap().len(), 1);
@@ -4032,6 +4043,77 @@ mod tests {
             search_header(" backend=gitea state=open", 2),
             "search backend=gitea state=open (2 pull requests)"
         );
+    }
+
+    #[test]
+    fn search_repeated_reviewer_group_flags_parse_and_echo_in_text() {
+        use clap::FromArgMatches;
+        let command = PullRequestCommand::augment_subcommands(clap::Command::new("pull-request"));
+        let matches = command
+            .try_get_matches_from([
+                "pull-request",
+                "search",
+                "--backend",
+                "obs",
+                "--reviewer",
+                "plusky",
+                "--reviewer-group",
+                "factory-maintainers",
+                "--reviewer-group",
+                "python-maintainers",
+            ])
+            .unwrap();
+        let PullRequestCommand::Search(args) =
+            PullRequestCommand::from_arg_matches(&matches).unwrap()
+        else {
+            panic!("search parses as the search command");
+        };
+        assert_eq!(
+            args.reviewer_group,
+            vec![
+                "factory-maintainers".to_string(),
+                "python-maintainers".to_string()
+            ]
+        );
+        let coordinates = search_args_coordinates(&args);
+        assert_eq!(
+            coordinates,
+            " backend=obs reviewer=plusky reviewer-group=factory-maintainers,python-maintainers"
+        );
+        let text = render_search_text(&coordinates, &[], &[]).unwrap();
+        assert_eq!(
+            text,
+            "search backend=obs reviewer=plusky \
+             reviewer-group=factory-maintainers,python-maintainers (0 pull requests)\n\
+             no pull requests"
+        );
+    }
+
+    #[test]
+    fn search_empty_reviewer_group_fails_before_credential_lookup() {
+        // The group values validate in the preflight, so the
+        // diagnostic is the request-search one whether or not
+        // credentials are configured — never a missing-arm
+        // error masking the invalid input.
+        let args = SearchArgs {
+            backend: Some("obs".to_string()),
+            state: Vec::new(),
+            creator: None,
+            reviewer: None,
+            reviewer_group: vec![String::new()],
+            repo: None,
+        };
+        let err = run_pull_request(
+            PullRequestCommand::Search(args),
+            &Debug::disabled(),
+            true,
+            None,
+        )
+        .expect_err("an empty reviewer group must fail in the preflight");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("an XPath reviewer group value must not be empty"));
     }
 
     fn fixture_opinion() -> ReviewOpinion {
