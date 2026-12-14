@@ -91,12 +91,14 @@ jobs:
       # run never builds it: its tests run here, with the feature on.
       - name: Run the generator tests
         run: cargo test --locked --features gen --bin geectl-gen
-      # The capped ranged read must prove identity in the build a
-      # library consumer gets: a downstream crate can enable ureq's
-      # gzip feature (feature unification), and then ureq decodes
-      # coded responses and strips their headers before the guard
-      # sees them. The HTTP tests cover that configuration here,
-      # through the real loopback stack.
+      # The capped ranged read must prove identity with ureq's
+      # gzip feature enabled: ureq decodes coded responses and
+      # strips their headers before the guard sees them. gzip is
+      # enabled unconditionally in Cargo.toml, so this step
+      # duplicates the default run's feature set today; it stays
+      # as an explicit tripwire for the gzip configuration. The
+      # HTTP tests cover that configuration here, through the real
+      # loopback stack.
       - name: Run the HTTP tests with ureq gzip enabled
         run: cargo test --locked --lib http --features ureq/gzip
       # The raw-byte read must not return charset-transcoded

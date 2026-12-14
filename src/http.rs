@@ -4229,6 +4229,7 @@ mod tests {
             &[
                 ("Content-Range", "bytes 0-7/8"),
                 ("Content-Encoding", "gzip"),
+                ("Transfer-Encoding", "chunked"),
             ],
             &GZIPPED_ABCDEFGH,
         );
@@ -4446,6 +4447,24 @@ mod tests {
                 .contains("does not establish identity encoding"),
             "refusal names the identity proof: {err}"
         );
+    }
+
+    #[test]
+    fn ranged_200_chunked_identity_declaration_reads() {
+        // The accept side of the chunked proof: a chunked 200
+        // that explicitly declares identity reads, like the 206
+        // accept path.
+        let body = b"hello";
+        let response = raw_chunked_response(
+            "200 OK",
+            &[
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 5);
+        assert_eq!(outcome.unwrap(), body);
     }
 
     #[test]
