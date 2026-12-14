@@ -20,11 +20,15 @@
 //! delete reads as a failure. `post_json` never retries — a retried
 //! mutation can create a duplicate.
 //! Within a retryable method, only transient failures are retried
-//! (transport errors, 429, 5xx). A timeout retries only for a
-//! download (`get_to_file`): a stalled transfer restarts from
-//! scratch. On an in-memory read a timeout returns at once — the
-//! attempt already consumed the timeout budget, and retrying it
-//! multiplies the documented total into a multi-minute stall.
+//! (transport errors, and the retryable HTTP response statuses
+//! 408, 429, 5xx). A client-side timeout — no response received —
+//! retries only for a download (`get_to_file`): a stalled transfer
+//! restarts from scratch. On an in-memory read a client-side
+//! timeout returns at once — the attempt already consumed the
+//! timeout budget, and retrying it multiplies the documented total
+//! into a multi-minute stall. An HTTP 408 response is not a
+//! client-side timeout: the server answered, so it retries as a
+//! response status on any retry-enabled path.
 //! Client errors (other 4xx), auth failures, and TLS
 //! failures are returned immediately.
 
