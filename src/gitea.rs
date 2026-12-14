@@ -476,13 +476,15 @@ pub struct GiteaTree {
     /// response that omits the listing never reads as complete.
     #[serde(rename = "tree", deserialize_with = "empty_when_null")]
     pub entries: Vec<GiteaTreeEntry>,
-    /// Whether the server cut the listing short: the lenient
-    /// read returns the entries so far with this set — at the
-    /// page bound, when a later page fails or names another
-    /// tree, or when a listing ends short of the advertised
-    /// total — while the strict read errors instead of returning
-    /// a partial listing, so a returned strict tree is complete
-    /// and this is false. The SHA is still exact either way.
+    /// Whether the server cut the listing short. The page-one
+    /// read returns the server's own flag for the first page;
+    /// the lenient paginated read returns the entries so far
+    /// with this set — at the page bound, when a later page
+    /// fails or names another tree, or when a listing ends short
+    /// of the advertised total — while the strict read errors
+    /// instead of returning a partial listing, so a returned
+    /// strict tree is complete and this is false. The SHA is
+    /// still exact either way.
     /// Required, not defaulted: the server always emits it, and
     /// a response that omits it must fail the parse rather than
     /// read a cut listing as complete.
@@ -3918,6 +3920,24 @@ impl<'a> GiteaClient<'a> {
         self.http.get_with(&url, &self.credentials)
     }
 
+    /// Validate the arguments of a tree read: the owner and repo
+    /// names and a full commit or tree SHA. A branch name or an
+    /// abbreviated SHA is refused client-side — resolve a branch
+    /// to a head SHA with `branch_head` first.
+    fn validate_tree_args(owner: &str, repo: &str, sha: &str) -> Result<(), GeectlError> {
+        validate_scmsync_owner_name(owner)?;
+        validate_gitea_name(repo, "repo")?;
+        if !looks_like_full_commit_sha(sha) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid Gitea SHA: {sha:?} (expected a 40- or 64-hex-digit commit or tree SHA)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// List a repository tree (`GET
     /// /api/v1/repos/{owner}/{repo}/git/trees/{sha}`): the entries
     /// at a commit or tree SHA, and the tree's own SHA — the stable
@@ -3926,20 +3946,37 @@ impl<'a> GiteaClient<'a> {
     /// without it only the top level. The SHA is a 40- or
     /// 64-hex-digit commit or tree SHA; a branch name is refused
     /// client-side — resolve it to a head SHA with `branch_head`
-    /// first. The endpoint pages (`page`, with `truncated` true
-    /// while more items follow), so the read follows it page by
-    /// page instead of stopping at page one. A later-page failure
-    /// returns the entries so far with `truncated` set, like a
-    /// truncated listing; past the page bound the entries so far
-    /// are returned the same way — a partial listing never reads
-    /// as complete, and the callers refuse it. A listing that ends
-    /// short of the advertised total returns the same way. Every
-    /// page answers the same tree SHA; a page that names another
-    /// tree returns the entries so far with `truncated` set, like
-    /// a later-page failure. The validation path uses
-    /// [`repo_tree_complete`], which errors instead of returning a
-    /// partial listing.
+    /// first. The read is page one only, exactly as the server
+    /// answers it: the entries of the first page and the server's
+    /// own `truncated` flag. Later pages are never fetched, so a
+    /// later auth, rate-limit, or other failure can never hide as
+    /// truncation, and a successful later page can never alter the
+    /// returned entries. Callers that want the whole listing use
+    /// [`repo_tree_all`], which follows the pages; the validation
+    /// path uses [`repo_tree_complete`], which errors instead of
+    /// returning a partial listing.
     pub fn repo_tree(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        recursive: bool,
+    ) -> Result<GiteaTree, GeectlError> {
+        Self::validate_tree_args(owner, repo, sha)?;
+        self.repo_tree_page(owner, repo, sha, recursive, 1)
+    }
+
+    /// List a repository tree, following the pages: like
+    /// [`repo_tree`], but every page while the server says
+    /// `truncated` joins the listing, so the returned tree is the
+    /// whole listing. A later-page failure, a page that names
+    /// another tree, the page bound, or a listing that ends short
+    /// of the advertised total returns the entries so far with
+    /// `truncated` set, like a truncated listing — the caller
+    /// opts into that leniency knowingly. Callers that must judge
+    /// the whole tree use [`repo_tree_complete`] instead, which
+    /// errors rather than returning a partial listing.
+    pub fn repo_tree_all(
         &self,
         owner: &str,
         repo: &str,
@@ -3965,7 +4002,7 @@ impl<'a> GiteaClient<'a> {
         self.repo_tree_paged(owner, repo, sha, recursive, true)
     }
 
-    /// The paged tree read behind [`repo_tree`] and
+    /// The paged tree read behind [`repo_tree_all`] and
     /// [`repo_tree_complete`]: page one, then each following page
     /// while the server says `truncated`. `complete` is the
     /// validation path: a later-page failure, a tree SHA that
@@ -3987,16 +4024,7 @@ impl<'a> GiteaClient<'a> {
         recursive: bool,
         complete: bool,
     ) -> Result<GiteaTree, GeectlError> {
-        validate_scmsync_owner_name(owner)?;
-        validate_gitea_name(repo, "repo")?;
-        if !looks_like_full_commit_sha(sha) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "invalid Gitea SHA: {sha:?} (expected a 40- or 64-hex-digit commit or tree SHA)"
-                ),
-            ));
-        }
+        Self::validate_tree_args(owner, repo, sha)?;
         let mut page: u32 = 1;
         let mut tree = self.repo_tree_page(owner, repo, sha, recursive, page)?;
         let tree_sha = tree.sha.clone();
@@ -9782,9 +9810,39 @@ mod tests {
     }
 
     #[test]
-    fn repo_tree_follows_pagination_while_truncated() {
-        // Page one is truncated, so the read follows to page two:
-        // the entries join and the returned tree is complete.
+    fn repo_tree_stops_at_page_one() {
+        // Page one is truncated, but the public read never
+        // fetches a later page: the returned tree is page one
+        // exactly as the server answered it, so a later auth,
+        // rate-limit, or other failure can never hide as
+        // truncation, and a successful later page can never alter
+        // the returned entries.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_json(true),
+            )
+            .with_get_error(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                ErrorKind::ServerError,
+            );
+        let tree = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(tree.entries[0].path, ".gitea");
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_all_follows_pagination_while_truncated() {
+        // Page one is truncated, so the paginated read follows
+        // to page two: the entries join and the returned tree is
+        // complete.
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new()
             .with_get(
@@ -9798,7 +9856,7 @@ mod tests {
                 r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{"path": "extra", "mode": "100644", "type": "blob", "size": 1, "sha": "e9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd"}], "truncated": false}"#,
             );
         let tree = client(&http)
-            .repo_tree("openSUSE", "Leap", sha, false)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
             .unwrap();
         assert!(!tree.truncated);
         assert_eq!(tree.entries.len(), 4);
@@ -9806,10 +9864,10 @@ mod tests {
     }
 
     #[test]
-    fn repo_tree_returns_a_truncated_listing_at_the_page_bound() {
-        // Ten truncated pages: the read stops at the bound with
-        // the entries so far and `truncated` set, and never
-        // fetches page eleven.
+    fn repo_tree_all_returns_a_truncated_listing_at_the_page_bound() {
+        // Ten truncated pages: the paginated read stops at the
+        // bound with the entries so far and `truncated` set, and
+        // never fetches page eleven.
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let mut http = FakeHttp::new();
         for page in 1..=10u32 {
@@ -9826,7 +9884,7 @@ mod tests {
             http = http.with_get(&url, &body);
         }
         let tree = client(&http)
-            .repo_tree("openSUSE", "Leap", sha, false)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
             .unwrap();
         assert!(tree.truncated);
         assert_eq!(tree.entries.len(), 10);
@@ -9886,11 +9944,10 @@ mod tests {
     }
 
     #[test]
-    fn repo_tree_returns_the_first_page_when_a_later_page_fails() {
+    fn repo_tree_all_returns_the_first_page_when_a_later_page_fails() {
         // Page one is truncated, but page two fails: the lenient
-        // read keeps the entries so far with `truncated` set —
-        // the contract the listing command had before shared
-        // pagination.
+        // paginated read keeps the entries so far with
+        // `truncated` set.
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new()
             .with_get(
@@ -9904,7 +9961,7 @@ mod tests {
                 ErrorKind::ServerError,
             );
         let tree = client(&http)
-            .repo_tree("openSUSE", "Leap", sha, false)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
             .unwrap();
         assert!(tree.truncated);
         assert_eq!(tree.entries.len(), 3);
@@ -9935,11 +9992,10 @@ mod tests {
     }
 
     #[test]
-    fn repo_tree_returns_the_first_page_when_a_later_page_names_another_tree() {
-        // Page two names another tree: the lenient read keeps the
-        // verified first page with `truncated` set — the listing
-        // command shows what it verified instead of erroring —
-        // while the strict read above refuses the mismatch.
+    fn repo_tree_all_returns_the_first_page_when_a_later_page_names_another_tree() {
+        // Page two names another tree: the lenient paginated
+        // read keeps the verified first page with `truncated`
+        // set — while the strict read above refuses the mismatch.
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new()
             .with_get(
@@ -9953,7 +10009,7 @@ mod tests {
                 r#"{"sha": "a0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [], "truncated": false}"#,
             );
         let tree = client(&http)
-            .repo_tree("openSUSE", "Leap", sha, false)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
             .unwrap();
         assert!(tree.truncated);
         assert_eq!(tree.entries.len(), 3);

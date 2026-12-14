@@ -822,7 +822,10 @@ pub fn run_gitea(
             sha,
             recursive,
         } => {
-            let tree = client.repo_tree(&owner, &repo, &sha, recursive)?;
+            // The listing command shows the whole tree: it opts
+            // into the paginated read, while the library call
+            // stays page one.
+            let tree = client.repo_tree_all(&owner, &repo, &sha, recursive)?;
             let payload = json!({
                 "owner": owner,
                 "repo": repo,
