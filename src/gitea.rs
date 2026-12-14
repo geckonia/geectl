@@ -7204,20 +7204,27 @@ pub(crate) fn scmsync_tracking_branch(url: &str) -> Option<String> {
 
 /// The `subdir` query value of a scmsync URL, if any
 /// (`.../repo?subdir=000release-packages#<branch>`),
-/// percent-decoded. The query names the package inside a
-/// project-synced repo; it is read without requiring the URL to
-/// parse as owner/repo, so a single-segment test URL still yields
-/// its subdir.
+/// percent-decoded and normalized: empty and `.` components drop
+/// out, so `foo/`, `./foo`, and `foo` name the same path, and a
+/// value with nothing left names the repo root (`None`). The query
+/// names the package inside a project-synced repo; it is read
+/// without requiring the URL to parse as owner/repo, so a
+/// single-segment test URL still yields its subdir.
 pub(crate) fn scmsync_subdir(url: &str) -> Option<String> {
     let before_fragment = url.split_once('#').map(|(before, _)| before).unwrap_or(url);
     let query = before_fragment.split_once('?')?.1;
-    query.split('&').find_map(|pair| {
+    let raw = query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
         // An empty value names no subdir, like the parse: a
         // `subdir=` query must not root the view at an empty
         // directory.
         (key == "subdir" && !value.is_empty()).then(|| percent_decode(value))
-    })
+    })?;
+    let normalized: Vec<&str> = raw
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect();
+    (!normalized.is_empty()).then(|| normalized.join("/"))
 }
 
 /// True when `value` is a git commit SHA or an abbreviation of one
@@ -14311,11 +14318,29 @@ mod tests {
                 .as_deref(),
             Some("foo")
         );
+        // Equivalent spellings name the same path: a trailing
+        // slash, a leading `./`, and a doubled slash all drop
+        // out.
+        assert_eq!(
+            scmsync_subdir("https://src.opensuse.org/pool/systemd?subdir=foo/#main").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            scmsync_subdir("https://src.opensuse.org/pool/systemd?subdir=.%2Ffoo#main").as_deref(),
+            Some("foo")
+        );
+        assert_eq!(
+            scmsync_subdir("https://src.opensuse.org/pool/systemd?subdir=foo%2F%2Fbar#main")
+                .as_deref(),
+            Some("foo/bar")
+        );
         for without in [
             "https://src.opensuse.org/pool/systemd#main",
             "https://src.opensuse.org/pool/systemd?other=1",
             "https://src.opensuse.org/pool/systemd",
             "https://src.opensuse.org/pool/systemd?subdir=#main",
+            "https://src.opensuse.org/pool/systemd?subdir=./#main",
+            "https://src.opensuse.org/pool/systemd?subdir=/#main",
         ] {
             assert_eq!(scmsync_subdir(without), None, "{without}");
         }
