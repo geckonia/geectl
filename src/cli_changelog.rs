@@ -579,13 +579,25 @@ fn git_ref_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
 /// a mistyped baseline must never read as a new package. An
 /// existing-but-empty or spec-less directory is the same error: it
 /// carries no spec to compare against.
+/// Map a failed changelog snapshot read: a missing procfs is
+/// `ProcfsUnavailable` — the Linux snapshot read needs procfs
+/// mounted at `/proc`, an expected operational failure — while
+/// any other read failure stays `InvalidInput`, as before.
+fn snapshot_load_error(dir: &Path, err: std::io::Error, label: &str) -> GeectlError {
+    let kind = if crate::changelog::validate::is_missing_procfs(&err) {
+        ErrorKind::ProcfsUnavailable
+    } else {
+        ErrorKind::InvalidInput
+    };
+    GeectlError::new(
+        kind,
+        format!("cannot read {label} {}: {err}", dir.display()),
+    )
+}
+
 fn load_target_dir(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
-    let snapshot = PackageSnapshot::from_dir(dir).map_err(|err| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("cannot read target directory {}: {err}", dir.display()),
-        )
-    })?;
+    let snapshot = PackageSnapshot::from_dir(dir)
+        .map_err(|err| snapshot_load_error(dir, err, "target directory"))?;
     // The same check `load_local` applies to the package itself: a
     // spec-less target reads as a new package and skips the
     // target-relative rules.
@@ -599,12 +611,8 @@ fn load_target_dir(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
 }
 
 fn load_local(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
-    let snapshot = PackageSnapshot::from_dir(dir).map_err(|err| {
-        GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("cannot read package directory {}: {err}", dir.display()),
-        )
-    })?;
+    let snapshot = PackageSnapshot::from_dir(dir)
+        .map_err(|err| snapshot_load_error(dir, err, "package directory"))?;
     if snapshot.spec_names().is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2692,6 +2700,40 @@ mod tests {
         .unwrap();
         let snapshot = load_target_dir(dir.path()).unwrap();
         assert_eq!(snapshot.spec_names(), vec!["foo.spec"]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn snapshot_load_error_reports_a_missing_procfs_as_unavailable() {
+        // A missing procfs is an expected operational failure,
+        // not bad input: the snapshot loaders surface it as
+        // `ProcfsUnavailable`. The classification rides on the
+        // typed cause, so a plain `NotFound` — even one whose
+        // message mentions procfs — stays `InvalidInput`, as
+        // does any other read failure.
+        let dir = std::path::Path::new("/pkg");
+        let procfs = crate::changelog::validate::proc_fd_listing_error(
+            "/proc/self/fd/3",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+        );
+        let err = snapshot_load_error(dir, procfs, "target directory");
+        assert_eq!(err.kind, ErrorKind::ProcfsUnavailable);
+        assert!(err.context.contains("procfs"), "{}", err.context);
+        let spoof = snapshot_load_error(
+            dir,
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "needs procfs mounted at /proc",
+            ),
+            "target directory",
+        );
+        assert_eq!(spoof.kind, ErrorKind::InvalidInput);
+        let other = snapshot_load_error(
+            dir,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "refused"),
+            "package directory",
+        );
+        assert_eq!(other.kind, ErrorKind::InvalidInput);
     }
 
     #[test]
