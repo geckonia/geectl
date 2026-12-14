@@ -54,10 +54,11 @@ unicode-segmentation = "1"
 # `gzip` stays on: the standalone text, byte, and file reads keep
 # ureq's gzip negotiation and decoding — a coded response arrives
 # decoded. The capped read must not depend on decoding being off:
-# it forces identity per request and proves identity itself (see
-# `read_ranged_body` in `src/http.rs`), because ureq decodes a coded
-# response and strips `Content-Encoding` and `Content-Length` before
-# the guard sees it.
+# it forces identity per request, records the origin's coding on
+# the wire (see `build_recording_agent` in `src/http.rs`), and
+# proves identity itself (see `read_ranged_body`), because ureq
+# decodes a coded response and strips `Content-Encoding` and
+# `Content-Length` before the guard sees it.
 ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy", "gzip"] }
 
 [dev-dependencies]
