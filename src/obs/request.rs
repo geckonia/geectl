@@ -5063,8 +5063,12 @@ impl<'a> ObsClient<'a> {
     /// The state check is what makes this retry safe where the
     /// HTTP layer's POST policy is not: a POST is never retried
     /// there, because a retried mutation can duplicate — but here
-    /// the read-back proves whether the change already landed, so
-    /// a mutation that went through is never re-issued. The check is
+    /// a read-back that succeeds proves whether the change already
+    /// landed, so a mutation the read-back proves went through is
+    /// never re-issued. When the read-back itself fails, the
+    /// outcome is unknown and the retry may re-issue — except when
+    /// the POST and the read-back both fail on transport, which
+    /// fails fast instead. The check is
     /// end-state-based, not attribution-based: it proves the request
     /// is in the target state, not that this call's POST put it
     /// there — if another actor moved it first, this call's comment
@@ -5240,9 +5244,13 @@ impl<'a> ObsClient<'a> {
     ///   to exist (the accept POST can return 500 for a request
     ///   the backend has not registered yet). Before any re-issue
     ///   the retry reads the
-    ///   request back, so a change that already landed is never
-    ///   posted again; a request that never changes state still
-    ///   fails loudly once the budget runs out. Only transient
+    ///   request back, so a change the read-back proves already
+    ///   landed is never posted again; when the read-back fails
+    ///   the outcome is unknown and the retry may re-issue —
+    ///   except when the POST and the read-back both fail on
+    ///   transport, which fails fast instead. A request that never
+    ///   changes state still fails loudly once the budget runs out.
+    ///   Only transient
     ///   failures retry — anything else fails fast, except a
     ///   well-formed id that does not exist, which 404s and retries
     ///   for up to 60 s (the same tradeoff as a genuinely-missing
