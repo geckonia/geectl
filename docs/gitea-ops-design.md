@@ -38,7 +38,7 @@ carries a comment's own text.
 | Subcommand | Agent use |
 |---|---|
 | `pull-request show <REF>` | Read one pull request: state, source and target, reviews, labels |
-| `pull-request search [--backend obs\|gitea] [--state …] [--creator …] [--reviewer …] [--repo …]` | Triage: what is open, by state, author, or requested review, on either backend or both |
+| `pull-request search [--backend obs\|gitea] [--state …] [--creator …] [--reviewer …] [--reviewer-group …] [--repo …]` | Triage: what is open, by state, author, or requested review, on either backend or both |
 | `pull-request approve <REF> [--comment …] [--user\|--group\|--project\|--package …]` | Approve the review |
 | `pull-request request-changes <REF> [--comment …] [--user\|--group\|--project\|--package …]` | Ask for changes on the review |
 | `pull-request comment <REF> --body … [--parent …]` | Comment on the pull request; `--parent` threads the reply on OBS |
