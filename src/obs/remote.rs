@@ -3504,7 +3504,7 @@ impl<'a> ObsClient<'a> {
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
-                "cannot commit a file list without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
+                format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
             ));
         }
         let user = match &options.user {
@@ -3523,14 +3523,9 @@ impl<'a> ObsClient<'a> {
                         "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
                     ));
                 }
-                // No usable HTTP credential at all: an SSH key alone
-                // cannot authenticate HTTP either.
-                Credentials::None | Credentials::SshKey { .. } => {
-                    return Err(GeectlError::new(
-                        ErrorKind::MissingCredentials,
-                        "cannot commit a file list without OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
-                    ));
-                }
+                // No other arm is reachable: the `has_auth()` check
+                // above already refused `None` and `SshKey`.
+                _ => unreachable!("commit_filelist checked has_auth() before resolving the user"),
             },
         };
         let mut sorted: Vec<&CommitFileEntry> = files.iter().collect();
@@ -12781,6 +12776,22 @@ mod tests {
             )
             .expect_err("a credential-less commit without a user must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(err.to_string().contains("GEECTL_OBS_APIKEY"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("configure a username/password pair"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("configure a Bearer token and set the file-list user"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("for the selected credential scope"),
+            "{err}"
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -12806,6 +12817,11 @@ mod tests {
             )
             .expect_err("an explicit user without credentials must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.to_string()
+                .contains("configure a Bearer token and set the file-list user"),
+            "{err}"
+        );
         assert!(http.post_calls().is_empty());
     }
 
@@ -12840,7 +12856,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(answer.rev, Some(2));
-        assert_eq!(http.post_calls().len(), 1);
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].2, "the Bearer token must authenticate the POST");
     }
 
     #[test]

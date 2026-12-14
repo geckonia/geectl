@@ -715,8 +715,8 @@ impl UreqClient {
                 Ok(request.header("Authorization", format!("Bearer {token}")))
             }
             Credentials::SshKey { .. } => Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "an SSH key cannot authenticate an HTTP request",
+                ErrorKind::MissingCredentials,
+                "HTTP accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
             )),
         }
     }
@@ -4255,8 +4255,11 @@ mod tests {
 
     #[test]
     fn ssh_key_credentials_are_refused_for_http() {
-        // An SSH key cannot authenticate an HTTP request: the refusal
-        // happens before any network traffic.
+        // An SSH key alone cannot authenticate an HTTP request: a
+        // configured credential that cannot authenticate this arm is
+        // MissingCredentials per the boundary in error.rs, not
+        // InvalidInput. The refusal happens before any network
+        // traffic.
         let client = UreqClient::with_auth(
             Timeout::default(),
             Some(Box::new(FixedAuth(Credentials::SshKey {
@@ -4265,7 +4268,7 @@ mod tests {
         )
         .unwrap();
         let err = client.get("https://example.com/").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
