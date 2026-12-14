@@ -206,7 +206,7 @@ impl GiteaTreeView {
                 package: EffectivePackage::new(Vec::new()),
                 committed: TreeCommitted {
                     names: HashSet::new(),
-                    fetched: HashMap::new(),
+                    md5s: HashMap::new(),
                 },
                 symlink_content: Vec::new(),
                 pending: Vec::new(),
@@ -226,7 +226,7 @@ impl GiteaTreeView {
             package: EffectivePackage::new(listed.name_only_files()),
             committed: TreeCommitted {
                 names: listed.names.iter().cloned().collect(),
-                fetched: HashMap::new(),
+                md5s: HashMap::new(),
             },
             symlink_content: listed.symlink_content,
             pending: listed.fetch,
@@ -235,8 +235,8 @@ impl GiteaTreeView {
 
     /// Fetch the spec/changes blobs for a listing the caller will
     /// not skip: the fetched names carry their contents, every
-    /// other file stays name-only, and the committed md5s ride
-    /// with the fetched text. Runs once — a second call is a
+    /// other file stays name-only, and the committed md5s ride as
+    /// digests of the fetched blobs' original bytes. Runs once — a second call is a
     /// no-op, so a view is never rebuilt over fetched contents.
     /// The blob-read count and the combined retained bytes are
     /// bounded: past either limit the read refuses instead of
@@ -266,15 +266,18 @@ impl GiteaTreeView {
         }
         let mut budget = ContentBudget::new();
         let mut files: Vec<(String, String)> = Vec::new();
-        let mut fetched: HashMap<String, String> = HashMap::new();
+        let mut md5s: HashMap<String, String> = HashMap::new();
         for (name, sha) in &pending {
             let bytes = gitea.repo_blob(owner, repo, sha)?;
             let content = decode_tree_text(name, &bytes)?;
             // The byte budget is charged before the content is
             // retained: a blob that would push the view past the
-            // budget refuses instead of accumulating.
+            // budget refuses instead of accumulating. The charge
+            // is the decoded text alone: the committed side keeps
+            // only the blob's md5, computed from the original
+            // bytes, so the text is retained once.
             budget.charge(name, content.len())?;
-            fetched.insert(name.clone(), content.clone());
+            md5s.insert(name.clone(), format!("{:x}", md5::compute(&bytes)));
             files.push((name.clone(), content));
         }
         for (name, _) in self.package.files() {
@@ -283,7 +286,7 @@ impl GiteaTreeView {
             }
         }
         self.package = EffectivePackage::new(files);
-        self.committed.fetched = fetched;
+        self.committed.md5s = md5s;
         Ok(())
     }
 
@@ -381,15 +384,20 @@ fn decode_tree_text(name: &str, bytes: &[u8]) -> Result<String, GeectlError> {
 #[derive(Debug)]
 pub(crate) struct TreeCommitted {
     names: HashSet<String>,
-    fetched: HashMap<String, String>,
+    /// The md5 of each fetched text file, hex-encoded: computed
+    /// from the blob's original bytes, never from the decoded
+    /// text — the source-URL scan compares it against the md5 of
+    /// a downloaded file, so character decoding must not change
+    /// it. The committed side stores digests only, never the text
+    /// itself: the decoded text lives in the effective package
+    /// alone, so the content budget charges exactly what the view
+    /// retains.
+    md5s: HashMap<String, String>,
 }
 
 impl CommittedFiles for TreeCommitted {
     fn md5(&self, name: &str) -> Result<Option<String>, GeectlError> {
-        Ok(self
-            .fetched
-            .get(name)
-            .map(|content| format!("{:x}", md5::compute(content.as_bytes()))))
+        Ok(self.md5s.get(name).cloned())
     }
 
     fn contains(&self, name: &str) -> bool {
@@ -1008,6 +1016,73 @@ mod tests {
             .map(|(_, content)| content.as_str())
             .unwrap();
         assert!(content.contains("Jürgen update"), "{content}");
+    }
+
+    #[test]
+    fn committed_md5_comes_from_the_original_blob_bytes() {
+        // A legacy-encoded changes file decodes to different
+        // bytes than the blob carries: the committed md5 is the
+        // digest of the original blob bytes, so decoding never
+        // changes it — the source-URL scan compares it against
+        // the md5 of a downloaded file. The decoded text still
+        // rides in the effective package alone.
+        let mut changes = CHANGES.as_bytes().to_vec();
+        changes.extend_from_slice(b"- J\xfcrgen update\n");
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(
+                    &[
+                        (
+                            "foo.spec",
+                            "blob",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "100644",
+                        ),
+                        (
+                            "foo.changes",
+                            "blob",
+                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "100644",
+                        ),
+                    ],
+                    false,
+                ),
+            )
+            .with_get(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ),
+                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+            )
+            .with_get(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                ),
+                &blob_bytes_json("cccccccccccccccccccccccccccccccccccccccc", &changes),
+            );
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
+        let decoded = view
+            .package
+            .files()
+            .iter()
+            .find(|(name, _)| name == "foo.changes")
+            .map(|(_, content)| content.clone())
+            .unwrap();
+        assert!(decoded.contains("Jürgen update"), "{decoded}");
+        assert_ne!(decoded.as_bytes(), changes.as_slice());
+        assert_eq!(
+            view.committed.md5("foo.changes").unwrap(),
+            Some(format!("{:x}", md5::compute(&changes)))
+        );
+        assert_ne!(
+            view.committed.md5("foo.changes").unwrap(),
+            Some(format!("{:x}", md5::compute(decoded.as_bytes())))
+        );
     }
 
     #[test]
