@@ -6434,8 +6434,9 @@ mod tests {
 
     #[test]
     fn show_obs_command_path_reports_the_body_preview_with_debug_body() {
-        // --debug-body is the opt-in for bodies: the same failed
-        // lookup carries the full error, preview included.
+        // --debug-body is the opt-in for bodies: the failed lookup
+        // still reports kind-only, and the body preview arrives on
+        // its own transport line.
         let (port, listener) = bind_show_with_malformed_target();
         let _guard = guard_loopback_obs(port);
         let server = serve_show_with_malformed_target(listener);
