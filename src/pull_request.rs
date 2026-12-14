@@ -746,7 +746,7 @@ fn resolve_target_revisions(
 /// in (empty when the fork is deleted), the branch, and the head
 /// commit SHA. The commit is `None` when the server reports no
 /// revision for the endpoint: the server serializes an empty SHA
-/// for an endpoint whose branch was deleted, so the empty value
+/// when the endpoint's ref does not resolve, so the empty value
 /// reads as an unavailable revision and a metadata read still
 /// works — only an operation that consumes the SHA refuses it.
 fn gitea_endpoint(endpoint: &GiteaPullRequestRef) -> PullRequestEndpoint {
@@ -3931,15 +3931,15 @@ impl<'a> PullRequestClient<'a> {
                     let head = gitea.pr_get(owner, repo, *number)?.head.sha;
                     if head.is_empty() {
                         // The pin consumes the head SHA: the server
-                        // reports no head revision when the source
-                        // branch was deleted, so the pin cannot be
-                        // checked against a current head — refuse
-                        // naming the missing revision, not a
-                        // mismatch against an empty head.
+                        // reports no head revision for this pull
+                        // request, so the pin cannot be checked
+                        // against a current head — refuse naming
+                        // the missing revision, not a mismatch
+                        // against an empty head.
                         return Err(GeectlError::new(
                             ErrorKind::ServerError,
                             format!(
-                                "refusing to record the review on pull request {owner}/{repo}#{number}: the server reports no head revision for this pull request — the source branch was deleted, so --commit {commit} cannot be checked against the current head"
+                                "refusing to record the review on pull request {owner}/{repo}#{number}: the server reports no head revision for this pull request, so --commit {commit} cannot be checked against the current head"
                             ),
                         ));
                     }
@@ -6765,8 +6765,8 @@ mod tests {
 
     #[test]
     fn search_gitea_keeps_a_deleted_target_branch_read_back() {
-        // A read-back whose target branch was deleted answers an
-        // empty base SHA: the read succeeds with the revision
+        // A read-back whose target branch does not resolve answers
+        // an empty base SHA: the read succeeds with the revision
         // unavailable, so the search keeps the item instead of
         // aborting — only a not-found read-back skips, and only a
         // systemic failure aborts.
@@ -7581,18 +7581,17 @@ mod tests {
     #[test]
     fn approve_gitea_pin_refuses_when_the_head_revision_is_unavailable() {
         // The pin consumes the head SHA: when the server reports
-        // no head revision (the source branch was deleted), the
-        // pin cannot be checked — refuse naming the missing
-        // revision, not a mismatch against an empty head, and
-        // post nothing.
-        let deleted_head = PR_JSON.replace(
+        // no head revision, the pin cannot be checked — refuse
+        // naming the missing revision, not a mismatch against an
+        // empty head, and post nothing.
+        let unavailable_head = PR_JSON.replace(
             "\"head\": {\"label\": \"scarabeusiv:change-review-state\", \"ref\": \"change-review-state\", \"sha\": \"e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa\"",
             "\"head\": {\"label\": \"scarabeusiv:change-review-state\", \"ref\": \"change-review-state\", \"sha\": \"\"",
         );
-        assert_ne!(deleted_head, PR_JSON);
+        assert_ne!(unavailable_head, PR_JSON);
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-            &deleted_head,
+            &unavailable_head,
         );
         let gitea = gitea_client(&http);
         let err = act_client(None, Some(&gitea))
@@ -7606,6 +7605,11 @@ mod tests {
             .expect_err("a --commit pin with no head revision to check against must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("no head revision"));
+        assert!(
+            !err.to_string().contains("deleted"),
+            "the refusal names the missing revision, not a cause: {}",
+            err
+        );
         assert_eq!(http.post_calls().len(), 0);
     }
 

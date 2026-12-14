@@ -3940,8 +3940,8 @@ impl<'a> GiteaClient<'a> {
     /// commit SHAs, so a server answering an abbreviated or
     /// non-hex revision is malformed data, never a caller error.
     /// An empty revision is the exception: the server only fills
-    /// an endpoint SHA when its branch resolves, so a historical
-    /// PR whose branch was deleted answers an empty SHA, and the
+    /// an endpoint SHA when its branch resolves, so a PR whose
+    /// branch does not resolve answers an empty SHA, and the
     /// empty value reads as an unavailable revision.
     pub fn pr_get(
         &self,
@@ -6850,9 +6850,9 @@ fn parse_pull_request(
     // for a revision the server supplied. An empty revision is
     // not malformed: the server only fills an endpoint SHA when
     // its branch resolves, and serializes an empty SHA for an
-    // endpoint whose branch was deleted, so the empty value is an
-    // unavailable revision and only a nonempty revision must be
-    // a full SHA.
+    // endpoint whose branch does not resolve, so the empty value
+    // is an unavailable revision and only a nonempty revision
+    // must be a full SHA.
     for (label, revision) in [("head", &parsed.head.sha), ("base", &parsed.base.sha)] {
         if !revision.is_empty() && !looks_like_full_commit_sha(revision) {
             return Err(GeectlError::new(
@@ -9476,10 +9476,10 @@ mod tests {
     #[test]
     fn pr_get_deleted_target_branch_base_revision_is_unavailable() {
         // Gitea only fills the base SHA when the target branch
-        // resolves, and serializes an empty SHA for a historical
-        // PR whose target branch was deleted: the empty revision
-        // is an unavailable revision, not malformed data, so the
-        // read succeeds and the base SHA reads empty.
+        // resolves, and serializes an empty SHA when it does not:
+        // the empty revision is an unavailable revision, not
+        // malformed data, so the read succeeds and the base SHA
+        // reads empty.
         let head_sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
