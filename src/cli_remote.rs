@@ -83,7 +83,7 @@
 use crate::auth::{
     alias_for_url, gitea_alias_vars, read_secret_file_production, resolve_scm_token, snapshot_env,
     Credentials, EnvGiteaAuth, EnvObsAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR,
-    GITEA_TOKEN_VAR, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
+    GITEA_TOKEN_VAR, OBS_CREDENTIALS_HINT, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
 };
 use crate::branch_marker::validate_git_branch_name;
 use crate::cli_gitea;
@@ -6121,7 +6121,9 @@ fn package_meta_json(meta: &PackageMeta) -> Value {
 /// token authenticates but names no user, so the missing input
 /// is the login and the refusal stays `ConfigError` per the
 /// `MissingCredentials` boundary in error.rs; with no usable
-/// credential at all the refusal is `MissingCredentials`.
+/// credential at all the refusal is `MissingCredentials`. An API
+/// key set for the selected credential scope takes precedence
+/// over a Basic pair, so a set key wins until it is unset.
 fn resolve_whois_login(
     login: &Option<String>,
     credentials: &Credentials,
@@ -6143,7 +6145,7 @@ fn resolve_whois_login(
                 // cannot authenticate HTTP either.
                 _ => Err(GeectlError::new(
                     ErrorKind::MissingCredentials,
-                    "remote whois with no login needs OBS Basic credentials (unset the OBS API key first, then set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
+                    format!("remote whois with no login needs OBS credentials {OBS_CREDENTIALS_HINT}; a token alone names no user — configure a username/password pair, or configure a Bearer token and pass the login (`geectl remote whois [LOGIN]`); for the selected credential scope, an API key takes precedence over a Basic pair"),
                 )),
             },
         },
@@ -8768,6 +8770,27 @@ mod tests {
         ] {
             let err = resolve_whois_login(&None, &credentials).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+            assert!(err.to_string().contains("GEECTL_OBS_APIKEY"), "{err}");
+            assert!(
+                err.to_string()
+                    .contains("an API key takes precedence over a Basic pair"),
+                "{err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("configure a username/password pair"),
+                "{err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("configure a Bearer token and pass the login"),
+                "{err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("for the selected credential scope"),
+                "{err}"
+            );
         }
     }
 
