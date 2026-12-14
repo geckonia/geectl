@@ -15659,6 +15659,18 @@ fn changelog_validate_clean_fixture_exits_zero() {
     let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(value["verdict"], "pass");
     assert!(value["findings"].as_array().unwrap().is_empty());
+    // No target is given, so the target-relative rules skip with a
+    // reason instead of passing silently: submission-carries-entry
+    // needs a target to compare the `.changes` files against.
+    let skipped = value["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["rule"] == "submission-carries-entry"
+                && s["reason"]
+                    == "no target given — pass --target-project/--target-package to compare"),
+        "skipped: {skipped:?}"
+    );
     // The text rendering opens with the coordinate header and ends
     // with the verdict line.
     let out = geectl_isolated(&dir)
@@ -15670,6 +15682,12 @@ fn changelog_validate_clean_fixture_exits_zero() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.starts_with("dir: "));
     assert!(text.contains("OK: clean"));
+    assert!(
+        text.contains(
+            "skipped submission-carries-entry: no target given — pass --target-project/--target-package to compare"
+        ),
+        "text: {text}"
+    );
 }
 
 #[test]
