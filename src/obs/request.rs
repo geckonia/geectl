@@ -5069,12 +5069,14 @@ impl<'a> ObsClient<'a> {
     /// outcome is unknown and the retry may re-issue — except when
     /// the POST and the read-back both fail with a network error
     /// (`NetworkError`), which fails fast instead. A timeout on
-    /// either leg does not meet that guard, so the outcome stays
-    /// unknown and the retry continues. The budget is checked
-    /// after the read-back and before the 500 ms retry delay, so
-    /// the next POST can land after the deadline: with a 400 ms
-    /// budget the helper posts twice, the second POST past the
-    /// deadline. The check is
+    /// either leg does not meet that guard; a POST timeout
+    /// followed by read-back confirming the target state returns
+    /// success without another POST, and an inconclusive
+    /// read-back can lead to another POST only if the budget
+    /// check passes. The budget is checked after the read-back
+    /// and before the 500 ms retry delay, so the next POST can
+    /// land after the deadline: with a 400 ms budget the helper
+    /// posts twice, the second POST past the deadline. The check is
     /// end-state-based, not attribution-based: it proves the request
     /// is in the target state, not that this call's POST put it
     /// there — if another actor moved it first, this call's comment
@@ -5255,10 +5257,13 @@ impl<'a> ObsClient<'a> {
     ///   the outcome is unknown and the retry may re-issue —
     ///   except when the POST and the read-back both fail with a
     ///   network error (`NetworkError`), which fails fast instead.
-    ///   A timeout on either leg does not meet that guard, so the
-    ///   outcome stays unknown and the retry continues. The budget
-    ///   is checked after the read-back and before the 500 ms retry
-    ///   delay, so the next POST can land after the deadline. A
+    ///   A timeout on either leg does not meet that guard; a POST
+    ///   timeout followed by read-back confirming the target state
+    ///   returns success without another POST, and an inconclusive
+    ///   read-back can lead to another POST only if the budget
+    ///   check passes. The budget is checked after the read-back
+    ///   and before the 500 ms retry delay, so the next POST can
+    ///   land after the deadline. A
     ///   request that never changes state still fails loudly once
     ///   the budget runs out.
     ///   Only transient
