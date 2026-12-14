@@ -5559,7 +5559,9 @@ impl<'a> SrFiling<'a> {
     /// failing a filing for a broken link. A 400 on the expanded
     /// fetch is the same fallback when the plain listing already
     /// reports the link broken — OBS refuses to expand a broken
-    /// link — while any other 400 propagates.
+    /// link — while any other status, or a 400 without a recorded
+    /// link error, propagates: a 405 or 422 is an unrelated
+    /// refusal, not a broken link.
     fn listing_expanded_when_linked(
         &self,
         project: &str,
@@ -5577,13 +5579,19 @@ impl<'a> SrFiling<'a> {
                 ));
                 Ok((plain, false))
             }
-            Err(err) if err.kind() == ErrorKind::InvalidInput && plain.link_error.is_some() => {
+            Err(err)
+                if err.kind() == ErrorKind::InvalidInput
+                    && err.status() == Some(400)
+                    && plain.link_error.is_some() =>
+            {
                 // OBS refuses to expand a broken link with a 400,
                 // and the plain listing already reports the
                 // expansion error, so the link is confirmed
                 // broken: run on the delta instead of failing the
-                // filing. Without the link error the 400 is
-                // unrelated to the link and propagates.
+                // filing. Without the link error, or on any other
+                // status, the failure is unrelated to the link
+                // and propagates: a 405 or 422 is not a broken
+                // link.
                 self.debug.emit(&format!(
                     "decision: link in {project}/{package} is broken; validating the link delta"
                 ));
@@ -11280,8 +11288,11 @@ mod tests {
         // plain listing already reports the expansion error, so
         // the link is confirmed broken: the check falls back to
         // the plain delta instead of failing the filing for it.
-        // The source carries only `bar`, which Factory holds, so
-        // the check passes on the delta.
+        // The source carries `qux`, which Factory does not hold,
+        // so the check must refuse on it: the refusal and the
+        // probes it rests on are the assertion, and the test fails
+        // if the dependency check were skipped after attempting
+        // the expansion.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
@@ -11289,7 +11300,7 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: qux\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo",
@@ -11307,19 +11318,39 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
                 "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                ErrorKind::NotFound,
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
-        filing
+        let err = filing
             .check_new_factory_dependencies(&factory_payload())
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`qux`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+        // The refusal proves the check ran; the recorded calls
+        // prove it ran through the expansion attempt and the
+        // Factory probe, not around them.
         assert!(
             http.get_calls()
                 .iter()
                 .any(|(url, _)| url
                     == "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1"),
+            "{:?}",
+            http.get_calls()
+        );
+        assert!(
+            http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta"),
             "{:?}",
             http.get_calls()
         );
@@ -11361,6 +11392,67 @@ mod tests {
             .check_new_factory_dependencies(&factory_payload())
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn new_dep_in_broken_link_target_non_four_hundred_propagates() {
+        // The expanded fetch fails with a 405, not a 400, while
+        // the plain listing reports the link broken: the failure
+        // is unrelated to the link, so it propagates instead of
+        // falling back to the delta. Matching bare InvalidInput
+        // would take the fallback here and pass the check.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get_error_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                ErrorKind::InvalidInput,
+                405,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.status(), Some(405));
+        // The expansion was attempted, and no Factory probe ran:
+        // the check never reached the dependency comparison, so
+        // it did not fall back to the delta.
+        assert!(
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url
+                    == "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1"),
+            "{:?}",
+            http.get_calls()
+        );
+        assert!(
+            !http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta"),
+            "{:?}",
+            http.get_calls()
+        );
     }
 
     #[test]
