@@ -21,14 +21,15 @@
 //! mutation can create a duplicate.
 //! Within a retryable method, only transient failures are retried
 //! (transport errors, and the retryable HTTP response statuses
-//! 408, 429, 5xx). A client-side timeout — no response received —
-//! retries only for a download (`get_to_file`): a stalled transfer
-//! restarts from scratch. On an in-memory read a client-side
-//! timeout returns at once — the attempt already consumed the
-//! timeout budget, and retrying it multiplies the documented total
-//! into a multi-minute stall. An HTTP 408 response is not a
-//! client-side timeout: the server answered, so it retries as a
-//! response status on any retry-enabled path.
+//! 408, 429, 5xx). A request timeout — the client giving up before
+//! a response arrived — retries only for a download (`get_to_file`)
+//! and for PUT: a stalled transfer restarts from scratch, and a
+//! timed-out PUT repeats safely because PUT is idempotent. On a GET
+//! read into memory a request timeout returns at once — the attempt
+//! already consumed the timeout budget, and retrying it multiplies
+//! the documented total into a multi-minute stall. An HTTP 408
+//! response is not a request timeout: the server answered, so it
+//! retries as a response status on any retry-enabled path.
 //! Client errors (other 4xx), auth failures, and TLS
 //! failures are returned immediately.
 
@@ -966,12 +967,14 @@ impl UreqClient {
                 }
                 Err(ureq::Error::Timeout(_)) => {
                     earlier_ambiguous = true;
-                    // A timeout is terminal for an in-memory read:
-                    // the attempt already consumed the timeout
-                    // budget, and retrying it multiplies the
+                    // A timeout is terminal for a GET read into
+                    // memory: the attempt already consumed the
+                    // timeout budget, and retrying it multiplies the
                     // documented total into a multi-minute stall.
-                    // A download retries it instead: a stalled
-                    // transfer restarts from scratch.
+                    // A download retries it instead (a stalled
+                    // transfer restarts from scratch), and so does
+                    // a PUT, which repeats safely because it is
+                    // idempotent (see `retry_timeouts`).
                     let err = GeectlError::new(
                         ErrorKind::Timeout,
                         format!("request to {} timed out", sanitize_url_for_error(url)),
