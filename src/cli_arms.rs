@@ -274,37 +274,52 @@ pub fn with_gitea<T>(
 /// not "not configured" and still fails the search. With an
 /// explicit `--instance` the skip does not apply: the flagged
 /// alias is strict, and missing credentials fail closed naming
-/// the alias variables — unless `missing_is_absent` says the
-/// arm is optional for the caller, in which case a flagged
-/// alias with no OBS credentials is the absent arm, not an
-/// unauthenticated client, so the Gitea-only check degrades
-/// instead of aborting. A set-but-malformed alias still fails
-/// closed either way. The caller records the skip — the person
+/// the alias variables. The caller records the skip — the person
 /// search pushes the backend to its `skipped` list, the
 /// pull-request search derives it from the search result.
 pub fn try_obs_client<'a>(
     http: &'a UreqClient,
     debug: &Debug,
     instance: Option<&str>,
-    missing_is_absent: bool,
+) -> Result<Option<ObsClient<'a>>, GeectlError> {
+    let (base, _instances, resolve) = obs_base_and_credentials(instance)?;
+    let credentials = resolve?;
+    if instance.is_none() && matches!(credentials, Credentials::None) {
+        return Ok(None);
+    }
+    Ok(Some(
+        ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
+    ))
+}
+
+
+/// Build the OBS client for a caller whose OBS arm is optional,
+/// or `None` when the flagged alias carries no OBS credentials:
+/// the arm is absent, not an unauthenticated client, so the
+/// caller degrades instead of aborting. A set-but-malformed
+/// alias still fails closed either way. Without a flagged alias
+/// the behaviour matches [`try_obs_client`]: no credentials
+/// configured anywhere is the absent arm.
+pub fn try_obs_client_optional<'a>(
+    http: &'a UreqClient,
+    debug: &Debug,
+    instance: Option<&str>,
 ) -> Result<Option<ObsClient<'a>>, GeectlError> {
     let (base, instances, resolve) = obs_base_and_credentials(instance)?;
-    if missing_is_absent {
-        if let Some(alias) = instance {
-            // The optional arm: a flagged alias with no OBS
-            // credentials is the absent arm, not an error and
-            // not an unauthenticated client. The optional
-            // resolver is what tells missing from malformed:
-            // nothing set resolves none, a half-set alias
-            // still fails closed here.
-            match EnvObsAuth::credentials_for_instance_optional(alias, &instances)? {
-                None => return Ok(None),
-                Some(credentials) => {
-                    return Ok(Some(
-                        ObsClient::with_base_and_credentials(http, &base, credentials)?
-                            .with_debug(debug.clone()),
-                    ));
-                }
+    if let Some(alias) = instance {
+        // The optional arm: a flagged alias with no OBS
+        // credentials is the absent arm, not an error and
+        // not an unauthenticated client. The optional
+        // resolver is what tells missing from malformed:
+        // nothing set resolves none, a half-set alias
+        // still fails closed here.
+        match EnvObsAuth::credentials_for_instance_optional(alias, &instances)? {
+            None => return Ok(None),
+            Some(credentials) => {
+                return Ok(Some(
+                    ObsClient::with_base_and_credentials(http, &base, credentials)?
+                        .with_debug(debug.clone()),
+                ));
             }
         }
     }
@@ -316,7 +331,6 @@ pub fn try_obs_client<'a>(
         ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()),
     ))
 }
-
 /// Build the Gitea client for an unscoped search, or `None`
 /// when no token is configured: the arm is skipped and the
 /// search runs on the other arm. A resolution failure is not
@@ -514,7 +528,7 @@ mod tests {
         let _env = clear_obs_env();
         let http = UreqClient::new(Timeout::default()).unwrap();
         let debug = Debug::new(false, false);
-        let client = try_obs_client(&http, &debug, Some("example"), true).unwrap();
+        let client = try_obs_client_optional(&http, &debug, Some("example")).unwrap();
         assert!(client.is_none());
     }
 
@@ -531,7 +545,7 @@ mod tests {
         let _env = clear_obs_env();
         let http = UreqClient::new(Timeout::default()).unwrap();
         let debug = Debug::new(false, false);
-        let err = try_obs_client(&http, &debug, Some("example"), false)
+        let err = try_obs_client(&http, &debug, Some("example"))
             .err()
             .expect("a flagged alias with no OBS credentials fails closed");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -554,7 +568,7 @@ mod tests {
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME_EXAMPLE", "alice");
         let http = UreqClient::new(Timeout::default()).unwrap();
         let debug = Debug::new(false, false);
-        let err = try_obs_client(&http, &debug, Some("example"), true)
+        let err = try_obs_client_optional(&http, &debug, Some("example"))
             .err()
             .expect("a half-set alias pair fails closed");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -573,7 +587,7 @@ mod tests {
         let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD_EXAMPLE", "secret");
         let http = UreqClient::new(Timeout::default()).unwrap();
         let debug = Debug::new(false, false);
-        let client = try_obs_client(&http, &debug, Some("example"), true).unwrap();
+        let client = try_obs_client_optional(&http, &debug, Some("example")).unwrap();
         assert!(client.is_some());
     }
 
