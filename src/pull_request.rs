@@ -803,10 +803,11 @@ fn resolve_target_revisions(
 /// One endpoint of a Gitea pull request: the repo the branch lives
 /// in (empty when the fork is deleted), the branch, and the head
 /// commit SHA. The commit is `None` when the server reports no
-/// revision for the endpoint: the server serializes an empty SHA
-/// when the endpoint's ref does not resolve, so the empty value
-/// reads as an unavailable revision and a metadata read still
-/// works — only an operation that consumes the SHA refuses it.
+/// revision for the endpoint: an empty endpoint SHA is an
+/// unavailable revision — a saved PR head can outlive its
+/// branch — so the empty value reads as unavailable and a
+/// metadata read still works; only an operation that consumes
+/// the SHA refuses it.
 fn gitea_endpoint(endpoint: &GiteaPullRequestRef) -> PullRequestEndpoint {
     PullRequestEndpoint {
         repository: endpoint
