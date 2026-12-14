@@ -12735,13 +12735,12 @@ mod tests {
     use super::*;
     use crate::obs::test_support::{basic_credentials, FakeHttp, GITEA_ENV_LOCK};
 
-    /// A temp dir exclusively created per test (`tempfile::tempdir`
-    /// creates with `O_EXCL` under a random name): no two test
-    /// processes sharing `TMPDIR` can collide, and a leftover
-    /// directory from an interrupted run can never satisfy a later
-    /// assertion. Removed on drop: a test that leaves files behind
-    /// fails the no-crust assertion in the end-to-end test, and
-    /// this guard keeps the machine clean either way.
+    /// A fresh temp directory per test: no two tests share one,
+    /// and a leftover directory from an interrupted run can never
+    /// satisfy a later assertion. Removed on drop: a test that
+    /// leaves files behind fails the no-crust assertion in the
+    /// end-to-end test, and this guard keeps the machine clean
+    /// either way.
     struct TempDir(tempfile::TempDir);
 
     impl TempDir {
@@ -21421,15 +21420,20 @@ exit 0
             // out at the deadline instead of getting a fresh one.
             let slow_podman = dir.path().join("podman-slow-pull");
             let engine_marker = dir.path().join("engine-entered");
-            // The marker is derived from the stub's own path at
-            // run time, never interpolated into the shell source:
-            // a temporary path containing a literal `$` (via
-            // TMPDIR) would be expanded by the shell and the
+            let pull_marker = dir.path().join("pull-ran");
+            // Both markers are derived from the stub's own path
+            // at run time, never interpolated into the shell
+            // source: a temporary path containing a literal `$`
+            // (via TMPDIR) would be expanded by the shell and a
             // marker would land elsewhere. The `${0%/*}` redirection
             // form avoids `dirname` entirely, so a relative
             // temporary path beginning with a dash cannot be read
             // as an option.
-            let script = "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then : > \"${0%/*}/engine-entered\"; sleep 30; fi; exit 0; fi\nexit 0\n";
+            // The pull marker is written only after the sleep
+            // succeeds: its presence proves the six-second delay
+            // ran, and a failed sleep exits non-zero instead of
+            // leaving a marker without the delay.
+            let script = "#!/bin/sh\nif [ \"$1\" = \"pull\" ]; then sleep 6 || exit 1; : > \"${0%/*}/pull-ran\"; exit 0; fi\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo \"sha256:fake-digest-1234\"; exit 0; fi\nif [ \"$1\" = \"run\" ]; then echo \"fake-container-id\"; exit 0; fi\nif [ \"$1\" = \"stop\" ]; then exit 0; fi\nif [ \"$1\" = \"kill\" ]; then exit 0; fi\nif [ \"$1\" = \"exec\" ]; then shift 1; if [ \"$1\" = \"-w\" ]; then shift 2; fi; shift 1; if [ \"$1\" = \"zypper\" ]; then exit 0; fi; if [ \"$1\" = \"rpm\" ]; then echo \"build-1.0-1\"; exit 0; fi; if [ \"$1\" = \"build\" ]; then : > \"${0%/*}/engine-entered\"; sleep 30; fi; exit 0; fi\nexit 0\n";
             write_script(&slow_podman, script);
             let setup = Setup::new();
             let client = setup.client();
@@ -21452,6 +21456,11 @@ exit 0
             // still pass the elapsed bound, so the timeout alone
             // does not prove the engine ever ran.
             assert!(engine_marker.exists(), "engine build arm was never reached");
+            // The pull must have run too: a pull that exits at
+            // once would still leave the engine the full budget,
+            // so the timeout and the engine marker alone do not
+            // prove the six-second pull happened.
+            assert!(pull_marker.exists(), "fake pull never ran");
         }
 
         /// A podman stub whose service runs take 2 s each: the
