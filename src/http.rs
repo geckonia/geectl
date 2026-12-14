@@ -21,15 +21,18 @@
 //! mutation can create a duplicate.
 //! Within a retryable method, only transient failures are retried
 //! (transport errors, and the retryable HTTP response statuses
-//! 408, 429, 5xx). A request timeout — the client giving up before
-//! a response arrived — retries only for a download (`get_to_file`)
-//! and for PUT: a stalled transfer restarts from scratch, and a
-//! timed-out PUT repeats safely because PUT is idempotent. On a GET
-//! read into memory a request timeout returns at once — the attempt
-//! already consumed the timeout budget, and retrying it multiplies
-//! the documented total into a multi-minute stall. An HTTP 408
-//! response is not a request timeout: the server answered, so it
-//! retries as a response status on any retry-enabled path.
+//! 408, 429, 5xx). A timeout before a response arrives — the client
+//! giving up before the server answered — retries for a download
+//! (`get_to_file`) and for PUT: a timed-out PUT repeats safely
+//! because PUT is idempotent. A timeout while reading the response
+//! body retries only for a download: a stalled transfer restarts
+//! from scratch, while a PUT's response-body read failure is
+//! terminal. On a GET read into memory a request timeout returns at
+//! once — the attempt already consumed the timeout budget, and
+//! retrying it multiplies the documented total into a multi-minute
+//! stall. An HTTP 408 response is not a request timeout: the server
+//! answered, so it retries as a response status on any retry-enabled
+//! path.
 //! Client errors (other 4xx), auth failures, and TLS
 //! failures are returned immediately.
 
