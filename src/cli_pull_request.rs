@@ -1011,7 +1011,7 @@ pub fn run_pull_request(
                     // payload names the arm it did not read.
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance, false)?;
+                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance)?;
                     let gitea = crate::cli_arms::try_gitea_client(&gitea_http, debug, instance)?;
                     search_with(
                         &PullRequestClient::new(obs.as_ref(), gitea.as_ref()),
@@ -1096,7 +1096,7 @@ fn with_gitea_try_obs<T>(
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, true)?;
-    let obs = crate::cli_arms::try_obs_client(&http, debug, instance, true)?;
+    let obs = crate::cli_arms::try_obs_client_optional(&http, debug, instance)?;
     f(obs.as_ref(), &gitea)
 }
 

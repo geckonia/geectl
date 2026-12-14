@@ -153,7 +153,7 @@ pub fn run_person(
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let mut skipped = Vec::new();
-                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance, false)?;
+                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance)?;
                     if obs.is_none() {
                         skipped.push(PersonBackend::Obs);
                     }
@@ -221,7 +221,7 @@ pub fn run_person(
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let mut skipped = Vec::new();
-                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance, false)?;
+                    let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance)?;
                     if obs.is_none() {
                         skipped.push(PersonBackend::Obs);
                     }
