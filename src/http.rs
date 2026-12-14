@@ -63,11 +63,13 @@
 use crate::auth::{validate_basic, validate_bearer_token, AuthProvider, Credentials};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
+use crate::http_recording::{OriginalCoding, RecordingConnector};
 use crate::text::decode_mixed_utf8;
 use crate::url::{sanitize_url_for_error, url_path};
 use crate::xml::{scan_tag, xml_unescape, XmlDoc};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Default connect timeout: 10 seconds.
@@ -628,26 +630,29 @@ fn proxy_from_env() -> Option<ureq::Proxy> {
     ureq::Proxy::try_from_env()
 }
 
-/// Build an agent from explicit timeouts: the shared config for
-/// every agent (no redirects, error statuses as responses, no
-/// credential forwarding, proxy from the environment). The event
-/// stream passes no global deadline and a 90 s per-read timeout:
-/// a server-sent event feed idles between events, so the 30 s
-/// read / 60 s total defaults would cut it mid-wait.
-/// Without a global deadline, the stream agent also bounds its
-/// open with `resolve` (hostname lookup) and `recv_response`
-/// (response headers): a stalled DNS lookup or a slow drip of
-/// header bytes must not leave a detached open thread waiting
-/// forever.
-fn build_agent(
+/// The shared agent config, from explicit timeouts: no redirects,
+/// error statuses as responses, no credential forwarding, proxy
+/// from the environment. The event stream passes no global
+/// deadline and a 90 s per-read timeout: a server-sent event feed
+/// idles between events, so the 30 s read / 60 s total defaults
+/// would cut it mid-wait. Without a global deadline, the stream
+/// agent also bounds its open with `resolve` (hostname lookup) and
+/// `recv_response` (response headers): a stalled DNS lookup or a
+/// slow drip of header bytes must not leave a detached open thread
+/// waiting forever. `no_pooling` disables connection pooling:
+/// the capped read's recording agent builds one transport per
+/// response, so a pooled connection must never be reused — a
+/// reused transport would record another response's coding.
+fn agent_config(
     connect: Duration,
     read: Duration,
     total: Option<Duration>,
     proxy: Option<ureq::Proxy>,
     resolve: Option<Duration>,
     recv_response: Option<Duration>,
-) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    no_pooling: bool,
+) -> ureq::config::Config {
+    let builder = ureq::Agent::config_builder()
         .timeout_connect(Some(connect))
         .timeout_per_read(Some(read))
         .timeout_global(total)
@@ -669,8 +674,9 @@ fn build_agent(
         // callers' contract (text, byte, and file reads return
         // decoded bytes). The capped read does not rely on it: it
         // asks for identity per request (see
-        // `get_bytes_with_headers`) and proves identity itself
-        // (see `read_ranged_body`).
+        // `get_bytes_with_headers`), records the origin's coding
+        // on the wire (see `build_recording_agent`), and proves
+        // identity itself (see `read_ranged_body`).
         // Error statuses arrive as responses, not errors: the
         // body of a 4xx/5xx carries the real cause (a 403 from a
         // search that exceeded the server's result limit names
@@ -688,9 +694,58 @@ fn build_agent(
         // Honour the process proxy environment (see the module
         // docs): without this, ureq connects directly even
         // behind a proxy.
-        .proxy(proxy)
-        .build()
-        .into()
+        .proxy(proxy);
+    let builder = if no_pooling {
+        builder
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
+    } else {
+        builder
+    };
+    builder.build()
+}
+
+/// Build an agent from explicit timeouts: the shared config (see
+/// [`agent_config`]).
+fn build_agent(
+    connect: Duration,
+    read: Duration,
+    total: Option<Duration>,
+    proxy: Option<ureq::Proxy>,
+    resolve: Option<Duration>,
+    recv_response: Option<Duration>,
+) -> ureq::Agent {
+    agent_config(connect, read, total, proxy, resolve, recv_response, false).into()
+}
+
+/// Build the agent for the capped read (`get_bytes_with_headers`):
+/// the shared config, plus a recording connector that captures the
+/// origin's `Content-Encoding` before ureq's transparent decoding
+/// strips it, and no connection pooling — each transport then sees
+/// exactly one response, so the recorded coding is unambiguous.
+/// Each transport resets the slot on creation, so the recording
+/// belongs to the response its transport carries (see
+/// `http_recording`): a proxy leg's recording and an earlier
+/// attempt's recording never reach the guard.
+/// `slot` receives the recording; the caller reads it after the
+/// response arrives, before the guard runs.
+fn build_recording_agent(
+    connect: Duration,
+    read: Duration,
+    total: Option<Duration>,
+    proxy: Option<ureq::Proxy>,
+    resolve: Option<Duration>,
+    recv_response: Option<Duration>,
+    slot: Arc<Mutex<Option<OriginalCoding>>>,
+) -> ureq::Agent {
+    let config = agent_config(connect, read, total, proxy, resolve, recv_response, true);
+    let input_size = config.input_buffer_size();
+    let output_size = config.output_buffer_size();
+    ureq::Agent::with_parts(
+        config,
+        RecordingConnector::new(slot, input_size, output_size),
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    )
 }
 
 /// A non-2xx response claimed as a value instead of an error:
@@ -1258,15 +1313,18 @@ impl UreqClient {
     /// attempt already consumed the timeout budget, and retrying
     /// it multiplies the documented total into a multi-minute
     /// stall.
-    // Nine parameters: the loop is shared by every GET shape, and
+    // Ten parameters: the loop is shared by every GET shape, and
     // the timeout-retry flag is a deliberate per-caller policy knob,
-    // not a parameter to bundle away. The last two are the ranged
+    // not a parameter to bundle away. The agent is a parameter so
+    // the capped read can run on its recording agent; every other
+    // caller passes the client's own. The last two are the ranged
     // read's: `empty_on_status` and `error_body_cap` (see
     // [`Self::execute_with_retries`]); other callers pass `None`
     // and `MAX_BODY_BYTES`.
     #[allow(clippy::too_many_arguments)]
-    fn get_with_body<T>(
+    fn get_with_body_on<T>(
         &self,
+        agent: &ureq::Agent,
         url: &str,
         credentials: &Credentials,
         accept: Option<&str>,
@@ -1291,7 +1349,7 @@ impl UreqClient {
                 // both the API and WebUI route sets (the owner search
                 // proved it) unless the request asks for XML. A binary
                 // download sends no `Accept` header (see `get_bytes`).
-                let mut request = self.apply_auth(self.agent.get(url), credentials)?;
+                let mut request = self.apply_auth(agent.get(url), credentials)?;
                 if let Some(accept) = accept {
                     request = request.header("Accept", accept);
                 }
@@ -1300,6 +1358,34 @@ impl UreqClient {
                 }
                 Ok(request.call())
             },
+            read_body,
+            empty_on_status,
+            error_body_cap,
+        )
+    }
+
+    /// The same GET shape on the client's own agent.
+    #[allow(clippy::too_many_arguments)]
+    fn get_with_body<T>(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        accept: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        emit_debug_attempts: bool,
+        retry_timeouts: bool,
+        read_body: impl FnMut(ureq::http::Response<ureq::Body>, u32) -> Result<T, GeectlError>,
+        empty_on_status: EmptyOnStatus<'_, T>,
+        error_body_cap: usize,
+    ) -> Result<T, GeectlError> {
+        self.get_with_body_on(
+            &self.agent,
+            url,
+            credentials,
+            accept,
+            extra_headers,
+            emit_debug_attempts,
+            retry_timeouts,
             read_body,
             empty_on_status,
             error_body_cap,
@@ -2154,12 +2240,16 @@ fn is_identity_encoded(headers: &ureq::http::header::HeaderMap) -> bool {
 
 /// Whether the response explicitly declares identity encoding:
 /// at least one `Content-Encoding` field is present and every
-/// field says identity. A chunked response needs this declaration:
-/// ureq decodes a coded response and strips its encoding header
-/// before this code sees it, so a coded chunked response arrives
-/// with no encoding field at all — exactly like an unencoded one.
-/// Absence therefore proves nothing on chunked framing, and only
-/// an explicit declaration proves the body arrived as identity.
+/// field says identity. This is the chunked proof only when no
+/// recording exists: ureq decodes a coded response and strips
+/// its encoding header before this code sees it, so a coded
+/// chunked response arrives with no encoding field at all —
+/// exactly like an unencoded one. Absence therefore proves
+/// nothing on chunked framing, and only an explicit declaration
+/// proves the body arrived as identity. The capped read prefers
+/// the recorded original coding (see [`framing_proves_identity`])
+/// and uses this only when the read did not go through a
+/// recording agent, or the head never completed.
 fn declares_identity_encoding(headers: &ureq::http::header::HeaderMap) -> bool {
     headers.get("content-encoding").is_some() && is_identity_encoded(headers)
 }
@@ -2219,8 +2309,9 @@ fn chunked_transfer(headers: &ureq::http::header::HeaderMap) -> Result<bool, Gee
 /// with only supported transfer codings. A single
 /// `Content-Length` matching the range length — for a `200` any
 /// single length counts, since the capped read bounds the body
-/// itself — or chunked framing with an explicit identity
-/// declaration. Two framing claims conflict: chunked framing
+/// itself — or chunked framing with the recorded coding proving
+/// identity (an explicit identity declaration when no recording
+/// exists). Two framing claims conflict: chunked framing
 /// takes precedence over `Content-Length` in ureq, so a response
 /// carrying both cannot prove its length either way and is
 /// refused — and the conflict is the presence of any
@@ -2235,18 +2326,38 @@ fn chunked_transfer(headers: &ureq::http::header::HeaderMap) -> Result<bool, Gee
 /// A coded chunked response is indistinguishable from an
 /// unencoded one once decoded — decoding strips the encoding but
 /// leaves the chunked framing — so chunked framing proves
-/// identity only with the origin's explicit `Content-Encoding:
-/// identity` declaration: a chunked response with no encoding
-/// field is refused, because its coding cannot be proved. A
-/// decoded byte count cannot stand in for that proof: on a `206`
-/// it does not establish that `Content-Range` describes the
-/// returned representation.
+/// identity from the origin's `Content-Encoding` as recorded on
+/// the wire (`original`, captured by the recording transport
+/// before ureq strips it): no coding declared proves identity,
+/// any other coding refuses. Without a recording, the explicit
+/// `Content-Encoding: identity` declaration is the only proof —
+/// a chunked response with no encoding field is refused, because
+/// its coding cannot be proved. A decoded byte count cannot stand
+/// in for that proof: on a `206` it does not establish that
+/// `Content-Range` describes the returned representation.
+/// Chunked framing is trusted only on HTTP/1.1, where ureq
+/// dechunks it: an HTTP/1.0 response carrying the header is read
+/// close-delimited instead, so its chunk framing would arrive as
+/// the file.
 fn framing_proves_identity(
     headers: &ureq::http::header::HeaderMap,
     range_len: Option<u64>,
+    original: Option<&OriginalCoding>,
+    version: ureq::http::Version,
 ) -> Result<bool, GeectlError> {
     let chunked = chunked_transfer(headers)?;
     if chunked {
+        // ureq only dechunks HTTP/1.1: an HTTP/1.0 response
+        // carrying `Transfer-Encoding: chunked` is read
+        // close-delimited, so its body is the raw chunk framing,
+        // not the file. Refuse the framing before those bytes are
+        // returned.
+        if version == ureq::http::Version::HTTP_10 {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                "response uses chunked Transfer-Encoding with HTTP/1.0; ureq does not dechunk HTTP/1.0 responses",
+            ));
+        }
         // With chunked framing, the presence of any
         // `Content-Length` field is itself the conflict: a
         // repeated or unparsable field is still a length claim
@@ -2258,7 +2369,17 @@ fn framing_proves_identity(
                 "response uses conflicting framing: Content-Length and chunked Transfer-Encoding",
             ));
         }
-        return Ok(declares_identity_encoding(headers));
+        // The recorded coding decides when it exists: the
+        // transport captured the origin's `Content-Encoding`
+        // before ureq's transparent decoding stripped it, so an
+        // ordinary unencoded chunked response — no coding
+        // declared — proves identity, and a coded one refuses.
+        // Without a recording, the explicit identity declaration
+        // is the only proof, as before.
+        return Ok(match original {
+            Some(original) => original.is_identity(),
+            None => declares_identity_encoding(headers),
+        });
     }
     match single_content_length(headers) {
         Some(len) => Ok(range_len.is_none_or(|n| len == n)),
@@ -2286,13 +2407,14 @@ fn framing_proves_identity(
 /// that way before the range metadata is used: every
 /// `Content-Encoding` field must say identity, and the framing
 /// must account for the body — a single `Content-Length` equal
-/// to the range length, or chunked framing with an explicit
-/// identity declaration. A `Content-Length` is not required on
-/// its own — a chunked response carries none — but a response
-/// with neither a matching length nor chunked framing with an
-/// identity declaration cannot prove it arrived as identity, so
-/// it is refused; a declared length is never consulted for the
-/// size verdicts, so a framing claim cannot bless or condemn the
+/// to the range length, or chunked framing with the recorded
+/// coding proving identity (an explicit identity declaration
+/// when no recording exists). A `Content-Length` is not required
+/// on its own — a chunked response carries none — but a response
+/// with neither a matching length nor chunked framing proving
+/// identity cannot prove it arrived as identity, so it is
+/// refused; a declared length is never consulted for the size
+/// verdicts, so a framing claim cannot bless or condemn the
 /// body. The encoding header alone cannot prove identity: when
 /// ureq decodes a coded response it strips `Content-Encoding`
 /// and `Content-Length` before this code sees it, so a coded
@@ -2300,12 +2422,18 @@ fn framing_proves_identity(
 /// proof refuses it there. A chunked coded response is
 /// indistinguishable from chunked identity once decoded —
 /// decoding strips the encoding but leaves the chunked framing —
-/// so chunked framing proves identity only with the origin's
-/// explicit identity declaration: a chunked response with no
-/// encoding field is refused, because its coding cannot be proved
-/// (see `framing_proves_identity`). A decoded byte count cannot
-/// stand in for that proof: on a `206` it does not establish
-/// that `Content-Range` describes the returned representation.
+/// so chunked framing proves identity from the origin's coding
+/// as recorded on the wire: a coded chunked response refuses,
+/// and an unencoded one reads; without a recording, only an
+/// explicit identity declaration proves it — a chunked response
+/// with no encoding field is refused, because its coding cannot
+/// be proved (see `framing_proves_identity`). A decoded byte
+/// count cannot stand in for that proof: on a `206` it does not
+/// establish that `Content-Range` describes the returned
+/// representation. `original` is the origin's
+/// `Content-Encoding` as recorded on the wire (see
+/// `build_recording_agent`); `None` means no recording exists,
+/// and the guard falls back to the headers it sees.
 /// The `200` fallback upholds the same identity-only rule: a
 /// coded response is refused rather than returned as the file.
 /// The charset a response would be transcoded from, when
@@ -2381,6 +2509,7 @@ fn refuse_transcoding_charset(
 fn read_ranged_body(
     resp: ureq::http::Response<ureq::Body>,
     max_bytes: usize,
+    original: Option<&OriginalCoding>,
 ) -> Result<Vec<u8>, GeectlError> {
     let status = resp.status().as_u16();
     if status == 200 || status == 206 {
@@ -2433,7 +2562,7 @@ fn read_ranged_body(
         // arrives with its length stripped, so neither a matching
         // length nor chunked framing leaves the
         // representation unestablished.
-        if !framing_proves_identity(resp.headers(), Some(range_len))? {
+        if !framing_proves_identity(resp.headers(), Some(range_len), original, resp.version())? {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 "206 response does not establish identity encoding; ranged reads need identity",
@@ -2500,7 +2629,7 @@ fn read_ranged_body(
             "200 response does not establish identity encoding; ranged reads need identity",
         ));
     }
-    if !framing_proves_identity(resp.headers(), None)? {
+    if !framing_proves_identity(resp.headers(), None, original, resp.version())? {
         return Err(GeectlError::new(
             ErrorKind::ServerError,
             "200 response does not establish identity encoding; ranged reads need identity",
@@ -3026,14 +3155,36 @@ impl HttpClient for UreqClient {
         let mut ranged_headers: Vec<(&str, &str)> = headers.to_vec();
         ranged_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Accept-Encoding"));
         ranged_headers.push(("Accept-Encoding", "identity"));
-        self.get_with_body(
+        // The capped read runs on a recording agent built fresh for
+        // this call: its connector captures the origin's
+        // `Content-Encoding` before ureq's transparent decoding
+        // strips it, so the guard can tell an ordinary unencoded
+        // chunked response from a transparently decoded one. The
+        // agent never pools a connection, so the recording is this
+        // response's alone; the slot is read after the response
+        // arrives, before the guard runs.
+        let slot = Arc::new(Mutex::new(None));
+        let agent = build_recording_agent(
+            self.timeout.connect,
+            self.timeout.read,
+            Some(self.timeout.total),
+            self.proxy.clone(),
+            None,
+            None,
+            Arc::clone(&slot),
+        );
+        self.get_with_body_on(
+            &agent,
             url,
             credentials,
             None,
             &ranged_headers,
             false,
             false,
-            |resp, _attempt| read_ranged_body(resp, max_bytes),
+            |resp, _attempt| {
+                let original = slot.lock().unwrap().clone();
+                read_ranged_body(resp, max_bytes, original.as_ref())
+            },
             Some(
                 &mut |status: u16, response_headers: &ureq::http::header::HeaderMap| {
                     // A range-aware server answers an empty file with
@@ -4086,7 +4237,17 @@ mod tests {
     /// One chunked raw HTTP response: status line, headers,
     /// `Connection: close`, then the body as a single chunk.
     fn raw_chunked_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-        let mut response = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        raw_chunked_response_version("1.1", status, headers, body)
+    }
+
+    /// One chunked raw HTTP response on the given HTTP version.
+    fn raw_chunked_response_version(
+        version: &str,
+        status: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut response = format!("HTTP/{version} {status}\r\n").into_bytes();
         for (name, value) in headers {
             response.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
@@ -4100,7 +4261,17 @@ mod tests {
     /// One raw HTTP response: status line, headers, `Connection:
     /// close`, then the body bytes.
     fn raw_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-        let mut response = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        raw_response_version("1.1", status, headers, body)
+    }
+
+    /// One raw HTTP response on the given HTTP version.
+    fn raw_response_version(
+        version: &str,
+        status: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut response = format!("HTTP/{version} {status}\r\n").into_bytes();
         for (name, value) in headers {
             response.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
         }
@@ -4364,8 +4535,9 @@ mod tests {
         // The 200 fallback refuses a coded chunked response the
         // same way: the origin gzipped the whole body, ureq
         // decodes it and strips the encoding header, so the
-        // decoded bytes fit the cap but their coding cannot be
-        // proved — and they are not the file bytes.
+        // decoded bytes fit the cap — but the recording transport
+        // captured the gzip coding on the wire, and the guard
+        // refuses on it. The decoded bytes are not the file bytes.
         let response = raw_chunked_response(
             "200 OK",
             &[
@@ -4430,23 +4602,16 @@ mod tests {
     }
 
     #[test]
-    fn ranged_200_chunked_without_declaration_is_a_server_error() {
-        // A chunked response with no `Content-Encoding` field
-        // proves nothing about its coding: ureq decodes a coded
-        // response and strips its encoding header, so a coded
-        // chunked response arrives with no declaration at all —
-        // exactly like this unencoded one. Only an explicit
-        // identity declaration proves the body arrived as identity.
+    fn ranged_200_chunked_without_declaration_reads() {
+        // An ordinary unencoded chunked response carries no
+        // `Content-Encoding` field, and reads: the recording
+        // transport captured the origin's coding on the wire, so
+        // absence proves identity — a coded chunked response
+        // would have recorded its coding and been refused.
         let body = b"hello";
         let response = raw_chunked_response("200 OK", &[("Transfer-Encoding", "chunked")], body);
         let (outcome, _) = ranged_read_raw(response, 5);
-        let err = outcome.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(
-            err.to_string()
-                .contains("does not establish identity encoding"),
-            "refusal names the identity proof: {err}"
-        );
+        assert_eq!(outcome.unwrap(), body);
     }
 
     #[test]
@@ -4463,6 +4628,41 @@ mod tests {
             ],
             body,
         );
+        let (outcome, _) = ranged_read_raw(response, 5);
+        assert_eq!(outcome.unwrap(), body);
+    }
+
+    #[test]
+    fn ranged_200_chunked_http10_is_a_server_error() {
+        // ureq does not dechunk HTTP/1.0: a 1.0 response carrying
+        // `Transfer-Encoding: chunked` is read close-delimited,
+        // so its body is the raw chunk framing, not the file. The
+        // guard refuses the framing before those bytes are
+        // returned — the recording says identity, but the
+        // transport never removed the chunks.
+        let body = b"hello";
+        let response = raw_chunked_response_version(
+            "1.0",
+            "200 OK",
+            &[("Transfer-Encoding", "chunked")],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 5);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("HTTP/1.0"),
+            "refusal names the version: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_http10_content_length_reads() {
+        // The version gate is chunked-only: an HTTP/1.0 response
+        // with a matching Content-Length is length-delimited by
+        // ureq and reads.
+        let body = b"hello";
+        let response = raw_response_version("1.0", "200 OK", &[("Content-Length", "5")], body);
         let (outcome, _) = ranged_read_raw(response, 5);
         assert_eq!(outcome.unwrap(), body);
     }
@@ -4699,9 +4899,11 @@ mod tests {
         // The range over the encoded representation is refused
         // for its coding before the body is read: ureq decodes
         // the chunked body and strips the encoding header, so no
-        // identity declaration survives. The body-length check
-        // never runs — a range over the encoded representation
-        // cannot reach it on a coded chunked response.
+        // identity declaration survives — but the recording
+        // transport captured the gzip coding on the wire, and the
+        // guard refuses on it. The body-length check never runs —
+        // a range over the encoded representation cannot reach
+        // it on a coded chunked response.
         let response = raw_chunked_response(
             "206 Partial Content",
             &[
@@ -4859,16 +5061,15 @@ mod tests {
     }
 
     #[test]
-    fn ranged_206_chunked_whole_file_without_declaration_is_a_server_error() {
-        // A chunked response with no `Content-Encoding` field
-        // proves nothing about its coding: ureq decodes a coded
-        // response and strips its encoding header, so a coded
-        // chunked response arrives with no declaration at all —
-        // exactly like this unencoded one. The range cannot
-        // stand in for that proof: a decoded byte count does not
-        // establish that `Content-Range` describes the returned
-        // representation. Only an explicit identity declaration
-        // proves the body arrived as identity.
+    fn ranged_206_chunked_whole_file_without_declaration_reads() {
+        // An ordinary unencoded chunked 206 carries no
+        // `Content-Encoding` field, and reads: the recording
+        // transport captured the origin's coding on the wire, so
+        // absence proves identity — a coded chunked response
+        // would have recorded its coding and been refused. The
+        // range still cannot stand in for that proof: a decoded
+        // byte count does not establish that `Content-Range`
+        // describes the returned representation.
         let body = b"abcdefgh";
         let response = raw_chunked_response(
             "206 Partial Content",
@@ -4879,13 +5080,7 @@ mod tests {
             body,
         );
         let (outcome, _) = ranged_read_raw(response, 8);
-        let err = outcome.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(
-            err.to_string()
-                .contains("does not establish identity encoding"),
-            "refusal names the identity proof: {err}"
-        );
+        assert_eq!(outcome.unwrap(), body);
     }
 
     #[test]
