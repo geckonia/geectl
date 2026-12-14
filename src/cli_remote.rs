@@ -14894,13 +14894,13 @@ mod tests {
             files: vec![
                 SourceFile {
                     name: "foo.spec".to_string(),
-                    size: None,
+                    size: Some(100),
                     mtime: None,
                     md5: Some("11111111111111111111111111111111".to_string()),
                 },
                 SourceFile {
                     name: "newfile".to_string(),
-                    size: None,
+                    size: Some(400),
                     mtime: None,
                     md5: Some("77777777777777777777777777777777".to_string()),
                 },
@@ -14921,12 +14921,16 @@ mod tests {
             payload["files"][0]["md5"],
             "11111111111111111111111111111111"
         );
+        assert_eq!(payload["files"][0]["size"], 100);
         assert_eq!(payload["files"][1]["name"], "newfile");
+        assert_eq!(payload["files"][1]["size"], 400);
         assert!(text.contains(
             "link: openSUSE:Factory/foo baserev: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (branch)"
         ));
         assert!(text.contains("foo.spec"));
         assert!(text.contains("newfile"));
+        assert!(text.contains("foo.spec 100  -"));
+        assert!(text.contains("newfile  400  -"));
         let plain = ExpandedLink {
             files: vec![],
             target: None,
