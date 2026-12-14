@@ -22,6 +22,55 @@ use crate::text::{decode_legacy_text, has_suffix_ci};
 use crate::validators::{CommittedFiles, EffectivePackage};
 use std::collections::{HashMap, HashSet};
 
+/// The blob-read limit for one tree view: past this many
+/// spec/changes blobs the view refuses before reading any of
+/// them. A package root carries one spec and one changes file,
+/// occasionally a few specs; 64 is far past any real package
+/// and small enough to bound the work.
+const MAX_TREE_BLOB_READS: usize = 64;
+
+/// The total content budget for one tree view: the combined
+/// decoded bytes of the spec/changes blobs it retains. A spec
+/// is kilobytes and a changes file can reach megabytes over a
+/// long history; 10 MiB total is far past any real package and
+/// far below the per-read response cap, so the combined retained
+/// bytes stay bounded. The budget is per view: the head and the
+/// base each get their own.
+const MAX_TREE_CONTENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// The content budget for one tree view: the combined decoded
+/// bytes of the spec/changes blobs the view retains. A single
+/// blob is already capped by the HTTP layer's response cap, but
+/// the combined retained bytes are not — a package root with
+/// many spec/changes files could otherwise retain far more than
+/// the validation can handle.
+struct ContentBudget {
+    total: usize,
+}
+
+impl ContentBudget {
+    fn new() -> Self {
+        Self { total: 0 }
+    }
+
+    /// Charge one blob's decoded bytes against the budget, before
+    /// the caller retains them: past the budget the read refuses
+    /// instead of accumulating.
+    fn charge(&mut self, name: &str, bytes: usize) -> Result<(), GeectlError> {
+        if self.total.saturating_add(bytes) > MAX_TREE_CONTENT_BYTES {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "refusing to validate: retaining the {name} blob ({bytes} bytes) would push the tree content past the {MAX_TREE_CONTENT_BYTES}-byte budget ({} bytes already retained)",
+                    self.total
+                ),
+            ));
+        }
+        self.total += bytes;
+        Ok(())
+    }
+}
+
 /// One side of a Gitea pull request as the validators read it:
 /// the effective package at the package root, with the committed
 /// side the source-URL scan reads against.
@@ -190,6 +239,9 @@ impl GiteaTreeView {
     /// other file stays name-only, and the committed md5s ride
     /// with the fetched text. Runs once — a second call is a
     /// no-op, so a view is never rebuilt over fetched contents.
+    /// The blob-read count and the combined retained bytes are
+    /// bounded: past either limit the read refuses instead of
+    /// accumulating.
     pub(crate) fn fetch_blobs(
         &mut self,
         gitea: &GiteaClient,
@@ -200,11 +252,29 @@ impl GiteaTreeView {
         if pending.is_empty() {
             return Ok(());
         }
+        // The blob-read count is known from the listing, so the
+        // count refusal runs before any blob is read: a view
+        // with more spec/changes files than the validation can
+        // hold refuses outright instead of fetching part of it.
+        if pending.len() > MAX_TREE_BLOB_READS {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "refusing to validate {owner}/{repo}: the package root carries {} spec/changes files, past the {MAX_TREE_BLOB_READS}-blob read limit",
+                    pending.len()
+                ),
+            ));
+        }
+        let mut budget = ContentBudget::new();
         let mut files: Vec<(String, String)> = Vec::new();
         let mut fetched: HashMap<String, String> = HashMap::new();
         for (name, sha) in &pending {
             let bytes = gitea.repo_blob(owner, repo, sha)?;
             let content = decode_tree_text(name, &bytes)?;
+            // The byte budget is charged before the content is
+            // retained: a blob that would push the view past the
+            // budget refuses instead of accumulating.
+            budget.charge(name, content.len())?;
             fetched.insert(name.clone(), content.clone());
             files.push((name.clone(), content));
         }
@@ -1204,5 +1274,53 @@ mod tests {
             Some(SPEC)
         );
         assert!(view.committed.md5("foo.spec").unwrap().is_some());
+    }
+
+    #[test]
+    fn fetch_blobs_refuses_a_view_with_too_many_blobs() {
+        // 65 spec files at the package root: past the blob-read
+        // limit, so the fetch refuses before reading any blob —
+        // the tree read is the only GET the run makes.
+        let owned: Vec<(String, String, String, String)> = (0..65)
+            .map(|i| {
+                (
+                    format!("spec{i:02}.spec"),
+                    "blob".to_string(),
+                    format!("{i:040x}"),
+                    "100644".to_string(),
+                )
+            })
+            .collect();
+        let entries: Vec<(&str, &str, &str, &str)> = owned
+            .iter()
+            .map(|(path, entry_type, sha, mode)| {
+                (path.as_str(), entry_type.as_str(), sha.as_str(), mode.as_str())
+            })
+            .collect();
+        let http = FakeHttp::new().with_get(
+            &tree_url("openSUSE", "geectl"),
+            &tree_json(&entries, false),
+        );
+        let err = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("64-blob read limit"), "{err}");
+        assert_eq!(http.get_calls().len(), 1, "no blob read runs");
+    }
+
+    #[test]
+    fn content_budget_refuses_past_the_budget() {
+        let mut budget = ContentBudget::new();
+        budget.charge("a.spec", MAX_TREE_CONTENT_BYTES - 1).unwrap();
+        let err = budget.charge("b.spec", 2).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("past the 10485760-byte budget"),
+            "{err}"
+        );
+        // Exactly at the budget still charges: the refusal is
+        // past the budget, not at it.
+        budget.charge("b.spec", 1).unwrap();
+        let err = budget.charge("c.spec", 1).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 }
