@@ -5552,10 +5552,11 @@ impl<'a> SrFiling<'a> {
     /// The revision an expanded read pins to: the listing's srcmd5
     /// parsed as a revision specifier, so the read sees the files
     /// the listing advertised and a concurrent update cannot change
-    /// the comparison the read feeds. A listing with no srcmd5, or
-    /// one whose srcmd5 does not parse, reads unpinned — the
-    /// unparsable case recorded on the debug channel, since the
-    /// listing did name a revision the read could not use.
+    /// the comparison the read feeds. A listing with no srcmd5
+    /// reads unpinned. The unparsable arm below is defensive only:
+    /// the directory parser rejects a malformed srcmd5 before any
+    /// listing reaches here, so in practice a malformed srcmd5
+    /// fails the filing instead of reading unpinned.
     fn expanded_revision(
         &self,
         project: &str,
