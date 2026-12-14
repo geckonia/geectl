@@ -3473,15 +3473,24 @@ mod tests {
         // The no-follow open returns the link itself on Windows,
         // and the type check refuses it: the target is never read.
         let file = TempSecretFile::write(b"tok3n\n");
-        let link = std::env::temp_dir().join(format!(
-            "geectl-secret-link-{}-{}",
-            std::process::id(),
-            SECRET_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::os::windows::fs::symlink_file(&file.0, &link).unwrap();
+        // The link lives under a temporary-directory guard, so it
+        // is removed with the directory however the test exits.
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("geectl-secret-link");
+        if let Err(e) = std::os::windows::fs::symlink_file(&file.0, &link) {
+            // Creating a symlink needs Developer Mode or the
+            // SeCreateSymbolicLinkPrivilege privilege: hosts
+            // without it cannot set the test up, so the test
+            // skips instead of failing before the reader is
+            // exercised.
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                eprintln!("skipping symlink test: no symlink privilege: {e}");
+                return;
+            }
+            panic!("symlink creation failed: {e}");
+        }
         let err = open_secret_file_production(&link).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        let _ = std::fs::remove_file(&link);
     }
 
     #[test]
