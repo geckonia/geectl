@@ -370,6 +370,35 @@ impl PackageSnapshot {
     /// directory, so a non-directory is refused by the open itself
     /// before any open handler runs or `read_dir` is reached.
     pub fn from_dir(dir: &std::path::Path) -> std::io::Result<Self> {
+        Self::from_dir_impl(dir, None)
+    }
+
+    /// Test-only entry: the same load, but runs `hook` once after
+    /// the directory is opened and before anything is enumerated.
+    /// The hook is the synchronization point for the
+    /// directory-replacement test: the replacement lands exactly
+    /// at the post-open, pre-enumeration boundary, so the test
+    /// proves the binding instead of observing it from outside.
+    /// `from_dir` passes no hook, so the call below never runs on
+    /// the normal path.
+    #[cfg(test)]
+    fn from_dir_with_post_open_hook(
+        dir: &std::path::Path,
+        mut hook: impl FnMut(),
+    ) -> std::io::Result<Self> {
+        Self::from_dir_impl(dir, Some(&mut hook))
+    }
+
+    /// The directory load, with an optional post-open hook (see
+    /// `from_dir_with_post_open_hook`): the hook, when present,
+    /// runs once after the open — and after the identity capture
+    /// on platforms that re-check it — and before the listing, so
+    /// the replacement it performs precedes enumeration and every
+    /// content read.
+    fn from_dir_impl(
+        dir: &std::path::Path,
+        hook: Option<&mut dyn FnMut()>,
+    ) -> std::io::Result<Self> {
         let mut files = BTreeMap::new();
         // Open the directory once, non-blocking, as a directory:
         // the open itself refuses a non-directory, so a device at
@@ -420,6 +449,13 @@ impl PackageSnapshot {
                     "not a directory",
                 ));
             }
+        }
+        // The post-open, pre-enumeration boundary: the test hook
+        // runs here and nowhere else, so a replacement it performs
+        // precedes the listing and every content read. Production
+        // passes no hook, so this is a no-op on the normal path.
+        if let Some(hook) = hook {
+            hook();
         }
         // The listing resolves against the opened directory on
         // Linux; elsewhere it opens by path, and the identity
@@ -5917,86 +5953,13 @@ mod tests {
         assert_eq!(rebound, vec!["b.spec".to_string()]);
     }
 
-    /// Where this platform lists the process's open descriptors:
-    /// the loader's directory handle shows up here once `from_dir`
-    /// opens it.
-    #[cfg(target_os = "linux")]
-    fn open_fd_dir() -> &'static str {
-        "/proc/self/fd"
-    }
-
-    /// Where this platform lists the process's open descriptors:
-    /// the loader's directory handle shows up here once `from_dir`
-    /// opens it.
-    #[cfg(all(unix, not(target_os = "linux")))]
-    fn open_fd_dir() -> &'static str {
-        "/dev/fd"
-    }
-
-    /// The (device, inode) identity of a directory, for matching
-    /// an open descriptor to the directory it refers to.
-    #[cfg(unix)]
-    fn dir_identity(dir: &std::path::Path) -> (u64, u64) {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(dir).unwrap();
-        (meta.dev(), meta.ino())
-    }
-
-    /// The descriptor referring to the directory with this
-    /// identity, if any thread of this process currently holds it
-    /// open. Descriptors are matched by the identity of the
-    /// directory they refer to, not by path, so a rebound path
-    /// cannot confuse the match; descriptors that vanish mid-scan
-    /// are skipped.
-    #[cfg(unix)]
-    fn open_dir_fd(identity: (u64, u64)) -> Option<std::os::unix::io::RawFd> {
-        use std::os::unix::fs::MetadataExt;
-        let entries = std::fs::read_dir(open_fd_dir()).ok()?;
-        for entry in entries.flatten() {
-            let Ok(fd) = entry
-                .file_name()
-                .to_string_lossy()
-                .parse::<std::os::unix::io::RawFd>()
-            else {
-                continue;
-            };
-            let Ok(meta) = std::fs::metadata(entry.path()) else {
-                continue;
-            };
-            if (meta.dev(), meta.ino()) == identity {
-                return Some(fd);
-            }
-        }
-        None
-    }
-
-    /// Wait until the production loader has opened the directory
-    /// with this identity: the descriptor appears once `from_dir`
-    /// opens it, so a replacement after this point lands mid-load
-    /// instead of before it. Fails the test when the loader
-    /// finishes first — without the overlap the test would pass
-    /// vacuously, so a missed open is a failure, not a skip.
-    #[cfg(unix)]
-    fn wait_for_loader_open(
-        identity: (u64, u64),
-        loader: &std::thread::JoinHandle<std::io::Result<PackageSnapshot>>,
-    ) -> std::os::unix::io::RawFd {
-        loop {
-            if let Some(fd) = open_dir_fd(identity) {
-                return fd;
-            }
-            if loader.is_finished() {
-                panic!("production loader finished before its open was observed");
-            }
-            std::thread::yield_now();
-        }
-    }
-
     /// Load a symlinked package directory while its path is
     /// rebound to a populated replacement: the replacement lands
-    /// after the loader opened its directory and while the load
-    /// is still in progress, proved by the loader still holding
-    /// the opened directory afterwards. The rebind replaces one
+    /// exactly at the post-open, pre-enumeration boundary of the
+    /// production loader, through its test seam — after the loader
+    /// opened its directory, before it enumerates anything — so
+    /// the load cannot finish before the replacement lands and no
+    /// observer can miss the window. The rebind replaces one
     /// symlink with another by rename, which is atomic, so the
     /// path always names a populated directory — no instant where
     /// it is absent, so no failure can come from the gap instead
@@ -6005,14 +5968,14 @@ mod tests {
     #[cfg(unix)]
     fn load_with_replacement_after_open(
     ) -> (std::io::Result<PackageSnapshot>, BTreeMap<String, String>) {
-        use std::os::unix::fs::MetadataExt;
         let base = tempfile::tempdir().unwrap();
         let dir_a = base.path().join("pkg-a");
         let dir_b = base.path().join("pkg-b");
         std::fs::create_dir(&dir_a).unwrap();
         std::fs::create_dir(&dir_b).unwrap();
-        // Enough entries that the load outlasts the open detection
-        // and the rebind by orders of magnitude.
+        // Enough entries that the exact-map assertion is a real
+        // check: every name and every content must come from the
+        // opened directory, never the replacement.
         let mut expected = BTreeMap::new();
         for i in 0..2000 {
             let name = format!("f{i:04}.spec");
@@ -6025,33 +5988,23 @@ mod tests {
         std::os::unix::fs::symlink(&dir_a, &path).unwrap();
         let replacement_link = base.path().join("pkg-replacement");
         std::os::unix::fs::symlink(&dir_b, &replacement_link).unwrap();
-        let identity = dir_identity(&path);
-        let loader = std::thread::spawn({
-            let path = path.clone();
-            move || PackageSnapshot::from_dir(&path)
+        let result = PackageSnapshot::from_dir_with_post_open_hook(&path, || {
+            std::fs::rename(&replacement_link, &path).unwrap();
         });
-        let fd = wait_for_loader_open(identity, &loader);
-        std::fs::rename(&replacement_link, &path).unwrap();
-        let still_open = std::fs::metadata(format!("{}/{}", open_fd_dir(), fd))
-            .is_ok_and(|meta| (meta.dev(), meta.ino()) == identity);
-        assert!(
-            still_open,
-            "production loader finished before the replacement landed"
-        );
-        let result = loader.join().unwrap();
         (result, expected)
     }
 
     #[test]
     #[cfg(target_os = "linux")]
     fn from_dir_binds_listing_and_reads_to_the_opened_directory() {
-        // The production binding, driven through `from_dir`
-        // itself: the replacement lands after the loader opened
-        // its directory and while the load is still in progress,
-        // so the listing and the reads resolve through the opened
-        // handle. The snapshot holds the opened directory exactly
-        // — names and contents — never the replacement: either
-        // side switching to the replacement changes the map.
+        // The production binding, driven through the loader test
+        // seam: the replacement lands at the post-open,
+        // pre-enumeration boundary — after the loader opened its
+        // directory, before it enumerates anything — so the
+        // listing and the reads resolve through the opened handle.
+        // The snapshot holds the opened directory exactly — names
+        // and contents — never the replacement: either side
+        // switching to the replacement changes the map.
         let (snapshot, expected) = load_with_replacement_after_open();
         let snapshot = snapshot.expect("a replacement after the open cannot fail the bound load");
         assert_eq!(
@@ -6066,19 +6019,15 @@ mod tests {
         // The same replacement, refused instead of read: without
         // a handle-relative open the identity re-check before each
         // entry is what binds the snapshot, so a directory rebound
-        // after the open fails the load. The re-check catches the
-        // swap as invalid input; a swap landing in the documented
-        // check-then-use window instead lets a content read resolve
-        // against the replacement, which holds no same-named file
-        // and fails as `NotFound`. Both are refusals — neither
-        // returns a mixed snapshot — so both are legitimate here.
+        // after the open fails the load. The replacement lands at
+        // the post-open, pre-enumeration boundary, before the
+        // listing, so the first entry re-check already sees the
+        // replacement and refuses it as invalid input.
         let (snapshot, _expected) = load_with_replacement_after_open();
         let err = snapshot.expect_err("a replacement after the open must be refused");
-        assert!(
-            matches!(
-                err.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
-            ),
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
             "unexpected failure for a replaced directory: {err}"
         );
     }
