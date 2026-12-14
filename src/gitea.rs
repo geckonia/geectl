@@ -4004,7 +4004,11 @@ impl<'a> GiteaClient<'a> {
     /// the page bound, or a listing that ends short of the
     /// advertised total returns the verified entries so far with
     /// `truncated` set, like a truncated listing — the caller
-    /// opts into that leniency knowingly. Callers that must judge
+    /// opts into that leniency knowingly. A first page that
+    /// supplies more entries than its advertised total is
+    /// malformed and fails in both modes instead: the count
+    /// is validated before anything from the page is
+    /// retained. Callers that must judge
     /// the whole tree use [`repo_tree_complete`] instead, which
     /// errors rather than returning a partial listing.
     pub fn repo_tree_all(
@@ -4019,10 +4023,12 @@ impl<'a> GiteaClient<'a> {
 
     /// List a repository tree, completely: like [`repo_tree`],
     /// but a later-page failure, a page that names another tree,
-    /// a page whose advertised total disagrees with an earlier
-    /// page or that repeats a path already read, the page bound,
-    /// or a listing that ends short of the advertised total
-    /// errors instead of returning the entries so far — the
+    /// a first page that supplies more entries than its
+    /// advertised total, a page whose advertised total disagrees
+    /// with an earlier page or that repeats a path already read,
+    /// the page bound, or a listing that ends short of the
+    /// advertised total errors instead of returning the entries
+    /// so far — the
     /// validation path must never judge a cut tree.
     /// A returned tree is complete and `truncated` is false.
     pub fn repo_tree_complete(
@@ -4044,7 +4050,11 @@ impl<'a> GiteaClient<'a> {
     /// already read, the page bound, or a listing that ends
     /// short of the advertised total errors. Without it the
     /// verified entries so far return with `truncated` set. The
-    /// advertised total is checked when the listing ends: Gitea
+    /// advertised total is checked against page one's count up
+    /// front — a first page that supplies more entries than it
+    /// advertises fails in both modes, because the count is
+    /// validated before anything from the page is retained —
+    /// and again when the listing ends: Gitea
     /// leaves `truncated` true on the last nonempty page of a
     /// multi-page tree, and an out-of-range page answers empty
     /// with `truncated` false and the full total — so a listing
@@ -4075,6 +4085,28 @@ impl<'a> GiteaClient<'a> {
         // carries the full count; the listing is complete only
         // when the distinct entries read match it.
         let mut advertised_total = tree.total_count;
+        // A first page that supplies more entries than its
+        // advertised total is malformed: the count is validated
+        // before anything from the page is retained, so both
+        // modes fail here instead of the lenient read returning
+        // the whole invalid page flagged truncated. The check
+        // is on the raw count — a page that also repeats a path
+        // fails here too, even though a distinct prefix exists
+        // before the repeat. A short first page stays lenient — the
+        // listing-end check below still returns it flagged
+        // truncated — and a page with no total is unchecked,
+        // as before.
+        if let Some(total) = advertised_total {
+            if entries.len() as u64 > total {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "unexpected Gitea tree response for {owner}/{repo}@{sha}: page 1 supplies {} entries but advertises {total}",
+                        entries.len()
+                    ),
+                ));
+            }
+        }
         // Paths read so far: a tree lists each path once, so a
         // repeated path — within a page or across pages — is an
         // inconsistent listing, and counting it again could
@@ -10315,6 +10347,73 @@ mod tests {
             .unwrap();
         assert!(tree.truncated);
         assert_eq!(tree.entries.len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_an_overfull_first_page() {
+        // Page one advertises two entries and carries three:
+        // the page itself is malformed, so the strict read
+        // refuses it rather than judging a cut tree.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &tree_page_json(0, 3, false, Some(2)),
+        );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("page 1 supplies 3 entries but advertises 2"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_all_errors_on_an_overfull_first_page() {
+        // The same over-full first page, leniently: it still
+        // fails — there is no verified prefix to return, so the
+        // lenient read must not hand back the whole invalid page
+        // flagged truncated.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &tree_page_json(0, 3, false, Some(2)),
+        );
+        let err = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("page 1 supplies 3 entries but advertises 2"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_all_errors_on_an_overfull_first_page_without_fetching_further() {
+        // The over-full first page also says `truncated`, so a
+        // continuation exists — but the count is validated before
+        // anything is retained, so no second page is fetched.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &tree_page_json(0, 3, true, Some(2)),
+        );
+        let err = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("page 1 supplies 3 entries but advertises 2"),
+            "{err}"
+        );
         assert_eq!(http.get_calls().len(), 1);
     }
 
