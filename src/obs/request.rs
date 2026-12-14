@@ -12224,6 +12224,34 @@ description</description>
     }
 
     #[test]
+    fn change_state_post_timeout_with_confirmed_read_back_returns_success() {
+        // A POST timeout is a retryable failure, so the retry reads
+        // the request back first: a request already in the target
+        // state means the change went through, and the POST is never
+        // issued again — the timeout does not meet the
+        // two-NetworkError guard, and the read-back decides.
+        let http = FakeHttp::new()
+            .with_post_error_sequence(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                &[ErrorKind::Timeout],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
+            )
+            .with_get(
+                "https://api.opensuse.org/request/42?withhistory=1",
+                REQUEST1_XML,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        obs.change_state("42", RequestState::Accepted, "looks good", false, &dry)
+            .expect("a timed-out POST whose read-back confirms the target state reads as success");
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
     fn change_state_persistent_server_error_surfaces_after_the_budget() {
         // A request that never changes state still fails loudly
         // once the budget runs out: with a 400 ms budget the helper
