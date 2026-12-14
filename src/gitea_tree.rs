@@ -86,9 +86,11 @@ pub(crate) struct GiteaTreeView {
     /// skips the run rather than judging without the content.
     symlink_content: Vec<String>,
     /// The regular spec/changes blobs to fetch, as (name, blob
-    /// SHA) pairs: filled by the listing build, drained by the
-    /// blob fetch — a listing view carries names only until the
-    /// caller decides it will not skip.
+    /// SHA) pairs: filled by the listing build, drained by a
+    /// successful blob fetch — a listing view carries names only
+    /// until the caller decides it will not skip. A failed fetch
+    /// leaves the list intact, so a retry fetches the contents
+    /// instead of returning success over an unfetched view.
     pending: Vec<(String, String)>,
 }
 
@@ -236,8 +238,10 @@ impl GiteaTreeView {
     /// Fetch the spec/changes blobs for a listing the caller will
     /// not skip: the fetched names carry their contents, every
     /// other file stays name-only, and the committed md5s ride as
-    /// digests of the fetched blobs' original bytes. Runs once — a second call is a
-    /// no-op, so a view is never rebuilt over fetched contents.
+    /// digests of the fetched blobs' original bytes. A second call
+    /// after a successful fetch is a no-op, so a view is never
+    /// rebuilt over fetched contents; a failed fetch leaves the
+    /// pending list intact, so a retry fetches the contents.
     /// The blob-read count and the combined retained bytes are
     /// bounded: past either limit the read refuses instead of
     /// accumulating.
@@ -247,27 +251,26 @@ impl GiteaTreeView {
         owner: &str,
         repo: &str,
     ) -> Result<(), GeectlError> {
-        let pending = std::mem::take(&mut self.pending);
-        if pending.is_empty() {
+        if self.pending.is_empty() {
             return Ok(());
         }
         // The blob-read count is known from the listing, so the
         // count refusal runs before any blob is read: a view
         // with more spec/changes files than the validation can
         // hold refuses outright instead of fetching part of it.
-        if pending.len() > MAX_TREE_BLOB_READS {
+        if self.pending.len() > MAX_TREE_BLOB_READS {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
                     "refusing to validate {owner}/{repo}: the package root carries {} spec/changes files, past the {MAX_TREE_BLOB_READS}-blob read limit",
-                    pending.len()
+                    self.pending.len()
                 ),
             ));
         }
         let mut budget = ContentBudget::new();
         let mut files: Vec<(String, String)> = Vec::new();
         let mut md5s: HashMap<String, String> = HashMap::new();
-        for (name, sha) in &pending {
+        for (name, sha) in &self.pending {
             let bytes = gitea.repo_blob(owner, repo, sha)?;
             let content = decode_tree_text(name, &bytes)?;
             // The byte budget is charged before the content is
@@ -281,12 +284,17 @@ impl GiteaTreeView {
             files.push((name.clone(), content));
         }
         for (name, _) in self.package.files() {
-            if !pending.iter().any(|(fetch, _)| fetch == name) {
+            if !self.pending.iter().any(|(fetch, _)| fetch == name) {
                 files.push((name.clone(), String::new()));
             }
         }
         self.package = EffectivePackage::new(files);
         self.committed.md5s = md5s;
+        // Only a successful fetch drains the pending list: a
+        // failed fetch leaves it intact, so a retry fetches the
+        // contents instead of returning success over an
+        // unfetched view.
+        self.pending.clear();
         Ok(())
     }
 
@@ -1368,6 +1376,70 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("64-blob read limit"), "{err}");
         assert_eq!(http.get_calls().len(), 1, "no blob read runs");
+    }
+
+    #[test]
+    fn fetch_blobs_keeps_pending_after_a_failed_fetch() {
+        // A blob read that fails must not drain the pending
+        // list: the second call on the same view retries the
+        // fetch instead of returning success over an unfetched
+        // view. A third call after the successful retry is a
+        // no-op, so the view is never rebuilt over fetched
+        // contents.
+        let blob_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(&[("foo.spec", "blob", blob_sha, "100644")], false),
+            )
+            .with_get(
+                &blob_url("openSUSE", "geectl", blob_sha),
+                &blob_json(blob_sha, SPEC),
+            )
+            .with_get_error_sequence(
+                &blob_url("openSUSE", "geectl", blob_sha),
+                &[ErrorKind::ServerError],
+            );
+        let mut view =
+            GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
+                .unwrap();
+        let err = view
+            .fetch_blobs(&client(&http), "openSUSE", "geectl")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.spec")
+                .map(|(_, content)| content.as_str()),
+            Some("")
+        );
+        view.fetch_blobs(&client(&http), "openSUSE", "geectl")
+            .unwrap();
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.spec")
+                .map(|(_, content)| content.as_str()),
+            Some(SPEC)
+        );
+        assert!(view.committed.md5("foo.spec").unwrap().is_some());
+        view.fetch_blobs(&client(&http), "openSUSE", "geectl")
+            .unwrap();
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.spec")
+                .map(|(_, content)| content.as_str()),
+            Some(SPEC)
+        );
+        // The third call makes no further GET: the fetch ran
+        // once, and the view is never rebuilt over fetched
+        // contents.
+        assert_eq!(http.get_calls().len(), 3, "1 tree + 2 blob GETs");
     }
 
     #[test]
