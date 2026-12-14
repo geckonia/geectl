@@ -46,7 +46,7 @@ fn run(
         }
         Some(Command::PullRequest { command }) => {
             matches!(
-                command,
+                *command,
                 geectl::cli_pull_request::PullRequestCommand::Search(_)
             )
         }
@@ -1517,6 +1517,24 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(value["name"], "geectl");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn reviewer_group_on_a_non_search_command_is_refused() {
+        // The flag only goes with the two searches: on any other
+        // command it is refused here, never silently ignored.
+        let cli = Cli::parse_from([
+            "geectl",
+            "version",
+            "--reviewer-group",
+            "factory-maintainers",
+        ]);
+        let err = run(cli, &Debug::disabled(), Format::Json, "default")
+            .expect_err("a reviewer group outside a search must fail");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("--reviewer-group goes with `request search`"));
     }
 
     #[test]
