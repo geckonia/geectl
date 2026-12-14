@@ -7,7 +7,9 @@
 //! carries the handle, the shapes, and the status mappings.
 
 use crate::auth::{Credentials, OBS_CREDENTIALS_HINT};
-use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
+use crate::debug::{
+    flatten_one_line, strip_terminal_controls, strip_terminal_controls_marked, Debug,
+};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
     parse_gitea_repo, parse_scmsync_url, scmsync_ref, validate_gitea_base, validate_scmsync_base,
@@ -647,6 +649,14 @@ fn resolve_target_revisions(obs: &ObsClient<'_>, pull_request: &mut PullRequest,
                 // only the scrubbed body preview, and the preview
                 // already reaches --debug-body through the HTTP
                 // body logger.
+                //
+                // The names come from the action with no validation:
+                // a lookup that failed validation still prints them,
+                // so flatten them for the single-line slot rather
+                // than letting a control character split the line.
+                // The lookup already ran on the unflattened names.
+                let project = flatten_one_line(project);
+                let package = flatten_one_line(package);
                 debug.emit(&format!(
                     "target revision lookup for {project}/{package} failed: {}: {}; target commit stays unknown",
                     err.kind().code(),
@@ -13718,5 +13728,48 @@ please fix this</comment></comments>"#,
         }
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn target_revision_lookup_flattens_an_invalid_target_name_in_the_diagnostic() {
+        // A target name that fails validation still reaches the failed-lookup
+        // diagnostic: the names come from the action with no validation, so
+        // the line must carry them flattened, never raw — a newline in the
+        // project name must not split the debug line.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let (debug, lines) = Debug::captured(true, false);
+        let mut pull_request = PullRequest {
+            reference: PullRequestRef::Obs(127),
+            title: String::new(),
+            description: String::new(),
+            author: String::new(),
+            status: PullRequestStatus::Open,
+            draft: false,
+            merged: false,
+            mergeable: None,
+            merge_base: None,
+            source: endpoint("home:foo/bar"),
+            target: endpoint("bad\nproject/pkg"),
+            action_count: 1,
+            actions: vec![PullRequestAction {
+                kind: "submit".to_string(),
+                source: endpoint("home:foo/bar"),
+                target: endpoint("bad\nproject/pkg"),
+            }],
+            reviews: vec![],
+            labels: vec![],
+        };
+        resolve_target_revisions(&obs, &mut pull_request, &debug);
+        assert!(pull_request.target.commit.is_none());
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|line| line.contains("bad project/pkg")),
+            "the diagnostic names the flattened target: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("bad\nproject")),
+            "no debug line carries the raw invalid name: {lines:?}"
+        );
     }
 }
