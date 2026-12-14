@@ -9,7 +9,7 @@
 //! gate build from their own reads. The tree read is one
 //! non-recursive `repo_tree` of the package root per side — the
 //! commit tree, or the scmsync `?subdir=` walked down — plus one
-//! `repo_blob` per spec/changes file, read by blob ID; a truncated
+//! `repo_blob` per spec/changes file, read by blob ID — except a listing the caller will skip, which reads no blob at all: the listing is classified first; a truncated
 //! listing refuses, never a partial view. A `_link` at the package
 //! root skips the check: a link expands only through an OBS read,
 //! and the sync path still covers it post-merge. A root with no
@@ -17,7 +17,7 @@
 //! and a verdict over the wrong files would be worse than no verdict.
 
 use crate::error::{ErrorKind, GeectlError};
-use crate::gitea::GiteaClient;
+use crate::gitea::{GiteaClient, GiteaTree};
 use crate::text::{decode_legacy_text, has_suffix_ci};
 use crate::validators::{CommittedFiles, EffectivePackage};
 use std::collections::{HashMap, HashSet};
@@ -36,6 +36,11 @@ pub(crate) struct GiteaTreeView {
     /// is its link text, not the file's content, so the caller
     /// skips the run rather than judging without the content.
     symlink_content: Vec<String>,
+    /// The regular spec/changes blobs to fetch, as (name, blob
+    /// SHA) pairs: filled by the listing build, drained by the
+    /// blob fetch — a listing view carries names only until the
+    /// caller decides it will not skip.
+    pending: Vec<(String, String)>,
 }
 
 /// Whether a package-root file carries content in the view: the
@@ -46,43 +51,30 @@ fn carries_content(name: &str) -> bool {
     lower.ends_with(".spec") || lower.ends_with(".changes")
 }
 
-impl GiteaTreeView {
-    /// Build the view over one commit SHA: the package root's own
-    /// tree — the commit tree, or the scmsync `?subdir=` walked
-    /// down one level at a time — with the spec/changes contents
-    /// read by blob ID. A truncated listing refuses; a subdir
-    /// with no files in the tree returns the empty view, and the
-    /// caller classifies it: a PR that adds the package directory
-    /// validates against no base, one that removes it reaches the
-    /// no-spec skip.
-    pub(crate) fn build(
-        gitea: &GiteaClient,
-        owner: &str,
-        repo: &str,
-        sha: &str,
-        subdir: Option<&str>,
-    ) -> Result<Self, GeectlError> {
-        let subdir = subdir
-            .map(|dir| dir.trim_end_matches('/'))
-            .filter(|dir| !dir.is_empty());
-        let Some(root_sha) = package_root_tree(gitea, owner, repo, sha, subdir)? else {
-            return Ok(GiteaTreeView {
-                package: EffectivePackage::new(Vec::new()),
-                committed: TreeCommitted {
-                    names: HashSet::new(),
-                    fetched: HashMap::new(),
-                },
-                symlink_content: Vec::new(),
-            });
-        };
-        let tree = gitea.repo_tree(owner, repo, &root_sha, false)?;
-        if tree.truncated {
-            return Err(truncated_listing(owner, repo, sha));
-        }
-        let mut files: Vec<(String, String)> = Vec::new();
-        let mut fetched: HashMap<String, String> = HashMap::new();
-        let mut names: HashSet<String> = HashSet::new();
+/// One package-root listing as the tree names it, classified
+/// before any blob is read: the file names in listing order, the
+/// spec/changes files that are symlinks, and the regular
+/// spec/changes blobs to fetch. A directory or submodule entry
+/// carries no file, and a nested path is not a package file, so
+/// neither reaches the classification — like the build below,
+/// which used to walk the listing inline.
+struct ListedTree {
+    /// Every package-root file name, in listing order, symlinks included.
+    names: Vec<String>,
+    /// The spec/changes files at the package root that are symlinks.
+    symlink_content: Vec<String>,
+    /// The regular spec/changes blobs to fetch: (name, blob SHA), in listing order.
+    fetch: Vec<(String, String)>,
+}
+
+impl ListedTree {
+    /// Classify the listing: names, symlinked content, and the
+    /// blobs to fetch — no blob read runs here, so a view the
+    /// caller will skip never pays for (or fails on) one.
+    fn classify(tree: &GiteaTree) -> Self {
+        let mut names: Vec<String> = Vec::new();
         let mut symlink_content: Vec<String> = Vec::new();
+        let mut fetch: Vec<(String, String)> = Vec::new();
         for entry in &tree.entries {
             // A directory entry carries no file: its files arrive
             // as separate entries. A submodule is not a file
@@ -102,7 +94,7 @@ impl GiteaTreeView {
             if relative.contains('/') {
                 continue;
             }
-            names.insert(relative.to_string());
+            names.push(relative.to_string());
             if entry.entry_type == "blob" && carries_content(relative) {
                 if entry.mode == "120000" {
                     // A symlink's blob is its link text, not the
@@ -112,21 +104,118 @@ impl GiteaTreeView {
                     // unread, and the caller skips the run rather
                     // than judging without it.
                     symlink_content.push(relative.to_string());
-                    continue;
+                } else {
+                    fetch.push((relative.to_string(), entry.sha.clone()));
                 }
-                let bytes = gitea.repo_blob(owner, repo, &entry.sha)?;
-                let content = decode_tree_text(relative, &bytes)?;
-                fetched.insert(relative.to_string(), content.clone());
-                files.push((relative.to_string(), content));
-            } else {
-                files.push((relative.to_string(), String::new()));
             }
         }
-        Ok(GiteaTreeView {
-            package: EffectivePackage::new(files),
-            committed: TreeCommitted { names, fetched },
+        ListedTree {
+            names,
             symlink_content,
+            fetch,
+        }
+    }
+
+    /// The name-only files: every name except symlinked content,
+    /// each with empty content — the files of a view the caller
+    /// will skip. In the proceed path the fetched names carry
+    /// their contents instead, so the caller filters them out.
+    fn name_only_files(&self) -> Vec<(String, String)> {
+        self.names
+            .iter()
+            .filter(|name| !self.symlink_content.iter().any(|link| link == *name))
+            .map(|name| (name.clone(), String::new()))
+            .collect()
+    }
+}
+
+impl GiteaTreeView {
+    /// Build the listing-only view over one commit SHA: the package
+    /// root's own tree — the commit tree, or the scmsync `?subdir=`
+    /// walked down one level at a time — classified, with no blob
+    /// read at all. The spec/changes files carry empty content
+    /// until [`fetch_blobs`] runs: the caller classifies both
+    /// sides' listings before fetching either side's blobs, so a
+    /// blob error on one side can never mask the skip for the
+    /// other. A truncated listing refuses; a subdir with no files
+    /// in the tree returns the empty view, and the caller
+    /// classifies it: a PR that adds the package directory
+    /// validates against no base, one that removes it reaches the
+    /// no-spec skip.
+    pub(crate) fn build_listing(
+        gitea: &GiteaClient,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        subdir: Option<&str>,
+    ) -> Result<Self, GeectlError> {
+        let subdir = subdir
+            .map(|dir| dir.trim_end_matches('/'))
+            .filter(|dir| !dir.is_empty());
+        let Some(root_sha) = package_root_tree(gitea, owner, repo, sha, subdir)? else {
+            return Ok(GiteaTreeView {
+                package: EffectivePackage::new(Vec::new()),
+                committed: TreeCommitted {
+                    names: HashSet::new(),
+                    fetched: HashMap::new(),
+                },
+                symlink_content: Vec::new(),
+                pending: Vec::new(),
+            });
+        };
+        let tree = gitea.repo_tree(owner, repo, &root_sha, false)?;
+        if tree.truncated {
+            return Err(truncated_listing(owner, repo, sha));
+        }
+        // Classify the listing before fetching any blob: the
+        // caller skips a linked tree, symlink-only content, or a
+        // head with no spec, and an unrelated blob failure must
+        // never turn that intended skip into an error — so a
+        // listing view carries names only, and no blob read runs
+        // for it at all.
+        let listed = ListedTree::classify(&tree);
+        Ok(GiteaTreeView {
+            package: EffectivePackage::new(listed.name_only_files()),
+            committed: TreeCommitted {
+                names: listed.names.iter().cloned().collect(),
+                fetched: HashMap::new(),
+            },
+            symlink_content: listed.symlink_content,
+            pending: listed.fetch,
         })
+    }
+
+    /// Fetch the spec/changes blobs for a listing the caller will
+    /// not skip: the fetched names carry their contents, every
+    /// other file stays name-only, and the committed md5s ride
+    /// with the fetched text. Runs once — a second call is a
+    /// no-op, so a view is never rebuilt over fetched contents.
+    pub(crate) fn fetch_blobs(
+        &mut self,
+        gitea: &GiteaClient,
+        owner: &str,
+        repo: &str,
+    ) -> Result<(), GeectlError> {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut fetched: HashMap<String, String> = HashMap::new();
+        for (name, sha) in &pending {
+            let bytes = gitea.repo_blob(owner, repo, sha)?;
+            let content = decode_tree_text(name, &bytes)?;
+            fetched.insert(name.clone(), content.clone());
+            files.push((name.clone(), content));
+        }
+        for (name, _) in self.package.files() {
+            if !pending.iter().any(|(fetch, _)| fetch == name) {
+                files.push((name.clone(), String::new()));
+            }
+        }
+        self.package = EffectivePackage::new(files);
+        self.committed.fetched = fetched;
+        Ok(())
     }
 
     /// Whether the view carries a `_link` at the package root: a
@@ -259,6 +348,29 @@ mod tests {
     use crate::auth::Credentials;
     use crate::obs::test_support::FakeHttp;
 
+    /// The full view in one call, for tests: the listing,
+    /// classified, with blobs fetched unless the caller would
+    /// skip it — the production caller splits the two phases
+    /// across the two sides instead.
+    fn build(
+        gitea: &GiteaClient,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        subdir: Option<&str>,
+        skip_on_no_spec: bool,
+    ) -> Result<GiteaTreeView, GeectlError> {
+        let mut view = GiteaTreeView::build_listing(gitea, owner, repo, sha, subdir)?;
+        if view.has_link()
+            || !view.symlink_content().is_empty()
+            || (skip_on_no_spec && !view.has_spec())
+        {
+            return Ok(view);
+        }
+        view.fetch_blobs(gitea, owner, repo)?;
+        Ok(view)
+    }
+
     /// A Gitea client over canned responses, like the `gitea` tests'
     /// own client: the configured instance, bearer token.
     fn client(http: &dyn crate::http::HttpClient) -> GiteaClient<'_> {
@@ -369,8 +481,7 @@ mod tests {
                 ),
                 &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
             );
-        let view =
-            GiteaTreeView::build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None).unwrap();
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(
             view.package.names(),
             vec!["foo-2.0.tar.gz", "foo.changes", "foo.spec"]
@@ -454,12 +565,13 @@ mod tests {
                 ),
                 &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
             );
-        let view = GiteaTreeView::build(
+        let view = build(
             &client(&http),
             "openSUSE",
             "Leap",
             HEAD_SHA,
             Some("000release-packages"),
+            true,
         )
         .unwrap();
         assert_eq!(view.package.names(), vec!["foo-2.0.tar.gz", "foo.spec"]);
@@ -520,12 +632,13 @@ mod tests {
                 ),
                 &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
             );
-        let view = GiteaTreeView::build(
+        let view = build(
             &client(&http),
             "openSUSE",
             "Leap",
             HEAD_SHA,
             Some("000release-packages"),
+            true,
         )
         .unwrap();
         assert_eq!(view.package.names(), vec!["foo-2.0.tar.gz", "foo.spec"]);
@@ -586,8 +699,7 @@ mod tests {
                 ),
                 &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
             );
-        let view =
-            GiteaTreeView::build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None).unwrap();
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(
             view.package.names(),
             vec!["foo-2.0.tar.gz", "foo.changes", "foo.spec"]
@@ -608,8 +720,7 @@ mod tests {
             };
             http = http.with_get(&url, &tree_json(&[], true));
         }
-        let err =
-            GiteaTreeView::build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None).unwrap_err();
+        let err = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("truncated"), "{err}");
     }
@@ -633,12 +744,13 @@ mod tests {
                 false,
             ),
         );
-        let view = GiteaTreeView::build(
+        let view = build(
             &client(&http),
             "openSUSE",
             "Leap",
             HEAD_SHA,
             Some("000release-packages"),
+            true,
         )
         .unwrap();
         assert!(view.package.names().is_empty());
@@ -680,12 +792,13 @@ mod tests {
             };
             http = http.with_get(&url, &tree_json(&[], true));
         }
-        let err = GiteaTreeView::build(
+        let err = build(
             &client(&http),
             "openSUSE",
             "Leap",
             HEAD_SHA,
             Some("000release-packages"),
+            true,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -732,8 +845,7 @@ mod tests {
                 ),
                 &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
             );
-        let view =
-            GiteaTreeView::build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None).unwrap();
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         // The submodule is excluded, like a directory.
         assert_eq!(view.package.names(), vec!["foo.spec"]);
     }
@@ -780,8 +892,7 @@ mod tests {
                 ),
                 &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
             );
-        let view =
-            GiteaTreeView::build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None).unwrap();
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         assert_eq!(view.package.names(), vec!["foo-2.0.tar.gz", "foo.changes"]);
         assert!(!view.has_spec());
         assert_eq!(view.symlink_content(), vec!["foo.spec".to_string()]);
@@ -833,8 +944,7 @@ mod tests {
                 ),
                 &blob_bytes_json("cccccccccccccccccccccccccccccccccccccccc", &changes),
             );
-        let view =
-            GiteaTreeView::build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None).unwrap();
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
         let content = view
             .package
             .files()
@@ -843,5 +953,256 @@ mod tests {
             .map(|(_, content)| content.as_str())
             .unwrap();
         assert!(content.contains("Jürgen update"), "{content}");
+    }
+
+    #[test]
+    fn build_skips_blob_fetch_for_a_linked_tree() {
+        // A linked head skips: the spec blob is never read — its
+        // read is stubbed to fail, so a fetch of it would fail
+        // the test instead of skipping the run.
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(
+                    &[
+                        (
+                            "_link",
+                            "blob",
+                            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                            "100644",
+                        ),
+                        (
+                            "foo.spec",
+                            "blob",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "100644",
+                        ),
+                    ],
+                    false,
+                ),
+            )
+            .with_get_error(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ),
+                ErrorKind::ServerError,
+            );
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
+        assert!(view.has_link());
+        assert_eq!(view.package.names(), vec!["_link", "foo.spec"]);
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.spec")
+                .map(|(_, content)| content.as_str()),
+            Some("")
+        );
+        assert_eq!(view.committed.md5("foo.spec").unwrap(), None);
+    }
+
+    #[test]
+    fn build_skips_blob_fetch_for_a_head_with_no_spec() {
+        // A head with no spec skips: the changes blob is never
+        // read — its read is stubbed to fail, so a fetch of it
+        // would fail the test instead of skipping the run.
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(
+                    &[
+                        (
+                            "foo.changes",
+                            "blob",
+                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "100644",
+                        ),
+                        (
+                            "foo-2.0.tar.gz",
+                            "blob",
+                            "dddddddddddddddddddddddddddddddddddddddd",
+                            "100644",
+                        ),
+                    ],
+                    false,
+                ),
+            )
+            .with_get_error(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                ),
+                ErrorKind::ServerError,
+            );
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap();
+        assert!(!view.has_spec());
+        assert_eq!(view.package.names(), vec!["foo-2.0.tar.gz", "foo.changes"]);
+        assert_eq!(view.committed.md5("foo.changes").unwrap(), None);
+    }
+
+    #[test]
+    fn build_fetches_changes_blob_for_a_base_with_no_spec() {
+        // A base with no spec is comparison input, not a skip:
+        // its changes blob is fetched even though the head side
+        // would skip the same listing — otherwise the registry
+        // would compare against an empty changelog.
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(
+                    &[
+                        (
+                            "foo.changes",
+                            "blob",
+                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "100644",
+                        ),
+                        (
+                            "foo-2.0.tar.gz",
+                            "blob",
+                            "dddddddddddddddddddddddddddddddddddddddd",
+                            "100644",
+                        ),
+                    ],
+                    false,
+                ),
+            )
+            .with_get(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                ),
+                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+            );
+        let view = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, false).unwrap();
+        assert!(!view.has_spec());
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.changes")
+                .map(|(_, content)| content.as_str()),
+            Some(CHANGES)
+        );
+        assert!(view.committed.md5("foo.changes").unwrap().is_some());
+    }
+
+    #[test]
+    fn build_listing_reads_no_blob() {
+        // The listing view classifies without reading a blob: the
+        // spec blob is stubbed to fail, so a read of it would fail
+        // the test — the caller fetches blobs only after both
+        // sides are classified as proceeding.
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(
+                    &[
+                        (
+                            "foo.spec",
+                            "blob",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "100644",
+                        ),
+                        (
+                            "foo.changes",
+                            "blob",
+                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "100644",
+                        ),
+                    ],
+                    false,
+                ),
+            )
+            .with_get_error(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ),
+                ErrorKind::ServerError,
+            );
+        let view =
+            GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
+                .unwrap();
+        assert!(view.has_spec());
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.spec")
+                .map(|(_, content)| content.as_str()),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn fetch_blobs_fills_a_listing() {
+        // The listing carries names only; fetching fills the
+        // spec/changes contents and the committed md5s, so the
+        // view the registry reads is the full one.
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(
+                    &[
+                        (
+                            "foo.spec",
+                            "blob",
+                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "100644",
+                        ),
+                        (
+                            "foo.changes",
+                            "blob",
+                            "cccccccccccccccccccccccccccccccccccccccc",
+                            "100644",
+                        ),
+                    ],
+                    false,
+                ),
+            )
+            .with_get(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ),
+                &blob_json("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SPEC),
+            )
+            .with_get(
+                &blob_url(
+                    "openSUSE",
+                    "geectl",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                ),
+                &blob_json("cccccccccccccccccccccccccccccccccccccccc", CHANGES),
+            );
+        let mut view =
+            GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
+                .unwrap();
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.spec")
+                .map(|(_, content)| content.as_str()),
+            Some("")
+        );
+        view.fetch_blobs(&client(&http), "openSUSE", "geectl")
+            .unwrap();
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.spec")
+                .map(|(_, content)| content.as_str()),
+            Some(SPEC)
+        );
+        assert!(view.committed.md5("foo.spec").unwrap().is_some());
     }
 }
