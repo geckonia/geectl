@@ -525,7 +525,7 @@ impl PackageSnapshot {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(named_read_error(&file_name, e)),
                 }
                 String::new()
             };
@@ -6171,7 +6171,14 @@ mod tests {
         )
         .unwrap();
         let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert!(err.to_string().contains("loop.tar.gz"), "{err}");
+        let named = err
+            .get_ref()
+            .expect("failure carries its cause")
+            .downcast_ref::<NamedReadError>()
+            .expect("cause is the named read error");
+        assert_eq!(named.file_name, "loop.tar.gz");
+        assert_eq!(named.source.raw_os_error(), Some(libc::ELOOP));
     }
 
     #[test]
