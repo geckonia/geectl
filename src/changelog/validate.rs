@@ -155,22 +155,48 @@ fn read_validator_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         .map(|(_, bytes)| bytes)
 }
 
-/// The phrase the procfs diagnostic carries for a missing
-/// procfs. `is_missing_procfs` classifies on this phrase, not on
-/// the `NotFound` kind, which a file that vanishes between the
-/// listing and the read also carries.
+/// The typed cause a failed `/proc/self/fd` listing carries
+/// for a missing procfs: `proc_fd_listing_error` wraps the
+/// listing failure in this type, and `is_missing_procfs`
+/// classifies on the type, not on the `NotFound` kind — a file
+/// that vanishes between the listing and the read also fails
+/// with `NotFound` — and not on the rendered diagnostic, so
+/// rewording the message, or a message that happens to mention
+/// procfs, cannot change the classification.
+#[derive(Debug)]
 #[cfg(target_os = "linux")]
-const MISSING_PROCFS_MARKER: &str = "needs procfs mounted at /proc";
+struct MissingProcfs {
+    proc_dir: String,
+    source: std::io::Error,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for MissingProcfs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot list directory through {}: the snapshot read resolves the listing against the opened directory handle, which needs procfs mounted at /proc ({})",
+            self.proc_dir, self.source
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for MissingProcfs {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 /// Whether this read failure is a missing procfs, as reported by
-/// `proc_fd_listing_error`: the `NotFound` kind alone does not say
-/// so, so the caller classifies on the diagnostic phrase the
-/// listing error carries. False on platforms without the procfs
-/// listing, where the snapshot read never produces this failure.
+/// `proc_fd_listing_error`: the caller classifies on the typed
+/// cause the listing error carries. False on platforms without
+/// the procfs listing, where the snapshot read never produces
+/// this failure.
 pub(crate) fn is_missing_procfs(e: &std::io::Error) -> bool {
     #[cfg(target_os = "linux")]
     {
-        e.kind() == std::io::ErrorKind::NotFound && e.to_string().contains(MISSING_PROCFS_MARKER)
+        e.get_ref().is_some_and(|cause| cause.is::<MissingProcfs>())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -195,9 +221,10 @@ pub(crate) fn proc_fd_listing_error(proc_dir: &str, e: std::io::Error) -> std::i
     if e.kind() == std::io::ErrorKind::NotFound {
         std::io::Error::new(
             e.kind(),
-            format!(
-                "cannot list directory through {proc_dir}: the snapshot read resolves the listing against the opened directory handle, which {MISSING_PROCFS_MARKER} ({e})"
-            ),
+            MissingProcfs {
+                proc_dir: proc_dir.to_string(),
+                source: e,
+            },
         )
     } else {
         e
@@ -5670,6 +5697,29 @@ mod tests {
         symlink(dir.path().join("gone.spec"), dir.path().join("foo.spec")).unwrap();
         let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn missing_procfs_classifies_on_the_typed_cause_not_the_message() {
+        // The classification rides on the typed cause the listing
+        // error carries: a plain `NotFound` is not a missing
+        // procfs even when its message mentions procfs, and the
+        // listing error is one even though its kind is the same
+        // `NotFound` a vanished file carries.
+        let listed = proc_fd_listing_error(
+            "/proc/self/fd/3",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
+        );
+        assert!(is_missing_procfs(&listed));
+        let spoof = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "needs procfs mounted at /proc",
+        );
+        assert!(!is_missing_procfs(&spoof));
+        let vanished =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory");
+        assert!(!is_missing_procfs(&vanished));
     }
 
     #[test]
