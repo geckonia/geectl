@@ -571,12 +571,21 @@ pub struct GiteaTree {
     /// a response that omits it must fail the parse rather than
     /// read a cut listing as complete.
     pub truncated: bool,
+}
+
+/// A lenient tree listing with the local reason it stopped short.
+/// [`repo_tree_all_with_reason`] returns this; the plain
+/// [`GiteaTree`] stays the public tree shape — pagination metadata
+/// never becomes part of it — so existing struct literals and
+/// exhaustive destructuring keep compiling. The reason is `None`
+/// when the server cut the listing itself or the listing is
+/// complete: no local cause was recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiteaTreeWithReason {
+    /// The listing itself: the verified entries read so far.
+    pub tree: GiteaTree,
     /// Why the listing is truncated, when the lenient paginated
-    /// read stopped it locally. `None` when the server cut the
-    /// listing itself or the listing is complete: no local cause
-    /// was recorded. Local only, never parsed from the server —
-    /// the server never sends it.
-    #[serde(skip)]
+    /// read stopped it locally.
     pub truncated_reason: Option<TruncationReason>,
 }
 
@@ -611,7 +620,6 @@ impl GiteaTreePage {
             sha: self.sha,
             entries: self.entries,
             truncated: self.truncated,
-            truncated_reason: None,
         }
     }
 }
@@ -4096,9 +4104,10 @@ impl<'a> GiteaClient<'a> {
     /// supplies more entries than its advertised total is
     /// malformed and fails in both modes instead: the count
     /// is validated before anything from the page is
-    /// retained. The returned tree names why it stopped in
-    /// `truncated_reason`, so a failed fetch reads differently
-    /// from the page cap. Callers that must judge
+    /// retained. Callers that need to know why a truncated
+    /// listing stopped use [`repo_tree_all_with_reason`], which
+    /// returns the reason alongside the tree; the plain tree
+    /// carries no pagination metadata. Callers that must judge
     /// the whole tree use [`repo_tree_complete`] instead, which
     /// errors rather than returning a partial listing.
     pub fn repo_tree_all(
@@ -4108,6 +4117,23 @@ impl<'a> GiteaClient<'a> {
         sha: &str,
         recursive: bool,
     ) -> Result<GiteaTree, GeectlError> {
+        Ok(self
+            .repo_tree_paged(owner, repo, sha, recursive, false)?
+            .tree)
+    }
+
+    /// List a repository tree, with the reason a truncated
+    /// listing stopped: like [`repo_tree_all`], but the returned
+    /// [`GiteaTreeWithReason`] also names why the read stopped —
+    /// a failed fetch reads differently from the page cap — while
+    /// the tree itself keeps the public shape.
+    pub fn repo_tree_all_with_reason(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        recursive: bool,
+    ) -> Result<GiteaTreeWithReason, GeectlError> {
         self.repo_tree_paged(owner, repo, sha, recursive, false)
     }
 
@@ -4128,11 +4154,14 @@ impl<'a> GiteaClient<'a> {
         sha: &str,
         recursive: bool,
     ) -> Result<GiteaTree, GeectlError> {
-        self.repo_tree_paged(owner, repo, sha, recursive, true)
+        Ok(self
+            .repo_tree_paged(owner, repo, sha, recursive, true)?
+            .tree)
     }
 
-    /// The paged tree read behind [`repo_tree_all`] and
-    /// [`repo_tree_complete`]: page one, then each following page
+    /// The paged tree read behind [`repo_tree_all`],
+    /// [`repo_tree_all_with_reason`] and [`repo_tree_complete`]:
+    /// page one, then each following page
     /// while the server says `truncated`. `complete` is the
     /// validation path: a later-page failure, a tree SHA that
     /// changes across pages, a page whose advertised total
@@ -4158,7 +4187,7 @@ impl<'a> GiteaClient<'a> {
         sha: &str,
         recursive: bool,
         complete: bool,
-    ) -> Result<GiteaTree, GeectlError> {
+    ) -> Result<GiteaTreeWithReason, GeectlError> {
         Self::validate_tree_args(owner, repo, sha)?;
         let mut page: u32 = 1;
         let mut tree = self.repo_tree_page(owner, repo, sha, recursive, page)?;
@@ -4214,10 +4243,12 @@ impl<'a> GiteaClient<'a> {
                     ));
                 }
                 entries.truncate(index);
-                return Ok(GiteaTree {
-                    sha: tree_sha,
-                    entries,
-                    truncated: true,
+                return Ok(GiteaTreeWithReason {
+                    tree: GiteaTree {
+                        sha: tree_sha,
+                        entries,
+                        truncated: true,
+                    },
                     truncated_reason: Some(TruncationReason::RepeatedPath { page: 1 }),
                 });
             }
@@ -4237,10 +4268,12 @@ impl<'a> GiteaClient<'a> {
                         ),
                     ));
                 }
-                return Ok(GiteaTree {
-                    sha: tree_sha,
-                    entries,
-                    truncated: true,
+                return Ok(GiteaTreeWithReason {
+                    tree: GiteaTree {
+                        sha: tree_sha,
+                        entries,
+                        truncated: true,
+                    },
                     truncated_reason: Some(TruncationReason::PageBound { page }),
                 });
             }
@@ -4248,10 +4281,12 @@ impl<'a> GiteaClient<'a> {
             let next = match self.repo_tree_page(owner, repo, sha, recursive, page) {
                 Ok(next) => next,
                 Err(err) if !complete => {
-                    return Ok(GiteaTree {
-                        sha: tree_sha,
-                        entries,
-                        truncated: true,
+                    return Ok(GiteaTreeWithReason {
+                        tree: GiteaTree {
+                            sha: tree_sha,
+                            entries,
+                            truncated: true,
+                        },
                         truncated_reason: Some(TruncationReason::PageFetchFailed {
                             page,
                             kind: err.kind(),
@@ -4277,10 +4312,12 @@ impl<'a> GiteaClient<'a> {
                         ),
                     ));
                 }
-                return Ok(GiteaTree {
-                    sha: tree_sha,
-                    entries,
-                    truncated: true,
+                return Ok(GiteaTreeWithReason {
+                    tree: GiteaTree {
+                        sha: tree_sha,
+                        entries,
+                        truncated: true,
+                    },
                     truncated_reason: Some(TruncationReason::TreeChanged { page }),
                 });
             }
@@ -4301,10 +4338,12 @@ impl<'a> GiteaClient<'a> {
                                 ),
                             ));
                         }
-                        return Ok(GiteaTree {
-                            sha: tree_sha,
-                            entries,
-                            truncated: true,
+                        return Ok(GiteaTreeWithReason {
+                            tree: GiteaTree {
+                                sha: tree_sha,
+                                entries,
+                                truncated: true,
+                            },
                             truncated_reason: Some(TruncationReason::TotalMismatch { page }),
                         });
                     }
@@ -4323,10 +4362,12 @@ impl<'a> GiteaClient<'a> {
                             ),
                         ));
                     }
-                    return Ok(GiteaTree {
-                        sha: tree_sha,
-                        entries,
-                        truncated: true,
+                    return Ok(GiteaTreeWithReason {
+                        tree: GiteaTree {
+                            sha: tree_sha,
+                            entries,
+                            truncated: true,
+                        },
                         truncated_reason: Some(TruncationReason::RepeatedPath { page }),
                     });
                 }
@@ -4341,10 +4382,12 @@ impl<'a> GiteaClient<'a> {
                             ),
                         ));
                     }
-                    return Ok(GiteaTree {
-                        sha: tree_sha,
-                        entries,
-                        truncated: true,
+                    return Ok(GiteaTreeWithReason {
+                        tree: GiteaTree {
+                            sha: tree_sha,
+                            entries,
+                            truncated: true,
+                        },
                         truncated_reason: Some(TruncationReason::PastTotal { page }),
                     });
                 }
@@ -4377,18 +4420,22 @@ impl<'a> GiteaClient<'a> {
                         ),
                     ));
                 }
-                return Ok(GiteaTree {
-                    sha: tree_sha,
-                    entries,
-                    truncated: true,
+                return Ok(GiteaTreeWithReason {
+                    tree: GiteaTree {
+                        sha: tree_sha,
+                        entries,
+                        truncated: true,
+                    },
                     truncated_reason: Some(TruncationReason::ShortListing { page }),
                 });
             }
         }
-        Ok(GiteaTree {
-            sha: tree_sha,
-            entries,
-            truncated: false,
+        Ok(GiteaTreeWithReason {
+            tree: GiteaTree {
+                sha: tree_sha,
+                entries,
+                truncated: false,
+            },
             truncated_reason: None,
         })
     }
@@ -10111,13 +10158,13 @@ mod tests {
                 ),
                 r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{"path": "extra", "mode": "100644", "type": "blob", "size": 1, "sha": "e9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd"}], "truncated": false}"#,
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(!tree.truncated);
-        assert_eq!(tree.truncated_reason, None);
-        assert_eq!(tree.entries.len(), 4);
-        assert_eq!(tree.entries[3].path, "extra");
+        assert!(!listing.tree.truncated);
+        assert_eq!(listing.truncated_reason, None);
+        assert_eq!(listing.tree.entries.len(), 4);
+        assert_eq!(listing.tree.entries[3].path, "extra");
     }
 
     #[test]
@@ -10140,15 +10187,15 @@ mod tests {
             );
             http = http.with_get(&url, &body);
         }
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::PageBound { page: 10 })
         );
-        assert_eq!(tree.entries.len(), 10);
+        assert_eq!(listing.tree.entries.len(), 10);
         assert_eq!(http.get_calls().len(), 10);
     }
 
@@ -10221,19 +10268,19 @@ mod tests {
                 ),
                 ErrorKind::ServerError,
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::PageFetchFailed {
                 page: 2,
                 kind: ErrorKind::ServerError
             })
         );
-        assert_eq!(tree.entries.len(), 3);
-        assert_eq!(tree.entries[0].path, ".gitea");
+        assert_eq!(listing.tree.entries.len(), 3);
+        assert_eq!(listing.tree.entries[0].path, ".gitea");
     }
 
     #[test]
@@ -10254,13 +10301,13 @@ mod tests {
                 ),
                 ErrorKind::AuthFailed,
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
-        assert_eq!(tree.entries.len(), 3);
+        assert!(listing.tree.truncated);
+        assert_eq!(listing.tree.entries.len(), 3);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::PageFetchFailed {
                 page: 2,
                 kind: ErrorKind::AuthFailed
@@ -10308,16 +10355,16 @@ mod tests {
                 ),
                 r#"{"sha": "a0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [], "truncated": false}"#,
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::TreeChanged { page: 2 })
         );
-        assert_eq!(tree.entries.len(), 3);
-        assert_eq!(tree.entries[0].path, ".gitea");
+        assert_eq!(listing.tree.entries.len(), 3);
+        assert_eq!(listing.tree.entries[0].path, ".gitea");
     }
 
     /// A git-tree JSON body with `count` entries and, when
@@ -10382,7 +10429,7 @@ mod tests {
     #[test]
     fn repo_tree_all_returns_a_short_listing_flagged_truncated() {
         // The same short listing, leniently: the entries so far
-        // return with `truncated` set, never as a complete tree.
+        // return with `truncated` set, never as a complete listing.
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new()
             .with_get(
@@ -10395,15 +10442,15 @@ mod tests {
                 ),
                 &tree_page_json(0, 0, false, Some(4)),
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::ShortListing { page: 2 })
         );
-        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(listing.tree.entries.len(), 3);
         assert_eq!(http.get_calls().len(), 2);
     }
 
@@ -10496,15 +10543,15 @@ mod tests {
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
             &tree_page_json(0, 1, false, Some(3)),
         );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::ShortListing { page: 1 })
         );
-        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(listing.tree.entries.len(), 1);
         assert_eq!(http.get_calls().len(), 1);
     }
 
@@ -10621,15 +10668,16 @@ mod tests {
                 ),
                 &tree_page_json(0, 0, false, Some(3)),
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::TotalMismatch { page: 2 })
         );
-        let paths: Vec<&str> = tree
+        let paths: Vec<&str> = listing
+            .tree
             .entries
             .iter()
             .map(|entry| entry.path.as_str())
@@ -10683,15 +10731,16 @@ mod tests {
                 ),
                 &tree_page_json(2, 1, false, Some(4)),
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::RepeatedPath { page: 2 })
         );
-        let paths: Vec<&str> = tree
+        let paths: Vec<&str> = listing
+            .tree
             .entries
             .iter()
             .map(|entry| entry.path.as_str())
@@ -10745,15 +10794,15 @@ mod tests {
                 ),
                 &tree_page_json(3, 2, false, Some(4)),
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::PastTotal { page: 2 })
         );
-        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(listing.tree.entries.len(), 3);
         assert_eq!(http.get_calls().len(), 2);
     }
 
@@ -10788,16 +10837,16 @@ mod tests {
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
             &body,
         );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::RepeatedPath { page: 1 })
         );
-        assert_eq!(tree.entries.len(), 1);
-        assert_eq!(tree.entries[0].path, "e0");
+        assert_eq!(listing.tree.entries.len(), 1);
+        assert_eq!(listing.tree.entries[0].path, "e0");
         assert_eq!(http.get_calls().len(), 1);
     }
 
@@ -10847,15 +10896,15 @@ mod tests {
                 ),
                 &page_two,
             );
-        let tree = client(&http)
-            .repo_tree_all("openSUSE", "Leap", sha, false)
+        let listing = client(&http)
+            .repo_tree_all_with_reason("openSUSE", "Leap", sha, false)
             .unwrap();
-        assert!(tree.truncated);
+        assert!(listing.tree.truncated);
         assert_eq!(
-            tree.truncated_reason,
+            listing.truncated_reason,
             Some(TruncationReason::RepeatedPath { page: 2 })
         );
-        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(listing.tree.entries.len(), 3);
         assert_eq!(http.get_calls().len(), 2);
     }
 

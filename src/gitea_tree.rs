@@ -1443,6 +1443,98 @@ mod tests {
     }
 
     #[test]
+    fn fetch_blobs_keeps_pending_after_a_budget_refusal() {
+        // A blob that would push the view past the content
+        // budget refuses instead of accumulating — and the
+        // pending list stays intact, so a second call re-attempts
+        // the fetch instead of returning success over an
+        // unfetched view.
+        let blob_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let big = vec![b'x'; MAX_TREE_CONTENT_BYTES + 1];
+        let http = FakeHttp::new()
+            .with_get(
+                &tree_url("openSUSE", "geectl"),
+                &tree_json(&[("foo.spec", "blob", blob_sha, "100644")], false),
+            )
+            .with_get(
+                &blob_url("openSUSE", "geectl", blob_sha),
+                &blob_bytes_json(blob_sha, &big),
+            );
+        let mut view =
+            GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
+                .unwrap();
+        let err = view
+            .fetch_blobs(&client(&http), "openSUSE", "geectl")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("past the 10485760-byte budget"),
+            "{err}"
+        );
+        assert_eq!(view.pending.len(), 1);
+        // The retry refuses again: the pending list is intact,
+        // so the second call re-attempts the fetch instead of
+        // returning success.
+        let err = view
+            .fetch_blobs(&client(&http), "openSUSE", "geectl")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(view.pending.len(), 1);
+        assert_eq!(
+            view.package
+                .files()
+                .iter()
+                .find(|(name, _)| name == "foo.spec")
+                .map(|(_, content)| content.as_str()),
+            Some("")
+        );
+        assert_eq!(http.get_calls().len(), 3, "1 tree + 2 blob GETs");
+    }
+
+    #[test]
+    fn fetch_blobs_keeps_pending_after_a_count_refusal() {
+        // 65 spec files at the package root: past the blob-read
+        // limit, so the fetch refuses before reading any blob —
+        // and the pending list stays intact, so a retry refuses
+        // again instead of returning success over an unfetched
+        // view.
+        let owned: Vec<(String, String, String, String)> = (0..65)
+            .map(|i| {
+                (
+                    format!("spec{i:02}.spec"),
+                    "blob".to_string(),
+                    format!("{i:040x}"),
+                    "100644".to_string(),
+                )
+            })
+            .collect();
+        let entries: Vec<(&str, &str, &str, &str)> = owned
+            .iter()
+            .map(|(path, entry_type, sha, mode)| {
+                (
+                    path.as_str(),
+                    entry_type.as_str(),
+                    sha.as_str(),
+                    mode.as_str(),
+                )
+            })
+            .collect();
+        let http =
+            FakeHttp::new().with_get(&tree_url("openSUSE", "geectl"), &tree_json(&entries, false));
+        let mut view =
+            GiteaTreeView::build_listing(&client(&http), "openSUSE", "geectl", HEAD_SHA, None)
+                .unwrap();
+        assert_eq!(view.pending.len(), 65);
+        let err = view
+            .fetch_blobs(&client(&http), "openSUSE", "geectl")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("64-blob read limit"), "{err}");
+        assert_eq!(view.pending.len(), 65);
+        assert_eq!(http.get_calls().len(), 1, "no blob read runs");
+    }
+
+    #[test]
     fn content_budget_refuses_past_the_budget() {
         let mut budget = ContentBudget::new();
         budget.charge("a.spec", MAX_TREE_CONTENT_BYTES - 1).unwrap();

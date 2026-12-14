@@ -826,14 +826,15 @@ pub fn run_gitea(
             // The listing command shows the whole tree: it opts
             // into the paginated read, while the library call
             // stays page one.
-            let tree = client.repo_tree_all(&owner, &repo, &sha, recursive)?;
+            let listing = client.repo_tree_all_with_reason(&owner, &repo, &sha, recursive)?;
+            let tree = &listing.tree;
             let payload = json!({
                 "owner": owner,
                 "repo": repo,
                 "sha": sha,
                 "tree_sha": tree.sha,
                 "truncated": tree.truncated,
-                "truncated_reason": truncation_reason_json(tree.truncated_reason.as_ref()),
+                "truncated_reason": truncation_reason_json(listing.truncated_reason.as_ref()),
                 "recursive": recursive,
                 "entries": tree
                     .entries
@@ -843,7 +844,10 @@ pub fn run_gitea(
             });
             Ok((
                 payload,
-                with_header(&format!("owner: {owner} repo: {repo}"), render_tree(&tree)?),
+                with_header(
+                    &format!("owner: {owner} repo: {repo}"),
+                    render_tree(tree, listing.truncated_reason.as_ref())?,
+                ),
             ))
         }
         GiteaCommand::CommitStatuses { owner, repo, sha } => {
@@ -2273,10 +2277,10 @@ fn truncation_reason_json(reason: Option<&TruncationReason>) -> Value {
 /// entry SHAs are server free text: terminal controls are stripped
 /// at the render, leaving a marker where characters were removed,
 /// and newlines are flattened — the table needs one line per entry.
-fn render_tree(tree: &GiteaTree) -> Result<String, GeectlError> {
+fn render_tree(tree: &GiteaTree, reason: Option<&TruncationReason>) -> Result<String, GeectlError> {
     let mut text = format!("tree: {}", tree.sha);
     if tree.truncated {
-        match &tree.truncated_reason {
+        match reason {
             Some(reason) => text.push_str(&format!("\ntruncated: yes ({})", reason.describe())),
             None => text.push_str("\ntruncated: yes"),
         }
@@ -5609,7 +5613,6 @@ mod tests {
                 },
             ],
             truncated: false,
-            truncated_reason: None,
         }
     }
 
@@ -5645,7 +5648,7 @@ mod tests {
         let tree = tree_fixture();
         let text = with_header(
             "owner: openSUSE repo: Leap",
-            render_tree(&tree).expect("table renders"),
+            render_tree(&tree, None).expect("table renders"),
         );
         assert_eq!(
             text,
@@ -5657,7 +5660,7 @@ mod tests {
     fn repo_tree_text_marks_a_truncated_listing() {
         let mut tree = tree_fixture();
         tree.truncated = true;
-        let text = render_tree(&tree).expect("table renders");
+        let text = render_tree(&tree, None).expect("table renders");
         assert!(text.contains("truncated: yes"));
         assert!(
             text.contains("tree: d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d")
@@ -5668,11 +5671,14 @@ mod tests {
     fn repo_tree_text_names_the_truncation_reason() {
         let mut tree = tree_fixture();
         tree.truncated = true;
-        tree.truncated_reason = Some(TruncationReason::PageFetchFailed {
-            page: 2,
-            kind: ErrorKind::ServerError,
-        });
-        let text = render_tree(&tree).expect("table renders");
+        let text = render_tree(
+            &tree,
+            Some(&TruncationReason::PageFetchFailed {
+                page: 2,
+                kind: ErrorKind::ServerError,
+            }),
+        )
+        .expect("table renders");
         assert!(text.contains("truncated: yes (page 2 fetch failed: server_error)"));
     }
 
@@ -5698,10 +5704,9 @@ mod tests {
             sha: "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d".to_string(),
             entries: vec![],
             truncated: false,
-            truncated_reason: None,
         };
         assert_eq!(
-            render_tree(&tree).expect("table renders"),
+            render_tree(&tree, None).expect("table renders"),
             "tree: d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d\nno entries"
         );
     }
@@ -5719,9 +5724,8 @@ mod tests {
                     .to_string(),
             }],
             truncated: false,
-            truncated_reason: None,
         };
-        let text = render_tree(&tree).expect("table renders");
+        let text = render_tree(&tree, None).expect("table renders");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
         assert!(text.contains("a\u{2026}red x"));
         assert!(text.contains("10 0\u{2026}644"));
