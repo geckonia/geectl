@@ -1698,8 +1698,8 @@ remediation: record the devel project first: geectl request file-change-devel"
     static IMPORT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A scratch directory under the system temp dir, removed on
-    /// drop. The counter keeps parallel tests in one process apart.
-    struct ImportTempDir(std::path::PathBuf);
+    /// drop unless kept. The counter keeps parallel tests in one process apart.
+    struct ImportTempDir(std::path::PathBuf, std::sync::atomic::AtomicBool);
 
     impl ImportTempDir {
         fn new(tag: &str) -> Self {
@@ -1711,13 +1711,23 @@ remediation: record the devel project first: geectl request file-change-devel"
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            ImportTempDir(dir)
+            ImportTempDir(dir, std::sync::atomic::AtomicBool::new(false))
+        }
+
+        /// Keep the directory: the guard drops without deleting
+        /// it. A fake home published through `HOME` must be
+        /// retained: a git child may still hold the path after
+        /// the test ends.
+        fn keep(&self) {
+            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     impl Drop for ImportTempDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if !self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
     }
 
@@ -1748,6 +1758,7 @@ remediation: record the devel project first: geectl request file-change-devel"
     /// at the temp dir, `HOME` at a temp home with no config, so
     /// the import reads and writes only the scratch config.
     fn guard_import_config(dir: &ImportTempDir) -> (RestoreVar, RestoreVar) {
+        dir.keep();
         let home = dir.0.join("home");
         std::fs::create_dir_all(&home).unwrap();
         (

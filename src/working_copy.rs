@@ -26941,21 +26941,36 @@ mod tests {
     /// config location) at a fake home for the rest of the test,
     /// restoring both on drop.
     ///
-    /// A fake home holding a readable file (a `.gitconfig`, an
-    /// excludes file) must be kept (see `TempDirGuard::keep`),
-    /// never deleted: a concurrent git subprocess may still hold
-    /// the redirected HOME and read the file, and on Windows
-    /// reading a half-deleted file fails the gate. An empty fake
-    /// home holds no file a stale git could half-read, so
-    /// dropping it while `HOME` still points at it is safe. A
-    /// populated home goes through `populated_home_guard`, which
-    /// keeps before publishing; this helper is for empty homes.
+    /// The home is retained, empty or not: any git child may
+    /// have inherited the path through process `HOME`, and git
+    /// fails its config read if the directory disappears, even
+    /// when it holds no file. A populated home goes through
+    /// `populated_home_guard`, which also keeps before
+    /// publishing; this helper is for empty homes.
     fn guard_home(home: &TempDirGuard) -> (RestoreVar, RestoreVar) {
+        home.keep();
         let xdg = home.path.join("xdg");
         (
             RestoreVar::set("HOME", home.path.to_str().unwrap()),
             RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
         )
+    }
+
+    #[test]
+    fn guard_home_keeps_the_published_home_after_teardown() {
+        // A home published through process HOME is never
+        // deleted: any git child may have inherited the path,
+        // and git fails its config read if the directory
+        // disappears, empty or not.
+        let kept = {
+            let home = TempDirGuard::new("git-guard-home-kept");
+            let _guards = guard_home(&home);
+            home.path.clone()
+        };
+        assert!(
+            kept.exists(),
+            "published home {kept:?} must survive teardown"
+        );
     }
 
     #[test]

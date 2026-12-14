@@ -636,6 +636,7 @@ pass = fake-password-9ZQ4
         use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TestTempDir::new("broken-default");
+        home.keep();
         let xdg = home.0.join("xdg");
         let default = xdg.join("osc").join("oscrc");
         std::fs::create_dir_all(default.parent().unwrap()).unwrap();
@@ -738,6 +739,7 @@ pass = fake-password-9ZQ4
         use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TestTempDir::new("default");
+        home.keep();
         let xdg = home.0.join("xdg");
         let default = xdg.join("osc").join("oscrc");
         std::fs::create_dir_all(default.parent().unwrap()).unwrap();
@@ -753,6 +755,7 @@ pass = fake-password-9ZQ4
         use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TestTempDir::new("legacy");
+        home.keep();
         let legacy = home.0.join(".oscrc");
         std::fs::write(&legacy, "[general]\n").unwrap();
         let _home = RestoreVar::set("HOME", home.0.to_str().unwrap());
@@ -765,6 +768,7 @@ pass = fake-password-9ZQ4
         use crate::obs::test_support::{RestoreVar, TestTempDir, HOME_ENV_LOCK};
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TestTempDir::new("neither");
+        home.keep();
         let xdg = home.0.join("xdg");
         std::fs::create_dir_all(&xdg).unwrap();
         let _home = RestoreVar::set("HOME", home.0.to_str().unwrap());
