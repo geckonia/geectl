@@ -861,6 +861,16 @@ pub struct PublishedBinary {
     pub arch: String,
 }
 
+impl PublishedBinary {
+    /// Whether this entry is an installable binary: a `src` or
+    /// `nosrc` entry is a source RPM, not an installable binary.
+    /// OBS's publisher treats both `src` and `nosrc` as source RPMs,
+    /// so neither resolves a dependency on a published binary.
+    pub fn is_installable(&self) -> bool {
+        self.arch != "src" && self.arch != "nosrc"
+    }
+}
+
 /// A package's recorded devel project and package, with the index
 /// that answered: the OBS package meta, or the Factory
 /// devel-packages file when the meta records no devel.
