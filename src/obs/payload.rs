@@ -5379,10 +5379,16 @@ impl<'a> SrFiling<'a> {
             .collect();
         specs.sort_unstable();
         let revision = if expanded {
-            listing
-                .srcmd5
-                .as_ref()
-                .and_then(|md5| RevisionSpec::parse(md5).ok())
+            match listing.srcmd5.as_deref().map(RevisionSpec::parse) {
+                Some(Ok(revision)) => Some(revision),
+                Some(Err(err)) => {
+                    self.debug.emit(&format!(
+                        "decision: expanded listing of {project}/{package} carries an unparsable srcmd5 ({err}); reading the expanded specs unpinned"
+                    ));
+                    None
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -5433,7 +5439,7 @@ impl<'a> SrFiling<'a> {
             Ok(listing) => listing,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 self.debug.emit(&format!(
-                    "decision: cannot list the specs of {project}/{package} to union them ({err}); checking the already-read spec alone"
+                    "decision: cannot list the specs of {project}/{package} ({err}); checking the already-read spec alone"
                 ));
                 return Ok(None);
             }
@@ -5446,14 +5452,13 @@ impl<'a> SrFiling<'a> {
 
     /// Union the package's other listed specs into `info`:
     /// every `*.spec` in the given listing except the ones
-    /// already read. The listing is the effective one — the
-    /// plain listing, or the expanded listing when the package
-    /// is linked and the link resolves — so a dep carried only
-    /// by a second spec counts on either side of the
-    /// comparison. A listed spec that 404s is skipped — the
-    /// listing advertised it, but it is gone — and a read
-    /// failure other than a missing file propagates, like the
-    /// primary read.
+    /// already read. The listing is the plain listing and the
+    /// reads are plain reads — this runs only where the plain
+    /// listing is the effective file set — so a dep carried
+    /// only by a second spec counts. A listed spec that 404s
+    /// is skipped — the listing advertised it, but it is gone
+    /// — and a read failure other than a missing file
+    /// propagates, like the primary read.
     fn union_listed_specs(
         &self,
         project: &str,
