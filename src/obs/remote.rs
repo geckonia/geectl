@@ -18853,6 +18853,29 @@ mod tests {
     }
 
     #[test]
+    fn search_published_binaries_limited_numeric_form_without_installable_row_is_an_error() {
+        // The server truncated the result set with the numeric
+        // `limited="1"` form and the one returned row is a `src`
+        // entry: the response is incomplete and confirms no
+        // installable binary, so the lookup fails instead of
+        // reporting absence.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"1\" limited=\"1\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("incomplete"),
+            "a limited response without an installable binary fails as incomplete: {}",
+            err.context
+        );
+    }
+
+    #[test]
     fn search_published_binaries_limited_response_with_installable_row_returns_the_rows() {
         // The server truncated the result set (`limited`), but the
         // returned row is an installable x86_64 binary: the lookup
