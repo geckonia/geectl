@@ -1355,6 +1355,12 @@ pub struct PullRequestSearch {
     /// server filters review requests for the authenticated user
     /// only); on OBS an open review addressed to the login.
     pub reviewer: Option<String>,
+    /// Only pull requests with an open review addressed to one of
+    /// these groups, when non-empty. OBS only: the Gitea arm has
+    /// no group filter, so a group filter with backend gitea — or
+    /// unscoped with a Gitea client present — is refused naming
+    /// the OBS-only spelling.
+    pub reviewer_groups: Vec<String>,
     /// Only this Gitea repo, when set; needs the Gitea backend.
     pub repo: Option<(String, String)>,
 }
@@ -1372,6 +1378,12 @@ impl PullRequestSearch {
             return Err(GeectlError::new(
                 ErrorKind::UnsupportedFlagForBackend,
                 "a repo-scoped search needs backend gitea: the OBS arm has no repo to scope to",
+            ));
+        }
+        if !self.reviewer_groups.is_empty() && self.backend == Some(PullRequestBackend::Gitea) {
+            return Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                "a group-reviewer search needs backend obs: the Gitea arm cannot filter by group — Gitea filters review requests for the token owner only; pass --backend obs to search OBS only",
             ));
         }
         Ok(())
@@ -1993,6 +2005,16 @@ impl<'a> PullRequestClient<'a> {
                 }
             }
         }
+        // A group filter with no backend would fail in the Gitea
+        // arm after the OBS hits were already collected, and the
+        // error would discard them — fail fast instead, naming
+        // the OBS-only spelling, before either arm runs.
+        if query.backend.is_none() && !query.reviewer_groups.is_empty() && self.gitea.is_some() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "a group-reviewer search is OBS-only: the Gitea arm cannot filter by group; pass --backend obs to search OBS only",
+            ));
+        }
         let mut summaries = Vec::new();
         let mut searched = Vec::new();
         let mut skipped_items = Vec::new();
@@ -2013,6 +2035,9 @@ impl<'a> PullRequestClient<'a> {
                 }
                 if let Some(reviewer) = &query.reviewer {
                     search = search.reviewers(vec![reviewer.clone()]);
+                }
+                if !query.reviewer_groups.is_empty() {
+                    search = search.reviewer_groups(query.reviewer_groups.clone());
                 }
                 for request in &obs.search_requests(&search)? {
                     summaries.push(PullRequestSummary::from_obs(request)?);
@@ -14724,6 +14749,97 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let summaries = client.search(&query).unwrap().summaries;
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
+    }
+
+    #[test]
+    fn search_obs_scopes_reviewer_group_server_side() {
+        // The group filter reaches the OBS search as an open review
+        // addressed to the group; with no explicit states the
+        // default narrows to the states a request can still be
+        // reviewed in.
+        let collection = format!("<collection matches=\"1\">\n{REQUEST_XML}\n</collection>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/request?match=review%5B%40by_group%3D%27factory-maintainers%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+            &collection,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            reviewer_groups: vec!["factory-maintainers".to_string()],
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
+    }
+
+    #[test]
+    fn search_obs_scopes_reviewer_and_group_server_side() {
+        // A user and a group or-join in the one review predicate:
+        // either open review matches.
+        let collection = format!("<collection matches=\"1\">\n{REQUEST_XML}\n</collection>");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/request?match=review%5B%28%40by_user%3D%27plusky%27%20or%20%40by_group%3D%27factory-maintainers%27%29%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+            &collection,
+        );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            reviewer: Some("plusky".to_string()),
+            reviewer_groups: vec!["factory-maintainers".to_string()],
+            ..Default::default()
+        };
+        let summaries = client.search(&query).unwrap().summaries;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].reference, PullRequestRef::Obs(123));
+    }
+
+    #[test]
+    fn search_reviewer_group_needs_the_obs_backend() {
+        // The Gitea arm has no group filter, so a group filter
+        // scoped to it is refused before any arm runs; unscoped
+        // and OBS-scoped validate.
+        for backend in [None, Some(PullRequestBackend::Obs)] {
+            let query = PullRequestSearch {
+                backend,
+                reviewer_groups: vec!["factory-maintainers".to_string()],
+                ..Default::default()
+            };
+            assert!(query.validate().is_ok());
+        }
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Gitea),
+            reviewer_groups: vec!["factory-maintainers".to_string()],
+            ..Default::default()
+        };
+        let err = query
+            .validate()
+            .expect_err("a group filter on the Gitea backend must fail");
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
+        assert!(err.to_string().contains("--backend obs"));
+    }
+
+    #[test]
+    fn search_unscoped_reviewer_group_fails_fast() {
+        // An unscoped group filter fails before either arm runs:
+        // the OBS search never runs (no canned OBS response), so
+        // its hits are not collected and then discarded — the
+        // error names the OBS-only spelling instead.
+        let http = FakeHttp::new();
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let client = PullRequestClient::new(Some(&obs), Some(&gitea));
+        let query = PullRequestSearch {
+            reviewer_groups: vec!["factory-maintainers".to_string()],
+            ..Default::default()
+        };
+        let err = client
+            .search(&query)
+            .expect_err("an unscoped group filter must fail fast");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--backend obs"));
     }
 
     #[test]

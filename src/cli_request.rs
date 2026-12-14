@@ -150,9 +150,13 @@ pub enum RequestCommand {
         /// With no `--state`, only new and review requests are listed.
         #[arg(long)]
         reviewer: Vec<String>,
+        /// Only requests with an open review addressed to these groups.
+        /// With no `--state`, only new and review requests are listed.
+        #[arg(long)]
+        reviewer_group: Vec<String>,
         /// Only requests in these states. When none are given, only
         /// new, review and declined requests are listed; `--reviewer`
-        /// narrows this to new and review.
+        /// or `--reviewer-group` narrows this to new and review.
         #[arg(long, value_parser = [
             "new", "review", "accepted", "declined", "revoked", "superseded", "deleted",
         ])]
@@ -744,6 +748,7 @@ pub fn run(
             creator,
             who,
             reviewer,
+            reviewer_group,
             state,
             types,
             exclude_target_project,
@@ -772,6 +777,7 @@ pub fn run(
                 ("creator", &creator),
                 ("who", &who),
                 ("reviewer", &reviewer),
+                ("reviewer-group", &reviewer_group),
                 ("state", &state),
                 ("type", &types),
                 ("exclude-target-project", &exclude_target_project),
@@ -789,6 +795,7 @@ pub fn run(
                 creator,
                 who,
                 reviewer,
+                reviewer_group,
                 state,
                 types,
                 exclude_target_project,
@@ -832,6 +839,7 @@ pub fn run(
                 vec![],
                 project,
                 package,
+                vec![],
                 vec![],
                 vec![],
                 vec![],
@@ -1548,6 +1556,7 @@ fn build_search(
     creator: Vec<String>,
     who: Vec<String>,
     reviewer: Vec<String>,
+    reviewer_group: Vec<String>,
     state: Vec<String>,
     types: Vec<String>,
     exclude_target_project: Vec<String>,
@@ -1579,6 +1588,7 @@ fn build_search(
         .creators(creator)
         .who(who)
         .reviewers(reviewer)
+        .reviewer_groups(reviewer_group)
         .types(types)
         .exclude_target_projects(exclude_target_project)
         .with_history(with_history)
@@ -5651,6 +5661,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             false,
             false,
             None,
@@ -5662,6 +5673,7 @@ mod tests {
             assert!(expr.contains(state), "default match names {state}: {expr}");
         }
         let search = build_search(
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -5708,6 +5720,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             false,
             false,
             None,
@@ -5717,6 +5730,64 @@ mod tests {
         assert_eq!(
             search.match_expr().expect("a match builds"),
             "review[@by_user='alice' and @state='new'] and state[@name='new' or @name='review']"
+        );
+    }
+
+    #[test]
+    fn build_search_passes_reviewer_group_through() {
+        let search = build_search(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec!["factory-maintainers".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("a reviewer-group search builds");
+        assert_eq!(
+            search.match_expr().expect("a match builds"),
+            "review[@by_group='factory-maintainers' and @state='new'] and state[@name='new' or @name='review']"
+        );
+    }
+
+    #[test]
+    fn build_search_passes_reviewer_and_group_through() {
+        let search = build_search(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec!["alice".to_string()],
+            vec!["factory-maintainers".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("a reviewer-and-group search builds");
+        assert_eq!(
+            search.match_expr().expect("a match builds"),
+            "review[(@by_user='alice' or @by_group='factory-maintainers') and @state='new'] and state[@name='new' or @name='review']"
         );
     }
 
@@ -7616,6 +7687,7 @@ mod tests {
             vec![],
             vec![],
             vec![],
+            vec![],
             false,
             false,
             Some("2026-10-01".to_string()),
@@ -7637,6 +7709,7 @@ mod tests {
     #[test]
     fn build_search_refuses_a_zero_limit() {
         let err = build_search(
+            vec![],
             vec![],
             vec![],
             vec![],

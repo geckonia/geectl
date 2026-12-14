@@ -549,6 +549,13 @@ pub struct SearchArgs {
     /// open review addressed to the login.
     #[arg(long)]
     reviewer: Option<String>,
+    /// Only pull requests with an open review addressed to one of
+    /// these groups. OBS only: the Gitea arm cannot filter by
+    /// group, so with `--backend gitea` — or with no backend and
+    /// a Gitea client present — the search is refused; pass
+    /// `--backend obs` to search OBS only.
+    #[arg(long)]
+    reviewer_group: Vec<String>,
     /// Only pull requests in this Gitea repo (`owner/repo`).
     /// Requires `--backend gitea`.
     #[arg(long)]
@@ -986,18 +993,22 @@ pub fn run_pull_request_output(
                 states,
                 creator: args.creator.clone(),
                 reviewer: args.reviewer.clone(),
+                reviewer_groups: args.reviewer_group.clone(),
                 repo,
             };
             query.validate()?;
             let backend_values: Vec<String> = args.backend.clone().into_iter().collect();
             let creator_values: Vec<String> = args.creator.clone().into_iter().collect();
             let reviewer_values: Vec<String> = args.reviewer.clone().into_iter().collect();
+            let reviewer_group_values: Vec<String> =
+                args.reviewer_group.clone().into_iter().collect();
             let repo_values: Vec<String> = args.repo.clone().into_iter().collect();
             let coordinates = search_coordinates(&[
                 ("backend", &backend_values),
                 ("state", &args.state),
                 ("creator", &creator_values),
                 ("reviewer", &reviewer_values),
+                ("reviewer-group", &reviewer_group_values),
                 ("repo", &repo_values),
             ]);
             match query.backend {

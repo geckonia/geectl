@@ -58,6 +58,9 @@ on Gitea. `--state` takes `PullRequestStatus` names. `--creator` filters by
 author; on the Gitea arm the filter runs server-side (`created_by`), with
 a client-side retain as a backstop. `--reviewer` filters by review
 requested of the token owner's login, server-side (`review_requested`).
+`--reviewer-group` filters by an open review addressed to a group, OBS
+only — the Gitea arm has no group filter, so a group filter with
+`--backend gitea`, or unscoped with a Gitea client present, is refused.
 `--repo` scopes the Gitea arm to one repo; otherwise the Gitea arm uses
 the global search.
 

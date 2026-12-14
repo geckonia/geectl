@@ -832,7 +832,8 @@ complete -c geectl -n "__fish_geectl_using_subcommand request; and __fish_seen_s
 complete -c geectl -n "__fish_geectl_using_subcommand request; and __fish_seen_subcommand_from search" -l creator -d 'Only requests filed by these users' -r
 complete -c geectl -n "__fish_geectl_using_subcommand request; and __fish_seen_subcommand_from search" -l who -d 'Only requests involving these users' -r
 complete -c geectl -n "__fish_geectl_using_subcommand request; and __fish_seen_subcommand_from search" -l reviewer -d 'Only requests with an open review addressed to these users. With no `--state`, only new and review requests are listed' -r
-complete -c geectl -n "__fish_geectl_using_subcommand request; and __fish_seen_subcommand_from search" -l state -d 'Only requests in these states. When none are given, only new, review and declined requests are listed; `--reviewer` narrows this to new and review' -r -f -a "new\t''
+complete -c geectl -n "__fish_geectl_using_subcommand request; and __fish_seen_subcommand_from search" -l reviewer-group -d 'Only requests with an open review addressed to these groups. With no `--state`, only new and review requests are listed' -r
+complete -c geectl -n "__fish_geectl_using_subcommand request; and __fish_seen_subcommand_from search" -l state -d 'Only requests in these states. When none are given, only new, review and declined requests are listed; `--reviewer` or `--reviewer-group` narrows this to new and review' -r -f -a "new\t''
 review\t''
 accepted\t''
 declined\t''
@@ -2252,6 +2253,7 @@ superseded\t''
 deleted\t''"
 complete -c geectl -n "__fish_geectl_using_subcommand pull-request; and __fish_seen_subcommand_from search" -l creator -d 'Only pull requests by this author' -r
 complete -c geectl -n "__fish_geectl_using_subcommand pull-request; and __fish_seen_subcommand_from search" -l reviewer -d 'Only pull requests with review requested of this login. On Gitea, only the token owner\'s login: the server filters review requests for the authenticated user only. On OBS, an open review addressed to the login' -r
+complete -c geectl -n "__fish_geectl_using_subcommand pull-request; and __fish_seen_subcommand_from search" -l reviewer-group -d 'Only pull requests with an open review addressed to one of these groups. OBS only: the Gitea arm cannot filter by group, so with `--backend gitea` — or with no backend and a Gitea client present — the search is refused; pass `--backend obs` to search OBS only' -r
 complete -c geectl -n "__fish_geectl_using_subcommand pull-request; and __fish_seen_subcommand_from search" -l repo -d 'Only pull requests in this Gitea repo (`owner/repo`). Requires `--backend gitea`' -r
 complete -c geectl -n "__fish_geectl_using_subcommand pull-request; and __fish_seen_subcommand_from search" -l format -d 'Output format for the result payload. Applies to every command. Default: the `GEECTL_FORMAT` environment variable, else the `format` key in the config file, else `json`' -r -f -a "json\t''
 text\t''"
