@@ -548,7 +548,7 @@ mod tests {
         let err = try_obs_client(&http, &debug, Some("example"))
             .err()
             .expect("a flagged alias with no OBS credentials fails closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
             "error names the alias variables: {}",
