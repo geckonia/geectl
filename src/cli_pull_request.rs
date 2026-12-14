@@ -6315,9 +6315,11 @@ mod tests {
     /// The guards keeping the loopback OBS setup alive for a
     /// test: the locks serialising the environment mutation, the
     /// temp home, and the environment variables. Held, never read.
+    /// Fields drop in declaration order, so the locks come last:
+    /// they stay held until the restore guards have dropped the
+    /// environment back, never released while the test values
+    /// are still in place.
     struct LoopbackObsGuard {
-        _home_lock: std::sync::MutexGuard<'static, ()>,
-        _obs_lock: std::sync::MutexGuard<'static, ()>,
         _dir: TestTempDir,
         _home_var: RestoreVar,
         _xdg_var: RestoreVar,
@@ -6325,6 +6327,8 @@ mod tests {
         _user_var: RestoreVar,
         _pass_var: RestoreVar,
         _clear: Vec<RestoreVar>,
+        _home_lock: std::sync::MutexGuard<'static, ()>,
+        _obs_lock: std::sync::MutexGuard<'static, ()>,
     }
 
     fn guard_loopback_obs(port: u16) -> LoopbackObsGuard {
@@ -6356,8 +6360,6 @@ mod tests {
             RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE"),
         ];
         LoopbackObsGuard {
-            _home_lock: home_lock,
-            _obs_lock: obs_lock,
             _dir: dir,
             _home_var: home_var,
             _xdg_var: xdg_var,
@@ -6365,6 +6367,8 @@ mod tests {
             _user_var: user_var,
             _pass_var: pass_var,
             _clear: clear,
+            _home_lock: home_lock,
+            _obs_lock: obs_lock,
         }
     }
 
