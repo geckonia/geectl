@@ -702,7 +702,22 @@ pub struct ReleaseArgs {
 /// the JSON payload, a human rendering of the same data, and the
 /// exit code the outcome asks for (0 except `forward-check`,
 /// whose outcome codes are `forward_check_exit_code`).
+/// Run one `request` subcommand with no global reviewer-group filter:
+/// a search with `--reviewer-group` goes through
+/// [`run_with_reviewer_groups`].
 pub fn run(
+    command: RequestCommand,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<CommandOutput, GeectlError> {
+    run_with_reviewer_groups(command, debug, live, instance, Vec::new())
+}
+
+/// Run one `request` subcommand with a reviewer-group filter:
+/// only requests with an open review addressed to one of
+/// `reviewer_group` (OBS only).
+pub fn run_with_reviewer_groups(
     command: RequestCommand,
     debug: &Debug,
     live: bool,
@@ -7741,6 +7756,21 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn run_without_reviewer_groups_refuses_a_zero_limit_before_credential_lookup() {
+        // The plain entry point delegates to the group entry point
+        // with an empty list: a zero limit still fails in the
+        // preflight, before any credential lookup.
+        let cli =
+            TestCli::try_parse_from(["geectl", "search", "--limit", "0"]).expect("search parses");
+        let err = run(cli.command, &Debug::disabled(), true, None)
+            .expect_err("a zero limit must fail in the preflight");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("a request search limit must be at least 1"));
     }
 
     #[test]
