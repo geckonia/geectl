@@ -5134,7 +5134,7 @@ impl<'a> ObsClient<'a> {
                     match self.show_request(&id.to_string()) {
                         Ok(request) if request.state.name == state => {
                             self.debug.emit(&format!(
-                                "decision: request {id} already {}; change landed, not re-issuing",
+                                "decision: request {id} already in target state {}; not re-issuing",
                                 state.as_str()
                             ));
                             return Ok(());
@@ -5243,8 +5243,13 @@ impl<'a> ObsClient<'a> {
     ///   non-accepted reviews to `new` and forces the state to
     ///   `review` when reviews are still open; that is the server's
     ///   behaviour, not the library's.
-    /// - Success is the `<status code="ok"/>` body: any other body is
-    ///   a server error, never success.
+    /// - Success has two paths: a `<status code="ok"/>` POST response,
+    ///   or a read-back finding the request already in the target
+    ///   state. The read-back path only confirms the current state —
+    ///   another actor may have moved the request there, not this
+    ///   call's POST — so it proves where the request is, not who
+    ///   put it there. Any other POST body is a server error, never
+    ///   success.
     /// - The POST retries transient failures for a bounded 60 s:
     ///   the server's API replies before its backend has
     ///   registered a just-filed request, so the changestate POST
@@ -13960,7 +13965,7 @@ description</description>
         let got: Vec<String> = lines.lock().unwrap().clone();
         assert_eq!(
             got,
-            ["decision: request 42 already accepted; change landed, not re-issuing".to_string()]
+            ["decision: request 42 already in target state accepted; not re-issuing".to_string()]
         );
     }
 
