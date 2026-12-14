@@ -3534,13 +3534,13 @@ impl<'a> ObsClient<'a> {
                 Credentials::None => {
                     return Err(GeectlError::new(
                         ErrorKind::MissingCredentials,
-                        format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer <redacted> and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
+                        format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
                     ));
                 }
                 Credentials::SshKey { .. } => {
                     return Err(GeectlError::new(
                         ErrorKind::MissingCredentials,
-                        "cannot commit a file list with an SSH key: OBS accepts Basic credentials or a Bearer <redacted>; an SSH key cannot authenticate an HTTP request",
+                        "cannot commit a file list with an SSH key: OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate an HTTP request",
                     ));
                 }
             },
