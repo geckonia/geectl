@@ -26962,6 +26962,12 @@ mod tests {
         // deleted: any git child may have inherited the path,
         // and git fails its config read if the directory
         // disappears, empty or not.
+        // The lock is held before `guard_home` and through the
+        // restore guards' drops: the test changes process-wide
+        // HOME and XDG_CONFIG_HOME, so without it another
+        // fixture's active values could be overwritten or
+        // stale ones restored.
+        let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let kept = {
             let home = TempDirGuard::new("git-guard-home-kept");
             let _guards = guard_home(&home);
