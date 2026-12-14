@@ -61,7 +61,7 @@ impl ContentBudget {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "refusing to validate: retaining the {name} blob ({bytes} bytes) would push the tree content past the {MAX_TREE_CONTENT_BYTES}-byte budget ({} bytes already retained)",
+                    "refusing to validate: retaining the {name:?} blob ({bytes} bytes) would push the tree content past the {MAX_TREE_CONTENT_BYTES}-byte budget ({} bytes already retained)",
                     self.total
                 ),
             ));
@@ -1385,5 +1385,18 @@ mod tests {
         budget.charge("b.spec", 1).unwrap();
         let err = budget.charge("c.spec", 1).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn content_budget_diagnostic_escapes_the_filename() {
+        // A filename carrying a line break must not inject a
+        // second line into the diagnostic.
+        let mut budget = ContentBudget::new();
+        let err = budget
+            .charge("a\nb.spec", MAX_TREE_CONTENT_BYTES + 1)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(!err.to_string().contains('\n'), "{err}");
+        assert!(err.to_string().contains("a\\nb.spec"), "{err}");
     }
 }
