@@ -3523,9 +3523,26 @@ impl<'a> ObsClient<'a> {
                         "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
                     ));
                 }
-                // No other arm is reachable: the `has_auth()` check
-                // above already refused `None` and `SshKey`.
-                _ => unreachable!("commit_filelist checked has_auth() before resolving the user"),
+                // `None` and `SshKey` are refused by the `has_auth()`
+                // check above, so neither reaches this match today,
+                // but they are matched explicitly, not by a wildcard,
+                // so adding a credential variant fails compilation
+                // here instead of reaching a catch-all at runtime.
+                // The refusal stays a typed MissingCredentials error
+                // even if the authentication predicate changes and
+                // one of them reaches this match.
+                Credentials::None => {
+                    return Err(GeectlError::new(
+                        ErrorKind::MissingCredentials,
+                        format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer <redacted> and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
+                    ));
+                }
+                Credentials::SshKey { .. } => {
+                    return Err(GeectlError::new(
+                        ErrorKind::MissingCredentials,
+                        "cannot commit a file list with an SSH key: OBS accepts Basic credentials or a Bearer <redacted>; an SSH key cannot authenticate an HTTP request",
+                    ));
+                }
             },
         };
         let mut sorted: Vec<&CommitFileEntry> = files.iter().collect();
