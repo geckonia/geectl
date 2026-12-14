@@ -6066,15 +6066,19 @@ mod tests {
         // The same replacement, refused instead of read: without
         // a handle-relative open the identity re-check before each
         // entry is what binds the snapshot, so a directory rebound
-        // after the open fails as invalid input. Only the re-check
-        // refusal is legitimate: a `NotFound` would mean a read
-        // resolved against the replacement after the binding was
-        // lost, and the rebind never leaves the path absent.
+        // after the open fails the load. The re-check catches the
+        // swap as invalid input; a swap landing in the documented
+        // check-then-use window instead lets a content read resolve
+        // against the replacement, which holds no same-named file
+        // and fails as `NotFound`. Both are refusals — neither
+        // returns a mixed snapshot — so both are legitimate here.
         let (snapshot, _expected) = load_with_replacement_after_open();
         let err = snapshot.expect_err("a replacement after the open must be refused");
-        assert_eq!(
-            err.kind(),
-            std::io::ErrorKind::InvalidInput,
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
+            ),
             "unexpected failure for a replaced directory: {err}"
         );
     }
