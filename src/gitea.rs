@@ -489,6 +489,19 @@ pub struct GiteaTree {
     /// a response that omits it must fail the parse rather than
     /// read a cut listing as complete.
     pub truncated: bool,
+}
+
+/// One page of a git-tree response: the public tree fields plus
+/// the pagination metadata the paged read checks completeness
+/// against. Internal, so the metadata never becomes part of the
+/// public [`GiteaTree`] shape downstream code constructs and
+/// destructures.
+#[derive(Debug, Deserialize)]
+struct GiteaTreePage {
+    sha: String,
+    #[serde(rename = "tree", deserialize_with = "empty_when_null")]
+    entries: Vec<GiteaTreeEntry>,
+    truncated: bool,
     /// The total number of entries in the tree, as the server
     /// advertises it (`total_count`): Gitea sets it before
     /// checking whether the requested page is out of range, so
@@ -498,7 +511,19 @@ pub struct GiteaTree {
     /// required: a server that omits it leaves the `truncated`
     /// flag as the only completeness signal, as before.
     #[serde(default)]
-    pub total_count: Option<u64>,
+    total_count: Option<u64>,
+}
+
+impl GiteaTreePage {
+    /// The public tree this page carries, pagination metadata
+    /// dropped.
+    fn into_tree(self) -> GiteaTree {
+        GiteaTree {
+            sha: self.sha,
+            entries: self.entries,
+            truncated: self.truncated,
+        }
+    }
 }
 
 /// Deserialize a tree listing: a present `null` is an empty
@@ -3963,7 +3988,9 @@ impl<'a> GiteaClient<'a> {
         recursive: bool,
     ) -> Result<GiteaTree, GeectlError> {
         Self::validate_tree_args(owner, repo, sha)?;
-        self.repo_tree_page(owner, repo, sha, recursive, 1)
+        Ok(self
+            .repo_tree_page(owner, repo, sha, recursive, 1)?
+            .into_tree())
     }
 
     /// List a repository tree, following the pages: like
@@ -4056,7 +4083,6 @@ impl<'a> GiteaClient<'a> {
                     sha: tree_sha,
                     entries,
                     truncated: true,
-                    total_count: advertised_total,
                 });
             }
             page += 1;
@@ -4067,7 +4093,6 @@ impl<'a> GiteaClient<'a> {
                         sha: tree_sha,
                         entries,
                         truncated: true,
-                        total_count: advertised_total,
                     });
                 }
                 Err(err) => return Err(err),
@@ -4093,7 +4118,6 @@ impl<'a> GiteaClient<'a> {
                     sha: tree_sha,
                     entries,
                     truncated: true,
-                    total_count: advertised_total,
                 });
             }
             truncated = next.truncated;
@@ -4130,7 +4154,6 @@ impl<'a> GiteaClient<'a> {
                     sha: tree_sha,
                     entries,
                     truncated: true,
-                    total_count: advertised_total,
                 });
             }
         }
@@ -4138,7 +4161,6 @@ impl<'a> GiteaClient<'a> {
             sha: tree_sha,
             entries,
             truncated: false,
-            total_count: advertised_total,
         })
     }
 
@@ -4156,7 +4178,7 @@ impl<'a> GiteaClient<'a> {
         sha: &str,
         recursive: bool,
         page: u32,
-    ) -> Result<GiteaTree, GeectlError> {
+    ) -> Result<GiteaTreePage, GeectlError> {
         let page_str = page.to_string();
         let mut query: Vec<(&str, &str)> = Vec::new();
         if recursive {
@@ -7360,8 +7382,13 @@ fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>,
     Ok(decoded)
 }
 
-fn parse_tree(body: &str, owner: &str, repo: &str, sha: &str) -> Result<GiteaTree, GeectlError> {
-    let parsed: GiteaTree = serde_json::from_str(body).map_err(|err| {
+fn parse_tree(
+    body: &str,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+) -> Result<GiteaTreePage, GeectlError> {
+    let parsed: GiteaTreePage = serde_json::from_str(body).map_err(|err| {
         GeectlError::new(
             ErrorKind::ServerError,
             format!("unexpected Gitea tree response for {owner}/{repo}@{sha}: {err}"),
@@ -10092,7 +10119,6 @@ mod tests {
             .unwrap();
         assert!(tree.truncated);
         assert_eq!(tree.entries.len(), 3);
-        assert_eq!(tree.total_count, Some(4));
         assert_eq!(http.get_calls().len(), 2);
     }
 
@@ -10126,7 +10152,6 @@ mod tests {
             .unwrap();
         assert!(!tree.truncated);
         assert_eq!(tree.entries.len(), 4);
-        assert_eq!(tree.total_count, Some(4));
         assert_eq!(http.get_calls().len(), 3);
     }
 
@@ -10145,7 +10170,6 @@ mod tests {
             .unwrap();
         assert!(!tree.truncated);
         assert!(tree.entries.is_empty());
-        assert_eq!(tree.total_count, Some(0));
         assert_eq!(http.get_calls().len(), 1);
     }
 
@@ -10186,7 +10210,6 @@ mod tests {
             .unwrap();
         assert!(tree.truncated);
         assert_eq!(tree.entries.len(), 1);
-        assert_eq!(tree.total_count, Some(3));
         assert_eq!(http.get_calls().len(), 1);
     }
 

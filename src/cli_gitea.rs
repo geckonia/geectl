@@ -5583,7 +5583,6 @@ mod tests {
                 },
             ],
             truncated: false,
-            total_count: Some(2),
         }
     }
 
@@ -5644,7 +5643,6 @@ mod tests {
             sha: "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d".to_string(),
             entries: vec![],
             truncated: false,
-            total_count: Some(0),
         };
         assert_eq!(
             render_tree(&tree).expect("table renders"),
@@ -5665,7 +5663,6 @@ mod tests {
                     .to_string(),
             }],
             truncated: false,
-            total_count: Some(1),
         };
         let text = render_tree(&tree).expect("table renders");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
