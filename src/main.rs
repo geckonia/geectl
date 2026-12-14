@@ -67,9 +67,13 @@ fn run(
             let text = format!("geectl {}", env!("CARGO_PKG_VERSION"));
             CommandOutput::from((payload, text))
         }
-        Some(Command::Request { command }) => {
-            geectl::cli_request::run(*command, debug, cli.live, instance, reviewer_group)?
-        }
+        Some(Command::Request { command }) => geectl::cli_request::run_with_reviewer_groups(
+            *command,
+            debug,
+            cli.live,
+            instance,
+            reviewer_group,
+        )?,
         Some(Command::Build { command }) => {
             geectl::cli_build::run_build(debug, command, cli.live, instance)
                 .map(CommandOutput::from)?
@@ -135,14 +139,13 @@ fn run(
                 .map(CommandOutput::from)?
         }
         Some(Command::PullRequest { command }) => {
-            geectl::cli_pull_request::run_pull_request_with_reviewer_groups(
+            geectl::cli_pull_request::run_pull_request_output_with_reviewer_groups(
                 command,
                 debug,
                 cli.live,
                 instance,
                 reviewer_group,
-            )
-            .map(CommandOutput::from)?
+            )?
         }
         Some(Command::Person { command }) => {
             geectl::cli_person::run_person(command, debug, cli.live, instance)

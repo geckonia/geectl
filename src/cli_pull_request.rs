@@ -566,27 +566,49 @@ pub struct SearchArgs {
 /// text rendering: the entry every other arm's shape matches.
 /// The validate arm's exit code rides only in
 /// [`run_pull_request_output`]; this entry reports the outcome
-/// in the payload and exits 0.
+/// in the payload and exits 0. A search with `--reviewer-group`
+/// goes through [`run_pull_request_with_reviewer_groups`].
 pub fn run_pull_request(
+    command: PullRequestCommand,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let output = run_pull_request_output(command, debug, live, instance)?;
+    Ok((output.payload, output.text))
+}
+
+/// Run one `pull-request` subcommand with a reviewer-group
+/// filter: only pull requests with an open review addressed to
+/// one of `reviewer_group` (OBS only).
+pub fn run_pull_request_with_reviewer_groups(
     command: PullRequestCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
     reviewer_group: Vec<String>,
 ) -> Result<(Value, String), GeectlError> {
-    let output = run_pull_request_output(command, debug, live, instance)?;
+    let output = run_pull_request_output_with_reviewer_groups(
+        command,
+        debug,
+        live,
+        instance,
+        reviewer_group,
+    )?;
     Ok((output.payload, output.text))
 }
-
-/// Run a pull-request leaf with its process exit code: the
-/// validate arm exits 24 on a failing verdict, every other leaf
-/// exits 0. The binary calls this entry; library callers that
-/// need only the payload and text use [`run_pull_request`].
-pub fn run_pull_request_output(
+/// Run a pull-request leaf with its process exit code and a
+/// reviewer-group filter: only pull requests with an open review
+/// addressed to one of `reviewer_group` (OBS only). The validate
+/// arm exits 24 on a failing verdict, every other leaf exits 0.
+/// The binary calls this entry; the no-filter form is
+/// [`run_pull_request_output`].
+pub fn run_pull_request_output_with_reviewer_groups(
     command: PullRequestCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
+    reviewer_group: Vec<String>,
 ) -> Result<CommandOutput, GeectlError> {
     // The exit code is the validate outcome's; every other leaf
     // exits 0. The validate arm assigns it from inside its
@@ -1056,6 +1078,22 @@ pub fn run_pull_request_output(
         text,
         exit_code,
     })
+}
+
+/// Run a pull-request leaf with its process exit code and no
+/// reviewer-group filter: the validate arm exits 24 on a failing
+/// verdict, every other leaf exits 0. A search with
+/// `--reviewer-group` goes through
+/// [`run_pull_request_output_with_reviewer_groups`]; library
+/// callers that need only the payload and text use
+/// [`run_pull_request`].
+pub fn run_pull_request_output(
+    command: PullRequestCommand,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<CommandOutput, GeectlError> {
+    run_pull_request_output_with_reviewer_groups(command, debug, live, instance, Vec::new())
 }
 
 /// The OBS client for a Gitea merge's forward, or `None` when
@@ -4121,7 +4159,7 @@ mod tests {
             reviewer_group: vec![String::new()],
             repo: None,
         };
-        let err = run_pull_request(
+        let err = run_pull_request_with_reviewer_groups(
             PullRequestCommand::Search(args),
             &Debug::disabled(),
             true,
@@ -4171,7 +4209,7 @@ mod tests {
             reviewer_group: vec!["factory-maintainers".to_string()],
             repo: None,
         };
-        let err = run_pull_request(
+        let err = run_pull_request_with_reviewer_groups(
             PullRequestCommand::Search(args),
             &Debug::disabled(),
             true,
@@ -6908,7 +6946,6 @@ mod tests {
             &debug,
             true,
             None,
-            Vec::new(),
         )
         .unwrap();
         assert!(value["target"]["commit"].is_null());
@@ -6942,7 +6979,6 @@ mod tests {
             &debug,
             true,
             None,
-            Vec::new(),
         )
         .unwrap();
         let lines = lines.lock().unwrap();

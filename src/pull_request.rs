@@ -2036,7 +2036,7 @@ impl<'a> PullRequestClient<'a> {
         // both reviewer flags are given.
         if query.backend.is_none() && !reviewer_groups.is_empty() && self.gitea.is_some() {
             return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
+                ErrorKind::UnsupportedFlagForBackend,
                 "a group-reviewer search is OBS-only: the Gitea arm cannot filter by group; pass --backend obs to search OBS only",
             ));
         }
@@ -14908,7 +14908,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let err = client
             .search_with_reviewer_groups(&query, &["factory-maintainers".to_string()])
             .expect_err("an unscoped group filter must fail fast");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--backend obs"));
     }
 
@@ -14929,7 +14929,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         let err = client
             .search_with_reviewer_groups(&query, &["factory-maintainers".to_string()])
             .expect_err("an unscoped group filter must fail fast");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(err.to_string().contains("--backend obs"));
     }
 
