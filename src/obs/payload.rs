@@ -16,6 +16,7 @@ use super::Request;
 use super::RequestAction;
 use super::RequestSearch;
 use super::RequestState;
+use super::RevisionSpec;
 use super::FACTORY_PROJECT;
 use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::debug::{flatten_one_line, strip_terminal_controls, Debug};
@@ -5268,7 +5269,7 @@ impl<'a> SrFiling<'a> {
         for name in names {
             let text = if has_suffix_ci(name, ".spec") || has_suffix_ci(name, ".changes") {
                 if expanded {
-                    self.spec_text_expanded(project, package, name)?
+                    self.spec_text_expanded(project, package, name, None)?
                 } else {
                     self.spec_text(project, package, name)?
                 }
@@ -5290,9 +5291,13 @@ impl<'a> SrFiling<'a> {
     /// main package is a package the submission provides. The
     /// spec is `<package>.spec` when it exists, else the first
     /// readable `*.spec` in the package listing. A linked package
-    /// reads its expanded listing: the plain listing carries only
-    /// the link delta, so the spec it builds from lives in the
-    /// link target. Reads ride the
+    /// builds from its effective listing only: the plain listing
+    /// carries only the link delta, so the spec it builds from
+    /// lives in the link target, and a raw read of the
+    /// package-named spec must not seed the comparison — the
+    /// expansion may modify or remove it. Expanded reads ride
+    /// the listing's revision, so a concurrent update cannot
+    /// change the comparison. Reads ride the
     /// route the credentials allow (authenticated when held,
     /// public otherwise), so a hidden package reads with
     /// credentials and a public one without. Any read failure
@@ -5312,8 +5317,26 @@ impl<'a> SrFiling<'a> {
             Ok(text) => {
                 let mut info = parse_spec(&text);
                 pin_own_name_macros(&mut info);
-                self.merge_listed_specs(project, package, &mut info, &[spec.as_str()])?;
-                Ok(Some(info))
+                // A linked package answers from its effective
+                // files only: the raw read may be modified or
+                // removed by expansion, so it must not seed a
+                // comparison the expanded listing fills.
+                match self.effective_listing(project, package)? {
+                    Some((listing, true)) => {
+                        self.spec_info_from_listing(project, package, &listing, true)
+                    }
+                    Some((listing, false)) => {
+                        self.union_listed_specs(
+                            project,
+                            package,
+                            &mut info,
+                            &listing,
+                            &[spec.as_str()],
+                        )?;
+                        Ok(Some(info))
+                    }
+                    None => Ok(Some(info)),
+                }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let listing = match self.spec_listing(project, package) {
@@ -5327,88 +5350,118 @@ impl<'a> SrFiling<'a> {
                 // specs, like the validator check does.
                 let (listing, expanded) =
                     self.listing_expanded_when_linked(project, package, listing)?;
-                let mut specs: Vec<&str> = listing
-                    .entries
-                    .iter()
-                    .map(|entry| entry.name.as_str())
-                    .filter(|name| has_suffix_ci(name, ".spec"))
-                    .collect();
-                specs.sort_unstable();
-                // The listing advertised these specs: a read that
-                // 404s tries the next one, and when none reads the
-                // failure propagates — a listed spec that cannot be
-                // read must not silently skip the check.
-                let mut merged: Option<SpecInfo> = None;
-                let mut last_not_found: Option<GeectlError> = None;
-                for spec in specs {
-                    let read = if expanded {
-                        self.spec_text_expanded(project, package, spec)
-                    } else {
-                        self.spec_text(project, package, spec)
-                    };
-                    match read {
-                        Ok(text) => {
-                            let mut info = parse_spec(&text);
-                            pin_own_name_macros(&mut info);
-                            match merged.as_mut() {
-                                Some(base) => base.merge(info),
-                                None => merged = Some(info),
-                            }
-                        }
-                        Err(err) if err.kind() == ErrorKind::NotFound => {
-                            last_not_found = Some(err);
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                match merged {
-                    Some(info) => Ok(Some(info)),
-                    None => match last_not_found {
-                        Some(err) => Err(err),
-                        None => Ok(None),
-                    },
-                }
+                self.spec_info_from_listing(project, package, &listing, expanded)
             }
             Err(err) => Err(err),
         }
     }
 
-    /// Union the package's other listed specs into `info`:
-    /// every `*.spec` in the listing except the ones already
-    /// read. A linked package unions the specs of its expanded
-    /// listing: the link target may carry a second spec the plain
-    /// listing never shows. A listed spec that 404s is skipped —
-    /// the listing
-    /// advertised it, but it is gone — and a read failure other
-    /// than a missing file propagates, like the primary read.
-    /// A listing that 404s leaves `info` as it is, recorded on
-    /// the debug channel: the package is gone between reads,
-    /// and the spec already read answers the check on its own.
-    /// Any other listing failure propagates — a transient
-    /// failure must not silently skip the second spec's
-    /// `Requires:`.
-    fn merge_listed_specs(
+    /// The spec facts of a package from one listing: every
+    /// `*.spec` it carries, read at the listing's revision when
+    /// expanded, merged in sorted order (see
+    /// [`SpecInfo::merge`]). The listing advertised these specs:
+    /// a read that 404s tries the next one, and when none reads
+    /// the failure propagates — a listed spec that cannot be read
+    /// must not silently skip the check. `None` when the listing
+    /// carries no spec at all.
+    fn spec_info_from_listing(
         &self,
         project: &str,
         package: &str,
-        info: &mut SpecInfo,
-        read: &[&str],
-    ) -> Result<(), GeectlError> {
+        listing: &DirectoryListing,
+        expanded: bool,
+    ) -> Result<Option<SpecInfo>, GeectlError> {
+        let mut specs: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| has_suffix_ci(name, ".spec"))
+            .collect();
+        specs.sort_unstable();
+        let revision = if expanded {
+            listing
+                .srcmd5
+                .as_ref()
+                .and_then(|md5| RevisionSpec::parse(md5).ok())
+        } else {
+            None
+        };
+        let mut merged: Option<SpecInfo> = None;
+        let mut last_not_found: Option<GeectlError> = None;
+        for spec in specs {
+            let read = if expanded {
+                self.spec_text_expanded(project, package, spec, revision.as_ref())
+            } else {
+                self.spec_text(project, package, spec)
+            };
+            match read {
+                Ok(text) => {
+                    let mut info = parse_spec(&text);
+                    pin_own_name_macros(&mut info);
+                    match merged.as_mut() {
+                        Some(base) => base.merge(info),
+                        None => merged = Some(info),
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    last_not_found = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match merged {
+            Some(info) => Ok(Some(info)),
+            None => match last_not_found {
+                Some(err) => Err(err),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// The file set a spec comparison reads a package through:
+    /// the effective listing when the package is linked, else
+    /// the plain listing — `None` when the listing itself 404s,
+    /// so a spec already read answers the check on its own,
+    /// recorded on the debug channel. Any other listing
+    /// failure propagates, like the primary read.
+    fn effective_listing(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<(DirectoryListing, bool)>, GeectlError> {
         let listing = match self.spec_listing(project, package) {
             Ok(listing) => listing,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 self.debug.emit(&format!(
                     "decision: cannot list the specs of {project}/{package} to union them ({err}); checking the already-read spec alone"
                 ));
-                return Ok(());
+                return Ok(None);
             }
             Err(err) => return Err(err),
         };
-        // A linked package unions the specs of its effective file
-        // set: the link target may carry a second spec the plain
-        // listing never shows, and a dep carried only by it must
-        // still count on either side of the comparison.
-        let (listing, expanded) = self.listing_expanded_when_linked(project, package, listing)?;
+        Ok(Some(
+            self.listing_expanded_when_linked(project, package, listing)?,
+        ))
+    }
+
+    /// Union the package's other listed specs into `info`:
+    /// every `*.spec` in the given listing except the ones
+    /// already read. The listing is the effective one — the
+    /// plain listing, or the expanded listing when the package
+    /// is linked and the link resolves — so a dep carried only
+    /// by a second spec counts on either side of the
+    /// comparison. A listed spec that 404s is skipped — the
+    /// listing advertised it, but it is gone — and a read
+    /// failure other than a missing file propagates, like the
+    /// primary read.
+    fn union_listed_specs(
+        &self,
+        project: &str,
+        package: &str,
+        info: &mut SpecInfo,
+        listing: &DirectoryListing,
+        read: &[&str],
+    ) -> Result<(), GeectlError> {
         let mut specs: Vec<&str> = listing
             .entries
             .iter()
@@ -5417,12 +5470,7 @@ impl<'a> SrFiling<'a> {
             .collect();
         specs.sort_unstable();
         for spec in specs {
-            let fetched = if expanded {
-                self.spec_text_expanded(project, package, spec)
-            } else {
-                self.spec_text(project, package, spec)
-            };
-            match fetched {
+            match self.spec_text(project, package, spec) {
                 Ok(text) => {
                     let mut other = parse_spec(&text);
                     pin_own_name_macros(&mut other);
@@ -5480,14 +5528,18 @@ impl<'a> SrFiling<'a> {
 
     /// Read one file of a package with the link expanded, on the
     /// route the credentials allow: the expanded form of
-    /// [`Self::spec_text`].
+    /// [`Self::spec_text`]. `rev` pins the read to a listing
+    /// revision — the listing's srcmd5 — so a concurrent update
+    /// cannot change the comparison the read feeds; `None` reads
+    /// the latest.
     fn spec_text_expanded(
         &self,
         project: &str,
         package: &str,
         file: &str,
+        rev: Option<&RevisionSpec>,
     ) -> Result<String, GeectlError> {
-        self.obs.cat_expanded(project, package, file, None)
+        self.obs.cat_expanded(project, package, file, rev.cloned())
     }
 
     /// The file set a filing check reads a package through, and
@@ -10735,6 +10787,10 @@ mod tests {
             "Name: foo\nVersion: 1.0\nRequires: baz\nRelease: 1\n%changelog\n",
         )
         .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "Name: foo\nVersion: 1.0\nRequires: baz\nRelease: 1\n%changelog\n",
+        )
+        .with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?expand=1",
             FILING_CHANGES_BASE,
         )
@@ -11170,7 +11226,7 @@ mod tests {
     fn new_dep_in_linked_target_second_spec_is_not_new() {
         // The target carries a local spec and a `_link`: the plain
         // listing shows both, but the link target carries a second
-        // spec the plain listing never shows. The check unions the
+        // spec the plain listing never shows. The check builds from the
         // expanded file set, so `baz` - carried only by that second
         // spec - is not a new dependency and the filing is not
         // refused for it.
@@ -11196,6 +11252,10 @@ mod tests {
                 "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/><entry name=\"other.spec\"/></directory>",
             )
             .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/other.spec?expand=1",
                 "Name: other\nVersion: 2.0\nRequires: baz\n",
             )
@@ -11213,12 +11273,121 @@ mod tests {
     }
 
     #[test]
+    fn new_dep_in_linked_target_raw_spec_is_not_seeded() {
+        // The target carries a local spec and a `_link`: the raw
+        // package-named spec carries `qux`, but the link target's
+        // spec does not — the expansion modified it. The check
+        // builds from the effective listing only, so `qux` is a
+        // new dependency and the filing is refused; a check that
+        // seeded from the raw read would pass it.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: qux\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: qux\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`qux`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn new_dep_in_linked_target_expanded_reads_use_the_listing_revision() {
+        // The expanded listing carries a srcmd5: the expanded spec
+        // read rides it as `?rev=`, so a concurrent update cannot
+        // change the comparison between the listing and the read.
+        let srcmd5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                &format!(
+                    "<directory name=\"openSUSE:Factory/foo\" srcmd5=\"{srcmd5}\"><entry name=\"foo.spec\"/></directory>"
+                ),
+            )
+            .with_get(
+                &format!(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1&rev={srcmd5}"
+                ),
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap();
+        assert!(
+            http.get_bytes_calls().iter().any(|(url, _)| url
+                == &format!(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1&rev={srcmd5}"
+                )),
+            "{:?}",
+            http.get_bytes_calls()
+        );
+    }
+
+    #[test]
     fn new_dep_in_linked_source_second_spec_refuses() {
         // The source carries a local spec and a `_link`: the dep
         // `qux` lives only in the second spec the link target
         // carries, so a check that unions only the plain listing
         // misses it and wrongly passes a filing Factory cannot
-        // install. The expanded union catches it and refuses.
+        // install. The expanded file set catches it and refuses.
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo",
@@ -11231,6 +11400,10 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
                 "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"other.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
             )
             .with_get(
                 "https://api.opensuse.org/source/devel:languages:python/foo/other.spec?expand=1",
