@@ -573,12 +573,6 @@ fn git_ref_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
     GeectlError::new(ErrorKind::InvalidInput, message)
 }
 
-/// Read the target snapshot from a directory: the `.spec` and
-/// `.changes` files by content, every other file by name — the same
-/// shape `load_local` reads. A missing directory is an input error:
-/// a mistyped baseline must never read as a new package. An
-/// existing-but-empty or spec-less directory is the same error: it
-/// carries no spec to compare against.
 /// Map a failed changelog snapshot read: a missing procfs is
 /// `ProcfsUnavailable` — the Linux snapshot read needs procfs
 /// mounted at `/proc`, an expected operational failure — while
@@ -595,6 +589,12 @@ fn snapshot_load_error(dir: &Path, err: std::io::Error, label: &str) -> GeectlEr
     )
 }
 
+/// Read the target snapshot from a directory: the `.spec` and
+/// `.changes` files by content, every other file by name — the same
+/// shape `load_local` reads. A missing directory is an input error:
+/// a mistyped baseline must never read as a new package. An
+/// existing-but-empty or spec-less directory is the same error: it
+/// carries no spec to compare against.
 fn load_target_dir(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
     let snapshot = PackageSnapshot::from_dir(dir)
         .map_err(|err| snapshot_load_error(dir, err, "target directory"))?;

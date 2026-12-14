@@ -375,6 +375,14 @@ fn symlink_open_error(e: std::io::Error) -> std::io::Error {
     }
 }
 
+/// Whether `path` names a directory, from its own type
+/// without opening it: a stat, so a FIFO at the path cannot block
+/// the check. A vanished path reads as not-a-directory and the
+/// caller's original error stands.
+fn path_is_directory(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
 /// Read a file in production, bounded and symlink-safe: the open
 /// is non-blocking on unix, so a FIFO at the path cannot block the
 /// open, and it does not follow a symlink — the open itself
@@ -397,14 +405,6 @@ fn symlink_open_error(e: std::io::Error) -> std::io::Error {
 /// file, so it is refused as invalid input. The mode is the opened
 /// file's unix mode (`None` off unix); the bytes are returned
 /// undecoded, so the caller decodes them.
-/// Whether `path` names a directory, from its own type
-/// without opening it: a stat, so a FIFO at the path cannot block
-/// the check. A vanished path reads as not-a-directory and the
-/// caller's original error stands.
-fn path_is_directory(path: &Path) -> bool {
-    std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
-}
-
 pub fn read_bounded_file_production(
     path: &Path,
     max_bytes: usize,
