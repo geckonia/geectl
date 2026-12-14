@@ -11181,6 +11181,10 @@ mod tests {
                 email: "jane@example.com".to_string(),
             })
         );
+        // The fake home holds a `.gitconfig`: keep it, never
+        // delete it — a concurrent git subprocess may still hold
+        // the redirected HOME and read it (see `TempDirGuard::keep`).
+        home.keep();
     }
 
     #[test]
@@ -11201,6 +11205,10 @@ mod tests {
                 email: "jane@example.com".to_string(),
             })
         );
+        // The fake home holds a `.gitconfig`: keep it, never
+        // delete it — a concurrent git subprocess may still hold
+        // the redirected HOME and read it (see `TempDirGuard::keep`).
+        home.keep();
     }
 
     #[test]
@@ -11220,6 +11228,10 @@ mod tests {
                 email: "geectl@localhost".to_string(),
             })
         );
+        // The fake home holds a `.gitconfig`: keep it, never
+        // delete it — a concurrent git subprocess may still hold
+        // the redirected HOME and read it (see `TempDirGuard::keep`).
+        home.keep();
     }
 
     #[test]
@@ -11236,6 +11248,10 @@ mod tests {
                 email: "jane@example.com".to_string(),
             })
         );
+        // The fake home holds a `.gitconfig`: keep it, never
+        // delete it — a concurrent git subprocess may still hold
+        // the redirected HOME and read it (see `TempDirGuard::keep`).
+        home.keep();
     }
 
     #[test]
@@ -25122,6 +25138,72 @@ mod tests {
     }
 
     #[test]
+    fn git_still_reads_a_kept_fake_home_gitconfig_after_teardown() {
+        // A fake home's `.gitconfig` must outlive the test that
+        // created it, the same as its excludes file: a git
+        // subprocess that started while HOME pointed at the fake
+        // home reads the global config after the teardown, and on
+        // Windows reading a half-deleted `.gitconfig` fails the
+        // gate outright. The
+        // home is kept for the process lifetime, so a concurrent
+        // git still finds its files after the teardown.
+        //
+        // The home is created inside the inner scope: the scope
+        // end IS the teardown, so the read after it only passes
+        // when the home was kept — without `keep()` the guard
+        // drops the directory and the read fails.
+        let dir = TempDirGuard::new("git-kept-home-gitconfig");
+        init_repo(&dir.path);
+        let (home_dir, tx, handle) = {
+            let home = TempDirGuard::new("fake-home-kept-gitconfig");
+            std::fs::write(
+                home.path.join(".gitconfig"),
+                "[user]\n\tname = Kept Person\n\temail = kept@example.com\n",
+            )
+            .unwrap();
+            let home_dir = home.path.clone();
+            let home_path = home.path.to_string_lossy().into_owned();
+            // The git read runs on a thread after the teardown: the
+            // channel orders it strictly after the keep, so the test
+            // does not depend on scheduling luck. The child inherits
+            // the stale HOME through its own environment, exactly
+            // like a git subprocess spawned while the test still ran.
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let repo = dir.path.clone();
+            let hp = home_path.clone();
+            let handle = std::thread::spawn(move || {
+                // A dropped sender means the main thread already
+                // failed its teardown asserts: report unreadable
+                // instead of panicking a second time.
+                if rx.recv().is_err() {
+                    return false;
+                }
+                git(
+                    &repo,
+                    "config",
+                    &["--global", "--get", "user.name"],
+                    &[("HOME", hp.as_str())],
+                )
+                .map(|name| name.trim() == "Kept Person")
+                .unwrap_or(false)
+            });
+            // Teardown: the home is kept, never deleted.
+            home.keep();
+            (home_dir, tx, handle)
+        };
+        assert!(
+            home_dir.join(".gitconfig").exists(),
+            "the kept home's gitconfig survives the teardown"
+        );
+        tx.send(()).unwrap();
+        assert!(
+            handle.join().unwrap(),
+            "the global user.name is still readable after the fake home teardown"
+        );
+        let _ = dir;
+    }
+
+    #[test]
     fn resolve_refuses_files_still_holding_conflict_markers() {
         // The conflicted file still holds its markers: resolve
         // refuses to stage it instead of sending the markers on
@@ -26511,6 +26593,10 @@ mod tests {
     fn effective_hooks_dir_reads_the_local_hooks_path() {
         // An absolute `core.hooksPath` in the local config is the
         // effective hooks directory as-is.
+        // HOME is process-wide: hold the lock for the whole
+        // test, so no HOME-redirecting test runs mid-test and
+        // no git subprocess reads a redirected HOME.
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDirGuard::new("git-hooks-local");
         init_repo(&dir.path);
         let hooks = dir.path.join("my-hooks");
@@ -26531,6 +26617,10 @@ mod tests {
     fn effective_hooks_dir_resolves_a_relative_hooks_path_against_the_checkout() {
         // A relative `core.hooksPath` resolves against the
         // checkout root, not the process working directory.
+        // HOME is process-wide: hold the lock for the whole
+        // test, so no HOME-redirecting test runs mid-test and
+        // no git subprocess reads a redirected HOME.
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDirGuard::new("git-hooks-relative");
         init_repo(&dir.path);
         git_ok(
@@ -26632,6 +26722,11 @@ mod tests {
                 .join("hooks")
         );
         let _ = dir;
+        // The home is empty at teardown (its .gitconfig was
+        // removed mid-test, nothing else was ever written into
+        // it), so it drops like the other empty homes: the
+        // load-bearing fix for this test's hazard is the HOME
+        // lock on the effective_hooks_dir tests, not a keep.
         let _ = home;
     }
 
@@ -26642,6 +26737,10 @@ mod tests {
         // worktree hooks directory. With the extension off, a
         // value in `config.worktree` is ignored and the local
         // value wins.
+        // HOME is process-wide: hold the lock for the whole
+        // test, so no HOME-redirecting test runs mid-test and
+        // no git subprocess reads a redirected HOME.
+        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDirGuard::new("git-hooks-worktree");
         init_repo(&dir.path);
         let local_hooks = dir.path.join("local-hooks");
@@ -26801,6 +26900,14 @@ mod tests {
     /// Point `HOME` (and `XDG_CONFIG_HOME`, the other global
     /// config location) at a fake home for the rest of the test,
     /// restoring both on drop.
+    ///
+    /// A fake home holding a readable file (a `.gitconfig`, an
+    /// excludes file) must be kept (see `TempDirGuard::keep`),
+    /// never deleted: a concurrent git subprocess may still hold
+    /// the redirected HOME and read the file, and on Windows
+    /// reading a half-deleted file fails the gate. An empty fake
+    /// home holds no file a stale git could half-read, so
+    /// dropping it while `HOME` still points at it is safe.
     fn guard_home(home: &TempDirGuard) -> (RestoreVar, RestoreVar) {
         let xdg = home.path.join("xdg");
         (
