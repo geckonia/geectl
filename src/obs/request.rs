@@ -5045,11 +5045,11 @@ impl<'a> ObsClient<'a> {
     /// the same backend that 500s the POST can 500 the follow-up
     /// GET — and the retry keeps going until the deadline, which
     /// still fails loudly. One pair fails fast instead: when the
-    /// POST fails on transport and the read-back fails on transport
-    /// too, so treat the server as unreachable for this attempt —
-    /// waiting would burn the budget to return the same error.
-    /// That is not a proof the change did not land: a transport
-    /// error covers the whole request, so a response lost
+    /// POST fails with a network error and the read-back fails with
+    /// a network error too, so treat the server as unreachable for
+    /// this attempt — waiting would burn the budget to return the
+    /// same error. That is not a proof the change did not land: a
+    /// network error covers the whole request, so a response lost
     /// mid-transfer reads the same as a refused connection, and the
     /// change may already be in. The worst case is a loud false
     /// failure, never a duplicate (this path never re-issues) and
@@ -12253,7 +12253,7 @@ description</description>
 
     #[test]
     fn change_state_transport_failure_on_post_and_read_fails_fast() {
-        // Both legs fail on transport, so treat the server as
+        // Both legs fail with a network error, so treat the server as
         // unreachable for this attempt: the retry returns the
         // POST error at once instead of burning the 60 s
         // budget re-issuing into the void.
