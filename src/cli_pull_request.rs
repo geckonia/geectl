@@ -6425,11 +6425,23 @@ mod tests {
         )
         .unwrap();
         let lines = lines.lock().unwrap();
+        let diagnostic = lines
+            .iter()
+            .position(|line| line.contains("home:foo/bar") && line.contains("server_error"));
         assert!(
-            lines
-                .iter()
-                .any(|line| line.contains(MALFORMED_TARGET_BODY)),
+            diagnostic.is_some(),
+            "with --debug-body the failed lookup names its target and its kind in debug output: {lines:?}"
+        );
+        let preview = lines
+            .iter()
+            .position(|line| line.contains(MALFORMED_TARGET_BODY));
+        assert!(
+            preview.is_some(),
             "with --debug-body the failed lookup carries the body preview: {lines:?}"
+        );
+        assert_ne!(
+            diagnostic, preview,
+            "the diagnostic and the body preview are separate lines: {lines:?}"
         );
         server.join().unwrap();
     }
