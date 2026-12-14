@@ -2642,9 +2642,8 @@ impl<'a> PullRequestClient<'a> {
                 )?;
                 match matched.as_slice() {
                     [] => (None, None),
-                    [(project, package)] => {
-                        let subdir = match_subdir(obs, project, package)?;
-                        (Some((project.clone(), package.clone())), subdir)
+                    [(project, package, subdir)] => {
+                        (Some((project.clone(), package.clone())), subdir.clone())
                     }
                     _ => {
                         // Every match roots at the same package
@@ -2652,10 +2651,17 @@ impl<'a> PullRequestClient<'a> {
                         // the view still roots at the shared path
                         // — a verdict over the repo root could
                         // describe a different package.
+                        // The subdirs ride out of the verified
+                        // matches above: no second metadata read
+                        // runs for them, so a concurrent mapping
+                        // change cannot move the shared path after
+                        // the match — and the paths are normalized
+                        // at the read, so equivalent spellings
+                        // agree here.
                         let subdirs: Vec<Option<String>> = matched
                             .iter()
-                            .map(|(project, package)| match_subdir(obs, project, package))
-                            .collect::<Result<Vec<_>, _>>()?;
+                            .map(|(_, _, subdir)| subdir.clone())
+                            .collect();
                         let shared = subdirs
                             .first()
                             .cloned()
@@ -2667,7 +2673,9 @@ impl<'a> PullRequestClient<'a> {
                                     pr.base.branch,
                                     matched
                                         .iter()
-                                        .map(|(project, package)| format!("{project}/{package}"))
+                                        .map(|(project, package, _)| {
+                                            format!("{project}/{package}")
+                                        })
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 ));
@@ -2680,7 +2688,7 @@ impl<'a> PullRequestClient<'a> {
                                     matched
                                         .iter()
                                         .zip(subdirs.iter())
-                                        .map(|((project, package), subdir)| match subdir {
+                                        .map(|((project, package, _), subdir)| match subdir {
                                             Some(dir) => format!(
                                                 "{project}/{package} (subdir {dir})"
                                             ),
@@ -4486,6 +4494,11 @@ fn obs_ready(obs: &ObsClient) -> bool {
 /// this repo either, and one malformed record must not abort the
 /// forward for the other hits. Any other read error aborts the
 /// forward.
+/// The verified forward candidates: each package whose
+/// scmsync names this repo and branch, with the normalized
+/// subdir carried out of the same verified read — the match and
+/// its path come from one metadata read, so a concurrent mapping
+/// change cannot move the tree after the match.
 fn resolve_forward_candidates(
     obs: &ObsClient,
     repo_url: &str,
@@ -4494,7 +4507,7 @@ fn resolve_forward_candidates(
     branch: &str,
     default_branch: &str,
     scmsync_base: Option<&str>,
-) -> Result<Vec<(String, String)>, GeectlError> {
+) -> Result<Vec<(String, String, Option<String>)>, GeectlError> {
     // The expected host is parsed before any search: a repo URL
     // that does not parse as owner/repo fails fast, with no
     // wasted reads — and the authority check below then applies
@@ -4546,7 +4559,7 @@ fn resolve_forward_candidates(
     // host too, case-insensitively: DNS names do not differ by
     // case — or the scmsync base's host, which names the same
     // instance by the name the backend fetches it under.
-    let mut matched: Vec<(String, String)> = Vec::new();
+    let mut matched: Vec<(String, String, Option<String>)> = Vec::new();
     for candidate in &candidates {
         let meta = obs.package_meta_authenticated(&candidate.project, &candidate.name)?;
         let Some(scmsync) =
@@ -4570,8 +4583,19 @@ fn resolve_forward_candidates(
         if !scmsync_branch_matches(&parsed, branch, default_branch) {
             continue;
         }
-        let found = (candidate.project.clone(), candidate.name.clone());
-        if !matched.contains(&found) {
+        // The subdir rides out of this verified match: the
+        // same read that checked the repository and branch already
+        // holds the scmsync URL, so no second metadata read runs
+        // for it — a concurrent mapping change cannot select a
+        // different tree after the match.
+        let found = (
+            candidate.project.clone(),
+            candidate.name.clone(),
+            scmsync_subdir(&scmsync),
+        );
+        if !matched.iter().any(|(project, package, _)| {
+            project == &candidate.project && package == &candidate.name
+        }) {
             matched.push(found);
         }
     }
@@ -4603,34 +4627,22 @@ fn resolve_forward_package(
     )?;
     match matched.len() {
         0 => Ok(None),
-        1 => Ok(matched.into_iter().next()),
+        1 => Ok(matched
+            .into_iter()
+            .next()
+            .map(|(project, package, _)| (project, package))),
         _ => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
                 "more than one OBS package is synced from {repo_url}#{branch}: {}; refusing to guess which one the merge targeted",
                 matched
                     .iter()
-                    .map(|(project, package)| format!("{project}/{package}"))
+                    .map(|(project, package, _)| format!("{project}/{package}"))
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
         )),
     }
-}
-
-/// One matched package's subdir: the scmsync `?subdir=` when
-/// one is set, else the repo root (`None`) — a match without
-/// scmsync roots at the root, like the single-match arm. The
-/// ambiguous-match arm reads it for every match to find the
-/// path they share.
-fn match_subdir(
-    obs: &ObsClient,
-    project: &str,
-    package: &str,
-) -> Result<Option<String>, GeectlError> {
-    let meta = obs.package_meta_authenticated(project, package)?;
-    let scmsync = obs.package_scmsync_for_forward(meta.scmsync, project, package)?;
-    Ok(scmsync.as_deref().and_then(scmsync_subdir))
 }
 
 /// Whether a parsed scmsync URL tracks `branch`: the fragment
@@ -9808,6 +9820,148 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             Some("openSUSE:Factory")
         );
         assert_eq!(validation.target_package.as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn validate_gitea_roots_at_the_verified_match_subdir() {
+        // The subdir rides out of the verified match: the package
+        // metadata read answers `aaa` first and `bbb` second, so
+        // a second metadata read would root the view at `bbb` and
+        // miss the package — the run roots at `aaa` instead, and
+        // the metadata URL is read exactly once.
+        let subdir = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let meta_url = "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
+        let meta_for = |dir: &str| {
+            format!(
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><scmsync>https://src.opensuse.org/openSUSE/geectl?subdir={dir}</scmsync></package>"
+            )
+        };
+        let meta_aaa = meta_for("aaa");
+        let meta_bbb = meta_for("bbb");
+        let http = with_obs_target(
+            tree_validation_http(
+                &tree_json(&[("aaa", "tree", subdir)], false),
+                &[
+                    (
+                        "aaa/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN_21,
+                    ),
+                    (
+                        "aaa/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_TWO,
+                    ),
+                ],
+                &tree_json(&[("aaa", "tree", subdir)], false),
+                &[
+                    (
+                        "aaa/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN,
+                    ),
+                    (
+                        "aaa/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_ONE,
+                    ),
+                ],
+            ),
+            Some("aaa"),
+        )
+        .with_get_sequence(meta_url, &[meta_aaa.as_str(), meta_bbb.as_str()])
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries_21(), false),
+        )
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries(), false),
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert_eq!(
+            validation.target_project.as_deref(),
+            Some("openSUSE:Factory")
+        );
+        assert_eq!(validation.target_package.as_deref(), Some("foo"));
+        assert_eq!(
+            http.get_calls()
+                .iter()
+                .filter(|(url, _)| url == meta_url)
+                .count(),
+            1,
+            "metadata reads: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn validate_gitea_roots_an_ambiguous_target_at_equivalent_paths() {
+        // Two OBS packages sync the repo and branch under
+        // equivalent spellings of the same subdir — a trailing
+        // slash on one, none on the other: the shared path is
+        // preserved instead of reading the spellings as a
+        // disagreement.
+        let subdir = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let http = with_obs_ambiguous_target_subdirs(
+            tree_validation_http(
+                &tree_json(&[("000release-packages", "tree", subdir)], false),
+                &[
+                    (
+                        "000release-packages/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN_21,
+                    ),
+                    (
+                        "000release-packages/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_TWO,
+                    ),
+                ],
+                &tree_json(&[("000release-packages", "tree", subdir)], false),
+                &[
+                    (
+                        "000release-packages/foo.spec",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        TREE_SPEC_PLAIN,
+                    ),
+                    (
+                        "000release-packages/foo.changes",
+                        "cccccccccccccccccccccccccccccccccccccccc",
+                        TREE_CHANGES_ONE,
+                    ),
+                ],
+            ),
+            Some("000release-packages/"),
+            Some("000release-packages"),
+        )
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries_21(), false),
+        )
+        .with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/geectl/git/trees/{subdir}"),
+            &tree_json(&package_tree_entries(), false),
+        );
+        let obs = obs_client(&http);
+        let gitea = gitea_client(&http);
+        let validation = act_client(Some(&obs), Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Pass);
+        assert!(validation.target_project.is_none());
+        assert!(validation.target_package.is_none());
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: target-relative rules: more than one OBS package is synced from https://src.opensuse.org/openSUSE/geectl#main: home:foo/geectl, home:bar/geectl; the target is unresolved, so target-dependent rules stay quiet"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
     }
 
     #[test]
