@@ -38,11 +38,16 @@ within the bound, on every library version.
 
 ### Retry only idempotent methods
 
-Retry covers GET, HEAD, PUT. A POST retry requires an explicit
-idempotency key sent with the request. The retry policy (methods,
+Retry covers GET, HEAD, PUT. At the transport layer, POST, PATCH,
+and DELETE are never retried: no idempotency-key mechanism exists,
+so a retried mutation cannot prove it applied once. A caller may
+still reissue a mutation as a new attempt after reading back state
+(OBS `change_state` skips the POST when read-back confirms the target state, and reissues within its budget when read-back fails and the outcome is unknown). The retry
+policy (methods,
 statuses, count, backoff) is a single documented constant.
 
-Rationale: idempotency keys make retried mutations safe.
+Rationale: a mutation retried blindly can apply twice or read a
+success as a failure, so only idempotent methods retry.
 
 ### Auth refresh happens before the body is consumed
 

@@ -12,8 +12,9 @@
 //!
 //! Retry policy (a single documented constant, not per-call-site
 //! improvisation): only idempotent methods are retried (GET, HEAD, PUT).
-//! POST is never retried without an explicit idempotency key, and
-//! DELETE is never retried either: a retried delete cannot tell "the
+//! POST, PATCH, and DELETE are never retried: no idempotency-key
+//! mechanism exists, so a retried mutation cannot prove it applied
+//! once. A retried delete cannot tell "the
 //! first attempt never ran" from "the first attempt deleted it and the
 //! response was lost", so the second attempt 404s and a successful
 //! delete reads as a failure. `post_json` never retries — a retried
