@@ -231,6 +231,41 @@ pub(crate) fn proc_fd_listing_error(proc_dir: &str, e: std::io::Error) -> std::i
     }
 }
 
+/// A validator content read failure with the offending entry's
+/// name: the diagnostic names the file, and the underlying I/O
+/// error stays the cause, so a caller classifying on the read
+/// failure — or reporting the chain — still sees it instead of a
+/// bare formatted message.
+#[derive(Debug)]
+struct NamedReadError {
+    file_name: String,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for NamedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.file_name, self.source)
+    }
+}
+
+impl std::error::Error for NamedReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Name a failed validator content read after its entry, keeping
+/// the underlying I/O error as the cause.
+fn named_read_error(file_name: &std::ffi::OsStr, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        e.kind(),
+        NamedReadError {
+            file_name: file_name.to_string_lossy().into_owned(),
+            source: e,
+        },
+    )
+}
+
 impl PackageSnapshot {
     /// Build a snapshot from `(name, content)` pairs, as the
     /// validator registry passes them: the content rules mirror
@@ -410,18 +445,12 @@ impl PackageSnapshot {
             {
                 crate::auth::read_bounded_file_at(&dir_file, file_name, MAX_VALIDATOR_FILE_BYTES)
                     .map(|(_, bytes)| bytes)
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            e.kind(),
-                            format!("{}: {e}", file_name.to_string_lossy()),
-                        )
-                    })
+                    .map_err(|e| named_read_error(file_name, e))
             }
             #[cfg(not(target_os = "linux"))]
             {
-                read_validator_file(&dir.join(file_name)).map_err(|e| {
-                    std::io::Error::new(e.kind(), format!("{}: {e}", file_name.to_string_lossy()))
-                })
+                read_validator_file(&dir.join(file_name))
+                    .map_err(|e| named_read_error(file_name, e))
             }
         };
         for entry in entries {
@@ -5776,6 +5805,30 @@ mod tests {
             err.to_string().contains("foo.spec"),
             "diagnostic names the file: {err}"
         );
+    }
+
+    #[test]
+    fn from_dir_refusal_keeps_the_underlying_read_cause() {
+        // The filename diagnostic keeps the read failure as its
+        // cause: the kind still classifies the refusal, and the
+        // chain still reaches the underlying I/O error.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("foo.spec"),
+            vec![b'x'; MAX_VALIDATOR_FILE_BYTES + 1],
+        )
+        .unwrap();
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("foo.spec"), "{err}");
+        let named = err
+            .get_ref()
+            .expect("refusal carries its cause")
+            .downcast_ref::<NamedReadError>()
+            .expect("cause is the named read error");
+        assert_eq!(named.file_name, "foo.spec");
+        assert_eq!(named.source.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(named.source.to_string().contains("exceeds"), "{err}");
     }
 
     #[test]
