@@ -3997,8 +3997,10 @@ impl<'a> GiteaClient<'a> {
     /// [`repo_tree`], but every page while the server says
     /// `truncated` joins the listing, so the returned tree is the
     /// whole listing. A later-page failure, a page that names
-    /// another tree, the page bound, or a listing that ends short
-    /// of the advertised total returns the entries so far with
+    /// another tree, a page whose advertised total disagrees
+    /// with an earlier page or that repeats a path already read,
+    /// the page bound, or a listing that ends short of the
+    /// advertised total returns the verified entries so far with
     /// `truncated` set, like a truncated listing — the caller
     /// opts into that leniency knowingly. Callers that must judge
     /// the whole tree use [`repo_tree_complete`] instead, which
@@ -4015,9 +4017,11 @@ impl<'a> GiteaClient<'a> {
 
     /// List a repository tree, completely: like [`repo_tree`],
     /// but a later-page failure, a page that names another tree,
-    /// the page bound, or a listing that ends short of the
-    /// advertised total errors instead of returning the entries
-    /// so far — the validation path must never judge a cut tree.
+    /// a page whose advertised total disagrees with an earlier
+    /// page or that repeats a path already read, the page bound,
+    /// or a listing that ends short of the advertised total
+    /// errors instead of returning the entries so far — the
+    /// validation path must never judge a cut tree.
     /// A returned tree is complete and `truncated` is false.
     pub fn repo_tree_complete(
         &self,
@@ -4033,14 +4037,17 @@ impl<'a> GiteaClient<'a> {
     /// [`repo_tree_complete`]: page one, then each following page
     /// while the server says `truncated`. `complete` is the
     /// validation path: a later-page failure, a tree SHA that
-    /// changes across pages, the page bound, or a listing that
-    /// ends short of the advertised total errors. Without it the
-    /// entries so far return with `truncated` set. The advertised
-    /// total is checked when the listing ends: Gitea leaves
-    /// `truncated` true on the last nonempty page of a
+    /// changes across pages, a page whose advertised total
+    /// disagrees with an earlier page or that repeats a path
+    /// already read, the page bound, or a listing that ends
+    /// short of the advertised total errors. Without it the
+    /// verified entries so far return with `truncated` set. The
+    /// advertised total is checked when the listing ends: Gitea
+    /// leaves `truncated` true on the last nonempty page of a
     /// multi-page tree, and an out-of-range page answers empty
     /// with `truncated` false and the full total — so a listing
-    /// is complete only when the entries read match the total,
+    /// is complete only when the distinct entries read match
+    /// the total,
     /// and an empty first page with a total of zero stays a valid
     /// empty tree.
     fn repo_tree_paged(
@@ -4058,12 +4065,39 @@ impl<'a> GiteaClient<'a> {
         let mut entries = std::mem::take(&mut tree.entries);
         let mut truncated = tree.truncated;
         // The advertised total, when the server sends one: the
-        // latest page's `total_count`. Gitea sets it before
-        // checking whether the requested page is out of range,
-        // so an out-of-range page still carries the full count;
-        // the listing is complete only when the entries read so
-        // far match it.
+        // first page that carries a `total_count` sets it, and
+        // every later page must agree — a differing total is an
+        // inconsistent listing, never an update, or a smaller
+        // terminal total could mark a short listing complete.
+        // Gitea sets it before checking whether the requested
+        // page is out of range, so an out-of-range page still
+        // carries the full count; the listing is complete only
+        // when the distinct entries read match it.
         let mut advertised_total = tree.total_count;
+        // Paths read so far: a tree lists each path once, so a
+        // repeated path — within a page or across pages — is an
+        // inconsistent listing, and counting it again could
+        // inflate a short listing up to the advertised total.
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        for (index, entry) in entries.iter().enumerate() {
+            if !seen_paths.insert(entry.path.clone()) {
+                if complete {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "unexpected Gitea tree response for {owner}/{repo}@{sha}: page 1 repeats entry path {:?}",
+                            entry.path
+                        ),
+                    ));
+                }
+                entries.truncate(index);
+                return Ok(GiteaTree {
+                    sha: tree_sha,
+                    entries,
+                    truncated: true,
+                });
+            }
+        }
         while truncated {
             if page >= MAX_TREE_PAGES {
                 // Past the bound the strict read errors instead
@@ -4120,10 +4154,70 @@ impl<'a> GiteaClient<'a> {
                     truncated: true,
                 });
             }
-            truncated = next.truncated;
+            // A page that disagrees with the established total,
+            // repeats a path, or takes the listing past the
+            // total is inconsistent: the strict read refuses it
+            // and the lenient read keeps the verified prefix
+            // before it, flagged truncated — the page itself
+            // never joins the listing.
             if let Some(total) = next.total_count {
-                advertised_total = Some(total);
+                match advertised_total {
+                    Some(established) if established != total => {
+                        if complete {
+                            return Err(GeectlError::new(
+                                ErrorKind::ServerError,
+                                format!(
+                                    "unexpected Gitea tree response for {owner}/{repo}@{sha}: page {page} advertises {total} entries, an earlier page advertised {established}"
+                                ),
+                            ));
+                        }
+                        return Ok(GiteaTree {
+                            sha: tree_sha,
+                            entries,
+                            truncated: true,
+                        });
+                    }
+                    _ => advertised_total = Some(total),
+                }
             }
+            let mut page_paths: HashSet<String> = HashSet::new();
+            for entry in &next.entries {
+                if seen_paths.contains(&entry.path) || !page_paths.insert(entry.path.clone()) {
+                    if complete {
+                        return Err(GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "unexpected Gitea tree response for {owner}/{repo}@{sha}: page {page} repeats entry path {:?}",
+                                entry.path
+                            ),
+                        ));
+                    }
+                    return Ok(GiteaTree {
+                        sha: tree_sha,
+                        entries,
+                        truncated: true,
+                    });
+                }
+            }
+            if let Some(total) = advertised_total {
+                if entries.len() as u64 + next.entries.len() as u64 > total {
+                    if complete {
+                        return Err(GeectlError::new(
+                            ErrorKind::ServerError,
+                            format!(
+                                "unexpected Gitea tree response for {owner}/{repo}@{sha}: page {page} takes the listing past the advertised total of {total} entries"
+                            ),
+                        ));
+                    }
+                    return Ok(GiteaTree {
+                        sha: tree_sha,
+                        entries,
+                        truncated: true,
+                    });
+                }
+            }
+            seen_paths.extend(page_paths);
+            truncated = next.truncated;
             entries.extend(next.entries);
         }
         // The listing ends here — a page arrived with
@@ -10045,16 +10139,16 @@ mod tests {
 
     /// A git-tree JSON body with `count` entries and the advertised
     /// `total_count`, for the paged-read tests: the entries are
-    /// named `e0`, `e1`, ... in server order. The parse only
-    /// checks each SHA is a full hex SHA, and the paged read
-    /// counts entries, never dedupes them, so every entry carries
-    /// the same fixed blob SHA.
-    fn tree_page_json(count: usize, truncated: bool, total: u64) -> String {
+    /// named `e{start}`, `e{start + 1}`, ... in server order, so
+    /// successive pages name distinct paths like a real listing.
+    /// The parse only checks each SHA is a full hex SHA, so every
+    /// entry carries the same fixed blob SHA.
+    fn tree_page_json(start: usize, count: usize, truncated: bool, total: u64) -> String {
         let mut body = String::from(
             "{\"sha\": \"d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d\", \"tree\": [",
         );
-        for index in 0..count {
-            if index > 0 {
+        for index in start..start + count {
+            if index > start {
                 body.push(',');
             }
             body.push_str(&format!(
@@ -10078,13 +10172,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(3, true, 4),
+                &tree_page_json(0, 3, true, 4),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(0, false, 4),
+                &tree_page_json(0, 0, false, 4),
             );
         let err = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10106,13 +10200,13 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(3, true, 4),
+                &tree_page_json(0, 3, true, 4),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(0, false, 4),
+                &tree_page_json(0, 0, false, 4),
             );
         let tree = client(&http)
             .repo_tree_all("openSUSE", "Leap", sha, false)
@@ -10133,25 +10227,31 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(
                 &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-                &tree_page_json(3, true, 4),
+                &tree_page_json(0, 3, true, 4),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
                 ),
-                &tree_page_json(1, true, 4),
+                &tree_page_json(3, 1, true, 4),
             )
             .with_get(
                 &format!(
                     "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=3"
                 ),
-                &tree_page_json(0, false, 4),
+                &tree_page_json(0, 0, false, 4),
             );
         let tree = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
             .unwrap();
         assert!(!tree.truncated);
         assert_eq!(tree.entries.len(), 4);
+        let paths: Vec<&str> = tree
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths, ["e0", "e1", "e2", "e3"]);
         assert_eq!(http.get_calls().len(), 3);
     }
 
@@ -10163,7 +10263,7 @@ mod tests {
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-            &tree_page_json(0, false, 0),
+            &tree_page_json(0, 0, false, 0),
         );
         let tree = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10182,7 +10282,7 @@ mod tests {
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-            &tree_page_json(1, false, 3),
+            &tree_page_json(0, 1, false, 3),
         );
         let err = client(&http)
             .repo_tree_complete("openSUSE", "Leap", sha, false)
@@ -10203,13 +10303,223 @@ mod tests {
         let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
         let http = FakeHttp::new().with_get(
             &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
-            &tree_page_json(1, false, 3),
+            &tree_page_json(0, 1, false, 3),
         );
         let tree = client(&http)
             .repo_tree_all("openSUSE", "Leap", sha, false)
             .unwrap();
         assert!(tree.truncated);
         assert_eq!(tree.entries.len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_a_smaller_terminal_total() {
+        // Page one advertises four entries and carries three;
+        // the empty continuation advertises three instead. The
+        // smaller terminal total must not mark the short listing
+        // complete: the first advertised total stands.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(0, 0, false, 3),
+            );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("page 2 advertises 3 entries, an earlier page advertised 4"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_all_keeps_the_prefix_on_a_smaller_terminal_total() {
+        // The same inconsistent terminal total, leniently: the
+        // verified first page returns flagged truncated.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(0, 0, false, 3),
+            );
+        let tree = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        let paths: Vec<&str> = tree
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths, ["e0", "e1", "e2"]);
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_an_overlapping_page() {
+        // Page two repeats e2: counting it again would reach
+        // the advertised total of four with only three distinct
+        // paths, so the strict read refuses the overlap.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(2, 1, false, 4),
+            );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("page 2 repeats entry path"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_all_keeps_the_prefix_on_an_overlapping_page() {
+        // The same overlapping page, leniently: the verified
+        // first page returns flagged truncated, the repeated
+        // entry never joins the listing.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(2, 1, false, 4),
+            );
+        let tree = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        let paths: Vec<&str> = tree
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths, ["e0", "e1", "e2"]);
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_a_page_past_the_advertised_total() {
+        // Page two carries two fresh entries against a total of
+        // four with three already read: the listing cannot hold
+        // five distinct entries, so the strict read refuses it.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(3, 2, false, 4),
+            );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("page 2 takes the listing past the advertised total of 4 entries"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_all_keeps_the_prefix_on_a_page_past_the_advertised_total() {
+        // The same overshooting page, leniently: the verified
+        // first page returns flagged truncated.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(0, 3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(3, 2, false, 4),
+            );
+        let tree = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_a_duplicate_path_in_the_first_page() {
+        // A tree lists each path once: page one naming e0 twice
+        // is inconsistent even when the count matches the total.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let body = tree_page_json(0, 2, false, 2).replace("\"e1\"", "\"e0\"");
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &body,
+        );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("page 1 repeats entry path"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_all_keeps_the_prefix_before_a_duplicate_path() {
+        // The same duplicate first page, leniently: the distinct
+        // prefix before the repeat returns flagged truncated.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let body = tree_page_json(0, 2, false, 2).replace("\"e1\"", "\"e0\"");
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &body,
+        );
+        let tree = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(tree.entries[0].path, "e0");
         assert_eq!(http.get_calls().len(), 1);
     }
 
