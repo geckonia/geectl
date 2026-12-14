@@ -21453,7 +21453,7 @@ mod tests {
     #[test]
     fn checkout_pull_request_refuses_a_deleted_head_repo() {
         let dir = TempDirGuard::new("pr-checkout-no-head");
-        let json = r#"{"id": 7, "number": 7, "user": {"login": "alice"}, "title": "trivial fix", "body": null, "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "bob:feature", "ref": "feature", "sha": "e490820bfabf010f5f267335067a52757aca72af2", "repo": null}, "base": {"label": "alice:main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2", "repo": {"full_name": "alice/foo"}}, "future_field": "tolerated"}"#;
+        let json = r#"{"id": 7, "number": 7, "user": {"login": "alice"}, "title": "trivial fix", "body": null, "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "bob:feature", "ref": "feature", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": null}, "base": {"label": "alice:main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "alice/foo"}}, "future_field": "tolerated"}"#;
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
             json,
@@ -21472,7 +21472,7 @@ mod tests {
     #[test]
     fn checkout_pull_request_refuses_an_invalid_head_branch() {
         let dir = TempDirGuard::new("pr-checkout-bad-branch");
-        let json = r#"{"id": 7, "number": 7, "user": {"login": "alice"}, "title": "trivial fix", "body": null, "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "bob:feature", "ref": "foo..bar", "sha": "e490820bfabf010f5f267335067a52757aca72af2", "repo": {"full_name": "bob/foo"}}, "base": {"label": "alice:main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2", "repo": {"full_name": "alice/foo"}}, "future_field": "tolerated"}"#;
+        let json = r#"{"id": 7, "number": 7, "user": {"login": "alice"}, "title": "trivial fix", "body": null, "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "bob:feature", "ref": "foo..bar", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "bob/foo"}}, "base": {"label": "alice:main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "alice/foo"}}, "future_field": "tolerated"}"#;
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
             json,

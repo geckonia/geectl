@@ -3935,7 +3935,10 @@ impl<'a> GiteaClient<'a> {
     /// body, state and merge flags, author, labels, and the
     /// head/base endpoints. The number is verified against what
     /// was asked for: a server that answers for another PR is a
-    /// server error, like `repo_get`'s full-name check.
+    /// server error, like `repo_get`'s full-name check, and so are
+    /// malformed head/base revisions: the tree reads take them as
+    /// commit SHAs, so a server answering an abbreviated or
+    /// non-hex revision is malformed data, never a caller error.
     pub fn pr_get(
         &self,
         owner: &str,
@@ -6835,6 +6838,22 @@ fn parse_pull_request(
             ),
         ));
     }
+    // The head and base revisions are consumed as commit SHAs, by
+    // the tree reads and by the unified shape endpoints, so a
+    // server answering an abbreviated or non-hex revision is
+    // malformed data, never a caller error: the tree reads refuse
+    // such a value as InvalidInput, which would blame the caller
+    // for a revision the server supplied.
+    for (label, revision) in [("head", &parsed.head.sha), ("base", &parsed.base.sha)] {
+        if !looks_like_full_commit_sha(revision) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea pull-request response for {owner}/{repo}#{number}: the {label} revision {revision:?} is not a full commit SHA (expected a 40- or 64-hex-digit commit SHA)"
+                ),
+            ));
+        }
+    }
     Ok(parsed)
 }
 
@@ -9410,6 +9429,38 @@ mod tests {
         let err = client(&http)
             .pr_get("openSUSE", "geectl", 122)
             .expect_err("a PR body naming another number must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn pr_get_malformed_head_revision_is_a_server_error() {
+        // The head revision is consumed as a commit SHA by the
+        // tree reads, so a server answering an abbreviated SHA is
+        // malformed data: a server error, not an InvalidInput
+        // blaming the caller for a revision the server supplied.
+        let base_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &pr_json_with_shas(122, "open", false, "e490820", base_sha),
+        );
+        let err = client(&http)
+            .pr_get("openSUSE", "geectl", 122)
+            .expect_err("a PR body with an abbreviated head revision must fail");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn pr_get_malformed_base_revision_is_a_server_error() {
+        // Same split on the base side: a non-hex base revision is
+        // server data, never a caller error.
+        let head_sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
+        let http = FakeHttp::new().with_get(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+            &pr_json_with_shas(122, "open", false, head_sha, "not-a-sha"),
+        );
+        let err = client(&http)
+            .pr_get("openSUSE", "geectl", 122)
+            .expect_err("a PR body with a garbage base revision must fail");
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
