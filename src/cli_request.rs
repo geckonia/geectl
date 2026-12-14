@@ -604,9 +604,10 @@ pub struct FileArgs {
     without_cleanup: bool,
     /// Allow this new hard dependency to be missing from Factory
     /// when filing: repeatable, one dep name per flag. A new hard
-    /// dep with no same-named Factory package — a virtual provide,
-    /// or a dep that lands with the submission — is otherwise
-    /// refused at file time.
+    /// dep with no same-named Factory package and no published
+    /// binary of that name in Factory — a virtual provide, or a
+    /// dep that lands with the submission — is otherwise refused
+    /// at file time.
     #[arg(long)]
     allow_missing_factory_dep: Vec<String>,
 }

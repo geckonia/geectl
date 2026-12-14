@@ -1268,7 +1268,9 @@ fn foo_file_args() -> Vec<&'static str> {
 /// missing from Factory refuses before filing: the new dep is
 /// named, with the flag that allows it, and no submit request
 /// is created. The Factory meta read 404s on the stub, like a
-/// package Factory does not hold.
+/// package Factory does not hold, and the published-binary probe
+/// answers not-available, like a binary the repository does not
+/// carry.
 #[test]
 fn request_file_live_new_dep_missing_from_factory_refuses() {
     let (obs_addr, obs_seen) = serve_routes(vec![
@@ -1287,6 +1289,10 @@ fn request_file_live_new_dep_missing_from_factory_refuses() {
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>".to_string(),
+        ),
+        (
+            "/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
             "/search/request".to_string(),
@@ -1344,7 +1350,8 @@ fn request_file_live_new_dep_missing_from_factory_refuses() {
 /// too: `Requires: bar, baz` checks both deps, not just the first.
 /// The stub holds `bar` in Factory and 404s `baz` (no route), so a
 /// whole-line read would have filed this — `bar,` fails the name
-/// check and `baz` would never have been seen.
+/// check and `baz` would never have been seen. The
+/// published-binary probe returns no match for `baz`.
 #[test]
 fn request_file_live_multi_dep_line_refuses() {
     let (obs_addr, obs_seen) = serve_routes(vec![
@@ -1369,6 +1376,10 @@ fn request_file_live_multi_dep_line_refuses() {
         (
             "/source/openSUSE:Factory/foo/_meta".to_string(),
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>".to_string(),
+        ),
+        (
+            "/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
         ),
         (
             "/search/request".to_string(),

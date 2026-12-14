@@ -256,8 +256,9 @@ pub struct SubmitArgs {
     without_cleanup: bool,
     /// Allow this new hard dependency to be missing from Factory
     /// when filing: repeatable, one dep name per flag. A new hard
-    /// dep with no same-named Factory package is otherwise refused
-    /// at file time. OBS only.
+    /// dep with no same-named Factory package and no published
+    /// binary of that name in Factory is otherwise refused at
+    /// file time. OBS only.
     #[arg(long)]
     allow_missing_factory_dep: Vec<String>,
     /// The repo to open the pull request in (`owner/repo`).

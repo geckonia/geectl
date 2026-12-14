@@ -848,6 +848,19 @@ pub struct PackageMatch {
     pub description: Option<String>,
 }
 
+/// A published binary from a published-binary search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedBinary {
+    /// Binary name.
+    pub name: String,
+    /// The project the binary is published in.
+    pub project: String,
+    /// The repository the binary is published in.
+    pub repository: String,
+    /// The architecture the binary is published for.
+    pub arch: String,
+}
+
 /// A package's recorded devel project and package, with the index
 /// that answered: the OBS package meta, or the Factory
 /// devel-packages file when the meta records no devel.

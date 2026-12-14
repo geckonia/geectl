@@ -58,6 +58,7 @@ use super::Person;
 use super::ProductVersion;
 use super::ProjectMatch;
 use super::ProjectMeta;
+use super::PublishedBinary;
 use super::ReleaseOptions;
 use super::ReleaseTarget;
 use super::Repository;
@@ -2307,6 +2308,48 @@ pub(crate) fn parse_project_search(body: &str) -> Option<Vec<ProjectMatch>> {
             .flatten(),
         });
     }
+    if matches_count > 0 && matches.is_empty() {
+        return None;
+    }
+    Some(matches)
+}
+
+/// Parse a published-binary search response (`<collection
+/// matches="N">` of `<binary name project repository arch>`
+/// elements). None when the response is not a collection at all,
+/// carries no `matches` count, or says there are matches but none
+/// parsed: an unexpected response is an error, never an empty list.
+/// An empty collection (with its count) reads as an empty list. A
+/// binary element without a `name`, `project`, `repository`, or
+/// `arch` attribute is skipped, not an error: only the collection
+/// envelope itself is validated here — an entry without an
+/// architecture cannot prove an installable binary, so it carries
+/// no signal either way.
+pub(crate) fn parse_published_binary_search(body: &str) -> Option<Vec<PublishedBinary>> {
+    if !is_search_collection(body) {
+        return None;
+    }
+    let matches_count = parse_search_matches(body)?;
+    let mut matches = Vec::new();
+    for (element, _) in elements(body, "binary").ok()? {
+        let (Some(name), Some(project), Some(repository), Some(arch)) = (
+            tag_attr(&element, "name"),
+            tag_attr(&element, "project"),
+            tag_attr(&element, "repository"),
+            tag_attr(&element, "arch"),
+        ) else {
+            continue;
+        };
+        matches.push(PublishedBinary {
+            name: xml_unescape(&name),
+            project: xml_unescape(&project),
+            repository: xml_unescape(&repository),
+            arch: xml_unescape(&arch),
+        });
+    }
+    // The count says there are matches but none parsed: the server
+    // changed shape underneath us, and an empty list here would hide
+    // results.
     if matches_count > 0 && matches.is_empty() {
         return None;
     }
@@ -4720,6 +4763,54 @@ impl<'a> ObsClient<'a> {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!("unexpected OBS package search response for {term:?}"),
+            )
+        })
+    }
+
+    /// Search published binaries by exact name in one project and
+    /// repository (`GET /search/published/binary/id?match=...`): the
+    /// published-binaries index, so a binary that is only built —
+    /// present in the build pool but not yet published — is not
+    /// returned. The match pins the name, project, and repository;
+    /// the architecture is not pinned: a binary published for any
+    /// architecture the repository carries counts. Requires
+    /// credentials; an unexpected response is an error, never an
+    /// empty list.
+    pub fn search_published_binaries(
+        &self,
+        project: &str,
+        repository: &str,
+        binary: &str,
+    ) -> Result<Vec<PublishedBinary>, GeectlError> {
+        let project = validate_equality_search_term(project)?;
+        let repository = validate_equality_search_term(repository)?;
+        let binary = validate_equality_search_term(binary)?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "searching published binaries requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        let match_expr = format!(
+            "@name={} and @project={} and @repository={}",
+            xpath_string_literal(binary),
+            xpath_string_literal(project),
+            xpath_string_literal(repository),
+        );
+        let url = build_url(
+            &self.base,
+            &["search", "published", "binary", "id"],
+            &[("match", &match_expr)],
+        );
+        let body = self.http.get_with(&url, &self.credentials)?;
+        parse_published_binary_search(&body).ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected OBS published-binary search response for {binary:?} in {project}/{repository}"
+                ),
             )
         })
     }
@@ -18423,6 +18514,84 @@ mod tests {
         let matches = client.search_packages_by_person("o'brien").unwrap();
         assert_eq!(matches.len(), 2);
         assert_eq!(matches[0].name, "foo");
+    }
+
+    #[test]
+    fn search_published_binaries_returns_the_published_entries() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"2\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"i586\"/><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let binaries = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap();
+        assert_eq!(
+            binaries,
+            vec![
+                PublishedBinary {
+                    name: "alts".to_string(),
+                    project: "openSUSE:Factory".to_string(),
+                    repository: "standard".to_string(),
+                    arch: "i586".to_string(),
+                },
+                PublishedBinary {
+                    name: "alts".to_string(),
+                    project: "openSUSE:Factory".to_string(),
+                    repository: "standard".to_string(),
+                    arch: "x86_64".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn search_published_binaries_empty_collection_is_an_empty_list() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27nosuchpkg%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"0\"></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let binaries = client
+            .search_published_binaries("openSUSE:Factory", "standard", "nosuchpkg")
+            .unwrap();
+        assert!(binaries.is_empty());
+    }
+
+    #[test]
+    fn search_published_binaries_malformed_collection_is_an_error() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<directory name=\"openSUSE:Factory\"></directory>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn search_published_binaries_count_without_rows_is_an_error() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"1\"></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn search_published_binaries_requires_credentials() {
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        assert!(client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .is_err());
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
