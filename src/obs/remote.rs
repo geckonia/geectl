@@ -3507,43 +3507,57 @@ impl<'a> ObsClient<'a> {
                 format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
             ));
         }
-        let user = match &options.user {
-            Some(user) => user.clone(),
-            None => match &self.credentials {
-                Credentials::Basic { username, .. } => username.clone(),
-                // A Bearer token authenticates but names no user:
-                // the missing input is the username, not the
-                // credential, so this stays a ConfigError per the
-                // MissingCredentials boundary in error.rs. The
-                // override is the file-list user, or a
-                // username/password pair.
-                Credentials::Bearer { .. } => {
-                    return Err(GeectlError::new(
-                        ErrorKind::ConfigError,
-                        "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
-                    ));
-                }
-                // `None` and `SshKey` are refused by the `has_auth()`
-                // check above, so neither reaches this match today,
-                // but they are matched explicitly, not by a wildcard,
-                // so adding a credential variant fails compilation
-                // here instead of reaching a catch-all at runtime.
-                // The refusal stays a typed MissingCredentials error
-                // even if the authentication predicate changes and
-                // one of them reaches this match.
-                Credentials::None => {
-                    return Err(GeectlError::new(
-                        ErrorKind::MissingCredentials,
-                        format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
-                    ));
-                }
-                Credentials::SshKey { .. } => {
-                    return Err(GeectlError::new(
-                        ErrorKind::MissingCredentials,
-                        "cannot commit a file list with an SSH key: OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate an HTTP request",
-                    ));
-                }
-            },
+        // Resolve the credential variant exhaustively before the
+        // file-list user override: the typed refusal must cover
+        // the explicit-username path too, even if `has_auth()`
+        // changes and one of the refused variants reaches this
+        // match. The override below only picks which username
+        // names the commit; it never decides whether the
+        // credentials can authenticate it.
+        let credential_username = match &self.credentials {
+            Credentials::Basic { username, .. } => Some(username.clone()),
+            // A Bearer token authenticates but names no user: the
+            // missing input is the username, not the credential, so
+            // it resolves to no username here and the ConfigError
+            // below fires only when no explicit file-list user
+            // names the commit either.
+            Credentials::Bearer { .. } => None,
+            // `None` and `SshKey` are refused by the `has_auth()`
+            // check above, so neither reaches this match today,
+            // but they are matched explicitly, not by a wildcard,
+            // so adding a credential variant fails compilation
+            // here instead of reaching a catch-all at runtime.
+            // The refusal stays a typed MissingCredentials error
+            // even if the authentication predicate changes and
+            // one of them reaches this match — including on the
+            // explicit-username path.
+            Credentials::None => {
+                return Err(GeectlError::new(
+                    ErrorKind::MissingCredentials,
+                    format!("cannot commit a file list without OBS credentials {OBS_CREDENTIALS_HINT}; configure a username/password pair, or configure a Bearer token and set the file-list user — for the selected credential scope, an API key takes precedence over a Basic pair"),
+                ));
+            }
+            Credentials::SshKey { .. } => {
+                return Err(GeectlError::new(
+                    ErrorKind::MissingCredentials,
+                    "cannot commit a file list with an SSH key: OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate an HTTP request",
+                ));
+            }
+        };
+        // The explicit file-list user names the commit; otherwise
+        // the Basic username does. A Bearer token with no explicit
+        // user is the missing-username case, not a missing
+        // credential, so this stays a ConfigError per the
+        // MissingCredentials boundary in error.rs.
+        let user = match (&options.user, credential_username) {
+            (Some(user), _) => user.clone(),
+            (None, Some(username)) => username,
+            (None, None) => {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "cannot commit a file list with a Bearer token: the commit records a username and the token carries none — set the file-list user, or unset the OBS API key first, then use a username/password pair (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
+                ));
+            }
         };
         let mut sorted: Vec<&CommitFileEntry> = files.iter().collect();
         sorted.sort_by(|a, b| a.name.cmp(&b.name));
@@ -12903,6 +12917,64 @@ mod tests {
         let posts = http.post_calls();
         assert_eq!(posts.len(), 1);
         assert!(posts[0].2, "the Bearer token must authenticate the POST");
+    }
+
+    #[test]
+    fn commit_filelist_basic_with_explicit_user_posts_as_the_explicit_user() {
+        // The explicit file-list user names the commit even when
+        // the credentials carry a Basic username: the override
+        // wins over the resolved credential username.
+        let http = FakeHttp::new().with_post(
+            "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=&user=alice",
+            "<directory name=\"foo\" rev=\"2\" srcmd5=\"2df1eacfe03a3bec2112529e7f4dc39a\" vrev=\"2\" />",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let mut options = CommitFilelistOptions::new("");
+        options.user = Some("alice".to_string());
+        let answer = client
+            .commit_filelist(
+                "home:alice",
+                "foo",
+                &[CommitFileEntry::new(
+                    "foo",
+                    "0d62ceea6020d75154078a20d8c9f9ba",
+                )],
+                &options,
+                &DryRun::new(false),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.rev, Some(2));
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].2, "the Basic pair must authenticate the POST");
+    }
+
+    #[test]
+    fn commit_filelist_dry_run_with_explicit_user_and_no_credentials_plans_and_posts_nothing() {
+        // The dry-run guard runs before the credentials check:
+        // an explicit file-list user with no credentials at all
+        // still plans and posts nothing in dry-run.
+        let http = FakeHttp::new();
+        let client = ObsClient::new(&http);
+        let mut options = CommitFilelistOptions::new("");
+        options.user = Some("alice".to_string());
+        assert_eq!(
+            client
+                .commit_filelist(
+                    "home:alice",
+                    "foo",
+                    &[CommitFileEntry::new(
+                        "foo",
+                        "0d62ceea6020d75154078a20d8c9f9ba",
+                    )],
+                    &options,
+                    &DryRun::new(true)
+                )
+                .unwrap(),
+            None
+        );
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
