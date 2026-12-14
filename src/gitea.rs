@@ -7272,6 +7272,10 @@ fn parse_branch(
 /// for, the encoding must be `base64`, and the content must
 /// decode. A response for another blob, or in another encoding,
 /// is a server error — the caller asked for this blob's bytes.
+/// When the server supplies a size, the decoded bytes must
+/// match it: a blob above the server's cap answers with omitted
+/// content and a nonzero size, which must never read as an
+/// empty file.
 fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>, GeectlError> {
     let parsed: GiteaBlob = serde_json::from_str(body).map_err(|err| {
         GeectlError::new(
@@ -7298,7 +7302,7 @@ fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>,
         ));
     }
     use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD
+    let decoded = base64::engine::general_purpose::STANDARD
         .decode(&parsed.content)
         .map_err(|err| {
             GeectlError::new(
@@ -7307,7 +7311,23 @@ fn parse_blob(body: &str, owner: &str, repo: &str, sha: &str) -> Result<Vec<u8>,
                     "unexpected Gitea blob response for {owner}/{repo}@{sha}: content is not base64: {err}"
                 ),
             )
-        })
+        })?;
+    // Gitea omits the content of a blob above its cap while
+    // reporting a nonzero size: without the check the read
+    // becomes an empty file. When the server supplies a size,
+    // the decoded bytes must match it.
+    if let Some(size) = parsed.size {
+        if decoded.len() as u64 != size {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea blob response for {owner}/{repo}@{sha}: content decodes to {} bytes, the server reports {size} bytes",
+                    decoded.len()
+                ),
+            ));
+        }
+    }
+    Ok(decoded)
 }
 
 fn parse_tree(body: &str, owner: &str, repo: &str, sha: &str) -> Result<GiteaTree, GeectlError> {
@@ -10154,6 +10174,51 @@ mod tests {
             .repo_blob("openSUSE", "Leap", sha)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_blob_rejects_omitted_content_with_a_nonzero_size() {
+        // Gitea omits the content of a blob above its cap while
+        // reporting a nonzero size: the read must refuse instead
+        // of becoming an empty file.
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &format!(
+                "{{\"sha\": \"{sha}\", \"size\": 5, \"content\": \"\", \"encoding\": \"base64\"}}"
+            ),
+        );
+        let err = client(&http)
+            .repo_blob("openSUSE", "Leap", sha)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("5 bytes"), "{err}");
+    }
+
+    #[test]
+    fn repo_blob_rejects_content_longer_than_the_advertised_size() {
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &format!("{{\"sha\": \"{sha}\", \"size\": 3, \"content\": \"aGVsbG8=\", \"encoding\": \"base64\"}}"),
+        );
+        let err = client(&http)
+            .repo_blob("openSUSE", "Leap", sha)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("3 bytes"), "{err}");
+    }
+
+    #[test]
+    fn repo_blob_accepts_a_blob_without_an_advertised_size() {
+        // No size field: no check runs, the decoded bytes stand.
+        let sha = "d876a93587c1a9fc506eddd4139b8ed2cf73bd11718aae8a7c67e243144a01b0";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/blobs/{sha}"),
+            &format!("{{\"sha\": \"{sha}\", \"content\": \"aGVsbG8=\", \"encoding\": \"base64\"}}"),
+        );
+        let bytes = client(&http).repo_blob("openSUSE", "Leap", sha).unwrap();
+        assert_eq!(bytes, b"hello");
     }
 
     #[test]
