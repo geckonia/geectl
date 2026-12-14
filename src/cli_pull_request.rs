@@ -6235,15 +6235,30 @@ mod tests {
     /// this body as its preview.
     const MALFORMED_TARGET_BODY: &str = "not-a-directory-marker-7f3a9";
 
-    /// A loopback server answering the show read and one malformed
-    /// target listing, then exiting. Routes by request path;
-    /// anything else gets a 404. Returns the port and the server
-    /// thread. The accept loop is nonblocking with a deadline, so a
-    /// test that never connects does not hang the suite.
-    fn serve_show_with_malformed_target() -> (u16, std::thread::JoinHandle<()>) {
+    /// Bind the loopback server answering the show read and one
+    /// malformed target listing. Returns the port and the listener;
+    /// the accept loop is not started here. The test starts it
+    /// after acquiring the environment locks (see
+    /// `serve_show_with_malformed_target`), so the deadline cannot
+    /// run out while the test waits on unrelated lock contention.
+    fn bind_show_with_malformed_target() -> (u16, std::net::TcpListener) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
         listener.set_nonblocking(true).expect("nonblocking");
         let port = listener.local_addr().expect("local addr").port();
+        (port, listener)
+    }
+
+    /// Serve the show read and one malformed target listing on a
+    /// listener bound by `bind_show_with_malformed_target`, then
+    /// exit. Routes by request path; anything else gets a 404.
+    /// Returns the server thread. The accept loop is nonblocking
+    /// with a deadline, so a test that never connects does not
+    /// hang the suite. Call this after the environment locks are
+    /// held: the deadline starts with the thread, and lock
+    /// contention before that must not consume it.
+    fn serve_show_with_malformed_target(
+        listener: std::net::TcpListener,
+    ) -> std::thread::JoinHandle<()> {
         let handle = std::thread::spawn(move || {
             use std::io::{Read, Write};
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -6303,7 +6318,7 @@ mod tests {
                 }
             }
         });
-        (port, handle)
+        handle
     }
 
     /// Point the CLI at a loopback OBS base with a clean home and
@@ -6379,8 +6394,9 @@ mod tests {
         // users — as the error kind only under plain --debug,
         // never the response-body preview the malformed error
         // carries.
-        let (port, server) = serve_show_with_malformed_target();
+        let (port, listener) = bind_show_with_malformed_target();
         let _guard = guard_loopback_obs(port);
+        let server = serve_show_with_malformed_target(listener);
         let (debug, lines) = Debug::captured(true, false);
         let (value, _text) = run_pull_request(
             PullRequestCommand::Show {
@@ -6412,8 +6428,9 @@ mod tests {
     fn show_obs_command_path_reports_the_body_preview_with_debug_body() {
         // --debug-body is the opt-in for bodies: the same failed
         // lookup carries the full error, preview included.
-        let (port, server) = serve_show_with_malformed_target();
+        let (port, listener) = bind_show_with_malformed_target();
         let _guard = guard_loopback_obs(port);
+        let server = serve_show_with_malformed_target(listener);
         let (debug, lines) = Debug::captured(true, true);
         let (_value, _text) = run_pull_request(
             PullRequestCommand::Show {
