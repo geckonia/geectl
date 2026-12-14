@@ -9656,7 +9656,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .report
                 .findings
                 .iter()
-                .any(|finding| finding.rule == "SubmissionCarriesEntry"),
+                .any(|finding| finding.rule == "submission-carries-entry"),
             "an unchanged changelog with no new entry is refused: {:?}",
             validation.report.findings
         );
