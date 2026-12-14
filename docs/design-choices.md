@@ -42,7 +42,7 @@ Retry covers GET, HEAD, PUT. At the transport layer, POST, PATCH,
 and DELETE are never retried: no idempotency-key mechanism exists,
 so a retried mutation cannot prove it applied once. A caller may
 still reissue a mutation as a new attempt after reading back state
-(OBS `change_state` skips the POST when read-back confirms the target state, and may reissue within its budget when read-back fails and the outcome is unknown — unless the POST and the read-back both fail on transport, which fails fast instead). The retry
+(OBS `change_state` skips the POST when read-back confirms the target state, and may reissue within its budget when read-back fails and the outcome is unknown — unless the POST and the read-back both fail with a network error (`NetworkError`), which fails fast instead. A timeout on either leg does not meet that guard, so the outcome stays unknown and the retry continues. The budget is checked after the read-back and before the retry delay, so the next POST can land after the deadline). The retry
 policy (methods,
 statuses, count, backoff) is a single documented constant.
 

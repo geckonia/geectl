@@ -5067,8 +5067,14 @@ impl<'a> ObsClient<'a> {
     /// landed, so a mutation the read-back proves went through is
     /// never re-issued. When the read-back itself fails, the
     /// outcome is unknown and the retry may re-issue — except when
-    /// the POST and the read-back both fail on transport, which
-    /// fails fast instead. The check is
+    /// the POST and the read-back both fail with a network error
+    /// (`NetworkError`), which fails fast instead. A timeout on
+    /// either leg does not meet that guard, so the outcome stays
+    /// unknown and the retry continues. The budget is checked
+    /// after the read-back and before the 500 ms retry delay, so
+    /// the next POST can land after the deadline: with a 400 ms
+    /// budget the helper posts twice, the second POST past the
+    /// deadline. The check is
     /// end-state-based, not attribution-based: it proves the request
     /// is in the target state, not that this call's POST put it
     /// there — if another actor moved it first, this call's comment
@@ -5145,13 +5151,13 @@ impl<'a> ObsClient<'a> {
                             ));
                         }
                         Err(read_err) => {
-                            // Both legs failed on transport, so treat
-                            // the server as unreachable for this
-                            // attempt: return the POST error at once
-                            // instead of burning the budget re-issuing
-                            // into the void. This is not
+                            // Both legs failed with a network error,
+                            // so treat the server as unreachable for
+                            // this attempt: return the POST error at
+                            // once instead of burning the budget
+                            // re-issuing into the void. This is not
                             // a proof the change did not land — a
-                            // transport error covers the whole
+                            // network error covers the whole
                             // request, so a response lost mid-transfer
                             // reads the same as a refused connection.
                             // The worst case is a loud false failure,
@@ -5247,9 +5253,14 @@ impl<'a> ObsClient<'a> {
     ///   request back, so a change the read-back proves already
     ///   landed is never posted again; when the read-back fails
     ///   the outcome is unknown and the retry may re-issue —
-    ///   except when the POST and the read-back both fail on
-    ///   transport, which fails fast instead. A request that never
-    ///   changes state still fails loudly once the budget runs out.
+    ///   except when the POST and the read-back both fail with a
+    ///   network error (`NetworkError`), which fails fast instead.
+    ///   A timeout on either leg does not meet that guard, so the
+    ///   outcome stays unknown and the retry continues. The budget
+    ///   is checked after the read-back and before the 500 ms retry
+    ///   delay, so the next POST can land after the deadline. A
+    ///   request that never changes state still fails loudly once
+    ///   the budget runs out.
     ///   Only transient
     ///   failures retry — anything else fails fast, except a
     ///   well-formed id that does not exist, which 404s and retries
