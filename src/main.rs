@@ -108,7 +108,7 @@ fn run(
                 .map(CommandOutput::from)?
         }
         Some(Command::PullRequest { command }) => {
-            geectl::cli_pull_request::run_pull_request(command, debug, cli.live, instance)?
+            geectl::cli_pull_request::run_pull_request_output(command, debug, cli.live, instance)?
         }
         Some(Command::Person { command }) => {
             geectl::cli_person::run_person(command, debug, cli.live, instance)

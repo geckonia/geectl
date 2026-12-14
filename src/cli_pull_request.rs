@@ -554,7 +554,26 @@ pub struct SearchArgs {
     repo: Option<String>,
 }
 
+/// Run a pull-request leaf, returning the JSON payload and the
+/// text rendering: the entry every other arm's shape matches.
+/// The validate arm's exit code rides only in
+/// [`run_pull_request_output`]; this entry reports the outcome
+/// in the payload and exits 0.
 pub fn run_pull_request(
+    command: PullRequestCommand,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    let output = run_pull_request_output(command, debug, live, instance)?;
+    Ok((output.payload, output.text))
+}
+
+/// Run a pull-request leaf with its process exit code: the
+/// validate arm exits 24 on a failing verdict, every other leaf
+/// exits 0. The binary calls this entry; library callers that
+/// need only the payload and text use [`run_pull_request`].
+pub fn run_pull_request_output(
     command: PullRequestCommand,
     debug: &Debug,
     live: bool,
