@@ -150,11 +150,6 @@ pub enum RequestCommand {
         /// With no `--state`, only new and review requests are listed.
         #[arg(long)]
         reviewer: Vec<String>,
-        /// Only requests with an open review addressed to one of
-        /// these groups. With no `--state`, only new and review
-        /// requests are listed.
-        #[arg(long)]
-        reviewer_group: Vec<String>,
         /// Only requests in these states. When none are given, only
         /// new, review and declined requests are listed; `--reviewer`
         /// or `--reviewer-group` narrows this to new and review.
@@ -706,14 +701,28 @@ pub struct ReleaseArgs {
 /// Run one `request` subcommand, returning the command output:
 /// the JSON payload, a human rendering of the same data, and the
 /// exit code the outcome asks for (0 except `forward-check`,
-/// whose outcome codes are `forward_check_exit_code`). A search
-/// with `--reviewer-group` filters on the flag on the search
-/// itself (OBS only).
+/// whose outcome codes are `forward_check_exit_code`).
+/// Run one `request` subcommand with no reviewer-group filter:
+/// a search with `--reviewer-group` goes through
+/// [`run_with_reviewer_groups`].
 pub fn run(
     command: RequestCommand,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
+) -> Result<CommandOutput, GeectlError> {
+    run_with_reviewer_groups(command, debug, live, instance, Vec::new())
+}
+
+/// Run one `request` subcommand with a reviewer-group filter:
+/// only requests with an open review addressed to one of
+/// `reviewer_group` (OBS only).
+pub fn run_with_reviewer_groups(
+    command: RequestCommand,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+    reviewer_group: Vec<String>,
 ) -> Result<CommandOutput, GeectlError> {
     // The exit code is the forward-check outcome's; every other
     // leaf exits 0. The forward-check arm assigns it from inside
@@ -751,7 +760,6 @@ pub fn run(
             creator,
             who,
             reviewer,
-            reviewer_group,
             state,
             types,
             exclude_target_project,
@@ -5253,11 +5261,12 @@ mod tests {
 
     #[test]
     fn clap_parses_the_search_flags() {
-        // `--reviewer-group` is a flag on the `Search` variant
-        // itself, so repeated groups parse there, through the
-        // top-level parser — never a global the deeper match
-        // could shadow.
-        let cli = crate::cli::Cli::try_parse_from([
+        // `--reviewer-group` is parsed apart from the public
+        // `Search` variant, by the shared command tree, so the
+        // variant keeps its exact shape while repeated groups
+        // still parse on the search leaf, through the top-level
+        // parser — never a global the deeper match could shadow.
+        let (cli, reviewer_group) = crate::cli::try_parse_cli([
             "geectl",
             "request",
             "search",
@@ -5274,21 +5283,20 @@ mod tests {
             "--with-history",
         ])
         .expect("search parses");
+        assert_eq!(
+            reviewer_group,
+            vec!["factory-maintainers", "python-maintainers"]
+        );
         match cli.command {
             Some(crate::cli::Command::Request { command }) => match *command {
                 RequestCommand::Search {
                     state,
                     creator,
-                    reviewer_group,
                     with_history,
                     ..
                 } => {
                     assert_eq!(state, vec!["new", "review"]);
                     assert_eq!(creator, vec!["alice"]);
-                    assert_eq!(
-                        reviewer_group,
-                        vec!["factory-maintainers", "python-maintainers"]
-                    );
                     assert!(with_history);
                 }
                 other => panic!("unexpected command: {other:?}"),

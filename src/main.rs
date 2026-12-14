@@ -29,6 +29,7 @@ fn run(
     debug: &Debug,
     format: Format,
     format_source: &'static str,
+    reviewer_group: Vec<String>,
 ) -> Result<(String, u8), GeectlError> {
     let instance = cli.instance.as_deref();
     let output = match cli.command {
@@ -40,9 +41,13 @@ fn run(
             let text = format!("geectl {}", env!("CARGO_PKG_VERSION"));
             CommandOutput::from((payload, text))
         }
-        Some(Command::Request { command }) => {
-            geectl::cli_request::run(*command, debug, cli.live, instance)?
-        }
+        Some(Command::Request { command }) => geectl::cli_request::run_with_reviewer_groups(
+            *command,
+            debug,
+            cli.live,
+            instance,
+            reviewer_group,
+        )?,
         Some(Command::Build { command }) => {
             geectl::cli_build::run_build(debug, command, cli.live, instance)
                 .map(CommandOutput::from)?
@@ -1059,7 +1064,7 @@ fn real_main() -> ExitCode {
     // non-UTF-8 argument still gets clap's invalid-UTF-8 error instead
     // of being silently replaced by U+FFFD and sent on as a value.
     let argv = lossy_argv(std::env::args_os());
-    let cli = match Cli::try_parse_from(std::env::args_os()) {
+    let (cli, reviewer_group) = match geectl::cli::try_parse_cli(std::env::args_os()) {
         Ok(cli) => cli,
         Err(e) => {
             use clap::error::ErrorKind as ClapErrorKind;
@@ -1171,7 +1176,7 @@ fn real_main() -> ExitCode {
             }
         }
     };
-    let code = match run(cli, &debug, format, format_source) {
+    let code = match run(cli, &debug, format, format_source, reviewer_group) {
         Ok((payload, exit_code)) => match write_payload(&payload) {
             Ok(()) => ExitCode::from(exit_code),
             Err(err) => {
@@ -1373,7 +1378,7 @@ fn run_osc_step(debug: &Debug, argv: &[OsString]) -> ExitCode {
         Ok(cli) => cli,
         Err(code) => return code,
     };
-    match run(cli, debug, Format::Text, "osc-shim") {
+    match run(cli, debug, Format::Text, "osc-shim", Vec::new()) {
         Ok((payload, exit_code)) => match write_payload(&payload) {
             Ok(()) => ExitCode::from(exit_code),
             Err(err) => {
@@ -1406,7 +1411,7 @@ fn run_branch_checkout(
     // `maintenance maintenance-branch`, which exits 0 or errors
     // (only the request leaf carries outcome codes), so there is
     // no code to propagate past the checkout.
-    let text = match run(cli, debug, Format::Text, "osc-shim") {
+    let text = match run(cli, debug, Format::Text, "osc-shim", Vec::new()) {
         Ok((text, _)) => text,
         Err(err) => {
             write_error(&err, Format::Text);
@@ -1479,7 +1484,8 @@ mod tests {
     #[test]
     fn version_payload_is_json_with_name_and_version() {
         let cli = Cli::parse_from(["geectl", "version"]);
-        let (payload, _) = run(cli, &Debug::disabled(), Format::Json, "default").unwrap();
+        let (payload, _) =
+            run(cli, &Debug::disabled(), Format::Json, "default", Vec::new()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(value["name"], "geectl");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
@@ -1487,12 +1493,10 @@ mod tests {
 
     #[test]
     fn reviewer_group_split_across_levels_is_rejected_at_parse() {
-        // Clap keeps the deeper match for a global argument ID, so
-        // a group given at the root and again on the search leaf
-        // would silently lose the root values before dispatch. The
-        // flag lives on the search leaves only, so the split
-        // spelling is a parse error, never a silent loss.
-        assert!(Cli::try_parse_from([
+        // The flag is not in the derive tree outside the search
+        // leaf: a group given at the root, or on another leaf,
+        // is a parse error, never a silent loss.
+        assert!(geectl::cli::try_parse_cli([
             "geectl",
             "--reviewer-group",
             "factory-maintainers",
@@ -1502,7 +1506,7 @@ mod tests {
             "python-maintainers",
         ])
         .is_err());
-        assert!(Cli::try_parse_from([
+        assert!(geectl::cli::try_parse_cli([
             "geectl",
             "--reviewer-group",
             "factory-maintainers",
@@ -1510,7 +1514,7 @@ mod tests {
             "search",
         ])
         .is_err());
-        assert!(Cli::try_parse_from([
+        assert!(geectl::cli::try_parse_cli([
             "geectl",
             "version",
             "--reviewer-group",
@@ -1522,8 +1526,9 @@ mod tests {
     #[test]
     fn reviewer_group_repeated_on_the_request_search_leaf_parses() {
         // Repeated groups parse on the request search leaf,
-        // through the actual top-level parser.
-        let cli = Cli::try_parse_from([
+        // through the actual top-level parser — and apart from
+        // the public `Search` variant, which keeps its shape.
+        let (cli, reviewer_group) = geectl::cli::try_parse_cli([
             "geectl",
             "request",
             "search",
@@ -1533,14 +1538,13 @@ mod tests {
             "python-maintainers",
         ])
         .expect("repeated groups on the request search parse");
+        assert_eq!(
+            reviewer_group,
+            vec!["factory-maintainers", "python-maintainers"]
+        );
         match cli.command {
             Some(Command::Request { command }) => match *command {
-                geectl::cli_request::RequestCommand::Search { reviewer_group, .. } => {
-                    assert_eq!(
-                        reviewer_group,
-                        vec!["factory-maintainers", "python-maintainers"]
-                    );
-                }
+                geectl::cli_request::RequestCommand::Search { .. } => {}
                 other => panic!("unexpected command: {other:?}"),
             },
             other => panic!("unexpected command: {other:?}"),
@@ -1550,7 +1554,7 @@ mod tests {
     #[test]
     fn no_subcommand_prints_version_payload() {
         let cli = Cli::parse_from(["geectl"]);
-        assert!(run(cli, &Debug::disabled(), Format::Json, "default").is_ok());
+        assert!(run(cli, &Debug::disabled(), Format::Json, "default", Vec::new()).is_ok());
     }
 
     #[test]

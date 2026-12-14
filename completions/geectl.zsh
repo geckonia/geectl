@@ -1355,12 +1355,12 @@ _arguments "${_arguments_options[@]}" : \
 '*--creator=[Only requests filed by these users]:CREATOR:_default' \
 '*--who=[Only requests involving these users]:WHO:_default' \
 '*--reviewer=[Only requests with an open review addressed to these users. With no \`--state\`, only new and review requests are listed]:REVIEWER:_default' \
-'*--reviewer-group=[Only requests with an open review addressed to one of these groups. With no \`--state\`, only new and review requests are listed]:REVIEWER_GROUP:_default' \
 '*--state=[Only requests in these states. When none are given, only new, review and declined requests are listed; \`--reviewer\` or \`--reviewer-group\` narrows this to new and review]:STATE:(new review accepted declined revoked superseded deleted)' \
 '*--type=[Only requests with an action of these types]:TYPES:_default' \
 '*--exclude-target-project=[Exclude requests with an action targeting these projects]:EXCLUDE_TARGET_PROJECT:_default' \
 '--since=[Only requests with a history entry at or after this date, or a last update at or after it, as \`YYYY-MM-DD\` or \`YYYY-MM-DDTHH\:MM\:SS\`]:SINCE:_default' \
 '--limit=[Ask the server for at most this many matches]:LIMIT:_default' \
+'*--reviewer-group=[Only requests with an open review addressed to one of these groups. With no \`--state\`, only new and review requests are listed]:REVIEWER_GROUP:_default' \
 '--format=[Output format for the result payload. Applies to every command. Default\: the \`GEECTL_FORMAT\` environment variable, else the \`format\` key in the config file, else \`json\`]:FORMAT:(json text)' \
 '--instance=[Select the instance for this call, by its alias in the config file'\''s \`\[instances\]\` table. The flag is authoritative\: it beats the \`GEECTL_OBS_URL\` environment variable, the configured URL, and any working-copy state. For OBS, the flagged alias'\''s URL replaces the configured URL and credentials resolve only from the flagged instance'\''s own variables (\`GEECTL_OBS_USERNAME_<ALIAS>\` / \`GEECTL_OBS_PASSWORD\[_FILE\]_<ALIAS>\` / \`GEECTL_OBS_APIKEY\[_FILE\]_<ALIAS>\`); another instance'\''s variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias'\''s \`GEECTL_GITEA_TOKEN\[_FILE\]_<ALIAS>\` only]:ALIAS:_default' \
 '--with-history[Include the history of each request]' \
