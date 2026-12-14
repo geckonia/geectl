@@ -244,10 +244,13 @@ struct Checker<'a> {
     /// decision steps, so a signal during a lookup stops it at the
     /// next step instead of waiting for the whole decision.
     interrupted: &'a AtomicBool,
-    /// Whether a listing 404 at a revision fails closed: the new
-    /// decline-carried API reads a missing historical listing as
-    /// an error, while forward-check keeps the base behavior —
-    /// a missing revision means the revision did not carry.
+    /// Whether a listing 404 at a revision fails closed: only the
+    /// new decline-carried API preserves a missing historical
+    /// listing as an error. Forward-check keeps the legacy
+    /// behavior — a missing historical listing falls back to the
+    /// package meta: the meta still naming the package fails
+    /// closed as hidden, a meta 404 (or no credentials) reads as
+    /// absent, so the revision did not carry.
     missing_historical_listing_fails_closed: bool,
 }
 
@@ -1224,13 +1227,14 @@ impl<'a> Checker<'a> {
     /// when the package is absent: a 404 on the listing, with
     /// the meta agreeing it is gone. A package the meta still
     /// names is hidden, not gone, and fails closed instead of
-    /// reading as absent. A 404 on a listing read at a revision
-    /// is preserved as an error instead when the caller asks for
-    /// it — the new decline-carried API does, since the revision
-    /// has no listing, which says nothing about whether the
-    /// package exists now; forward-check keeps the base behavior,
-    /// where the missing revision means the revision did not
-    /// carry.
+    /// reading as absent. A 404 on a listing read at a revision takes the same
+    /// metadata fallback in forward-check: the meta still naming
+    /// the package fails closed as hidden, a meta 404 (or no
+    /// credentials) reads as absent, so the revision did not
+    /// carry. Only the new decline-carried API preserves the
+    /// missing historical listing as an error instead, since the
+    /// revision has no listing, which says nothing about whether
+    /// the package exists now.
     fn expanded_tree(
         &self,
         project: &str,
@@ -1242,14 +1246,13 @@ impl<'a> Checker<'a> {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 // A listing read at a revision 404s when that
                 // revision has no listing — the package may well
-                // exist now. The new decline-carried API preserves
-                // the failure instead of reading as absent (no
-                // credentials) or as a hidden package
-                // (credentials, the meta still names it);
-                // forward-check keeps the base behavior, where a
-                // missing revision means the revision did not
-                // carry. Only a current listing 404s into
-                // "absent" or "hidden".
+                // exist now. Only the new decline-carried API
+                // preserves the failure as an error. Forward-check
+                // keeps the legacy metadata fallback for a
+                // historical 404 too: with credentials the meta
+                // still naming the package fails closed as hidden,
+                // a meta 404 (or no credentials) reads as absent,
+                // so the revision did not carry.
                 if self.missing_historical_listing_fails_closed {
                     if let Some(rev) = rev {
                         return Err(GeectlError::new(
@@ -3293,9 +3296,7 @@ mod tests {
         // compares files: both listings are the same `_link`, and
         // the expansion — the link target's files — is what
         // matches, not the link itself.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -3334,9 +3335,7 @@ mod tests {
         // compares files — but a file both sides carry without an
         // md5 proves nothing: the names match, the contents may
         // not, so the forward is not carried.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let target_without_md5 = format!(
             "<directory name=\"python-foo-base\" rev=\"9\" vrev=\"1\" srcmd5=\"{OTHER_MD5}\"><entry name=\"python-foo.spec\" size=\"120\" mtime=\"1700000000\"/></directory>"
         );
@@ -3386,9 +3385,7 @@ mod tests {
         // comparison takes the shortcut and never reads at the
         // revision: only the current listing is stubbed, and a
         // read at the revision would fail on the unstubbed URL.
-        let listing = format!(
-            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
-        );
+        let listing = directory_xml(DEVEL_SRCMD5, &[("python-foo.spec", SPEC_MD5)]);
         let http = FakeHttp::new().with_get(&directory_url(PROJECT, PACKAGE), &listing);
         let client = obs_client(&http);
         assert!(client
@@ -3400,9 +3397,7 @@ mod tests {
     fn source_revision_carries_current_when_rev_files_differ() {
         // The forward's revision holds a different spec md5, so
         // the decline's tree is gone: the revision is not carried.
-        let current = format!(
-            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
-        );
+        let current = directory_xml(DEVEL_SRCMD5, &[("python-foo.spec", SPEC_MD5)]);
         let at_rev = format!(
             r#"<directory name="{PROJECT}/{PACKAGE}" rev="1" vrev="1" srcmd5="{OTHER_MD5}"><entry name="python-foo.spec" md5="33333333333333333333333333333333" size="120" mtime="1700000000"/></directory>"#
         );
@@ -3423,9 +3418,7 @@ mod tests {
         // the same way — no OBS source read accepts one. Only
         // the current listing is stubbed: neither case reads at
         // the revision.
-        let listing = format!(
-            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
-        );
+        let listing = directory_xml(DEVEL_SRCMD5, &[("python-foo.spec", SPEC_MD5)]);
         let http = FakeHttp::new().with_get(&directory_url(PROJECT, PACKAGE), &listing);
         let client = obs_client(&http);
         let err = client
@@ -3483,9 +3476,7 @@ mod tests {
         // listing: the historical read fails instead of reading
         // as not carried — a 404 at the revision says nothing
         // about whether the decline still applies.
-        let current = format!(
-            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
-        );
+        let current = directory_xml(DEVEL_SRCMD5, &[("python-foo.spec", SPEC_MD5)]);
         let http = FakeHttp::new()
             .with_get(&directory_url(PROJECT, PACKAGE), &current)
             .with_get_error(
@@ -3508,9 +3499,7 @@ mod tests {
         // read reported it as not publicly readable. The failure
         // stays the historical read's: the package is public, the
         // revision is what has no listing.
-        let current = format!(
-            r#"<directory name="{PROJECT}/{PACKAGE}" rev="2" vrev="2" srcmd5="{DEVEL_SRCMD5}"><entry name="python-foo.spec" md5="{SPEC_MD5}" size="120" mtime="1700000000"/></directory>"#
-        );
+        let current = directory_xml(DEVEL_SRCMD5, &[("python-foo.spec", SPEC_MD5)]);
         let http = FakeHttp::new()
             .with_get(&directory_url(PROJECT, PACKAGE), &current)
             .with_get_error(
@@ -3536,9 +3525,7 @@ mod tests {
         // ServerError, naming itself once: the parse error is
         // not re-wrapped, so the kind and the "unreadable _link"
         // prefix appear a single time.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = FakeHttp::new()
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -3576,9 +3563,7 @@ mod tests {
         // linking package's own project — the same-project link
         // multi-spec packages carry — instead of reading as
         // unreadable and the package as UNKNOWN.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -3610,9 +3595,7 @@ mod tests {
     fn forward_check_link_missing_package_defaults_to_linking_package() {
         // A `_link` that names a project but no package links
         // the linking package's own package in that project.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -3645,9 +3628,7 @@ mod tests {
         // The intermediate link names no project: it resolves
         // in the intermediate package's own project, not the
         // first package's and not nowhere.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -3695,9 +3676,7 @@ mod tests {
         // when the tree is read at a revision. The latest `_link`
         // points at an unstubbed package, so following it fails
         // loudly instead of silently reading the wrong tree.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -3759,8 +3738,14 @@ mod tests {
         // the branch's spec, the target's newer stable.spec and
         // the added file — removed.spec stays gone — so Factory
         // holding exactly that set reads IN-FACTORY.
-        let branch_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"stable.spec\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"added.spec\" md5=\"{OTHER_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        let branch_listing = directory_xml(
+            DEVEL_SRCMD5,
+            &[
+                ("_link", SPEC_MD5),
+                ("python-foo.spec", BRANCH_MD5),
+                ("stable.spec", SPEC_MD5),
+                ("added.spec", OTHER_MD5),
+            ],
         );
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
@@ -3803,8 +3788,9 @@ mod tests {
         // The base listing fails: the expansion fails closed —
         // the library reports the failure, and the CLI reads
         // that as UNKNOWN, never a guess at the merged tree.
-        let branch_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        let branch_listing = directory_xml(
+            DEVEL_SRCMD5,
+            &[("_link", SPEC_MD5), ("python-foo.spec", BRANCH_MD5)],
         );
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
@@ -3836,8 +3822,9 @@ mod tests {
         // base, same as a failed base read: the library reports
         // it, and the CLI reads that as UNKNOWN — it never
         // hard-fails the batch run.
-        let branch_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        let branch_listing = directory_xml(
+            DEVEL_SRCMD5,
+            &[("_link", SPEC_MD5), ("python-foo.spec", BRANCH_MD5)],
         );
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
@@ -3865,9 +3852,7 @@ mod tests {
         // link target, same as an unreadable base: the library
         // reports it, and the CLI reads that as UNKNOWN — it
         // never hard-fails the batch run.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -3889,9 +3874,7 @@ mod tests {
         // unparsable rev — ServerError, so the CLI reads the
         // package UNKNOWN instead of hard-failing the batch run
         // on the listing read's InvalidInput.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let sha = "b".repeat(40);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
@@ -3912,9 +3895,7 @@ mod tests {
         // A pinned target read names its pin: the error carries
         // `at rev <md5>`, so a refactor dropping the pin from the
         // message fails here instead of silently.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -3939,8 +3920,9 @@ mod tests {
         // A pinned base read names its pin: the error carries
         // `at baserev 1`, so a refactor dropping the pin from the
         // message fails here instead of silently.
-        let branch_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        let branch_listing = directory_xml(
+            DEVEL_SRCMD5,
+            &[("_link", SPEC_MD5), ("python-foo.spec", BRANCH_MD5)],
         );
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
@@ -3973,9 +3955,7 @@ mod tests {
         // package, a pruned pinned rev — the linking package reads
         // UNKNOWN, never "absent" the way a missing starting
         // package does.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -4245,9 +4225,7 @@ mod tests {
         // ServerError at the expansion boundary — and the re-kind
         // clears the HTTP status: a ServerError carrying status
         // 404 contradicts its kind.
-        let link_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
-        );
+        let link_listing = directory_xml(DEVEL_SRCMD5, &[("_link", SPEC_MD5)]);
         let http = FakeHttp::new()
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
@@ -4285,8 +4263,14 @@ mod tests {
         // No `baserev` means no base to merge against: the old
         // overlay stands — a file the branch removed stays, and
         // the branch's copy overlays the target's.
-        let branch_listing = format!(
-            "<directory name=\"{PROJECT}/{PACKAGE}\" rev=\"2\" vrev=\"2\" srcmd5=\"{DEVEL_SRCMD5}\"><entry name=\"_link\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"python-foo.spec\" md5=\"{BRANCH_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"stable.spec\" md5=\"{SPEC_MD5}\" size=\"120\" mtime=\"1700000000\"/><entry name=\"added.spec\" md5=\"{OTHER_MD5}\" size=\"120\" mtime=\"1700000000\"/></directory>"
+        let branch_listing = directory_xml(
+            DEVEL_SRCMD5,
+            &[
+                ("_link", SPEC_MD5),
+                ("python-foo.spec", BRANCH_MD5),
+                ("stable.spec", SPEC_MD5),
+                ("added.spec", OTHER_MD5),
+            ],
         );
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
