@@ -6361,6 +6361,7 @@ mod tests {
         let home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("show-debug");
+        dir.keep();
         let home = dir.0.join("home");
         let xdg = dir.0.join("xdg");
         std::fs::create_dir_all(xdg.join("geectl")).unwrap();

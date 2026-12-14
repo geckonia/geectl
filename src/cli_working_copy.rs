@@ -2192,6 +2192,10 @@ mod tests {
     /// shared gate, which reads the config file — so the tests
     /// pin the alias there, not in the ambient config.
     fn guard_example_config(dir: &TestTempDir) -> (RestoreVar, RestoreVar) {
+        // The home subdir below is published as process HOME:
+        // retain the dir so a concurrent git child never reads
+        // a deleted home.
+        dir.keep();
         let home = dir.0.join("home");
         let xdg = dir.0.join("xdg");
         std::fs::create_dir_all(xdg.join("geectl")).unwrap();

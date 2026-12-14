@@ -15409,6 +15409,7 @@ mod tests {
         let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TestTempDir::new("scmsync-noflag");
+        home.keep();
         let xdg = home.0.join("xdg");
         let _home = RestoreVar::set("HOME", home.0.to_str().unwrap());
         let _xdg = RestoreVar::set("XDG_CONFIG_HOME", xdg.to_str().unwrap());
