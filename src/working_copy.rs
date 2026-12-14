@@ -11058,7 +11058,7 @@ mod tests {
     /// A temp directory removed on drop, unless kept.
     struct TempDirGuard {
         path: PathBuf,
-        keep: bool,
+        keep: std::sync::atomic::AtomicBool,
     }
 
     impl TempDirGuard {
@@ -11067,7 +11067,10 @@ mod tests {
             let path = std::env::temp_dir()
                 .join(format!("geectl-wc-test-{}-{name}-{n}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
-            TempDirGuard { path, keep: false }
+            TempDirGuard {
+                path,
+                keep: std::sync::atomic::AtomicBool::new(false),
+            }
         }
 
         /// Keep the directory: the guard drops without deleting
@@ -11076,15 +11079,17 @@ mod tests {
         /// the redirected HOME in its environment and reads
         /// `core.excludesFile` lazily (at checkout), so deleting
         /// the directory mid-run would point it at a file that no
-        /// longer exists.
-        fn keep(mut self) {
-            self.keep = true;
+        /// longer exists. Non-consuming on purpose, so a shared
+        /// helper can retain a populated home before publishing
+        /// it and the guard stays usable for its path afterwards.
+        fn keep(&self) {
+            self.keep.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
-            if !self.keep {
+            if !self.keep.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = std::fs::remove_dir_all(&self.path);
             }
         }
@@ -11116,7 +11121,9 @@ mod tests {
 
     /// The tests pinning `git_identity` hold the HOME lock and
     /// redirect HOME at an empty temp home, so they never read the
-    /// developer's real `~/.gitconfig`.
+    /// developer's real `~/.gitconfig`. Only for homes that stay
+    /// empty: a home that will hold files uses
+    /// `populated_home_guard`, which retains before publishing.
     fn empty_home_guard() -> (
         std::sync::MutexGuard<'static, ()>,
         TempDirGuard,
@@ -11128,14 +11135,39 @@ mod tests {
         (lock, home, guard)
     }
 
+    /// A populated fake home, retained before it is exposed: the
+    /// files are written and the directory kept BEFORE `HOME`
+    /// points at it, so no git child can inherit a path that a
+    /// later unwind deletes, and no call site can publish the
+    /// home and forget the keep. The lock is first in the
+    /// returned tuple so it drops last, after the HOME restore.
+    /// Returns the lock, the kept home's path, and the env
+    /// guards; the home directory itself is kept for the process
+    /// lifetime, the guard drops without deleting it.
+    fn populated_home_guard(
+        name: &str,
+        populate: impl FnOnce(&Path),
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        PathBuf,
+        (RestoreVar, RestoreVar),
+    ) {
+        let lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = TempDirGuard::new(name);
+        populate(&home.path);
+        home.keep();
+        let guard = guard_home(&home);
+        (lock, home.path.clone(), guard)
+    }
+
     fn set_local_identity(dir: &Path, name: &str, email: &str) {
         git(dir, "config", &["--local", "user.name", name], &[]).unwrap();
         git(dir, "config", &["--local", "user.email", email], &[]).unwrap();
     }
 
-    fn set_global_identity(home: &TempDirGuard, name: &str, email: &str) {
+    fn set_global_identity(home: &Path, name: &str, email: &str) {
         std::fs::write(
-            home.path.join(".gitconfig"),
+            home.join(".gitconfig"),
             format!("[user]\n\tname = {name}\n\temail = {email}\n"),
         )
         .unwrap();
@@ -11170,8 +11202,9 @@ mod tests {
     fn git_identity_local_placeholder_falls_through_to_global() {
         // The placeholder local values are skipped, not read: the
         // user's global identity shows through a working copy.
-        let (_lock, home, _guard) = empty_home_guard();
-        set_global_identity(&home, "Jane Packager", "jane@example.com");
+        let (_lock, _home, _guard) = populated_home_guard("git-identity-fallthrough", |home| {
+            set_global_identity(home, "Jane Packager", "jane@example.com");
+        });
         let dir = TempDirGuard::new("git-identity-fallthrough");
         init_repo(&dir.path);
         assert_eq!(
@@ -11181,10 +11214,6 @@ mod tests {
                 email: "jane@example.com".to_string(),
             })
         );
-        // The fake home holds a `.gitconfig`: keep it, never
-        // delete it — a concurrent git subprocess may still hold
-        // the redirected HOME and read it (see `TempDirGuard::keep`).
-        home.keep();
     }
 
     #[test]
@@ -11193,8 +11222,9 @@ mod tests {
         // is a configured pair, used as-is — the name must not
         // fall through to the global name while the email stays
         // local.
-        let (_lock, home, _guard) = empty_home_guard();
-        set_global_identity(&home, "Global Person", "global@example.com");
+        let (_lock, _home, _guard) = populated_home_guard("git-identity-mixed-name", |home| {
+            set_global_identity(home, "Global Person", "global@example.com");
+        });
         let dir = TempDirGuard::new("git-identity-mixed-name");
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         set_local_identity(&dir.path, "geectl", "jane@example.com");
@@ -11205,10 +11235,6 @@ mod tests {
                 email: "jane@example.com".to_string(),
             })
         );
-        // The fake home holds a `.gitconfig`: keep it, never
-        // delete it — a concurrent git subprocess may still hold
-        // the redirected HOME and read it (see `TempDirGuard::keep`).
-        home.keep();
     }
 
     #[test]
@@ -11216,8 +11242,9 @@ mod tests {
         // The mirror case: a placeholder local email with a real
         // local name is the configured local pair, not a mix of
         // the local name with the global email.
-        let (_lock, home, _guard) = empty_home_guard();
-        set_global_identity(&home, "Global Person", "global@example.com");
+        let (_lock, _home, _guard) = populated_home_guard("git-identity-mixed-email", |home| {
+            set_global_identity(home, "Global Person", "global@example.com");
+        });
         let dir = TempDirGuard::new("git-identity-mixed-email");
         git(&dir.path, "init", &["--quiet"], &[]).unwrap();
         set_local_identity(&dir.path, "Jane Packager", "geectl@localhost");
@@ -11228,18 +11255,15 @@ mod tests {
                 email: "geectl@localhost".to_string(),
             })
         );
-        // The fake home holds a `.gitconfig`: keep it, never
-        // delete it — a concurrent git subprocess may still hold
-        // the redirected HOME and read it (see `TempDirGuard::keep`).
-        home.keep();
     }
 
     #[test]
     fn git_identity_global_identity_outside_a_repo() {
         // A plain package directory is not a work tree, but the
         // global identity still applies.
-        let (_lock, home, _guard) = empty_home_guard();
-        set_global_identity(&home, "Jane Packager", "jane@example.com");
+        let (_lock, _home, _guard) = populated_home_guard("git-identity-global", |home| {
+            set_global_identity(home, "Jane Packager", "jane@example.com");
+        });
         let dir = TempDirGuard::new("git-identity-plain-dir");
         assert_eq!(
             git_identity(&dir.path).unwrap(),
@@ -11248,10 +11272,6 @@ mod tests {
                 email: "jane@example.com".to_string(),
             })
         );
-        // The fake home holds a `.gitconfig`: keep it, never
-        // delete it — a concurrent git subprocess may still hold
-        // the redirected HOME and read it (see `TempDirGuard::keep`).
-        home.keep();
     }
 
     #[test]
@@ -24995,27 +25015,27 @@ mod tests {
         // downloaded file matching the user's global excludes
         // (here `*.patch`) is committed, not dropped by the
         // excludes.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home = TempDirGuard::new("fake-home");
-        std::fs::write(home.path.join("excludes"), "*.patch\n").unwrap();
-        // Gitconfig values treat `\` as an escape, so a Windows
-        // path (`C:\...`) fails to parse; git on Windows accepts
-        // forward slashes. HOME is process-wide, so this config is
-        // visible to every test in this process: it must parse
-        // wherever a parallel test's `git init` reads it.
-        let excludes = home
-            .path
-            .join("excludes")
-            .to_string_lossy()
-            .replace('\\', "/");
-        std::fs::write(
-            home.path.join(".gitconfig"),
-            format!(
-                "[user]\n\tname = geectl\n\temail = geectl@localhost\n[core]\n\texcludesFile = {excludes}\n"
-            ),
-        )
-        .unwrap();
-        let _home_var = RestoreVar::set("HOME", home.path.to_str().unwrap());
+        // The home is populated and retained before HOME points
+        // at it (see `populated_home_guard`): the excludes file
+        // and `.gitconfig` must exist before any git child can
+        // inherit the path, and the keep must not wait for an
+        // assertion below to pass first.
+        let (_home_lock, _home, _home_guard) = populated_home_guard("fake-home", |home| {
+            std::fs::write(home.join("excludes"), "*.patch\n").unwrap();
+            // Gitconfig values treat `\` as an escape, so a Windows
+            // path (`C:\...`) fails to parse; git on Windows accepts
+            // forward slashes. HOME is process-wide, so this config is
+            // visible to every test in this process: it must parse
+            // wherever a parallel test's `git init` reads it.
+            let excludes = home.join("excludes").to_string_lossy().replace('\\', "/");
+            std::fs::write(
+                    home.join(".gitconfig"),
+                    format!(
+                        "[user]\n\tname = geectl\n\temail = geectl@localhost\n[core]\n\texcludesFile = {excludes}\n"
+                    ),
+                )
+                .unwrap();
+        });
         let listing = format!(
             "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
             <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" />\
@@ -25059,12 +25079,12 @@ mod tests {
             "tracked: {tracked:?}"
         );
         let _ = dir;
-        // The home is kept, never deleted: a parallel test's git
-        // subprocess may still hold this HOME and read the
-        // excludes file after this test ends (git reads
-        // `core.excludesFile` lazily, at checkout), so the files
-        // must stay valid for the rest of the process.
-        home.keep();
+        // The home stays kept (see `populated_home_guard`
+        // above): a parallel test's git subprocess may still hold
+        // this HOME and read the excludes file after this test
+        // ends (git reads `core.excludesFile` lazily, at
+        // checkout), so the files must stay valid for the rest of
+        // the process.
     }
 
     #[test]
@@ -25097,11 +25117,15 @@ mod tests {
         let dir = TempDirGuard::new("git-kept-home");
         init_repo(&dir.path);
         write_file(&dir.path, "fix.patch", "patch\n");
+        // Retain before exposing: the home is kept before the
+        // thread spawns its git child, never deleted — the child
+        // inherits the stale HOME through its own environment,
+        // exactly like a git subprocess spawned while the test
+        // still ran.
+        home.keep();
         // The git read runs on a thread after the teardown: the
         // channel orders it strictly after the keep, so the test
-        // does not depend on scheduling luck. The child inherits
-        // the stale HOME through its own environment, exactly
-        // like a git subprocess spawned while the test still ran.
+        // does not depend on scheduling luck.
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let repo = dir.path.clone();
         let handle = std::thread::spawn(move || {
@@ -25119,8 +25143,6 @@ mod tests {
             )
             .is_ok()
         });
-        // Teardown: the home is kept, never deleted.
-        home.keep();
         assert!(
             home_dir.join("excludes").exists(),
             "the kept home's excludes file survives the teardown"
@@ -25146,23 +25168,29 @@ mod tests {
         // Windows reading a half-deleted `.gitconfig` fails the
         // gate outright. The
         // home is kept for the process lifetime, so a concurrent
-        // git still finds its files after the teardown.
+        // git still finds its files after the teardown. The setup
+        // goes through the identity fixtures, not a hand-rolled
+        // home: if the fixtures stopped keeping, this test fails
+        // with them.
         //
         // The home is created inside the inner scope: the scope
         // end IS the teardown, so the read after it only passes
-        // when the home was kept — without `keep()` the guard
-        // drops the directory and the read fails.
+        // when the shared fixture retained the home — without
+        // that retain the directory is dropped and the read fails.
         let dir = TempDirGuard::new("git-kept-home-gitconfig");
         init_repo(&dir.path);
         let (home_dir, tx, handle) = {
-            let home = TempDirGuard::new("fake-home-kept-gitconfig");
-            std::fs::write(
-                home.path.join(".gitconfig"),
-                "[user]\n\tname = Kept Person\n\temail = kept@example.com\n",
-            )
-            .unwrap();
-            let home_dir = home.path.clone();
-            let home_path = home.path.to_string_lossy().into_owned();
+            // Drive the identity fixtures themselves: the setup
+            // (`empty_home_guard` + `set_global_identity`) and the
+            // teardown (the scope end) are the paths the identity
+            // tests use, so a fixture that stopped keeping would
+            // fail here instead of a hand-rolled keep passing
+            // in isolation.
+            let (_lock, home_dir, _guard) =
+                populated_home_guard("git-kept-home-gitconfig", |home| {
+                    set_global_identity(home, "Kept Person", "kept@example.com");
+                });
+            let home_path = home_dir.to_string_lossy().into_owned();
             // The git read runs on a thread after the teardown: the
             // channel orders it strictly after the keep, so the test
             // does not depend on scheduling luck. The child inherits
@@ -25187,8 +25215,11 @@ mod tests {
                 .map(|name| name.trim() == "Kept Person")
                 .unwrap_or(false)
             });
-            // Teardown: the home is kept, never deleted.
-            home.keep();
+            // Teardown: the scope end drops the guards and the
+            // lock, and the home stays kept — the retain comes
+            // from the shared fixture (`populated_home_guard`),
+            // never from a keep in this test, so a fixture that
+            // stopped keeping fails here with the identity tests.
             (home_dir, tx, handle)
         };
         assert!(
@@ -26641,13 +26672,18 @@ mod tests {
         // so the phases run sequentially here rather than as
         // separate tests — a parallel test would see the
         // redirected home.
+        // The populated home is written and retained before HOME
+        // points at it (see `populated_home_guard`), and the lock
+        // is held before the first git command, so no other
+        // HOME-redirecting test runs mid-test. The keep, not the
+        // lock, is what protects git children launched outside
+        // the lock.
+        let (_home_lock, home_path, _home_guards) =
+            populated_home_guard("git-hooks-fake-home", |home| {
+                write_global_hooks_path(home, "/global-hooks");
+            });
         let dir = TempDirGuard::new("git-hooks-scoped");
         init_repo(&dir.path);
-        let home = TempDirGuard::new("git-hooks-fake-home");
-        // HOME is process-wide: hold the lock for the whole
-        // test so no other HOME-redirecting test runs mid-test.
-        let _home_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (_home_var, _xdg_var) = guard_home(&home);
         // The global value is a rooted path with no drive, so
         // on Windows it resolves against the checkout drive
         // (C:/global-hooks): the expected path is built from the
@@ -26655,7 +26691,6 @@ mod tests {
         let global_hooks = dir.path.ancestors().last().unwrap().join("global-hooks");
         // Global only: with no local value, the global value is
         // the effective hooks directory.
-        write_global_hooks_path(&home.path, "/global-hooks");
         assert_eq!(
             effective_hooks_dir(&dir.path).unwrap(),
             global_hooks.clone()
@@ -26685,7 +26720,7 @@ mod tests {
         );
         assert_eq!(
             effective_hooks_dir(&dir.path).unwrap(),
-            home.path.join("my-hooks")
+            home_path.join("my-hooks")
         );
         // No value anywhere: the fallback is the git
         // directory's `hooks`. The expected path is
@@ -26696,7 +26731,14 @@ mod tests {
             &dir.path,
             &["config", "--local", "--unset", "core.hooksPath"],
         );
-        std::fs::remove_file(home.path.join(".gitconfig")).unwrap();
+        // The populated home stays kept (see
+        // `populated_home_guard`): a concurrent git subprocess
+        // may still hold the redirected HOME and read it. The
+        // fallback phase needs a home with no config, so switch
+        // to a separate empty one.
+        drop(_home_guards);
+        let empty_home = TempDirGuard::new("git-hooks-empty-home");
+        let (_empty_home_var, _empty_xdg_var) = guard_home(&empty_home);
         assert_eq!(
             effective_hooks_dir(&dir.path).unwrap(),
             without_verbatim_prefix(&dir.path.canonicalize().unwrap())
@@ -26722,12 +26764,10 @@ mod tests {
                 .join("hooks")
         );
         let _ = dir;
-        // The home is empty at teardown (its .gitconfig was
-        // removed mid-test, nothing else was ever written into
-        // it), so it drops like the other empty homes: the
-        // load-bearing fix for this test's hazard is the HOME
-        // lock on the effective_hooks_dir tests, not a keep.
-        let _ = home;
+        // The populated home was kept when it was created, so it
+        // outlives the test; the empty home holds no config, so
+        // it drops like the other empty homes.
+        let _ = empty_home;
     }
 
     #[test]
@@ -26907,7 +26947,9 @@ mod tests {
     /// the redirected HOME and read the file, and on Windows
     /// reading a half-deleted file fails the gate. An empty fake
     /// home holds no file a stale git could half-read, so
-    /// dropping it while `HOME` still points at it is safe.
+    /// dropping it while `HOME` still points at it is safe. A
+    /// populated home goes through `populated_home_guard`, which
+    /// keeps before publishing; this helper is for empty homes.
     fn guard_home(home: &TempDirGuard) -> (RestoreVar, RestoreVar) {
         let xdg = home.path.join("xdg");
         (
