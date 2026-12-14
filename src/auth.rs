@@ -3482,8 +3482,12 @@ mod tests {
             // SeCreateSymbolicLinkPrivilege privilege: hosts
             // without it cannot set the test up, so the test
             // skips instead of failing before the reader is
-            // exercised.
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
+            // exercised. Windows reports a missing privilege
+            // as ERROR_PRIVILEGE_NOT_HELD (raw 1314), which
+            // std does not map to PermissionDenied, so the
+            // raw code is checked too; any other setup
+            // failure stays fatal.
+            if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314) {
                 eprintln!("skipping symlink test: no symlink privilege: {e}");
                 return;
             }
