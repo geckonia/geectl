@@ -4539,10 +4539,10 @@ impl<'a> GiteaClient<'a> {
     /// malformed head/base revisions: the tree reads take them as
     /// commit SHAs, so a server answering an abbreviated or
     /// non-hex revision is malformed data, never a caller error.
-    /// An empty revision is the exception: the server only fills
-    /// an endpoint SHA when its branch resolves, so a PR whose
-    /// branch does not resolve answers an empty SHA, and the
-    /// empty value reads as an unavailable revision.
+    /// An empty revision is the exception: an empty endpoint SHA
+    /// is an unavailable revision. A saved PR head can outlive
+    /// its branch, so an endpoint may answer an empty SHA even
+    /// when its branch once resolved.
     pub fn pr_get(
         &self,
         owner: &str,
@@ -7448,11 +7448,10 @@ fn parse_pull_request(
     // malformed data, never a caller error: the tree reads refuse
     // such a value as InvalidInput, which would blame the caller
     // for a revision the server supplied. An empty revision is
-    // not malformed: the server only fills an endpoint SHA when
-    // its branch resolves, and serializes an empty SHA for an
-    // endpoint whose branch does not resolve, so the empty value
-    // is an unavailable revision and only a nonempty revision
-    // must be a full SHA.
+    // not malformed: an empty endpoint SHA is an unavailable
+    // revision — a saved PR head can outlive its branch — so
+    // the empty value is unavailable, and only a nonempty
+    // revision must be a full SHA.
     for (label, revision) in [("head", &parsed.head.sha), ("base", &parsed.base.sha)] {
         if !revision.is_empty() && !looks_like_full_commit_sha(revision) {
             return Err(GeectlError::new(
