@@ -2744,10 +2744,10 @@ impl<'a> PullRequestClient<'a> {
         if let Some(reason) = ambiguous_path {
             return Ok(skipped_run(vec![reason]));
         }
-        // The head view is checked before the base tree is read:
+        // The head listing is classified before any blob is read:
         // a linked head skips without paying for (or failing on)
         // the base read.
-        let head_view = GiteaTreeView::build(
+        let mut head_view = GiteaTreeView::build_listing(
             gitea,
             &head_owner,
             &head_repo_name,
@@ -2793,7 +2793,11 @@ impl<'a> PullRequestClient<'a> {
             };
             return Ok(skipped_run(vec![reason.to_string()]));
         }
-        let base_view = GiteaTreeView::build(
+        // The base listing is classified before either side's
+        // blobs are fetched: a head blob error must never mask
+        // the skip for a linked or symlinked base, so both
+        // listings are read before the first blob.
+        let mut base_view = GiteaTreeView::build_listing(
             gitea,
             &base_owner,
             &base_repo_name,
@@ -2810,6 +2814,13 @@ impl<'a> PullRequestClient<'a> {
                 base_view.symlink_content(),
             )]));
         }
+        // Both sides proceed, so fetch the blobs now. The base
+        // view is comparison input, not a skip: a base with no
+        // spec still fetches its changes blob, so the registry
+        // compares against the real changelog instead of an
+        // empty one — the no-spec skip is head-only.
+        head_view.fetch_blobs(gitea, &head_owner, &head_repo_name)?;
+        base_view.fetch_blobs(gitea, &base_owner, &base_repo_name)?;
         let registry = ValidatorRegistry::new();
         let ctx = ValidationCtx {
             target_kind: target.as_ref().map(|(project, _)| target_kind_for(project)),
@@ -9539,6 +9550,107 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
+    fn validate_gitea_skips_a_linked_package_with_a_failing_spec_blob() {
+        // The linked head skips before any blob is read: the spec
+        // blob is stubbed to fail, so a fetch of it would fail
+        // the run instead of skipping it.
+        let head_entries: [(&str, &str, &str); 2] = [
+            ("_link", "blob", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+        ];
+        let http = tree_validation_http(
+            &tree_json(&head_entries, false),
+            &[],
+            &tree_json(&package_tree_entries(), false),
+            &[(
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        )
+        .with_get_error(
+            "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/blobs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ErrorKind::ServerError,
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(validation.report.findings.is_empty());
+        assert_eq!(
+            validation.report.skipped,
+            vec!["skipped: git-tree check: link expansion needs OBS".to_string()]
+        );
+    }
+
+    #[test]
+    fn validate_gitea_reads_the_base_changes_when_the_base_has_no_spec() {
+        // A base tree with a changes file but no spec is
+        // comparison input, not a skip: the head adds the spec
+        // without a new changelog entry, so the run must refuse
+        // with SubmissionCarriesEntry instead of comparing
+        // against an empty changelog.
+        let base_entries: [(&str, &str, &str); 2] = [
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+            (
+                "foo-2.0.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+            ),
+        ];
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+            &tree_json(&base_entries, false),
+            &[(
+                "foo.changes",
+                "cccccccccccccccccccccccccccccccccccccccc",
+                TREE_CHANGES_ONE,
+            )],
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Fail);
+        assert!(
+            validation
+                .report
+                .findings
+                .iter()
+                .any(|finding| finding.rule == "SubmissionCarriesEntry"),
+            "an unchanged changelog with no new entry is refused: {:?}",
+            validation.report.findings
+        );
+    }
+
+    #[test]
     fn validate_gitea_refuses_a_truncated_tree() {
         let mut http = tree_validation_http(
             &tree_json(&[], true),
@@ -9935,6 +10047,136 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 .skipped
                 .iter()
                 .any(|line| line == "skipped: git-tree check: link expansion needs OBS"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_linked_base_with_a_failing_head_blob() {
+        // The base listing is classified before either side's
+        // blobs are fetched: the head spec blob fails, but the
+        // run still skips for the linked base instead of
+        // erroring on the head blob.
+        let base_entries = [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            ),
+            ("_link", "blob", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
+        ];
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json(&base_entries, false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_ONE,
+                ),
+            ],
+        )
+        .with_get_error(
+            "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/blobs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ErrorKind::ServerError,
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation
+                .report
+                .skipped
+                .iter()
+                .any(|line| line == "skipped: git-tree check: link expansion needs OBS"),
+            "skipped: {:?}",
+            validation.report.skipped
+        );
+    }
+
+    #[test]
+    fn validate_gitea_skips_a_symlinked_base_with_a_failing_head_blob() {
+        // Same ordering rule for a symlinked base: the head spec
+        // blob fails, but the run still skips for the symlinked
+        // base spec instead of erroring on the head blob.
+        let base_entries = [
+            (
+                "foo.spec",
+                "blob",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "120000",
+            ),
+            (
+                "foo.changes",
+                "blob",
+                "cccccccccccccccccccccccccccccccccccccccc",
+                "100644",
+            ),
+            (
+                "foo-2.0.tar.gz",
+                "blob",
+                "dddddddddddddddddddddddddddddddddddddddd",
+                "100644",
+            ),
+        ];
+        let http = tree_validation_http(
+            &tree_json(&package_tree_entries_21(), false),
+            &[
+                (
+                    "foo.spec",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    TREE_SPEC_PLAIN_21,
+                ),
+                (
+                    "foo.changes",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                    TREE_CHANGES_TWO,
+                ),
+            ],
+            &tree_json_modes(&base_entries, false),
+            &[(
+                "foo.changes",
+                "cccccccccccccccccccccccccccccccccccccccc",
+                TREE_CHANGES_ONE,
+            )],
+        )
+        .with_get_error(
+            "https://src.opensuse.org/api/v1/repos/scarabeusiv/geectl/git/blobs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ErrorKind::ServerError,
+        );
+        let gitea = gitea_client(&http);
+        let validation = act_client(None, Some(&gitea))
+            .validate_gitea(&gitea_ref())
+            .unwrap();
+        assert_eq!(validation.verdict, GiteaTreeVerdict::Skipped);
+        assert!(
+            validation.report.skipped.iter().any(|line| line
+                == "skipped: git-tree check: foo.spec is a symlink — link text is not a spec or changelog, so the check cannot read it"),
             "skipped: {:?}",
             validation.report.skipped
         );
