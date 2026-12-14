@@ -31,6 +31,33 @@ fn run(
     format_source: &'static str,
 ) -> Result<(String, u8), GeectlError> {
     let instance = cli.instance.as_deref();
+    // `--reviewer-group` is a top-level global flag, parsed apart
+    // from the `request search` variant so that variant keeps its
+    // exact shape. It only applies to the two searches: any other
+    // command carrying it is refused here, before dispatch, so the
+    // flag is never silently ignored.
+    let reviewer_group = cli.reviewer_group;
+    let is_search = match &cli.command {
+        Some(Command::Request { command }) => {
+            matches!(
+                **command,
+                geectl::cli_request::RequestCommand::Search { .. }
+            )
+        }
+        Some(Command::PullRequest { command }) => {
+            matches!(
+                command,
+                geectl::cli_pull_request::PullRequestCommand::Search(_)
+            )
+        }
+        _ => false,
+    };
+    if !reviewer_group.is_empty() && !is_search {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "--reviewer-group goes with `request search` or `pull-request search`",
+        ));
+    }
     let output = match cli.command {
         Some(Command::Version) | None => {
             let payload = json!({
@@ -41,7 +68,7 @@ fn run(
             CommandOutput::from((payload, text))
         }
         Some(Command::Request { command }) => {
-            geectl::cli_request::run(*command, debug, cli.live, instance)?
+            geectl::cli_request::run(*command, debug, cli.live, instance, reviewer_group)?
         }
         Some(Command::Build { command }) => {
             geectl::cli_build::run_build(debug, command, cli.live, instance)
@@ -108,7 +135,14 @@ fn run(
                 .map(CommandOutput::from)?
         }
         Some(Command::PullRequest { command }) => {
-            geectl::cli_pull_request::run_pull_request_output(command, debug, cli.live, instance)?
+            geectl::cli_pull_request::run_pull_request_with_reviewer_groups(
+                command,
+                debug,
+                cli.live,
+                instance,
+                reviewer_group,
+            )
+            .map(CommandOutput::from)?
         }
         Some(Command::Person { command }) => {
             geectl::cli_person::run_person(command, debug, cli.live, instance)

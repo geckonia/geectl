@@ -114,6 +114,14 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "ALIAS")]
     pub instance: Option<String>,
 
+    /// Only requests with an open review addressed to these groups.
+    /// With no `--state`, only new and review requests are listed.
+    /// A search filter, not a global option: it goes with
+    /// `request search` and `pull-request search` only, and any
+    /// other command carrying it is refused in `main`.
+    #[arg(long, global = true)]
+    pub reviewer_group: Vec<String>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }

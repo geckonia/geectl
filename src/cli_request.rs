@@ -150,10 +150,6 @@ pub enum RequestCommand {
         /// With no `--state`, only new and review requests are listed.
         #[arg(long)]
         reviewer: Vec<String>,
-        /// Only requests with an open review addressed to these groups.
-        /// With no `--state`, only new and review requests are listed.
-        #[arg(long)]
-        reviewer_group: Vec<String>,
         /// Only requests in these states. When none are given, only
         /// new, review and declined requests are listed; `--reviewer`
         /// or `--reviewer-group` narrows this to new and review.
@@ -711,6 +707,7 @@ pub fn run(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
+    reviewer_group: Vec<String>,
 ) -> Result<CommandOutput, GeectlError> {
     // The exit code is the forward-check outcome's; every other
     // leaf exits 0. The forward-check arm assigns it from inside
@@ -748,7 +745,6 @@ pub fn run(
             creator,
             who,
             reviewer,
-            reviewer_group,
             state,
             types,
             exclude_target_project,
@@ -5250,8 +5246,12 @@ mod tests {
 
     #[test]
     fn clap_parses_the_search_flags() {
-        let cli = TestCli::try_parse_from([
+        // `--reviewer-group` rides the top-level global flag, not
+        // the `Search` variant: the variant keeps its exact shape,
+        // and the flag is parsed with the rest of the CLI.
+        let cli = crate::cli::Cli::try_parse_from([
             "geectl",
+            "request",
             "search",
             "--state",
             "new",
@@ -5266,22 +5266,24 @@ mod tests {
             "--with-history",
         ])
         .expect("search parses");
+        assert_eq!(
+            cli.reviewer_group,
+            vec!["factory-maintainers", "python-maintainers"]
+        );
         match cli.command {
-            RequestCommand::Search {
-                state,
-                creator,
-                reviewer_group,
-                with_history,
-                ..
-            } => {
-                assert_eq!(state, vec!["new", "review"]);
-                assert_eq!(creator, vec!["alice"]);
-                assert_eq!(
-                    reviewer_group,
-                    vec!["factory-maintainers", "python-maintainers"]
-                );
-                assert!(with_history);
-            }
+            Some(crate::cli::Command::Request { command }) => match *command {
+                RequestCommand::Search {
+                    state,
+                    creator,
+                    with_history,
+                    ..
+                } => {
+                    assert_eq!(state, vec!["new", "review"]);
+                    assert_eq!(creator, vec!["alice"]);
+                    assert!(with_history);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
             other => panic!("unexpected command: {other:?}"),
         }
     }

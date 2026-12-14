@@ -572,6 +572,7 @@ pub fn run_pull_request(
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
+    reviewer_group: Vec<String>,
 ) -> Result<(Value, String), GeectlError> {
     let output = run_pull_request_output(command, debug, live, instance)?;
     Ok((output.payload, output.text))
@@ -995,19 +996,25 @@ pub fn run_pull_request_output(
                 reviewer: args.reviewer.clone(),
                 repo,
             };
+            // The group filter rides the top-level global flag
+            // as well as the search's own flag: both spellings feed
+            // the same filter, so they merge here, before the
+            // validation that runs ahead of any credential lookup.
+            let mut reviewer_groups = reviewer_group;
+            reviewer_groups.extend(args.reviewer_group.iter().cloned());
             // The group values validate here, before any
             // credential resolution, so an invalid group gets
             // the same diagnostic with or without credentials —
             // as `request search` validates its filters.
-            query.validate_with_reviewer_groups(&args.reviewer_group)?;
-            let coordinates = search_args_coordinates(&args);
+            query.validate_with_reviewer_groups(&reviewer_groups)?;
+            let coordinates = search_args_coordinates(&args, &reviewer_groups);
             match query.backend {
                 Some(PullRequestBackend::Obs) => {
                     crate::cli_arms::with_obs(debug, true, instance, |obs| {
                         search_with(
                             &PullRequestClient::new(Some(obs), None),
                             &query,
-                            &args.reviewer_group,
+                            &reviewer_groups,
                             &coordinates,
                         )
                     })
@@ -1017,7 +1024,7 @@ pub fn run_pull_request_output(
                         search_with(
                             &PullRequestClient::new(None, Some(gitea)),
                             &query,
-                            &args.reviewer_group,
+                            &reviewer_groups,
                             &coordinates,
                         )
                     })
@@ -1038,7 +1045,7 @@ pub fn run_pull_request_output(
                     search_with(
                         &PullRequestClient::new(obs.as_ref(), gitea.as_ref()),
                         &query,
-                        &args.reviewer_group,
+                        &reviewer_groups,
                         &coordinates,
                     )
                 }
@@ -3399,7 +3406,7 @@ fn endpoint_text(endpoint: &PullRequestEndpoint) -> Option<String> {
 
 /// The coordinate echo for one `pull-request search` invocation:
 /// every given filter, repeated flags comma-joined.
-fn search_args_coordinates(args: &SearchArgs) -> String {
+fn search_args_coordinates(args: &SearchArgs, reviewer_groups: &[String]) -> String {
     let backend_values: Vec<String> = args.backend.clone().into_iter().collect();
     let creator_values: Vec<String> = args.creator.clone().into_iter().collect();
     let reviewer_values: Vec<String> = args.reviewer.clone().into_iter().collect();
@@ -3409,7 +3416,7 @@ fn search_args_coordinates(args: &SearchArgs) -> String {
         ("state", &args.state),
         ("creator", &creator_values),
         ("reviewer", &reviewer_values),
-        ("reviewer-group", &args.reviewer_group),
+        ("reviewer-group", reviewer_groups),
         ("repo", &repo_values),
     ])
 }
@@ -4075,7 +4082,7 @@ mod tests {
                 "python-maintainers".to_string()
             ]
         );
-        let coordinates = search_args_coordinates(&args);
+        let coordinates = search_args_coordinates(&args, &args.reviewer_group);
         assert_eq!(
             coordinates,
             " backend=obs reviewer=plusky reviewer-group=factory-maintainers,python-maintainers"
@@ -4108,6 +4115,7 @@ mod tests {
             &Debug::disabled(),
             true,
             None,
+            Vec::new(),
         )
         .expect_err("an empty reviewer group must fail in the preflight");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -6839,6 +6847,7 @@ mod tests {
             &debug,
             true,
             None,
+            Vec::new(),
         )
         .unwrap();
         assert!(value["target"]["commit"].is_null());
@@ -6872,6 +6881,7 @@ mod tests {
             &debug,
             true,
             None,
+            Vec::new(),
         )
         .unwrap();
         let lines = lines.lock().unwrap();
