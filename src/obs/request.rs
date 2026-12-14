@@ -4734,9 +4734,11 @@ impl<'a> ObsClient<'a> {
     /// parent still files a maintenance incident. Then verify
     /// the source is the package's devel project and package as
     /// OBS records them in the link parent's package meta: a
-    /// different recorded devel, or none, refuses the forward,
-    /// and so does a link-parent package that does not exist yet
-    /// — missing metadata cannot establish the required
+    /// different recorded devel refuses the forward, and none
+    /// refuses it too, except for a Factory parent, where the
+    /// git index (`pkgs/_meta/devel_packages`) can still verify
+    /// it. A link-parent package that does not exist yet refuses
+    /// as well — missing metadata cannot establish the required
     /// recorded-devel origin. The parent meta is read
     /// authenticated: the public read answers 404 for a hidden
     /// parent, which would skip this check entirely.
