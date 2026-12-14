@@ -5048,23 +5048,23 @@ impl<'a> ObsClient<'a> {
     /// POST fails with a network error and the read-back fails with
     /// a network error too, so treat the server as unreachable for
     /// this attempt — waiting would burn the budget to return the
-    /// same error. That is not a proof the change did not land: a
-    /// network error covers the whole request, so a response lost
-    /// mid-transfer reads the same as a refused connection, and the
-    /// change may already be in. The worst case is a loud false
-    /// failure, never a duplicate (this path never re-issues) and
-    /// never a false success. The old code could still succeed if
-    /// the network recovered inside the 60 s budget; the fail-fast
-    /// trades that recovery window for a loud failure instead. The
-    /// retry sleeps 500 ms between
+    /// same error. That is not proof the request is not in the
+    /// target state: a network error covers the whole request, so a
+    /// response lost mid-transfer reads the same as a refused
+    /// connection, and the request may already be there. The worst
+    /// case is a loud false failure, never a duplicate (this path
+    /// never re-issues) and never a false success. The old code could
+    /// still succeed if the network recovered inside the 60 s budget;
+    /// the fail-fast trades that recovery window for a loud failure
+    /// instead. The retry sleeps 500 ms between
     /// attempts, so a request that never changes state still fails
     /// loudly once the budget runs out instead of hanging.
     ///
     /// The state check is what makes this retry safe where the
     /// HTTP layer's POST policy is not: a POST is never retried
     /// there, because a retried mutation can duplicate — but here
-    /// a read-back that succeeds proves whether the change already
-    /// landed, so a mutation the read-back proves went through is
+    /// a read-back that succeeds shows whether the request is already
+    /// in the target state, so a request the read-back finds there is
     /// never re-issued. When the read-back itself fails, the
     /// outcome is unknown and the retry may re-issue — except when
     /// the POST and the read-back both fail with a network error
@@ -5123,11 +5123,11 @@ impl<'a> ObsClient<'a> {
                             | ErrorKind::NotFound
                     ) =>
                 {
-                    // The 500 can come after the state change
-                    // landed, so check before re-issuing: a request
-                    // already in the target state means the change
-                    // went through, and the retry returns success
-                    // without posting again. The check is a decision
+                    // The 500 can come after the request reached
+                    // the target state, so check before re-issuing: a
+                    // request already in the target state is already
+                    // where the caller wanted it, and the retry returns
+                    // success without posting again. The check is a decision
                     // point on the debug channel, and the probe that
                     // carries it reports its number against the
                     // retry budget.
@@ -5158,8 +5158,8 @@ impl<'a> ObsClient<'a> {
                             // this attempt: return the POST error at
                             // once instead of burning the budget
                             // re-issuing into the void. This is not
-                            // a proof the change did not land — a
-                            // network error covers the whole
+                            // proof the request is not in the target
+                            // state — a network error covers the whole
                             // request, so a response lost mid-transfer
                             // reads the same as a refused connection.
                             // The worst case is a loud false failure,
@@ -5167,14 +5167,14 @@ impl<'a> ObsClient<'a> {
                             // re-issues) and never a false success.
                             // Any other read failure keeps the retry:
                             // a 500, a 429, or a timeout means the backend is
-                            // up but struggling (the POST may have
-                            // landed), and a 404 means the request is
-                            // not registered yet (the just-filed race
+                            // up but struggling (the request may already be
+                            // in the target state), and a 404 means the request
+                            // is not registered yet (the just-filed race
                             // the budget exists for). The narrow pair
                             // matters: a POST that 500s with an
                             // unreachable read-back still retries,
-                            // because that POST may have landed while
-                            // the network broke.
+                            // because the request may already be in the
+                            // target state while the network broke.
                             if matches!(err.kind(), ErrorKind::NetworkError)
                                 && matches!(read_err.kind(), ErrorKind::NetworkError)
                             {
@@ -5252,8 +5252,8 @@ impl<'a> ObsClient<'a> {
     ///   to exist (the accept POST can return 500 for a request
     ///   the backend has not registered yet). Before any re-issue
     ///   the retry reads the
-    ///   request back, so a change the read-back proves already
-    ///   landed is never posted again; when the read-back fails
+    ///   request back, so a request the read-back finds already
+    ///   in the target state is never posted again; when the read-back fails
     ///   the outcome is unknown and the retry may re-issue —
     ///   except when the POST and the read-back both fail with a
     ///   network error (`NetworkError`), which fails fast instead.
@@ -12173,8 +12173,8 @@ description</description>
     #[test]
     fn change_state_rate_limited_then_accepted_reads_as_success() {
         // When the read-back shows the request already accepted,
-        // a 429 on the POST is a success: the change landed
-        // despite the throttled response.
+        // a 429 on the POST is a success: the request is already
+        // in the target state despite the throttled response.
         let http = FakeHttp::new()
             .with_post_error_sequence(
                 "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
@@ -12198,10 +12198,10 @@ description</description>
 
     #[test]
     fn change_state_does_not_reissue_when_already_accepted() {
-        // The 500 can come after the state change landed, so the
-        // retry reads the request back first: a request already in
-        // the target state means the change went through, and the
-        // POST is never issued again.
+        // The 500 can come after the request reached the target
+        // state, so the retry reads the request back first: a request
+        // already in the target state is already where the caller
+        // wanted it, and the POST is never issued again.
         let http = FakeHttp::new()
             .with_post_error_sequence(
                 "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
@@ -12227,8 +12227,8 @@ description</description>
     fn change_state_post_timeout_with_confirmed_read_back_returns_success() {
         // A POST timeout is a retryable failure, so the retry reads
         // the request back first: a request already in the target
-        // state means the change went through, and the POST is never
-        // issued again — the timeout does not meet the
+        // state is already where the caller wanted it, and the POST
+        // is never issued again — the timeout does not meet the
         // two-NetworkError guard, and the read-back decides.
         let http = FakeHttp::new()
             .with_post_error_sequence(
@@ -12317,9 +12317,9 @@ description</description>
 
     #[test]
     fn change_state_server_error_with_unreachable_read_keeps_retrying() {
-        // The narrow pair matters: a POST that 500s may have
-        // landed, so an unreachable read-back does not fail
-        // fast — the retry keeps going until the budget runs
+        // The narrow pair matters: the request may already be in
+        // the target state, so an unreachable read-back does not
+        // fail fast — the retry keeps going until the budget runs
         // out, and returns the server error.
         let http = FakeHttp::new()
             .with_post_error_sequence(
