@@ -512,8 +512,20 @@ impl PackageSnapshot {
                 let bytes = read_content(&file_name)?;
                 String::from_utf8_lossy(&bytes).into_owned()
             } else {
-                if !path.is_file() {
-                    continue;
+                // Present by name only when it is a file. A missing
+                // entry — it vanished between the listing and the
+                // check, or its link's target is gone — is skipped,
+                // like a broken name-only link. Any other metadata
+                // failure fails the snapshot instead of silently
+                // dropping the entry.
+                match std::fs::metadata(&path) {
+                    Ok(meta) => {
+                        if !meta.is_file() {
+                            continue;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
                 }
                 String::new()
             };
@@ -6121,6 +6133,45 @@ mod tests {
         let snapshot = PackageSnapshot::from_dir(dir.path()).unwrap();
         assert_eq!(snapshot.files["foo-1.0.tar.gz"], "");
         assert!(snapshot.files["foo.spec"].contains("Name: foo"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_skips_a_dangling_name_only_symlink() {
+        // A name-only link with nothing behind it is a missing
+        // entry: the name is skipped, and the snapshot still
+        // loads — the link contributes a name, not content, so
+        // there is nothing to read from it.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.spec"), "Name: foo\n").unwrap();
+        symlink(
+            dir.path().join("gone.tar.gz"),
+            dir.path().join("foo.tar.gz"),
+        )
+        .unwrap();
+        let snapshot = PackageSnapshot::from_dir(dir.path()).unwrap();
+        assert_eq!(snapshot.spec_names(), vec!["foo.spec"]);
+        assert!(!snapshot.files.contains_key("foo.tar.gz"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_fails_a_name_only_entry_whose_metadata_errors() {
+        // A name-only entry whose metadata fails for a reason
+        // other than missing — a symlink loop has no target to
+        // resolve — fails the snapshot instead of being silently
+        // skipped: only a missing entry reads as absent.
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("foo.spec"), "Name: foo\n").unwrap();
+        symlink(
+            dir.path().join("loop.tar.gz"),
+            dir.path().join("loop.tar.gz"),
+        )
+        .unwrap();
+        let err = PackageSnapshot::from_dir(dir.path()).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
     }
 
     #[test]
