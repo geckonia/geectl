@@ -5921,6 +5921,9 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Merge a branch link three ways against its `baserev`, as OBS does.
+    /// A missing size stays unset: the winning directory entry
+    /// supplies a present size whole, and the merge never fills a
+    /// missing size from another entry.
     pub(crate) fn merge_branch_files(
         local: &BTreeMap<String, LinkFile>,
         base: &BTreeMap<String, LinkFile>,
@@ -21027,10 +21030,15 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        // The base stable.spec carries the same md5 as the
+        // local one but a different size: the merge compares
+        // md5s only, so the target's newer copy still wins,
+        // and a whole-entry comparison would keep the local
+        // entry instead.
         let base: BTreeMap<String, LinkFile> = [
             ("changed.spec".to_string(), file(1, 10)),
             ("removed.spec".to_string(), file(5, 50)),
-            ("stable.spec".to_string(), file(3, 30)),
+            ("stable.spec".to_string(), file(3, 31)),
             ("gone.spec".to_string(), file(9, 90)),
         ]
         .into_iter()
