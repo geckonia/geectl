@@ -292,7 +292,6 @@ pub fn try_obs_client<'a>(
     ))
 }
 
-
 /// Build the OBS client for a caller whose OBS arm is optional,
 /// or `None` when the flagged alias carries no OBS credentials:
 /// the arm is absent, not an unauthenticated client, so the

@@ -1294,13 +1294,16 @@ mod tests {
         let entries: Vec<(&str, &str, &str, &str)> = owned
             .iter()
             .map(|(path, entry_type, sha, mode)| {
-                (path.as_str(), entry_type.as_str(), sha.as_str(), mode.as_str())
+                (
+                    path.as_str(),
+                    entry_type.as_str(),
+                    sha.as_str(),
+                    mode.as_str(),
+                )
             })
             .collect();
-        let http = FakeHttp::new().with_get(
-            &tree_url("openSUSE", "geectl"),
-            &tree_json(&entries, false),
-        );
+        let http =
+            FakeHttp::new().with_get(&tree_url("openSUSE", "geectl"), &tree_json(&entries, false));
         let err = build(&client(&http), "openSUSE", "geectl", HEAD_SHA, None, true).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("64-blob read limit"), "{err}");
