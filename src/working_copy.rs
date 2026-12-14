@@ -25123,6 +25123,14 @@ mod tests {
         // exactly like a git subprocess spawned while the test
         // still ran.
         home.keep();
+        // The teardown is the explicit drop: `keep()` only
+        // borrows the guard, so without it the directory would
+        // survive to the end of the test regardless and the
+        // assertions below would pass even if retention were
+        // removed. Dropped here, the existence assertions and
+        // the waiting git read only pass when the keep retained
+        // it.
+        drop(home);
         // The git read runs on a thread after the teardown: the
         // channel orders it strictly after the keep, so the test
         // does not depend on scheduling luck.
