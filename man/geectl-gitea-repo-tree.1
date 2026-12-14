@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH geectl-gitea-repo-tree 1  "geectl-gitea-repo-tree 0.4.0" 
 .SH NAME
-geectl\-gitea\-repo\-tree \- List a repository tree: the entries at a commit or tree SHA, and the tree\*(Aqs own SHA — the stable identity of the tree contents. `\-\-recursive` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA
+geectl\-gitea\-repo\-tree \- List a repository tree: the entries at a commit or tree SHA, and the tree\*(Aqs own SHA — the stable identity of the tree contents. `\-\-recursive` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA. A later\-page failure returns the entries so far with `truncated` set, like a truncated listing
 .SH SYNOPSIS
 \fBgeectl gitea repo\-tree\fR [\fB\-\-recursive\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIOWNER\fR> <\fIREPO\fR> <\fISHA\fR> 
 .SH DESCRIPTION
-List a repository tree: the entries at a commit or tree SHA, and the tree\*(Aqs own SHA — the stable identity of the tree contents. `\-\-recursive` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA
+List a repository tree: the entries at a commit or tree SHA, and the tree\*(Aqs own SHA — the stable identity of the tree contents. `\-\-recursive` lists the whole tree; without it only the top level. A truncated recursive listing still carries the exact tree SHA. A later\-page failure returns the entries so far with `truncated` set, like a truncated listing
 .SH OPTIONS
 .TP
 \fB\-\-recursive\fR
