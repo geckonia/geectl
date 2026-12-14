@@ -7267,7 +7267,9 @@ fn parse_branch(
 /// Parse a git-trees response into its typed form. The tree SHA
 /// the server answers with is a checksum, not free text: a value
 /// that is not exactly 40 or 64 hex digits is a malformed
-/// response, never a tree.
+/// response, never a tree. The same holds for every entry SHA:
+/// a blob or subtree SHA that is not a full hex SHA is a
+/// malformed response, never a listing entry.
 /// Parse a blob response: the SHA must match the one asked
 /// for, the encoding must be `base64`, and the content must
 /// decode. A response for another blob, or in another encoding,
@@ -7344,6 +7346,24 @@ fn parse_tree(body: &str, owner: &str, repo: &str, sha: &str) -> Result<GiteaTre
                 "unexpected Gitea tree response for {owner}/{repo}@{sha}: the tree SHA is not a 40- or 64-hex-digit SHA"
             ),
         ));
+    }
+    // An entry SHA is a checksum from the server, like the tree
+    // SHA: a malformed one is a server response error, never a
+    // public-argument error — the listing hands the SHA to the
+    // blob and subtree reads, whose client-side validation would
+    // otherwise report the server's bad value as the caller's
+    // InvalidInput.
+    for entry in &parsed.entries {
+        if !looks_like_full_commit_sha(&entry.sha) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "unexpected Gitea tree response for {owner}/{repo}@{sha}: entry {:?} has a malformed SHA: {}",
+                    entry.path,
+                    flatten_one_line(&entry.sha)
+                ),
+            ));
+        }
     }
     Ok(parsed)
 }
@@ -9708,6 +9728,57 @@ mod tests {
             .repo_tree("openSUSE", "Leap", sha, false)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_tree_rejects_a_malformed_blob_entry_sha() {
+        // A blob entry whose SHA is not a full hex SHA is a
+        // malformed server response, never a public-argument
+        // error: the listing hands the SHA to the blob read,
+        // whose client-side validation would otherwise report
+        // the server's bad value as the caller's InvalidInput.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{"path": "foo.spec", "mode": "100644", "type": "blob", "size": 5, "sha": "xyz"}], "truncated": false}"#,
+        );
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_tree_rejects_a_malformed_subtree_entry_sha() {
+        // The same holds for a subtree entry: its SHA walks the
+        // subdir down, and a malformed one must read as a server
+        // response error before it reaches the subtree read.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{"path": "subdir", "mode": "040000", "type": "tree", "size": 0, "sha": "xyz"}], "truncated": false}"#,
+        );
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_tree_malformed_entry_sha_error_flattens_the_sha() {
+        // The malformed SHA carries a line break: the error
+        // flattens it instead of handing the terminal a second
+        // line.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            r#"{"sha": "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [{"path": "foo.spec", "mode": "100644", "type": "blob", "size": 5, "sha": "bad\nsha"}], "truncated": false}"#,
+        );
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(!err.to_string().contains('\n'), "{err}");
     }
 
     #[test]
