@@ -212,10 +212,9 @@ impl GiteaTreeView {
                 pending: Vec::new(),
             });
         };
+        // The strict read errors instead of returning a
+        // partial listing, so a returned tree is complete.
         let tree = gitea.repo_tree_complete(owner, repo, &root_sha, false)?;
-        if tree.truncated {
-            return Err(truncated_listing(owner, repo, sha));
-        }
         // Classify the listing before fetching any blob: the
         // caller skips a linked tree, symlink-only content, or a
         // head with no spec, and an unrelated blob failure must
@@ -337,9 +336,6 @@ fn package_root_tree(
     let mut current = sha.to_string();
     for component in subdir.split('/') {
         let tree = gitea.repo_tree_complete(owner, repo, &current, false)?;
-        if tree.truncated {
-            return Err(truncated_listing(owner, repo, sha));
-        }
         let Some(entry) = tree
             .entries
             .iter()
@@ -350,17 +346,6 @@ fn package_root_tree(
         current = entry.sha.clone();
     }
     Ok(Some(current))
-}
-
-/// A truncated tree listing refuses: a partial listing must never
-/// read as a complete view.
-fn truncated_listing(owner: &str, repo: &str, sha: &str) -> GeectlError {
-    GeectlError::new(
-        ErrorKind::ServerError,
-        format!(
-            "refusing to validate {owner}/{repo}@{sha}: the tree listing is truncated; a partial listing must never read as a complete view"
-        ),
-    )
 }
 
 /// Decode a pinned blob's bytes like `ObsClient::cat_text`
