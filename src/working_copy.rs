@@ -11123,7 +11123,7 @@ mod tests {
     /// redirect HOME at an empty temp home, so they never read the
     /// developer's real `~/.gitconfig`. Only for homes that stay
     /// empty: a home that will hold files uses
-    /// `populated_home_guard`, which retains before publishing.
+    /// `populated_home_guard`, which is retained before publishing.
     fn empty_home_guard() -> (
         std::sync::MutexGuard<'static, ()>,
         TempDirGuard,
@@ -11155,7 +11155,6 @@ mod tests {
         let lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = TempDirGuard::new(name);
         populate(&home.path);
-        home.keep();
         let guard = guard_home(&home);
         (lock, home.path.clone(), guard)
     }
@@ -25189,7 +25188,7 @@ mod tests {
         init_repo(&dir.path);
         let (home_dir, tx, handle) = {
             // Drive the identity fixtures themselves: the setup
-            // (`empty_home_guard` + `set_global_identity`) and the
+            // (`populated_home_guard` + `set_global_identity`) and the
             // teardown (the scope end) are the paths the identity
             // tests use, so a fixture that stopped keeping would
             // fail here instead of a hand-rolled keep passing
@@ -26953,8 +26952,8 @@ mod tests {
     /// have inherited the path through process `HOME`, and git
     /// fails its config read if the directory disappears, even
     /// when it holds no file. A populated home goes through
-    /// `populated_home_guard`, which also keeps before
-    /// publishing; this helper is for empty homes.
+    /// `populated_home_guard`, which populates the home before
+    /// publishing it here; this helper is for empty homes.
     fn guard_home(home: &TempDirGuard) -> (RestoreVar, RestoreVar) {
         home.keep();
         let xdg = home.path.join("xdg");
