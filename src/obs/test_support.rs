@@ -32,7 +32,7 @@ pub(crate) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 /// A scratch directory under the system temp dir, removed on
 /// drop. The counter keeps parallel tests in one process apart.
-pub(crate) struct TestTempDir(pub(crate) std::path::PathBuf);
+pub(crate) struct TestTempDir(pub(crate) std::path::PathBuf, std::sync::atomic::AtomicBool);
 
 impl TestTempDir {
     pub(crate) fn new(tag: &str) -> Self {
@@ -43,13 +43,24 @@ impl TestTempDir {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        TestTempDir(dir)
+        TestTempDir(dir, std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// Keep the directory: the guard drops without deleting it.
+    /// A populated fake home must be retained before its path is
+    /// exposed through HOME: a git child may still hold the path
+    /// after the test ends, and deleting it leaves the stale
+    /// child reading a directory that no longer exists.
+    pub(crate) fn keep(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 impl Drop for TestTempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.1.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
