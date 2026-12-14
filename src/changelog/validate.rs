@@ -5963,21 +5963,29 @@ mod tests {
     /// symlink with another by rename, which is atomic, so the
     /// path always names a populated directory — no instant where
     /// it is absent, so no failure can come from the gap instead
-    /// of from the replacement. Returns the load result and the
-    /// opened directory's exact contents.
+    /// of from the replacement. Returns the load result, the
+    /// opened directory's exact contents, and the fixture
+    /// directory, so the caller can check what the path names
+    /// after the load.
     #[cfg(unix)]
-    fn load_with_replacement_after_open(
-    ) -> (std::io::Result<PackageSnapshot>, BTreeMap<String, String>) {
+    fn load_with_replacement_after_open() -> (
+        std::io::Result<PackageSnapshot>,
+        BTreeMap<String, String>,
+        tempfile::TempDir,
+    ) {
         let base = tempfile::tempdir().unwrap();
         let dir_a = base.path().join("pkg-a");
         let dir_b = base.path().join("pkg-b");
         std::fs::create_dir(&dir_a).unwrap();
         std::fs::create_dir(&dir_b).unwrap();
-        // Enough entries that the exact-map assertion is a real
-        // check: every name and every content must come from the
-        // opened directory, never the replacement.
+        // A few entries are enough for the exact-map assertion to
+        // be a real check: the replacement is synchronized — the
+        // hook runs before enumeration — so the loader reads the
+        // opened directory or the replacement wholesale, never a
+        // mix; any single entry from the wrong side changes the
+        // map.
         let mut expected = BTreeMap::new();
-        for i in 0..2000 {
+        for i in 0..3 {
             let name = format!("f{i:04}.spec");
             let content = format!("Name: f{i:04}\n");
             std::fs::write(dir_a.join(&name), &content).unwrap();
@@ -5991,7 +5999,7 @@ mod tests {
         let result = PackageSnapshot::from_dir_with_post_open_hook(&path, || {
             std::fs::rename(&replacement_link, &path).unwrap();
         });
-        (result, expected)
+        (result, expected, base)
     }
 
     #[test]
@@ -6004,12 +6012,20 @@ mod tests {
         // listing and the reads resolve through the opened handle.
         // The snapshot holds the opened directory exactly — names
         // and contents — never the replacement: either side
-        // switching to the replacement changes the map.
-        let (snapshot, expected) = load_with_replacement_after_open();
+        // switching to the replacement changes the map. The
+        // replacement check below is what makes that assertion
+        // prove the binding: without it the test would pass on
+        // an unreplaced directory, the hook never invoked.
+        let (snapshot, expected, base) = load_with_replacement_after_open();
         let snapshot = snapshot.expect("a replacement after the open cannot fail the bound load");
         assert_eq!(
             snapshot.files, expected,
             "snapshot mixes the opened directory with its replacement"
+        );
+        assert_eq!(
+            std::fs::read_link(base.path().join("pkg")).unwrap(),
+            base.path().join("pkg-b"),
+            "the post-open hook never replaced the directory"
         );
     }
 
@@ -6023,7 +6039,7 @@ mod tests {
         // the post-open, pre-enumeration boundary, before the
         // listing, so the first entry re-check already sees the
         // replacement and refuses it as invalid input.
-        let (snapshot, _expected) = load_with_replacement_after_open();
+        let (snapshot, _expected, _base) = load_with_replacement_after_open();
         let err = snapshot.expect_err("a replacement after the open must be refused");
         assert_eq!(
             err.kind(),
