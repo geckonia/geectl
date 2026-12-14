@@ -7,7 +7,7 @@
 //! contents ride, every other file is name-only — exactly the
 //! [`EffectivePackage`] shape the filing check and the precommit
 //! gate build from their own reads. The tree read is one
-//! non-recursive `repo_tree` of the package root per side — the
+//! non-recursive `repo_tree_complete` of the package root per side — the
 //! commit tree, or the scmsync `?subdir=` walked down — plus one
 //! `repo_blob` per spec/changes file, read by blob ID — except a listing the caller will skip, which reads no blob at all: the listing is classified first; a truncated
 //! listing refuses, never a partial view. A `_link` at the package
@@ -163,7 +163,7 @@ impl GiteaTreeView {
                 pending: Vec::new(),
             });
         };
-        let tree = gitea.repo_tree(owner, repo, &root_sha, false)?;
+        let tree = gitea.repo_tree_complete(owner, repo, &root_sha, false)?;
         if tree.truncated {
             return Err(truncated_listing(owner, repo, sha));
         }
@@ -266,7 +266,7 @@ fn package_root_tree(
     };
     let mut current = sha.to_string();
     for component in subdir.split('/') {
-        let tree = gitea.repo_tree(owner, repo, &current, false)?;
+        let tree = gitea.repo_tree_complete(owner, repo, &current, false)?;
         if tree.truncated {
             return Err(truncated_listing(owner, repo, sha));
         }
