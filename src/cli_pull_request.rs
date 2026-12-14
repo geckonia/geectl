@@ -6235,6 +6235,16 @@ mod tests {
     /// this body as its preview.
     const MALFORMED_TARGET_BODY: &str = "not-a-directory-marker-7f3a9";
 
+    /// The exact kind-only diagnostic line the failed target lookup
+    /// emits for `home:foo/bar`: the error kind code and its
+    /// message, never the response body.
+    const FAILED_LOOKUP_DIAGNOSTIC: &str = "target revision lookup for home:foo/bar failed: server_error: the server returned an error; target commit stays unknown";
+
+    /// The exact transport body-preview line the failed listing
+    /// read emits under --debug-body.
+    const FAILED_LOOKUP_BODY_PREVIEW: &str =
+        "http: GET /source/home:foo/bar response body (28 bytes): not-a-directory-marker-7f3a9";
+
     /// Bind the loopback server answering the show read and one
     /// malformed target listing. Returns the port and the listener;
     /// the accept loop is not started here. The test starts it
@@ -6410,10 +6420,8 @@ mod tests {
         assert!(value["target"]["commit"].is_null());
         let lines = lines.lock().unwrap();
         assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("home:foo/bar") && line.contains("server_error")),
-            "the failed lookup names its target and its kind in debug output: {lines:?}"
+            lines.iter().any(|line| line == FAILED_LOOKUP_DIAGNOSTIC),
+            "the failed lookup reports its full kind-only line in debug output: {lines:?}"
         );
         assert!(
             !lines
@@ -6444,17 +6452,17 @@ mod tests {
         let lines = lines.lock().unwrap();
         let diagnostic = lines
             .iter()
-            .position(|line| line.contains("home:foo/bar") && line.contains("server_error"));
+            .position(|line| line == FAILED_LOOKUP_DIAGNOSTIC);
         assert!(
             diagnostic.is_some(),
-            "with --debug-body the failed lookup names its target and its kind in debug output: {lines:?}"
+            "with --debug-body the failed lookup reports its full kind-only line in debug output: {lines:?}"
         );
         let preview = lines
             .iter()
-            .position(|line| line.contains(MALFORMED_TARGET_BODY));
+            .position(|line| line == FAILED_LOOKUP_BODY_PREVIEW);
         assert!(
             preview.is_some(),
-            "with --debug-body the failed lookup carries the body preview: {lines:?}"
+            "with --debug-body the failed listing read carries its body preview on its own transport line: {lines:?}"
         );
         assert_ne!(
             diagnostic, preview,
