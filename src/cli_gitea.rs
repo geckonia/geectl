@@ -230,7 +230,9 @@ pub enum GiteaCommand {
     /// SHA, and the tree's own SHA — the stable identity of the
     /// tree contents. `--recursive` lists the whole tree; without
     /// it only the top level. A truncated recursive listing still
-    /// carries the exact tree SHA.
+    /// carries the exact tree SHA. A later-page failure returns
+    /// the entries so far with `truncated` set, like a truncated
+    /// listing.
     RepoTree {
         /// The repository owner.
         owner: String,
@@ -820,7 +822,7 @@ pub fn run_gitea(
             sha,
             recursive,
         } => {
-            let tree = client.repo_tree(&owner, &repo, &sha, recursive)?;
+            let tree = client.repo_tree_partial(&owner, &repo, &sha, recursive)?;
             let payload = json!({
                 "owner": owner,
                 "repo": repo,
@@ -5578,6 +5580,7 @@ mod tests {
                 },
             ],
             truncated: false,
+            total_count: Some(2),
         }
     }
 
@@ -5638,6 +5641,7 @@ mod tests {
             sha: "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d".to_string(),
             entries: vec![],
             truncated: false,
+            total_count: Some(0),
         };
         assert_eq!(
             render_tree(&tree).expect("table renders"),
@@ -5658,6 +5662,7 @@ mod tests {
                     .to_string(),
             }],
             truncated: false,
+            total_count: Some(1),
         };
         let text = render_tree(&tree).expect("table renders");
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'));

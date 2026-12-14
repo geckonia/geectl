@@ -478,12 +478,23 @@ pub struct GiteaTree {
     pub entries: Vec<GiteaTreeEntry>,
     /// Whether the server cut the listing short: the read follows
     /// pagination, so a returned tree is complete and this is
-    /// false — except at the page bound, where the entries are
+    /// false — except at the page bound, or when a listing ends
+    /// short of the advertised total, where the entries are
     /// partial and the SHA is still exact. Required, not
     /// defaulted: the server always emits it, and a response that
     /// omits it must fail the parse rather than read a cut
     /// listing as complete.
     pub truncated: bool,
+    /// The total number of entries in the tree, as the server
+    /// advertises it (`total_count`): Gitea sets it before
+    /// checking whether the requested page is out of range, so
+    /// an out-of-range page still carries the full count. The
+    /// paged read checks the entries read so far against it
+    /// before calling a listing complete. Defaulted, not
+    /// required: a server that omits it leaves the `truncated`
+    /// flag as the only completeness signal, as before.
+    #[serde(default)]
+    pub total_count: Option<u64>,
 }
 
 /// Deserialize a tree listing: a present `null` is an empty
@@ -3917,15 +3928,65 @@ impl<'a> GiteaClient<'a> {
     /// page instead of stopping at page one; past the page bound
     /// the entries so far are returned with `truncated` set, and
     /// the callers refuse them — a partial listing never reads as
-    /// complete. Every page answers the same tree SHA; a page
-    /// that names another tree is a server error, like a blob
-    /// read that answers for another blob.
+    /// complete. A later-page failure errors instead of returning
+    /// a partial listing: a caller that must judge the whole tree
+    /// never reads a cut one. A listing that ends short of the
+    /// advertised total errors the same way. Every page answers
+    /// the same tree
+    /// SHA; a page that names another tree is a server error,
+    /// like a blob read that answers for another blob. The
+    /// listing command uses [`repo_tree_partial`], which keeps its
+    /// previous contract: a later-page failure returns the entries
+    /// so far with `truncated` set.
     pub fn repo_tree(
         &self,
         owner: &str,
         repo: &str,
         sha: &str,
         recursive: bool,
+    ) -> Result<GiteaTree, GeectlError> {
+        self.repo_tree_paged(owner, repo, sha, recursive, true)
+    }
+
+    /// List a repository tree, leniently: like [`repo_tree`], but
+    /// a later-page failure returns the entries so far with
+    /// `truncated` set instead of erroring, and so does a listing
+    /// that ends short of the advertised total — the contract the
+    /// `repo-tree` listing command had before shared pagination,
+    /// where the first page was the answer and `truncated` said
+    /// more followed. The validation path never uses this: it
+    /// refuses a truncated listing, so a partial read must error
+    /// there instead of arriving flagged.
+    pub fn repo_tree_partial(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        recursive: bool,
+    ) -> Result<GiteaTree, GeectlError> {
+        self.repo_tree_paged(owner, repo, sha, recursive, false)
+    }
+
+    /// The paged tree read behind [`repo_tree`] and
+    /// [`repo_tree_partial`]: page one, then each following page
+    /// while the server says `truncated`. `complete` is the
+    /// validation path: a later-page failure, a tree SHA that
+    /// changes across pages, or a listing that ends short of the
+    /// advertised total errors. Without it the entries so far
+    /// return with `truncated` set. The advertised total is
+    /// checked when the listing ends: Gitea leaves `truncated`
+    /// true on the last nonempty page of a multi-page tree, and
+    /// an out-of-range page answers empty with `truncated` false
+    /// and the full total — so a listing is complete only when
+    /// the entries read match the total, and an empty first page
+    /// with a total of zero stays a valid empty tree.
+    fn repo_tree_paged(
+        &self,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        recursive: bool,
+        complete: bool,
     ) -> Result<GiteaTree, GeectlError> {
         validate_scmsync_owner_name(owner)?;
         validate_gitea_name(repo, "repo")?;
@@ -3942,32 +4003,102 @@ impl<'a> GiteaClient<'a> {
         let tree_sha = tree.sha.clone();
         let mut entries = std::mem::take(&mut tree.entries);
         let mut truncated = tree.truncated;
+        // The advertised total, when the server sends one: the
+        // latest page's `total_count`. Gitea sets it before
+        // checking whether the requested page is out of range,
+        // so an out-of-range page still carries the full count;
+        // the listing is complete only when the entries read so
+        // far match it.
+        let mut advertised_total = tree.total_count;
         while truncated {
             if page >= MAX_TREE_PAGES {
                 return Ok(GiteaTree {
                     sha: tree_sha,
                     entries,
                     truncated: true,
+                    total_count: advertised_total,
                 });
             }
             page += 1;
-            let next = self.repo_tree_page(owner, repo, sha, recursive, page)?;
+            let next = match self.repo_tree_page(owner, repo, sha, recursive, page) {
+                Ok(next) => next,
+                Err(_) if !complete => {
+                    return Ok(GiteaTree {
+                        sha: tree_sha,
+                        entries,
+                        truncated: true,
+                        total_count: advertised_total,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
             if next.sha != tree_sha {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!(
-                        "unexpected Gitea tree response for {owner}/{repo}@{sha}: page {page} names tree {}, the first page named {tree_sha}",
-                        next.sha
-                    ),
-                ));
+                // A later page naming another tree is a
+                // mismatch, not a longer listing: the strict
+                // validation path refuses it, like a
+                // later-page failure — but the listing path
+                // keeps the verified prefix, flagged
+                // truncated, like it does for a later-page
+                // failure.
+                if complete {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "unexpected Gitea tree response for {owner}/{repo}@{sha}: page {page} names tree {}, the first page named {tree_sha}",
+                            next.sha
+                        ),
+                    ));
+                }
+                return Ok(GiteaTree {
+                    sha: tree_sha,
+                    entries,
+                    truncated: true,
+                    total_count: advertised_total,
+                });
             }
             truncated = next.truncated;
+            if let Some(total) = next.total_count {
+                advertised_total = Some(total);
+            }
             entries.extend(next.entries);
+        }
+        // The listing ends here — a page arrived with
+        // `truncated: false`, or page one already said so — but
+        // a same-SHA empty continuation can end it with entries
+        // still missing: Gitea leaves `truncated: true` on the
+        // last nonempty page of a multi-page tree, and the
+        // out-of-range page that follows answers empty with
+        // `truncated: false` and the full total. Accept normal
+        // exhaustion, where the entries read match the advertised
+        // total; a short listing refuses in strict mode and stays
+        // flagged truncated in lenient mode. A server that
+        // advertises no total leaves the `truncated` flag as the
+        // only signal, as before — and an empty first page with a
+        // total of zero stays a valid empty tree.
+        if let Some(total) = advertised_total {
+            if entries.len() as u64 != total {
+                if complete {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "Gitea tree listing for {owner}/{repo}@{sha} does not match the advertised total: the server advertises {total} entries but {} were read; refusing a partial listing",
+                            entries.len()
+                        ),
+                    ));
+                }
+                return Ok(GiteaTree {
+                    sha: tree_sha,
+                    entries,
+                    truncated: true,
+                    total_count: advertised_total,
+                });
+            }
         }
         Ok(GiteaTree {
             sha: tree_sha,
             entries,
             truncated: false,
+            total_count: advertised_total,
         })
     }
 
@@ -9572,6 +9703,55 @@ mod tests {
     }
 
     #[test]
+    fn repo_tree_errors_when_a_later_page_fails() {
+        // Page one is truncated, but page two fails: the strict
+        // read errors instead of returning a partial listing —
+        // the validation path must never judge a cut tree.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_json(true),
+            )
+            .with_get_error(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                ErrorKind::ServerError,
+            );
+        let err = client(&http)
+            .repo_tree("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn repo_tree_partial_returns_the_first_page_when_a_later_page_fails() {
+        // Page one is truncated, but page two fails: the lenient
+        // read keeps the entries so far with `truncated` set —
+        // the contract the listing command had before shared
+        // pagination.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_json(true),
+            )
+            .with_get_error(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                ErrorKind::ServerError,
+            );
+        let tree = client(&http)
+            .repo_tree_partial("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(tree.entries[0].path, ".gitea");
+    }
+
+    #[test]
     fn repo_tree_rejects_a_tree_sha_that_changes_across_pages() {
         // Page two names another tree: a server error, like a
         // blob read that answers for another blob.
@@ -9592,6 +9772,206 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(err.to_string().contains("page 2"), "{err}");
+    }
+
+    #[test]
+    fn repo_tree_partial_returns_the_first_page_when_a_later_page_names_another_tree() {
+        // Page two names another tree: the lenient read keeps the
+        // verified first page with `truncated` set — the listing
+        // command shows what it verified instead of erroring —
+        // while the strict read above refuses the mismatch.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_json(true),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                r#"{"sha": "a0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d", "tree": [], "truncated": false}"#,
+            );
+        let tree = client(&http)
+            .repo_tree_partial("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(tree.entries[0].path, ".gitea");
+    }
+
+    /// A git-tree JSON body with `count` entries and the advertised
+    /// `total_count`, for the paged-read tests: the entries are
+    /// named `e0`, `e1`, ... in server order. The parse only
+    /// checks each SHA is a full hex SHA, and the paged read
+    /// counts entries, never dedupes them, so every entry carries
+    /// the same fixed blob SHA.
+    fn tree_page_json(count: usize, truncated: bool, total: u64) -> String {
+        let mut body = String::from(
+            "{\"sha\": \"d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d\", \"tree\": [",
+        );
+        for index in 0..count {
+            if index > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(
+                "{{\"path\": \"e{index}\", \"mode\": \"100644\", \"type\": \"blob\", \"size\": 1, \"sha\": \"e9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd\"}}"
+            ));
+        }
+        body.push_str(&format!(
+            "], \"truncated\": {truncated}, \"total_count\": {total}}}"
+        ));
+        body
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_a_short_listing_after_an_empty_continuation() {
+        // Page one is truncated with three of four entries; page
+        // two is the out-of-range continuation — empty, with
+        // `truncated: false` and the full total — so one entry is
+        // still missing. The strict read errors instead of
+        // returning the short prefix as complete.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(0, false, 4),
+            );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("advertises 4 entries but 3 were read"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_all_returns_a_short_listing_flagged_truncated() {
+        // The same short listing, leniently: the entries so far
+        // return with `truncated` set, never as a complete tree.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(0, false, 4),
+            );
+        let tree = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 3);
+        assert_eq!(tree.total_count, Some(4));
+        assert_eq!(http.get_calls().len(), 2);
+    }
+
+    #[test]
+    fn repo_tree_complete_accepts_normal_exhaustion() {
+        // Gitea leaves `truncated: true` on the last nonempty
+        // page of a multi-page tree: page two carries the last
+        // entry and still says truncated, and page three is the
+        // empty out-of-range continuation. The entries read match
+        // the advertised total, so the listing is complete.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new()
+            .with_get(
+                &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+                &tree_page_json(3, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=2"
+                ),
+                &tree_page_json(1, true, 4),
+            )
+            .with_get(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}?page=3"
+                ),
+                &tree_page_json(0, false, 4),
+            );
+        let tree = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(!tree.truncated);
+        assert_eq!(tree.entries.len(), 4);
+        assert_eq!(tree.total_count, Some(4));
+        assert_eq!(http.get_calls().len(), 3);
+    }
+
+    #[test]
+    fn repo_tree_complete_accepts_an_empty_first_page() {
+        // An empty tree answers empty on page one with
+        // `truncated: false` and a total of zero: a valid empty
+        // tree, not a short listing.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &tree_page_json(0, false, 0),
+        );
+        let tree = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(!tree.truncated);
+        assert!(tree.entries.is_empty());
+        assert_eq!(tree.total_count, Some(0));
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_complete_errors_on_a_short_first_page() {
+        // The total check is not continuation-only: page one
+        // already says `truncated: false` while advertising three
+        // entries and carrying one, so the strict read refuses it
+        // as a partial listing without fetching further.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &tree_page_json(1, false, 3),
+        );
+        let err = client(&http)
+            .repo_tree_complete("openSUSE", "Leap", sha, false)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("advertises 3 entries but 1 were read"),
+            "{err}"
+        );
+        assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn repo_tree_all_returns_a_short_first_page_flagged_truncated() {
+        // The same short first page, leniently: the one entry
+        // returns with `truncated` set.
+        let sha = "4681fa1363c6d1a2218eab370c698ad4532efb14455e149f48d7882f95dc4c68";
+        let http = FakeHttp::new().with_get(
+            &format!("https://src.opensuse.org/api/v1/repos/openSUSE/Leap/git/trees/{sha}"),
+            &tree_page_json(1, false, 3),
+        );
+        let tree = client(&http)
+            .repo_tree_all("openSUSE", "Leap", sha, false)
+            .unwrap();
+        assert!(tree.truncated);
+        assert_eq!(tree.entries.len(), 1);
+        assert_eq!(tree.total_count, Some(3));
+        assert_eq!(http.get_calls().len(), 1);
     }
 
     #[test]
