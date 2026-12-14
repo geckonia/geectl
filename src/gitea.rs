@@ -4020,7 +4020,7 @@ impl<'a> GiteaClient<'a> {
                     return Err(GeectlError::new(
                         ErrorKind::ServerError,
                         format!(
-                            "Gitea tree listing for {owner}/{repo}@{sha} exceeds the {MAX_TREE_PAGES}-page bound; refusing a partial listing"
+                            "Gitea tree listing for {owner}/{repo}@{sha} exceeds the {MAX_TREE_PAGES}-page bound with the listing still truncated; refusing a partial listing"
                         ),
                     ));
                 }
