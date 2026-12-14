@@ -4899,7 +4899,10 @@ impl<'a> SrFiling<'a> {
     /// through the published route, so the lookup is `standard`
     /// only. A lookup failure is an error, never absent: the caller
     /// refuses fail-closed and says the lookup failed, so a
-    /// transient failure never reads as a missing dependency.
+    /// transient failure never reads as a missing dependency. An
+    /// incomplete response with no installable binary is a lookup
+    /// failure too, never absence: the search may have skipped the
+    /// binary that would resolve the dependency.
     fn factory_published_binary(&self, name: &str) -> Result<bool, GeectlError> {
         let binaries = self
             .obs
@@ -11680,7 +11683,60 @@ mod tests {
         );
         assert!(
             !err.context.contains("lookup failed"),
-            "a src-only binary is refused as missing, not as a failed lookup: {}",
+            "a source-only binary is refused as missing, not as a failed lookup: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn new_dep_incomplete_published_binary_search_is_a_lookup_failure() {
+        // The source adds `Requires: alts` over the target and no
+        // same-named source package exists in Factory. The search
+        // returns only a `src` entry plus a malformed row: the
+        // response is incomplete and confirms no installable binary,
+        // so the lookup fails instead of reporting the dependency
+        // missing.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: alts\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/alts/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"2\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\"/></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("lookup failed"),
+            "an incomplete lookup fails, not a missing dependency: {}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("not in openSUSE:Factory"),
+            "an incomplete lookup is not reported as missing: {}",
             err.context
         );
     }

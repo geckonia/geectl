@@ -2314,6 +2314,18 @@ pub(crate) fn parse_project_search(body: &str) -> Option<Vec<ProjectMatch>> {
     Some(matches)
 }
 
+/// A parsed published-binary search response: the rows that parsed,
+/// and whether the response was incomplete — a malformed row was
+/// skipped, the server truncated the result set (`limited="true"` on
+/// the collection), or the advertised `matches` count exceeds the
+/// parsed rows. An incomplete response never proves absence on its
+/// own: a skipped or truncated row may have held the binary that
+/// would resolve the lookup.
+pub(crate) struct PublishedBinarySearch {
+    pub(crate) binaries: Vec<PublishedBinary>,
+    pub(crate) incomplete: bool,
+}
+
 /// Parse a published-binary search response (`<collection
 /// matches="N">` of `<binary name project repository arch>`
 /// elements). None when the response is not a collection at all,
@@ -2324,13 +2336,25 @@ pub(crate) fn parse_project_search(body: &str) -> Option<Vec<ProjectMatch>> {
 /// `arch` attribute is skipped, not an error: only the collection
 /// envelope itself is validated here — an entry without an
 /// architecture cannot prove an installable binary, so it carries
-/// no signal either way.
-pub(crate) fn parse_published_binary_search(body: &str) -> Option<Vec<PublishedBinary>> {
+/// no signal either way. A skipped row, a `limited` flag on the
+/// collection, or fewer parsed rows than the advertised `matches`
+/// count marks the response incomplete (see
+/// [`PublishedBinarySearch`]); the caller decides whether the
+/// parsed rows settle the lookup.
+pub(crate) fn parse_published_binary_search(body: &str) -> Option<PublishedBinarySearch> {
     if !is_search_collection(body) {
         return None;
     }
     let matches_count = parse_search_matches(body)?;
+    // OBS records `matches` before truncating and marks a truncated
+    // set with `limited="true"` (bs_srcserver: the count is set, the
+    // flag is set, then the rows are spliced to the limit). `limited="1"`
+    // is kept for any server emitting the numeric form: the attribute
+    // only ever means the set was cut short.
+    let limited =
+        quoted_attr_value(body, "limited").is_some_and(|value| value == "true" || value == "1");
     let mut matches = Vec::new();
+    let mut incomplete = limited;
     for (element, _) in elements(body, "binary").ok()? {
         let (Some(name), Some(project), Some(repository), Some(arch)) = (
             tag_attr(&element, "name"),
@@ -2338,6 +2362,7 @@ pub(crate) fn parse_published_binary_search(body: &str) -> Option<Vec<PublishedB
             tag_attr(&element, "repository"),
             tag_attr(&element, "arch"),
         ) else {
+            incomplete = true;
             continue;
         };
         matches.push(PublishedBinary {
@@ -2353,7 +2378,17 @@ pub(crate) fn parse_published_binary_search(body: &str) -> Option<Vec<PublishedB
     if matches_count > 0 && matches.is_empty() {
         return None;
     }
-    Some(matches)
+    // The advertised count is the whole result set: fewer parsed rows
+    // than advertised means rows were truncated or skipped, so the
+    // response cannot prove absence even when the server carries no
+    // `limited` flag.
+    if matches.len() < matches_count as usize {
+        incomplete = true;
+    }
+    Some(PublishedBinarySearch {
+        binaries: matches,
+        incomplete,
+    })
 }
 
 /// Validate a search term: non-empty, and without a single quote or
@@ -4837,7 +4872,11 @@ impl<'a> ObsClient<'a> {
     /// the architecture is not pinned: a binary published for any
     /// architecture the repository carries counts. Requires
     /// credentials; an unexpected response is an error, never an
-    /// empty list.
+    /// empty list. An incomplete response — a malformed row skipped,
+    /// or the server truncating the result set — that confirms no
+    /// installable binary is an error, never absence: the lookup
+    /// did not establish that no binary exists. An incomplete
+    /// response that does confirm one still returns the rows.
     pub fn search_published_binaries(
         &self,
         project: &str,
@@ -4867,14 +4906,28 @@ impl<'a> ObsClient<'a> {
             &[("match", &match_expr)],
         );
         let body = self.http.get_with(&url, &self.credentials)?;
-        parse_published_binary_search(&body).ok_or_else(|| {
+        let parsed = parse_published_binary_search(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
                     "unexpected OBS published-binary search response for {binary:?} in {project}/{repository}"
                 ),
             )
-        })
+        })?;
+        // An incomplete response that confirms no installable binary
+        // is a lookup failure, never absence: a skipped or truncated
+        // row may have held the binary that would resolve the
+        // lookup. An incomplete response that does confirm one still
+        // settles the lookup — the missing rows cannot unresolve it.
+        if parsed.incomplete && !parsed.binaries.iter().any(|binary| binary.is_installable()) {
+            return Err(GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "incomplete OBS published-binary search response for {binary:?} in {project}/{repository}: the response was truncated or carried rows that could not be parsed, and no installable binary was confirmed, so the lookup did not establish absence"
+                ),
+            ));
+        }
+        Ok(parsed.binaries)
     }
 
     /// Search projects by substring (`GET
@@ -18728,6 +18781,147 @@ mod tests {
             .search_published_binaries("openSUSE:Factory", "standard", "alts")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
+    }
+
+    #[test]
+    fn search_published_binaries_mixed_valid_and_malformed_with_installable_row_returns_the_rows() {
+        // One row parses (an installable x86_64 binary) and one is
+        // malformed (no arch): the response is incomplete, but the
+        // parsed rows confirm an installable binary, so the lookup
+        // is settled and the rows are returned.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"2\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\"/><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let binaries = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap();
+        assert_eq!(
+            binaries,
+            vec![PublishedBinary {
+                name: "alts".to_string(),
+                project: "openSUSE:Factory".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn search_published_binaries_mixed_valid_and_malformed_without_installable_row_is_an_error() {
+        // One row parses (a `src` entry) and one is malformed (no
+        // arch): the response is incomplete and confirms no
+        // installable binary, so the lookup fails instead of
+        // reporting absence.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"2\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("incomplete"),
+            "an incomplete response without an installable binary fails as incomplete: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn search_published_binaries_limited_response_without_installable_row_is_an_error() {
+        // The server truncated the result set (`limited`) and the
+        // one returned row is a `src` entry: the response is
+        // incomplete and confirms no installable binary, so the
+        // lookup fails instead of reporting absence.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"1\" limited=\"true\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("incomplete"),
+            "a limited response without an installable binary fails as incomplete: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn search_published_binaries_limited_response_with_installable_row_returns_the_rows() {
+        // The server truncated the result set (`limited`), but the
+        // returned row is an installable x86_64 binary: the lookup
+        // is settled and the rows are returned.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"1\" limited=\"true\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let binaries = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap();
+        assert_eq!(
+            binaries,
+            vec![PublishedBinary {
+                name: "alts".to_string(),
+                project: "openSUSE:Factory".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn search_published_binaries_mismatched_count_without_installable_row_is_an_error() {
+        // The advertised count says two rows match but only one row
+        // arrives, a `src` entry, and the collection carries no
+        // `limited` flag: the shortfall alone marks the response
+        // incomplete, so the lookup fails instead of reporting
+        // absence.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"2\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("incomplete"),
+            "a short response without an installable binary fails as incomplete: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn search_published_binaries_mismatched_count_with_installable_row_returns_the_rows() {
+        // The advertised count says two rows match but only one row
+        // arrives, an installable x86_64 binary: the response is
+        // incomplete, but the parsed rows confirm an installable
+        // binary, so the lookup is settled and the rows are returned.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"2\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let binaries = client
+            .search_published_binaries("openSUSE:Factory", "standard", "alts")
+            .unwrap();
+        assert_eq!(
+            binaries,
+            vec![PublishedBinary {
+                name: "alts".to_string(),
+                project: "openSUSE:Factory".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
+            }]
+        );
     }
 
     #[test]
