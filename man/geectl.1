@@ -4,7 +4,7 @@
 .SH NAME
 geectl \- Geeko Controller — a CLI for openSUSE packaging workflows
 .SH SYNOPSIS
-\fBgeectl\fR [\fB\-\-format\fR] [\fB\-\-debug\fR] [\fB\-\-debug\-body\fR] [\fB\-\-live\fR] [\fB\-\-instance\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
+\fBgeectl\fR [\fB\-\-format\fR] [\fB\-\-debug\fR] [\fB\-\-debug\-body\fR] [\fB\-\-live\fR] [\fB\-\-instance\fR] [\fB\-\-reviewer\-group\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Geeko Controller — a CLI for openSUSE packaging workflows
 .SH OPTIONS
@@ -33,6 +33,9 @@ Actually perform mutations. Without it, only the plan is printed: dry\-run is th
 .TP
 \fB\-\-instance\fR \fI<ALIAS>\fR
 Select the instance for this call, by its alias in the config file\*(Aqs `[instances]` table. The flag is authoritative: it beats the `GEECTL_OBS_URL` environment variable, the configured URL, and any working\-copy state. For OBS, the flagged alias\*(Aqs URL replaces the configured URL and credentials resolve only from the flagged instance\*(Aqs own variables (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>` / `GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`); another instance\*(Aqs variables are never borrowed, and a missing credential for the flagged instance fails the call. For Gitea, the host is unaffected, but every Gitea call authenticates with the flagged alias\*(Aqs `GEECTL_GITEA_TOKEN[_FILE]_<ALIAS>` only
+.TP
+\fB\-\-reviewer\-group\fR \fI<REVIEWER_GROUP>\fR
+Only requests with an open review addressed to these groups. With no `\-\-state`, only new and review requests are listed. A search filter, not a global option: it goes with `request search` and `pull\-request search` only, and any other command carrying it is refused in `main`
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
