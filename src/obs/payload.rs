@@ -16178,12 +16178,15 @@ mod tests {
     }
 
     #[test]
-    fn file_live_devel_target_link_only_files() {
-        // The target holds only a `_link`: its plain listing
-        // carries no spec, and the plain spec read 404s, like the
-        // server answers it. The filing reads the target through
-        // the expanded routes - the spec the link resolves to -
-        // and files instead of stopping on the 404.
+    fn file_live_devel_target_broken_link_four_hundred_files_the_delta() {
+        // The target holds only a `_link` whose expansion OBS
+        // refuses with a 400, and the plain listing already
+        // reports the link broken: the filing falls back to the
+        // link delta instead of failing on the refusal, and
+        // files. On the base the 400 propagates out of the
+        // validator check and the filing fails: a link-only
+        // target with no readable spec at all stops the filing
+        // instead of filing on the delta.
         let http = with_filing_spec_versions(
             FakeHttp::new(),
             "devel:languages:python",
@@ -16195,7 +16198,7 @@ mod tests {
         )
         .with_get(
             "https://api.opensuse.org/source/devel:other/foo",
-            "<directory name=\"devel:other/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            "<directory name=\"devel:other/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\" error=\"expansion failed\"/></directory>",
         )
         .with_get_error(
             "https://api.opensuse.org/source/devel:other/foo/foo.spec",
@@ -16205,17 +16208,10 @@ mod tests {
             "https://api.opensuse.org/source/devel:other/foo/foo.changes",
             ErrorKind::NotFound,
         )
-        .with_get(
+        .with_get_error_status(
             "https://api.opensuse.org/source/devel:other/foo?expand=1",
-            "<directory name=\"devel:other/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
-        )
-        .with_get(
-            "https://api.opensuse.org/source/devel:other/foo/foo.spec?expand=1",
-            "Name: foo\nVersion: 1.0\nRelease: 1\n%changelog\n",
-        )
-        .with_get(
-            "https://api.opensuse.org/source/devel:other/foo/foo.changes?expand=1",
-            FILING_CHANGES_BASE,
+            ErrorKind::InvalidInput,
+            400,
         )
         .with_get(
             "https://api.opensuse.org/source/devel:other/foo/_meta",
@@ -16239,12 +16235,20 @@ mod tests {
                 freshness: FreshnessOutcome::SkippedNoClient,
             })
         );
-        // The target spec was read expanded, never plain: the
-        // plain read is the 404 the filing must not send.
+        // The expansion was attempted and refused, and the filing
+        // ran on the delta: no expanded target spec read happened,
+        // and the plain target spec was never read either.
         assert!(
-            http.get_bytes_calls().iter().any(|(url, _)| url
+            http.get_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/devel:other/foo?expand=1"),
+            "expanded listing attempt: {:?}",
+            http.get_calls()
+        );
+        assert!(
+            !http.get_bytes_calls().iter().any(|(url, _)| url
                 == "https://api.opensuse.org/source/devel:other/foo/foo.spec?expand=1"),
-            "expanded target spec read: {:?}",
+            "no expanded target spec read: {:?}",
             http.get_bytes_calls()
         );
         assert!(
