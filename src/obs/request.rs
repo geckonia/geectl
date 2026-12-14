@@ -2707,10 +2707,11 @@ const KNOWN_ACTION_TYPES: &[&str] = &[
 ///
 /// The states default to the open states — `new`, `review`,
 /// `declined` — the set a tool triaging open work wants. With a
-/// reviewer filter the default narrows to `new` and `review`: a
-/// declined or accepted request keeps its open reviews, so it is
-/// not awaiting review. Pass an explicit (possibly empty) state
-/// list to override: an empty list means no state filter at all.
+/// reviewer or reviewer-group filter the default narrows to `new`
+/// and `review`: a declined or accepted request keeps its open
+/// reviews, so it is not awaiting review. Pass an explicit
+/// (possibly empty) state list to override: an empty list means no
+/// state filter at all.
 ///
 /// The `source_packages` / `target_packages` filters use the
 /// singular attribute (`source[@package='…']`): the search engine's
@@ -2759,6 +2760,9 @@ pub struct RequestSearch {
     /// Match requests with an open review addressed to one of these
     /// users (`by_user`, state `new`).
     reviewers: Vec<String>,
+    /// Match requests with an open review addressed to one of these
+    /// groups (`by_group`, state `new`).
+    reviewer_groups: Vec<String>,
     /// Match requests in one of these states. `None` is the default
     /// open states; `Some(vec![])` is no state filter.
     states: Option<Vec<RequestState>>,
@@ -2846,6 +2850,13 @@ impl RequestSearch {
     /// users.
     pub fn reviewers(mut self, reviewers: Vec<String>) -> Self {
         self.reviewers = reviewers;
+        self
+    }
+
+    /// Match requests with an open review addressed to one of these
+    /// groups.
+    pub fn reviewer_groups(mut self, reviewer_groups: Vec<String>) -> Self {
+        self.reviewer_groups = reviewer_groups;
         self
     }
 
@@ -2947,6 +2958,7 @@ impl RequestSearch {
             ("creator", &self.creators),
             ("user", &self.who),
             ("reviewer", &self.reviewers),
+            ("reviewer group", &self.reviewer_groups),
         ] {
             for value in values {
                 validate_xpath_value(label, value)?;
@@ -3031,25 +3043,33 @@ impl RequestSearch {
                 )),
             ));
         }
-        if !self.reviewers.is_empty() {
-            // An open review addressed to the user: `by_user` names
-            // who the review is addressed to, and `new` is the open
-            // review state.
+        if !self.reviewers.is_empty() || !self.reviewer_groups.is_empty() {
+            // An open review addressed to the user or to one of
+            // their groups: `by_user` names who the review is
+            // addressed to, `by_group` which group, and `new` is
+            // the open review state. The parties or-join in the
+            // one predicate: a request matches when any of its open
+            // reviews is addressed to a listed user or group.
             clauses.push(XpathQuery::Pred(
                 "review".to_string(),
                 Box::new(XpathQuery::and_all(vec![
-                    XpathQuery::eq_list("@by_user", &self.reviewers),
+                    XpathQuery::or_all(vec![
+                        XpathQuery::eq_list("@by_user", &self.reviewers),
+                        XpathQuery::eq_list("@by_group", &self.reviewer_groups),
+                    ]),
                     XpathQuery::Eq("@state".to_string(), "new".to_string()),
                 ])),
             ));
         }
         let states = match &self.states {
             Some(states) => states.clone(),
-            // With a reviewer filter the default narrows to the
-            // states a request can still be reviewed in: a declined
-            // or accepted request keeps its open reviews, so it is
-            // not awaiting review.
-            None if !self.reviewers.is_empty() => RequestState::OPEN_STATES.to_vec(),
+            // With a reviewer or reviewer-group filter the
+            // default narrows to the states a request can still be
+            // reviewed in: a declined or accepted request keeps its
+            // open reviews, so it is not awaiting review.
+            None if !self.reviewers.is_empty() || !self.reviewer_groups.is_empty() => {
+                RequestState::OPEN_STATES.to_vec()
+            }
             None => RequestState::open_or_declined_states(),
         };
         if !states.is_empty() {
@@ -11784,6 +11804,68 @@ description</description>
         assert_eq!(
             search.match_expr().unwrap(),
             "review[(@by_user='foo' or @by_user='bar') and @state='new']"
+        );
+    }
+
+    #[test]
+    fn search_reviewer_groups_match_open_reviews_by_group() {
+        let search =
+            search_without_states().reviewer_groups(vec!["factory-maintainers".to_string()]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "review[@by_group='factory-maintainers' and @state='new']"
+        );
+        let search = search_without_states().reviewer_groups(vec![
+            "factory-maintainers".to_string(),
+            "python-maintainers".to_string(),
+        ]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "review[(@by_group='factory-maintainers' or @by_group='python-maintainers') and @state='new']"
+        );
+    }
+
+    #[test]
+    fn search_reviewers_and_groups_match_open_reviews_by_either() {
+        let search = search_without_states()
+            .reviewers(vec!["foo".to_string()])
+            .reviewer_groups(vec!["factory-maintainers".to_string()]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "review[(@by_user='foo' or @by_group='factory-maintainers') and @state='new']"
+        );
+    }
+
+    #[test]
+    fn search_reviewer_group_with_named_states_keeps_them() {
+        let search = RequestSearch::new()
+            .reviewer_groups(vec!["factory-maintainers".to_string()])
+            .states(vec![RequestState::Declined]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "review[@by_group='factory-maintainers' and @state='new'] and state[@name='declined']"
+        );
+    }
+
+    #[test]
+    fn search_reviewer_group_with_default_states() {
+        // The default narrows like the reviewer filter: declined
+        // and accepted requests keep their open reviews.
+        let search = RequestSearch::new().reviewer_groups(vec!["factory-maintainers".to_string()]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "review[@by_group='factory-maintainers' and @state='new'] and state[@name='new' or @name='review']"
+        );
+    }
+
+    #[test]
+    fn search_accepts_a_quoted_reviewer_group() {
+        // A group name carrying a quote renders with concat(),
+        // like a reviewer login.
+        let search = search_without_states().reviewer_groups(vec!["o'brien".to_string()]);
+        assert_eq!(
+            search.match_expr().unwrap(),
+            "review[@by_group=concat('o', \"'\", 'brien') and @state='new']"
         );
     }
 

@@ -4,7 +4,7 @@
 .SH NAME
 geectl\-request\-search \- List the submit requests matching the filters: a typed search
 .SH SYNOPSIS
-\fBgeectl request search\fR [\fB\-\-request\-id\fR] [\fB\-\-project\fR] [\fB\-\-package\fR] [\fB\-\-source\-project\fR] [\fB\-\-source\-package\fR] [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-creator\fR] [\fB\-\-who\fR] [\fB\-\-reviewer\fR] [\fB\-\-state\fR] [\fB\-\-type\fR] [\fB\-\-exclude\-target\-project\fR] [\fB\-\-with\-history\fR] [\fB\-\-with\-full\-history\fR] [\fB\-\-since\fR] [\fB\-\-limit\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBgeectl request search\fR [\fB\-\-request\-id\fR] [\fB\-\-project\fR] [\fB\-\-package\fR] [\fB\-\-source\-project\fR] [\fB\-\-source\-package\fR] [\fB\-\-target\-project\fR] [\fB\-\-target\-package\fR] [\fB\-\-creator\fR] [\fB\-\-who\fR] [\fB\-\-reviewer\fR] [\fB\-\-reviewer\-group\fR] [\fB\-\-state\fR] [\fB\-\-type\fR] [\fB\-\-exclude\-target\-project\fR] [\fB\-\-with\-history\fR] [\fB\-\-with\-full\-history\fR] [\fB\-\-since\fR] [\fB\-\-limit\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
 List the submit requests matching the filters: a typed search
 .SH OPTIONS
@@ -39,8 +39,11 @@ Only requests involving these users
 \fB\-\-reviewer\fR \fI<REVIEWER>\fR
 Only requests with an open review addressed to these users. With no `\-\-state`, only new and review requests are listed
 .TP
+\fB\-\-reviewer\-group\fR \fI<REVIEWER_GROUP>\fR
+Only requests with an open review addressed to these groups. With no `\-\-state`, only new and review requests are listed
+.TP
 \fB\-\-state\fR \fI<STATE>\fR
-Only requests in these states. When none are given, only new, review and declined requests are listed; `\-\-reviewer` narrows this to new and review
+Only requests in these states. When none are given, only new, review and declined requests are listed; `\-\-reviewer` or `\-\-reviewer\-group` narrows this to new and review
 .br
 
 .br
