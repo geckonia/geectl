@@ -1497,8 +1497,9 @@ pub struct SubmitFiling {
     /// Allow these new hard dependencies to be missing from Factory
     /// when filing: repeatable, one dep name per flag
     /// (`--allow-missing-factory-dep` on the CLI). OBS only; a new
-    /// hard dep with no same-named Factory package is otherwise
-    /// refused at file time.
+    /// hard dep with no same-named Factory package and no published
+    /// binary of that name in Factory is otherwise refused at file
+    /// time.
     pub allow_missing_factory_deps: Vec<String>,
     /// The repo to open the pull request in (`owner/repo`).
     /// Gitea only.
@@ -12964,6 +12965,10 @@ please fix this</comment></comments>"#,
         .with_get_error(
             "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
             ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"0\"></collection>",
         )
         .with_get(
             "https://api.opensuse.org/public/source/home:alice/foo",

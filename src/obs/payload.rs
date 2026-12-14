@@ -4858,11 +4858,15 @@ impl<'a> SrFiling<'a> {
     /// backports target, or a devel project feeding one) is never
     /// refused for a dep correctly absent from Factory; the
     /// devel -> Factory hop and the accept-forward to Factory are
-    /// where the absence actually blocks. The OBS search index
-    /// carries no provides, so presence is package existence in
-    /// Factory — a dep satisfiable only as a virtual provide (no
-    /// same-named Factory package) is refused with the flag that
-    /// allows it by name. Deps the submitted package itself
+    /// where the absence actually blocks. Presence is a
+    /// same-named source package in Factory or a published binary
+    /// of that name in Factory's published repository: a
+    /// dependency on a subpackage built from another source
+    /// package resolves there. The OBS search index carries no
+    /// provides, so a dep satisfiable only as a virtual provide
+    /// (no same-named Factory package and no published binary of
+    /// that name) is refused with the flag that allows it by name.
+    /// Deps the submitted package itself
     /// provides (its own name, its subpackages) are exempt: a new
     /// subpackage is not in Factory until this submission lands.
     /// Capability, file and boolean deps (`pkgconfig(foo)`,
@@ -4876,6 +4880,42 @@ impl<'a> SrFiling<'a> {
     /// would refuse - and live as the last gate before the
     /// filing POST: see the call sites in
     /// [`SrFiling::file_with_supersede`].
+    /// Whether `name` is a published binary in Factory's published
+    /// repository (`standard`): a dependency on a subpackage built
+    /// from another source package resolves here, so it is not a
+    /// missing Factory package. The lookup is the published-binaries
+    /// search, not the build pool: binaries appear in the build pool
+    /// (`binaryversions`) before publication, so a build-only binary
+    /// must not pass this fallback. The search response carries no
+    /// per-binary error rows, so the old ambiguity — an error row
+    /// read as absence — cannot occur: an empty collection means
+    /// absent, and any lookup failure is an error, never absent.
+    /// Architecture scope is every installable architecture the
+    /// `standard` repository publishes for, not `x86_64` alone: a
+    /// binary published only for another architecture (an i586-only
+    /// binary, for example) still resolves the dependency. A `src`
+    /// entry is a source RPM, not an installable binary, so it does
+    /// not count. Factory's `ports` repository publishes nothing
+    /// through the published route, so the lookup is `standard`
+    /// only. A lookup failure is an error, never absent: the caller
+    /// refuses fail-closed and says the lookup failed, so a
+    /// transient failure never reads as a missing dependency.
+    fn factory_published_binary(&self, name: &str) -> Result<bool, GeectlError> {
+        let binaries = self
+            .obs
+            .search_published_binaries(FACTORY_PROJECT, "standard", name)
+            .map_err(|err| {
+                GeectlError::new(
+                    err.kind(),
+                    format!(
+                        "the published-binary lookup failed for new hard dependency `{name}` in {FACTORY_PROJECT}: {}",
+                        err.context
+                    ),
+                )
+            })?;
+        Ok(binaries.iter().any(|binary| binary.arch != "src"))
+    }
+
     fn check_new_factory_dependencies(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         if payload.target_project != FACTORY_PROJECT {
             self.debug.emit(&format!(
@@ -4935,7 +4975,21 @@ impl<'a> SrFiling<'a> {
             }
             match self.obs.package_meta_authenticated(FACTORY_PROJECT, name) {
                 Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => missing.push(dep.clone()),
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // No same-named source package: the dep may
+                    // still be a binary built from another source
+                    // package, so resolve it against Factory's
+                    // published binaries before refusing.
+                    match self.factory_published_binary(name) {
+                        Ok(true) => {
+                            self.debug.emit(&format!(
+                                "decision: new hard dependency {name} is a published binary in {FACTORY_PROJECT}, not a missing source package"
+                            ));
+                        }
+                        Ok(false) => missing.push(dep.clone()),
+                        Err(err) => return Err(err),
+                    }
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -10827,6 +10881,10 @@ mod tests {
             ErrorKind::NotFound,
         )
         .with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_get(
             "https://api.opensuse.org/source/openSUSE:Factory/_meta",
             "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
         )
@@ -10949,6 +11007,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27foo%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
@@ -11130,6 +11192,10 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
                 "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
             )
@@ -11199,6 +11265,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -11248,6 +11318,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27qux%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -11279,6 +11353,311 @@ mod tests {
                 == "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta"),
             "{:?}",
             http.get_calls()
+        );
+    }
+
+    #[test]
+    fn new_dep_resolves_as_published_binary() {
+        // The source adds `Requires: alts` over the target: no
+        // same-named source package exists in Factory (alts is a
+        // binary built from libalternatives), but the published
+        // repository carries it, so the filing is not refused.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: alts\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/alts/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"1\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"x86_64\"/></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap();
+        // The resolution proves the check ran through the
+        // published-binary probe, not around it.
+        assert!(
+            http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27"),
+            "{:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn new_dep_missing_binary_still_refuses() {
+        // The source adds `Requires: nosuchpkg` over the target:
+        // no same-named source package exists in Factory and the
+        // published-binary search returns no match, so the filing
+        // is still refused.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: nosuchpkg\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/nosuchpkg/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27nosuchpkg%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`nosuchpkg`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context
+                .contains("--allow-missing-factory-dep nosuchpkg"),
+            "refusal names the opt-out: {}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("lookup failed"),
+            "a missing binary is refused as missing, not as a failed lookup: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn new_dep_binary_lookup_failure_refuses_fail_closed() {
+        // The source adds `Requires: alts` over the target and no
+        // same-named source package exists in Factory, but the
+        // published-binary lookup itself fails: the filing is
+        // refused fail-closed, and the refusal says the lookup
+        // failed — never that the dependency is missing.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: alts\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/alts/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                ErrorKind::ServerError,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.context.contains("lookup failed"), "{}", err.context);
+        assert!(err.context.contains("`alts`"), "{}", err.context);
+        assert!(
+            !err.context.contains("not in openSUSE:Factory"),
+            "a failed lookup must not read as a missing dependency: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn new_dep_build_only_binary_still_refuses() {
+        // The source adds `Requires: alts` over the target and no
+        // same-named source package exists in Factory. The binary is
+        // built — it sits in the build pool — but not yet published,
+        // so the published-binary search returns no match and the
+        // filing is still refused. No build-pool fixture is
+        // registered here: the check consults only the published
+        // index, so a call to it would fail this test.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: alts\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/alts/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`alts`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("lookup failed"),
+            "a build-only binary is refused as missing, not as a failed lookup: {}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn new_dep_resolves_as_i586_only_published_binary() {
+        // The source adds `Requires: alts` over the target and no
+        // same-named source package exists in Factory, but the binary
+        // is published for i586 only: the architecture scope is every
+        // installable architecture the `standard` repository
+        // publishes for, not `x86_64` alone, so the filing is not
+        // refused.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: alts\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/alts/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"1\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"i586\"/></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap();
+    }
+
+    #[test]
+    fn new_dep_src_only_published_binary_still_refuses() {
+        // The source adds `Requires: alts` over the target and no
+        // same-named source package exists in Factory. The search
+        // returns only a `src` entry: a source RPM is not an
+        // installable binary, so it does not resolve the dependency
+        // and the filing is still refused.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: alts\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/alts/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27alts%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"1\"><binary name=\"alts\" project=\"openSUSE:Factory\" repository=\"standard\" arch=\"src\"/></collection>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`alts`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+        assert!(
+            !err.context.contains("lookup failed"),
+            "a src-only binary is refused as missing, not as a failed lookup: {}",
+            err.context
         );
     }
 
@@ -11322,6 +11701,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27qux%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -11495,6 +11878,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -11545,6 +11932,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27qux%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -11653,6 +12044,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27qux%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -11705,6 +12100,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27qux%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::new(false);
@@ -11754,9 +12153,17 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
             )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27qux%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
@@ -11804,8 +12211,9 @@ mod tests {
         // read the target project meta, the version guard read both
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
-        // the two Factory meta reads ran.
-        assert_eq!(http.get_calls().len(), 8);
+        // the two Factory meta reads ran, each followed by its
+        // published-binary probe.
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -11934,6 +12342,10 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
                 "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
             )
@@ -11959,7 +12371,7 @@ mod tests {
             err.context
         );
         assert!(http.post_calls().is_empty());
-        assert_eq!(http.get_calls().len(), 7);
+        assert_eq!(http.get_calls().len(), 8);
     }
 
     #[test]
@@ -11997,6 +12409,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
@@ -13042,6 +13458,10 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
                 "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
             )
@@ -13067,9 +13487,10 @@ mod tests {
         // read the target project meta, the version guard read both
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
-        // the Factory meta read for the new dep on the line ran —
-        // `bar` is already in the target, so it is never read.
-        assert_eq!(http.get_calls().len(), 7);
+        // the Factory meta read for the new dep on the line ran,
+        // followed by its published-binary probe — `bar` is
+        // already in the target, so it is never read.
+        assert_eq!(http.get_calls().len(), 8);
         assert!(
             !http
                 .get_calls()
@@ -13122,6 +13543,10 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
                 "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
             )
@@ -13146,8 +13571,9 @@ mod tests {
         // read the target project meta, the version guard read both
         // specs, the open-request search ran, the new-dependency
         // check read both specs and listed both packages, then
-        // the Factory meta read for the new dep ran.
-        assert_eq!(http.get_calls().len(), 7);
+        // the Factory meta read for the new dep ran, followed by
+        // its published-binary probe.
+        assert_eq!(http.get_calls().len(), 8);
     }
 
     #[test]
@@ -13271,6 +13697,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
@@ -13703,12 +14133,20 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
                 "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
             )
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27foo%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             )
             .with_get(&search_url, "<collection matches=\"0\"></collection>");
         let http = http.with_get(
@@ -13731,8 +14169,9 @@ mod tests {
         // spec, the missing target spec and the expanded listing,
         // the open-request search ran, the new-dependency check read
         // the source spec and its listing, the missing target spec
-        // and listing, then the two Factory meta reads ran.
-        assert_eq!(http.get_calls().len(), 9);
+        // and listing, then the two Factory meta reads ran, the
+        // missing one followed by its published-binary probe.
+        assert_eq!(http.get_calls().len(), 10);
     }
 
     #[test]
@@ -13916,6 +14355,10 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27bar%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
                 "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
             )
@@ -14064,6 +14507,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
@@ -15385,6 +15832,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
@@ -15405,7 +15856,8 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(dry.plan().is_empty());
         // The target-meta read, both spec reads, then the Factory
-        // probe for the new dep - all authenticated.
+        // probe for the new dep and its published-binary probe - all
+        // authenticated.
         assert_eq!(
             http.get_calls(),
             vec![
@@ -15423,6 +15875,10 @@ mod tests {
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta".to_string(),
+                    true
+                ),
+                (
+                    "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27".to_string(),
                     true
                 ),
             ]
@@ -15533,6 +15989,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
@@ -15713,6 +16173,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27foo%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/_meta",
@@ -17134,6 +17598,10 @@ mod tests {
         .with_get_error(
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27foo%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+            "<collection matches=\"0\"></collection>",
         )
         .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(

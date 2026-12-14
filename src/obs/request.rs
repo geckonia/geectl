@@ -6538,6 +6538,10 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
             )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
+            )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
             .with_get(FORWARD_FACTORY_META_URL, FORWARD_FACTORY_META)
@@ -6605,6 +6609,10 @@ mod tests {
             .with_get_error(
                 "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
                 ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/search/published/binary/id?match=%40name%3D%27baz%27%20and%20%40project%3D%27openSUSE%3AFactory%27%20and%20%40repository%3D%27standard%27",
+                "<collection matches=\"0\"></collection>",
             )
             .with_get(FORWARD_SHOW_URL, &accepted_request_xml("accepted"))
             .with_get(FORWARD_DIR_URL, FORWARD_DIR_FACTORY)
