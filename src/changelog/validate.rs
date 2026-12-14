@@ -5706,7 +5706,8 @@ mod tests {
         // error carries: a plain `NotFound` is not a missing
         // procfs even when its message mentions procfs, and the
         // listing error is one even though its kind is the same
-        // `NotFound` a vanished file carries.
+        // `NotFound` a vanished file carries. A failure of any
+        // other kind is not one either.
         let listed = proc_fd_listing_error(
             "/proc/self/fd/3",
             std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
@@ -5720,6 +5721,8 @@ mod tests {
         let vanished =
             std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory");
         assert!(!is_missing_procfs(&vanished));
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(!is_missing_procfs(&denied));
     }
 
     #[test]
@@ -5958,25 +5961,6 @@ mod tests {
             proc_fd_listing_error("/proc/self/fd/3", other).to_string(),
             "denied"
         );
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn is_missing_procfs_matches_only_the_procfs_diagnostic() {
-        // The predicate is what the caller classifies on: a
-        // procfs listing failure matches, any other `NotFound`
-        // does not — a file that vanishes between the listing
-        // and the read fails with `NotFound` too.
-        let procfs = proc_fd_listing_error(
-            "/proc/self/fd/3",
-            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"),
-        );
-        assert!(is_missing_procfs(&procfs));
-        let vanished =
-            std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory");
-        assert!(!is_missing_procfs(&vanished));
-        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
-        assert!(!is_missing_procfs(&denied));
     }
 
     #[test]
