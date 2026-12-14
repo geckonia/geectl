@@ -5090,7 +5090,7 @@ impl<'a> SrFiling<'a> {
                 (None, None) => SourceLinkStatus::NoLink,
             },
         );
-        let (source_listing, source_expanded) = self.listing_for_validators(
+        let (source_listing, source_expanded) = self.listing_expanded_when_linked(
             &payload.source_project,
             &payload.source_package,
             source_listing,
@@ -5116,7 +5116,7 @@ impl<'a> SrFiling<'a> {
         let target_view = match self.spec_listing(&payload.target_project, &payload.target_package)
         {
             Ok(listing) => {
-                let (listing, expanded) = self.listing_for_validators(
+                let (listing, expanded) = self.listing_expanded_when_linked(
                     &payload.target_project,
                     &payload.target_package,
                     listing,
@@ -5289,7 +5289,10 @@ impl<'a> SrFiling<'a> {
     /// spec is a new dep like any other, and a second spec's own
     /// main package is a package the submission provides. The
     /// spec is `<package>.spec` when it exists, else the first
-    /// readable `*.spec` in the package listing. Reads ride the
+    /// readable `*.spec` in the package listing. A linked package
+    /// reads its expanded listing: the plain listing carries only
+    /// the link delta, so the spec it builds from lives in the
+    /// link target. Reads ride the
     /// route the credentials allow (authenticated when held,
     /// public otherwise), so a hidden package reads with
     /// credentials and a public one without. Any read failure
@@ -5318,6 +5321,12 @@ impl<'a> SrFiling<'a> {
                     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
                     Err(err) => return Err(err),
                 };
+                // A linked package shows only the link delta in the
+                // plain listing, so the spec it builds from lives in
+                // the link target: read the expanded listing and its
+                // specs, like the validator check does.
+                let (listing, expanded) =
+                    self.listing_expanded_when_linked(project, package, listing)?;
                 let mut specs: Vec<&str> = listing
                     .entries
                     .iter()
@@ -5332,7 +5341,12 @@ impl<'a> SrFiling<'a> {
                 let mut merged: Option<SpecInfo> = None;
                 let mut last_not_found: Option<GeectlError> = None;
                 for spec in specs {
-                    match self.spec_text(project, package, spec) {
+                    let read = if expanded {
+                        self.spec_text_expanded(project, package, spec)
+                    } else {
+                        self.spec_text(project, package, spec)
+                    };
+                    match read {
                         Ok(text) => {
                             let mut info = parse_spec(&text);
                             pin_own_name_macros(&mut info);
@@ -5361,7 +5375,10 @@ impl<'a> SrFiling<'a> {
 
     /// Union the package's other listed specs into `info`:
     /// every `*.spec` in the listing except the ones already
-    /// read. A listed spec that 404s is skipped — the listing
+    /// read. A linked package unions the specs of its expanded
+    /// listing: the link target may carry a second spec the plain
+    /// listing never shows. A listed spec that 404s is skipped —
+    /// the listing
     /// advertised it, but it is gone — and a read failure other
     /// than a missing file propagates, like the primary read.
     /// A listing that 404s leaves `info` as it is, recorded on
@@ -5387,6 +5404,11 @@ impl<'a> SrFiling<'a> {
             }
             Err(err) => return Err(err),
         };
+        // A linked package unions the specs of its effective file
+        // set: the link target may carry a second spec the plain
+        // listing never shows, and a dep carried only by it must
+        // still count on either side of the comparison.
+        let (listing, expanded) = self.listing_expanded_when_linked(project, package, listing)?;
         let mut specs: Vec<&str> = listing
             .entries
             .iter()
@@ -5395,7 +5417,12 @@ impl<'a> SrFiling<'a> {
             .collect();
         specs.sort_unstable();
         for spec in specs {
-            match self.spec_text(project, package, spec) {
+            let fetched = if expanded {
+                self.spec_text_expanded(project, package, spec)
+            } else {
+                self.spec_text(project, package, spec)
+            };
+            match fetched {
                 Ok(text) => {
                     let mut other = parse_spec(&text);
                     pin_own_name_macros(&mut other);
@@ -5463,15 +5490,17 @@ impl<'a> SrFiling<'a> {
         self.obs.cat_expanded(project, package, file, None)
     }
 
-    /// The file set the validators read a package through, and
+    /// The file set a filing check reads a package through, and
     /// whether it is expanded: the expanded listing when the plain
     /// listing carries a `_link` — the link target holds the spec
     /// the package builds from — else the plain listing itself,
     /// which carries the same files for a package without a link.
-    /// A link whose target does not resolve keeps the plain listing:
-    /// the check runs on the delta instead of failing a filing for
-    /// a broken link.
-    fn listing_for_validators(
+    /// The validator check and the new-dependency check both read
+    /// through it, so a linked package answers from its effective
+    /// files on either. A link whose target does not resolve keeps
+    /// the plain listing: the check runs on the delta instead of
+    /// failing a filing for a broken link.
+    fn listing_expanded_when_linked(
         &self,
         project: &str,
         package: &str,
@@ -10660,6 +10689,102 @@ mod tests {
     }
 
     #[test]
+    fn file_live_factory_target_link_only_files() {
+        // The Factory target holds only a `_link`: its plain
+        // listing carries no spec, and the plain spec read 404s,
+        // like the server answers it. The source adds `Requires:
+        // baz`, which the target already carries in the spec the
+        // link resolves to, so the new-dependency check must not
+        // refuse it as missing from Factory — and the filing
+        // files through the expanded reads.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "openSUSE:Factory",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+            "Name: foo\nVersion: 2.0\nRequires: baz\nRelease: 1\n%changelog\n",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+            "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
+            "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+            ErrorKind::NotFound,
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+            "<directory name=\"openSUSE:Factory/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1",
+            "Name: foo\nVersion: 1.0\nRequires: baz\nRelease: 1\n%changelog\n",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?expand=1",
+            FILING_CHANGES_BASE,
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+            "<project name=\"openSUSE:Factory\"><title>openSUSE Factory</title></project>",
+        )
+        .with_get(&factory_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        assert_eq!(
+            filing.file(&factory_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        // The target spec was read expanded: the primary plain
+        // read 404s and triggers the expansion, like the renamed
+        // spec fallback, instead of stopping the filing. And `baz`
+        // was never probed in Factory: the expanded target spec
+        // already carries it, so it is not a new dependency.
+        assert!(
+            http.get_bytes_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1"),
+            "expanded target spec read: {:?}",
+            http.get_bytes_calls()
+        );
+        assert!(
+            !http.get_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta"),
+            "baz was not probed in Factory: {:?}",
+            http.get_calls()
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
     fn file_dry_run_files_a_downgrade_to_factory() {
         // The same downgrade in dry-run prints "would file": the
         // validator allows it on Tumbleweed, live and dry-run alike.
@@ -10946,6 +11071,249 @@ mod tests {
             err.context
         );
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn new_dep_in_link_only_target_is_not_new() {
+        // The target holds only a `_link`: the plain spec read
+        // 404s, so the check must read the target through the
+        // expanded routes - the spec the link resolves to already
+        // carries `baz`, so it is not a new dependency and the
+        // filing is not refused for it. The Factory meta stubs
+        // answer the probes a regressed check would send: `bar`
+        // present, `baz` absent, so a regression refuses naming
+        // `baz` instead of failing on an unstubbed read.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap();
+    }
+
+    #[test]
+    fn new_dep_in_unresolvable_link_target_reads_the_delta() {
+        // The target links somewhere unresolvable: the expanded
+        // listing 404s, so the check falls back to the plain delta
+        // - a link-only target with no readable spec reads as
+        // carrying no deps, like a first submission, instead of
+        // failing the filing for a broken link.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"/>",
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap();
+    }
+
+    #[test]
+    fn new_dep_in_linked_target_second_spec_is_not_new() {
+        // The target carries a local spec and a `_link`: the plain
+        // listing shows both, but the link target carries a second
+        // spec the plain listing never shows. The check unions the
+        // expanded file set, so `baz` - carried only by that second
+        // spec - is not a new dependency and the filing is not
+        // refused for it.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: baz\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"_link\"/><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/><entry name=\"other.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/other.spec?expand=1",
+                "Name: other\nVersion: 2.0\nRequires: baz\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap();
+    }
+
+    #[test]
+    fn new_dep_in_linked_source_second_spec_refuses() {
+        // The source carries a local spec and a `_link`: the dep
+        // `qux` lives only in the second spec the link target
+        // carries, so a check that unions only the plain listing
+        // misses it and wrongly passes a filing Factory cannot
+        // install. The expanded union catches it and refuses.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"_link\"/><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/><entry name=\"other.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/other.spec?expand=1",
+                "Name: other\nVersion: 2.0\nRequires: qux\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`qux`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn new_dep_in_link_only_source_is_checked() {
+        // The source holds only a `_link`: the plain spec read
+        // 404s, so the check must read the source through the
+        // expanded routes instead of skipping on a spec-less
+        // source - the expanded spec adds `qux`, which Factory
+        // does not hold, so the filing is refused.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"_link\"/></directory>",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                ErrorKind::NotFound,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo?expand=1",
+                "<directory name=\"devel:languages:python/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec?expand=1",
+                "Name: foo\nVersion: 2.0\nRequires: bar\nRequires: qux\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
+                "<directory name=\"openSUSE:Factory/foo\"><entry name=\"foo.spec\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 2.0\nRequires: bar\n",
+            )
+            .with_get_error(
+                "https://api.opensuse.org/source/openSUSE:Factory/qux/_meta",
+                ErrorKind::NotFound,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing
+            .check_new_factory_dependencies(&factory_payload())
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.context.contains("`qux`"), "{}", err.context);
+        assert!(
+            err.context.contains("not in openSUSE:Factory"),
+            "{}",
+            err.context
+        );
     }
 
     #[test]
@@ -11905,6 +12273,53 @@ mod tests {
             "expanded spec read: {:?}",
             http.get_bytes_calls()
         );
+    }
+
+    #[test]
+    fn check_source_validators_reads_the_expanded_file_set_for_a_link_target() {
+        // The target is a link package: its plain listing carries
+        // only `_link`, so the spec the package builds from lives
+        // in the link target. The check reads the expanded file
+        // set - the effective package - and warns about the holder
+        // the effective spec drops, instead of treating the target
+        // as a first submission with no base.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                "<directory name=\"devel:languages:python/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:other/foo",
+                "<directory name=\"devel:other/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:other/foo?expand=1",
+                "<directory name=\"devel:other/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:other/foo/foo.spec?expand=1",
+                "# Copyright (c) 2016 Ioda-Net Sàrl … Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/devel:other/foo/foo.changes?expand=1",
+                CHANGES_BASE,
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        filing.check_source_validators(&devel_payload()).unwrap();
+        let findings = filing.validator_findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "copyright-holder-removed");
     }
 
     #[test]
@@ -15352,6 +15767,87 @@ mod tests {
                     "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27submit%27%20and%20action%5Bsource%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20source%2F%40package%3D%27foo%27%20and%20target%2F%40project%3D%27devel%3Aother%27%20and%20target%2F%40package%3D%27foo%27%5D".to_string(),
                     true
                 )]
+        );
+        assert_eq!(http.post_calls().len(), 1);
+    }
+
+    #[test]
+    fn file_live_devel_target_link_only_files() {
+        // The target holds only a `_link`: its plain listing
+        // carries no spec, and the plain spec read 404s, like the
+        // server answers it. The filing reads the target through
+        // the expanded routes - the spec the link resolves to -
+        // and files instead of stopping on the 404.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "devel:languages:python",
+            "foo",
+            "2.0",
+            "devel:other",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:other/foo",
+            "<directory name=\"devel:other/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/></directory>",
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/devel:other/foo/foo.spec",
+            ErrorKind::NotFound,
+        )
+        .with_get_error(
+            "https://api.opensuse.org/source/devel:other/foo/foo.changes",
+            ErrorKind::NotFound,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:other/foo?expand=1",
+            "<directory name=\"devel:other/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:other/foo/foo.spec?expand=1",
+            "Name: foo\nVersion: 1.0\nRelease: 1\n%changelog\n",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:other/foo/foo.changes?expand=1",
+            FILING_CHANGES_BASE,
+        )
+        .with_get(
+            "https://api.opensuse.org/source/devel:other/foo/_meta",
+            "<package name=\"foo\" project=\"devel:other\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+        )
+        .with_get(&devel_search_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        assert_eq!(
+            filing.file(&devel_payload()).unwrap(),
+            Some(FiledRequest {
+                id: "1400001".to_string(),
+                superseded: vec![],
+                no_recorded_devel: None,
+                freshness: FreshnessOutcome::SkippedNoClient,
+            })
+        );
+        // The target spec was read expanded, never plain: the
+        // plain read is the 404 the filing must not send.
+        assert!(
+            http.get_bytes_calls().iter().any(|(url, _)| url
+                == "https://api.opensuse.org/source/devel:other/foo/foo.spec?expand=1"),
+            "expanded target spec read: {:?}",
+            http.get_bytes_calls()
+        );
+        assert!(
+            !http
+                .get_bytes_calls()
+                .iter()
+                .any(|(url, _)| url == "https://api.opensuse.org/source/devel:other/foo/foo.spec"),
+            "no plain target spec read: {:?}",
+            http.get_bytes_calls()
         );
         assert_eq!(http.post_calls().len(), 1);
     }
