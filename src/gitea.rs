@@ -11249,12 +11249,11 @@ mod tests {
     }
 
     #[test]
-    fn pr_get_deleted_target_branch_base_revision_is_unavailable() {
-        // Gitea only fills the base SHA when the target branch
-        // resolves, and serializes an empty SHA when it does not:
-        // the empty revision is an unavailable revision, not
-        // malformed data, so the read succeeds and the base SHA
-        // reads empty.
+    fn pr_get_unavailable_target_branch_base_revision_is_unavailable() {
+        // A target branch that does not resolve serializes an
+        // empty base SHA: the empty revision is an unavailable
+        // revision, not malformed data, so the read succeeds and
+        // the base SHA reads empty.
         let head_sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
         let http = FakeHttp::new().with_get(
             "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",

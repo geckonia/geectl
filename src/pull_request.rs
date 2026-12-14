@@ -7171,17 +7171,17 @@ mod tests {
     }
 
     #[test]
-    fn search_gitea_keeps_a_deleted_target_branch_read_back() {
+    fn search_gitea_keeps_an_unavailable_target_branch_read_back() {
         // A read-back whose target branch does not resolve answers
         // an empty base SHA: the read succeeds with the revision
         // unavailable, so the search keeps the item instead of
         // aborting — only a not-found read-back skips, and only a
         // systemic failure aborts.
-        let deleted_target = PR_JSON.replace(
+        let unavailable_target = PR_JSON.replace(
             "\"base\": {\"label\": \"main\", \"ref\": \"main\", \"sha\": \"e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa\"",
             "\"base\": {\"label\": \"main\", \"ref\": \"main\", \"sha\": \"\"",
         );
-        assert_ne!(deleted_target, PR_JSON);
+        assert_ne!(unavailable_target, PR_JSON);
         let http = FakeHttp::new()
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50",
@@ -7189,7 +7189,7 @@ mod tests {
             )
             .with_get(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
-                &deleted_target,
+                &unavailable_target,
             );
         let gitea = gitea_client(&http);
         let client = PullRequestClient::new(None, Some(&gitea));
