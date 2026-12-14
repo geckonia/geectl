@@ -478,10 +478,12 @@ pub struct GiteaTree {
     pub entries: Vec<GiteaTreeEntry>,
     /// Whether the server cut the listing short. The page-one
     /// read returns the server's own flag for the first page;
-    /// the lenient paginated read returns the entries so far
-    /// with this set — at the page bound, when a later page
-    /// fails or names another tree, or when a listing ends short
-    /// of the advertised total — while the strict read errors
+    /// the lenient paginated read returns the verified entries
+    /// so far with this set — at the page bound, when a later
+    /// page fails, names another tree, disagrees with the
+    /// established advertised total, or repeats a path already
+    /// read, or when a listing ends short of the advertised
+    /// total — while the strict read errors
     /// instead of returning a partial listing, so a returned
     /// strict tree is complete and this is false. The SHA is
     /// still exact either way.
@@ -4046,10 +4048,9 @@ impl<'a> GiteaClient<'a> {
     /// leaves `truncated` true on the last nonempty page of a
     /// multi-page tree, and an out-of-range page answers empty
     /// with `truncated` false and the full total — so a listing
-    /// is complete only when the distinct entries read match
-    /// the total,
-    /// and an empty first page with a total of zero stays a valid
-    /// empty tree.
+    /// is complete only when the distinct entries read match the
+    /// total, and an empty first page with a total of zero stays
+    /// a valid empty tree.
     fn repo_tree_paged(
         &self,
         owner: &str,
