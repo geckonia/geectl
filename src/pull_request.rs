@@ -608,6 +608,62 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
     }
 }
 
+/// The target coordinates of a parsed OBS action, when the action
+/// names a package: the project and package as parsed, never
+/// reconstructed from the formatted endpoint string. A formatted
+/// repository cannot tell a project-only target from a package
+/// target when the project name itself carries a `/`: a project-only
+/// target on `foo/bar` formats as `foo/bar`, and splitting it back
+/// would read the revision of package `bar` in project `foo` for a
+/// target that names no package at all.
+fn target_coordinates(action: &RequestAction) -> Option<(String, String)> {
+    let (project, package): (Option<&str>, Option<&str>) = match action {
+        RequestAction::Submit {
+            target_project,
+            target_package,
+            ..
+        } => (target_project.as_deref(), target_package.as_deref()),
+        RequestAction::Delete {
+            target_project,
+            target_package,
+            ..
+        }
+        | RequestAction::AddRole {
+            target_project,
+            target_package,
+            ..
+        }
+        | RequestAction::SetBugowner {
+            target_project,
+            target_package,
+            ..
+        } => (Some(target_project.as_str()), target_package.as_deref()),
+        RequestAction::ChangeDevel {
+            target_project,
+            target_package,
+            ..
+        } => (Some(target_project.as_str()), Some(target_package.as_str())),
+        RequestAction::MaintenanceIncident {
+            target_project,
+            target_package,
+            ..
+        }
+        | RequestAction::MaintenanceRelease {
+            target_project,
+            target_package,
+            ..
+        }
+        | RequestAction::Release {
+            target_project,
+            target_package,
+            ..
+        } => (Some(target_project.as_str()), target_package.as_deref()),
+    };
+    let project = project.filter(|project| !project.is_empty())?;
+    let package = package.filter(|package| !package.is_empty())?;
+    Some((project.to_string(), package.to_string()))
+}
+
 /// Fill the target revision of every OBS action whose target names
 /// a package: the target package's current srcmd5 at read time,
 /// read off the authenticated source listing when the client holds
@@ -619,17 +675,21 @@ fn endpoints_for_action(action: &RequestAction) -> (PullRequestEndpoint, PullReq
 /// (deleted target, failed read), keeps `commit: None` — the read
 /// still succeeds, the revision is simply unknown, and the failed
 /// lookup goes on the debug channel. The top-level target follows
-/// the first action, as `from_obs` sets it.
-fn resolve_target_revisions(obs: &ObsClient<'_>, pull_request: &mut PullRequest, debug: &Debug) {
+/// the first action, as `from_obs` sets it. The coordinates come
+/// from the parsed actions, never from the formatted endpoint
+/// strings, so a project-only target stays unenriched even when its
+/// project name carries a `/`.
+fn resolve_target_revisions(
+    obs: &ObsClient<'_>,
+    actions: &[RequestAction],
+    pull_request: &mut PullRequest,
+    debug: &Debug,
+) {
     let mut targets: Vec<(String, String)> = Vec::new();
-    for action in &pull_request.actions {
-        let Some((project, package)) = action.target.repository.split_once('/') else {
+    for action in actions {
+        let Some(target) = target_coordinates(action) else {
             continue;
         };
-        if package.is_empty() {
-            continue;
-        }
-        let target = (project.to_string(), package.to_string());
         if !targets.contains(&target) {
             targets.push(target);
         }
@@ -665,13 +725,13 @@ fn resolve_target_revisions(obs: &ObsClient<'_>, pull_request: &mut PullRequest,
             }
         }
     }
-    for action in &mut pull_request.actions {
-        let Some((project, package)) = action.target.repository.split_once('/') else {
+    for (action, parsed) in pull_request.actions.iter_mut().zip(actions) {
+        let Some((project, package)) = target_coordinates(parsed) else {
             continue;
         };
         if let Some((_, srcmd5)) = revisions
             .iter()
-            .find(|((p, q), _)| p == project && q == package)
+            .find(|((p, q), _)| p == &project && q == &package)
         {
             action.target.commit = Some(srcmd5.clone());
         }
@@ -1655,12 +1715,16 @@ impl<'a> PullRequestClient<'a> {
     /// `show`-only value: the status re-read after an act does not
     /// resolve it, and neither does the list shape.
     pub fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
-        let mut pull_request = self.show_unenriched(reference)?;
-        if let PullRequestRef::Obs(_) = reference {
-            let obs = self.obs.ok_or_else(missing_obs_arm)?;
-            resolve_target_revisions(obs, &mut pull_request, &self.debug);
+        match reference {
+            PullRequestRef::Obs(id) => {
+                let obs = self.obs.ok_or_else(missing_obs_arm)?;
+                let request = obs.show_request(&id.to_string())?;
+                let mut pull_request = PullRequest::from_obs(&request)?;
+                resolve_target_revisions(obs, &request.actions, &mut pull_request, &self.debug);
+                Ok(pull_request)
+            }
+            _ => self.show_unenriched(reference),
         }
-        Ok(pull_request)
     }
 
     /// Read one pull request as the unified shape, without
@@ -5746,6 +5810,13 @@ mod tests {
   <state name="declined" when="2010-12-27T01:36:29" who="abc" />
 </request>"#;
 
+    const SLASH_PROJECT_DELETE_REQUEST_XML: &str = r#"<request creator="creator" id="129">
+  <action type="delete">
+    <target project="foo/bar" />
+  </action>
+  <state name="review" when="2010-12-27T01:36:29" who="abc" />
+</request>"#;
+
     const SUBMIT_TARGET_REQUEST_XML: &str = r#"<request creator="creator" id="127">
   <action type="submit">
     <source package="abc" project="xyz" rev="3" />
@@ -6050,6 +6121,40 @@ mod tests {
         let client = PullRequestClient::new(Some(&obs), None);
         let pr = client.show(&PullRequestRef::Obs(123)).unwrap();
         assert_eq!(pr.action_count, 2);
+        assert!(
+            !http
+                .get_calls()
+                .iter()
+                .any(|(url, _)| url.contains("/source/")),
+            "a project-only target issues no directory read: {:?}",
+            http.get_calls()
+        );
+    }
+
+    #[test]
+    fn show_obs_slash_in_project_only_target_issues_no_revision_read() {
+        // A project-only target whose project name carries a `/`
+        // formats as `foo/bar`: the resolver must read the
+        // coordinates from the parsed action, not split the
+        // formatted string back, or it would attach package `bar`'s
+        // revision from project `foo` to a target that names no
+        // package. The directory listing is stubbed, so a lookup
+        // would succeed — the test fails if one is issued at all.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/request/129?withhistory=1",
+                SLASH_PROJECT_DELETE_REQUEST_XML,
+            )
+            .with_get(
+                "https://api.opensuse.org/source/foo/bar",
+                TARGET_DIRECTORY_XML,
+            );
+        let obs = obs_client(&http);
+        let client = PullRequestClient::new(Some(&obs), None);
+        let pr = client.show(&PullRequestRef::Obs(129)).unwrap();
+        assert_eq!(pr.actions[0].target.repository, "foo/bar");
+        assert_eq!(pr.actions[0].target.commit, None);
+        assert_eq!(pr.target.commit, None);
         assert!(
             !http
                 .get_calls()
@@ -13760,7 +13865,18 @@ please fix this</comment></comments>"#,
             reviews: vec![],
             labels: vec![],
         };
-        resolve_target_revisions(&obs, &mut pull_request, &debug);
+        let actions = [RequestAction::Submit {
+            source_project: "home:foo".to_string(),
+            source_package: "bar".to_string(),
+            source_rev: None,
+            target_project: Some("bad\nproject".to_string()),
+            target_package: Some("pkg".to_string()),
+            sourceupdate: None,
+            updatelink: false,
+            makeoriginolder: false,
+            acceptinfo: None,
+        }];
+        resolve_target_revisions(&obs, &actions, &mut pull_request, &debug);
         assert!(pull_request.target.commit.is_none());
         let lines = lines.lock().unwrap();
         assert!(
