@@ -822,7 +822,7 @@ pub fn run_gitea(
             sha,
             recursive,
         } => {
-            let tree = client.repo_tree_partial(&owner, &repo, &sha, recursive)?;
+            let tree = client.repo_tree(&owner, &repo, &sha, recursive)?;
             let payload = json!({
                 "owner": owner,
                 "repo": repo,
