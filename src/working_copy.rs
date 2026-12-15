@@ -11581,10 +11581,19 @@ mod tests {
         );
         // And a plain commit in the checkout has no identity to
         // inherit: git fails loudly instead of authoring the
-        // commit as geectl.
+        // commit as geectl. The system config is excluded from
+        // this one spawn: geectl's spawns scrub ambient
+        // `GIT_CONFIG_NOSYSTEM`, so the test pins it here to keep
+        // the assertion independent of `/etc/gitconfig`.
         write_file(&dir.path, "foo.spec", "Name: foo\n");
         git_ok(&dir.path, &["add", "-A"]);
-        assert!(git(&dir.path, "commit", &["-m", "plain user commit"], &[]).is_err());
+        assert!(git(
+            &dir.path,
+            "commit",
+            &["-m", "plain user commit"],
+            &[("GIT_CONFIG_NOSYSTEM", "1")],
+        )
+        .is_err());
         // The synthesized commit still carries the synthetic
         // author — per-invocation, not from config.
         git_synth(
