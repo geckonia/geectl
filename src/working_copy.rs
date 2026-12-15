@@ -1965,13 +1965,16 @@ pub(crate) fn obs_base_manifest(
         .collect()
 }
 
-/// The index's `name -> (mode, blob SHA)` map: one `ls-files`
+/// The index's `name -> (mode, blob SHA)` entries: one `ls-files`
 /// for the whole index, so a per-file md5 never re-resolves the
-/// base. The mode is part of the value: a mode-only edit
-/// (`git update-index --chmod=+x`) changes the staged tree
-/// without changing the blob, so a SHA-only map misses it —
-/// every index-state comparison reads this map. (#1226)
-fn ls_files_entries(
+/// base. The mode travels with the SHA: a mode-only change is a
+/// change, and the changed set is derived from this one read, never
+/// from a second live diff — a file restaged between two reads keeps
+/// its blob in the map but drops out of a separately read diff, and
+/// the candidate then sends the base version of it. The parse
+/// is the one `ls_files_entries` mirrors: a conflicted name keeps
+/// its last stage, so the two maps can never disagree about a name.
+fn ls_files_index(
     wc: &WorkingCopy,
 ) -> Result<std::collections::HashMap<String, (String, String)>, GeectlError> {
     let out = git(&wc.root, "ls-files", &["-s", "-z"], &[])?;
@@ -1999,6 +2002,46 @@ fn ls_files_entries(
         entries.insert(name.to_string(), (mode.to_string(), sha.to_string()));
     }
     Ok(entries)
+}
+
+/// The index's `name -> blob SHA` map: one `ls-files` for the
+/// whole index, so a per-file md5 never re-resolves the base.
+fn ls_files_entries(
+    wc: &WorkingCopy,
+) -> Result<std::collections::HashMap<String, String>, GeectlError> {
+    Ok(ls_files_index(wc)?
+        .into_iter()
+        .map(|(name, (_, sha))| (name, sha))
+        .collect())
+}
+
+/// The names whose index entry differs from a tree: added, deleted,
+/// modified, or mode-changed. A rename lists both paths (the old
+/// path deleted, the new path added), as a no-renames diff does.
+/// Derived from one index read and one immutable tree read, so the
+/// set and the blobs it names can never disagree the way two live
+/// index reads can. Sorted, so the order is the same on every call.
+fn index_diff_names(
+    index: &std::collections::HashMap<String, (String, String)>,
+    tree: &[(String, String, String, String)],
+) -> Vec<String> {
+    let tree_map: std::collections::HashMap<&str, (&str, &str)> = tree
+        .iter()
+        .map(|(name, mode, _, sha)| (name.as_str(), (mode.as_str(), sha.as_str())))
+        .collect();
+    let mut changed = Vec::new();
+    for (name, (mode, sha)) in index {
+        if tree_map.get(name.as_str()) != Some(&(mode.as_str(), sha.as_str())) {
+            changed.push(name.clone());
+        }
+    }
+    for (name, _, _, _) in tree {
+        if !index.contains_key(name) {
+            changed.push(name.clone());
+        }
+    }
+    changed.sort();
+    changed
 }
 
 /// The index's stage-0 `(name, mode, blob SHA)` entries: one
@@ -2052,33 +2095,6 @@ fn index_has(wc: &WorkingCopy, path: &str) -> Result<bool, GeectlError> {
         &[],
     )?;
     Ok(success && !stdout.trim().is_empty())
-}
-
-/// The files whose index state differs from the base commit: the
-/// staged plus locally committed changes. Unstaged worktree changes
-/// are not in this list: a commit sends the index state, never the
-/// worktree. `--no-renames`: a rename lists both paths (the old
-/// path deleted, the new path added) — without it, only the new
-/// path is listed and the old path is re-added from the base, so
-/// the commit sends both files.
-fn index_file_list(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
-    let base = wc.base_commit()?;
-    let out = git(
-        &wc.root,
-        "diff",
-        &[
-            "--cached",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-color",
-            "--no-textconv",
-            "--name-only",
-            "-z",
-            &base,
-        ],
-        &[],
-    )?;
-    Ok(split_nul(&out))
 }
 
 /// How a file is hidden from the worktree diff by the index:
@@ -6420,19 +6436,29 @@ fn run_service_gate(
 /// git-backed path a violating `.changes` in a local commit ahead
 /// of the base refuses the commit too, not only a staged file.
 fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
-    let changed = index_file_list(wc)?;
+    // One index read: the changed set is derived from the same
+    // state the validated content comes from, so a `.changes`
+    // file restaged between two reads can neither be missed by
+    // the gate nor validated from a stale list. (#1225)
+    let index = ls_files_index(wc)?;
+    let base = wc.base_commit()?;
+    let base_entries = ls_tree_entries(&wc.root, &base)?;
+    let changed = index_diff_names(&index, &base_entries);
+    let index_entries: std::collections::HashMap<String, String> = index
+        .iter()
+        .map(|(name, (_, sha))| (name.clone(), sha.clone()))
+        .collect();
     let mut staged_changes: Vec<String> = Vec::new();
     for name in changed {
-        if has_suffix_ci(&name, ".changes") && !name.contains('/') && index_has(wc, &name)? {
+        if has_suffix_ci(&name, ".changes") && !name.contains('/') && index.contains_key(&name) {
             staged_changes.push(name);
         }
     }
     if staged_changes.is_empty() {
         return Ok(());
     }
-    let index = ls_files_entries(wc)?;
     let mut files = std::collections::BTreeMap::new();
-    for name in index.keys() {
+    for name in index_entries.keys() {
         if name.contains('/') {
             continue;
         }
@@ -6449,8 +6475,6 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
     // the commit adds, against the base file. A file absent from
     // the base is all added; a base read failure fails the gate
     // instead of guessing the scope.
-    let base = wc.base_commit()?;
-    let base_entries = ls_tree_entries(&wc.root, &base)?;
     let base_names: std::collections::HashSet<&str> = base_entries
         .iter()
         .map(|(name, _, _, _)| name.as_str())
@@ -7539,20 +7563,28 @@ fn build_commit_entries(
     ),
     GeectlError,
 > {
-    // The index read first: the returned map is the index state
-    // the candidate was built from, so the commit gates can
-    // refuse when the index drifts before the snapshot instead
-    // of sending a stale candidate. (#1218)
-    let index_entries = ls_files_entries(wc)?;
+    // One index read: the changed set is derived from the same
+    // state the blobs come from, so a file restaged between two
+    // reads can never drop out of the changed set while its blob
+    // stays in the index map — the candidate would then send the
+    // base version of it without refusing. The returned map is
+    // the index state the candidate was built from, so the commit
+    // gates can refuse when the index drifts before the snapshot
+    // instead of sending a stale candidate. (#1218, #1225)
+    let index = ls_files_index(wc)?;
     let base = wc.base_commit()?;
-    let changed = index_file_list(wc)?;
+    let base_entries = ls_tree_entries(&wc.root, &base)?;
+    let changed = index_diff_names(&index, &base_entries);
+    let index_entries: std::collections::HashMap<String, String> = index
+        .iter()
+        .map(|(name, (_, sha))| (name.clone(), sha.clone()))
+        .collect();
     let changed_names: std::collections::HashSet<&str> =
         changed.iter().map(String::as_str).collect();
     // One `ls-tree` and one `cat-file --batch` for the whole
     // file list: the md5s stream through the batch process
     // instead of one `git show` spawn (and one base-commit
     // re-resolution) per file, buffering each blob.
-    let base_entries = ls_tree_entries(&wc.root, &base)?;
     let mut batch = BlobBatch::new(&wc.root)?;
     let mut entries = Vec::new();
     let mut files = Vec::new();
@@ -8940,11 +8972,19 @@ fn commit_git(
     // the commit sends the index state plus the local commits,
     // never the worktree.
     let gates = run_commit_gates(wc, client, config, skips, require_clean_worktree, |wc| {
-        // The index first, as in build_commit_entries: the staged
-        // list and the candidate index state come from the same
-        // instant.
-        let index = ls_files_entries(wc)?;
-        Ok(((), staged_files(wc)?, index))
+        // One index read, as in build_commit_entries: the staged
+        // set is derived from the same state as the candidate
+        // index, so a file restaged between two reads can never
+        // drop out of the staged set while its blob stays in the
+        // index map. (#1225)
+        let index = ls_files_index(wc)?;
+        let head_entries = ls_tree_entries(&wc.root, "HEAD")?;
+        let staged = index_diff_names(&index, &head_entries);
+        let index_entries: std::collections::HashMap<String, String> = index
+            .iter()
+            .map(|(name, (_, sha))| (name.clone(), sha.clone()))
+            .collect();
+        Ok(((), staged, index_entries))
     })?;
     let staged = gates.staged_files;
     let snapshot = gates.commit_snapshot;
@@ -19098,6 +19138,17 @@ mod tests {
         assert!(split_nul(&worktree).is_empty());
     }
 
+    /// The files the commit would send, derived from one index read:
+    /// the test-side spelling of the production derivation, for the
+    /// gate tests that need the sent set without building a
+    /// candidate.
+    fn sent_files(wc: &WorkingCopy) -> Vec<String> {
+        let base = wc.base_commit().unwrap();
+        let index = ls_files_index(wc).unwrap();
+        let tree = ls_tree_entries(&wc.root, &base).unwrap();
+        index_diff_names(&index, &tree)
+    }
+
     #[test]
     fn post_gate_clean_worktree_check_refuses_a_gate_staged_unstaged_edit() {
         // The TOCTOU the pre-gate check cannot see: an unstaged
@@ -19125,7 +19176,7 @@ mod tests {
         // Staging made the worktree match the index: the plain
         // refusal now passes, which is exactly the hole.
         assert!(worktree_state(&wc).unwrap().unstaged.is_empty());
-        let sent = index_file_list(&wc).unwrap();
+        let sent = sent_files(&wc);
         let err = refuse_when_worktree_not_clean_after_gate(&wc, &pre_gate, &sent).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let message = err.to_string();
@@ -19162,7 +19213,7 @@ mod tests {
             &Config::default(),
             ServiceSkips::all(),
             true,
-            |wc| Ok(((), index_file_list(wc)?, ls_files_entries(wc)?)),
+            |wc| Ok(((), sent_files(wc), ls_files_entries(wc)?)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -19217,7 +19268,7 @@ mod tests {
             |wc| {
                 write_file(&dir.path, "foo.spec", "Name: foo\n");
                 git(&dir.path, "add", &["foo.spec"], &[]).unwrap();
-                Ok(((), index_file_list(wc)?, ls_files_entries(wc)?))
+                Ok(((), sent_files(wc), ls_files_entries(wc)?))
             },
         )
         .unwrap_err();
@@ -19254,7 +19305,7 @@ mod tests {
             false,
             |wc| {
                 let index = ls_files_entries(wc)?;
-                let staged = index_file_list(wc)?;
+                let staged = sent_files(wc);
                 // A concurrent edit lands after the candidate is
                 // built: stage a new file.
                 write_file(&dir.path, "bar.spec", "Name: bar\n");
@@ -19269,6 +19320,160 @@ mod tests {
             message.contains("bar.spec")
                 && message.contains("candidate construction and snapshot capture"),
             "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn index_diff_names_uses_the_captured_index_not_a_separate_diff() {
+        // #1225: the changed set comes from the captured index
+        // state against the base tree — a file the index holds at
+        // a new blob is changed even when a diff read taken while
+        // it is unstaged would list only the other file.
+        let mut index = std::collections::HashMap::new();
+        index.insert(
+            "a.spec".to_string(),
+            ("100644".to_string(), "sha-a-new".to_string()),
+        );
+        index.insert(
+            "b.spec".to_string(),
+            ("100644".to_string(), "sha-b-new".to_string()),
+        );
+        let tree = vec![
+            (
+                "a.spec".to_string(),
+                "100644".to_string(),
+                "blob".to_string(),
+                "sha-a-old".to_string(),
+            ),
+            (
+                "b.spec".to_string(),
+                "100644".to_string(),
+                "blob".to_string(),
+                "sha-b-old".to_string(),
+            ),
+        ];
+        assert_eq!(
+            index_diff_names(&index, &tree),
+            vec!["a.spec".to_string(), "b.spec".to_string()]
+        );
+        // A mode-only change is a change; a deletion is a change;
+        // an unchanged file is not.
+        let mut mode_only = std::collections::HashMap::new();
+        mode_only.insert(
+            "a.spec".to_string(),
+            ("100755".to_string(), "sha-a-old".to_string()),
+        );
+        mode_only.insert(
+            "b.spec".to_string(),
+            ("100644".to_string(), "sha-b-old".to_string()),
+        );
+        assert_eq!(
+            index_diff_names(&mode_only, &tree),
+            vec!["a.spec".to_string()]
+        );
+        let mut deleted = std::collections::HashMap::new();
+        deleted.insert(
+            "b.spec".to_string(),
+            ("100644".to_string(), "sha-b-old".to_string()),
+        );
+        assert_eq!(
+            index_diff_names(&deleted, &tree),
+            vec!["a.spec".to_string()]
+        );
+    }
+
+    #[test]
+    fn commit_candidate_preserves_both_changes_across_a_restage() {
+        // #1225, plusky's sequence at the candidate builder:
+        // stage changes to a and b, unstage a, restage the same
+        // a — the candidate built before the sequence and the
+        // candidate built after it are identical, so both changes
+        // are preserved either way, never the base version of a.
+        let dir = TempDirGuard::new("candidate-restage-preserved");
+        init_repo(&dir.path);
+        write_file(&dir.path, "a.spec", "Name: a v1\n");
+        write_file(&dir.path, "b.spec", "Name: b v1\n");
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "a.spec", "Name: a v2\n");
+        write_file(&dir.path, "b.spec", "Name: b v2\n");
+        git_ok(&dir.path, &["add", "a.spec", "b.spec"]);
+        let (entries, files, _) = build_commit_entries(&wc).unwrap();
+        assert_eq!(files, vec!["a.spec".to_string(), "b.spec".to_string()]);
+        git_ok(&dir.path, &["reset", "-q", "--", "a.spec"]);
+        git_ok(&dir.path, &["add", "a.spec"]);
+        let (entries_after, files_after, _) = build_commit_entries(&wc).unwrap();
+        assert_eq!(files_after, files);
+        assert_eq!(entries_after, entries);
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_candidate_never_disagrees_with_its_index_state() {
+        // #1225: the changed set is derived from the same index
+        // read as the blobs, so no interleaving of plusky's
+        // sequence can leave the candidate disagreeing with its
+        // own index state. A mutator thread churns the sequence —
+        // unstage a, restage the same a — while the production
+        // builder runs: every candidate must match the index
+        // state it returns. The old builder's two reads straddle
+        // the window within the first few iterations, so this
+        // fails with the fix reverted and passes with it.
+        let dir = TempDirGuard::new("candidate-index-agreement");
+        init_repo(&dir.path);
+        write_file(&dir.path, "a.spec", "Name: a v1\n");
+        write_file(&dir.path, "b.spec", "Name: b v1\n");
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "a.spec", "Name: a v2\n");
+        write_file(&dir.path, "b.spec", "Name: b v2\n");
+        git_ok(&dir.path, &["add", "a.spec", "b.spec"]);
+        let base = wc.base_commit().unwrap();
+        let base_entries = ls_tree_entries(&wc.root, &base).unwrap();
+        let base_shas: std::collections::HashMap<&str, &str> = base_entries
+            .iter()
+            .map(|(name, _, _, sha)| (name.as_str(), sha.as_str()))
+            .collect();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let root = dir.path.clone();
+        let stop_mutator = stop.clone();
+        let broken_mutator = broken.clone();
+        let mutator = std::thread::spawn(move || {
+            while !stop_mutator.load(std::sync::atomic::Ordering::Relaxed) {
+                if git(&root, "reset", &["-q", "--", "a.spec"], &[]).is_err()
+                    || git(&root, "add", &["a.spec"], &[]).is_err()
+                {
+                    broken_mutator.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+        });
+        for _ in 0..100 {
+            let (_, files, index) = build_commit_entries(&wc).unwrap();
+            let mut expected: Vec<String> = index
+                .iter()
+                .filter(|(name, sha)| base_shas.get(name.as_str()) != Some(&sha.as_str()))
+                .map(|(name, _)| name.clone())
+                .chain(
+                    base_entries
+                        .iter()
+                        .filter(|(name, _, _, _)| !index.contains_key(name))
+                        .map(|(name, _, _, _)| name.clone()),
+                )
+                .collect();
+            expected.sort();
+            assert_eq!(
+                files, expected,
+                "candidate files disagree with the index state it was built from"
+            );
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        mutator.join().unwrap();
+        assert!(
+            !broken.load(std::sync::atomic::Ordering::Relaxed),
+            "the mutator thread's git calls failed"
         );
         let _ = dir;
     }
@@ -19295,7 +19500,7 @@ mod tests {
             &Config::default(),
             ServiceSkips::all(),
             false,
-            |wc| Ok(((), index_file_list(wc)?, ls_files_entries(wc)?)),
+            |wc| Ok(((), sent_files(wc), ls_files_entries(wc)?)),
         )
         .unwrap();
         assert_eq!(gates.staged_files, vec!["foo.spec".to_string()]);
@@ -19318,7 +19523,7 @@ mod tests {
         write_file(&dir.path, "foo.spec", "Name: gated\n");
         let staged = stage_gate_changes(&wc, &snapshot).unwrap();
         assert_eq!(staged, vec!["foo.spec".to_string()]);
-        let sent = index_file_list(&wc).unwrap();
+        let sent = sent_files(&wc);
         refuse_when_worktree_not_clean_after_gate(&wc, &pre_gate, &sent).unwrap();
         let _ = dir;
     }
@@ -19345,7 +19550,7 @@ mod tests {
         write_file(&dir.path, "foo.spec", "Name: gated\n");
         let staged = stage_gate_changes(&wc, &snapshot).unwrap();
         assert_eq!(staged, vec!["foo.spec".to_string()]);
-        let sent = index_file_list(&wc).unwrap();
+        let sent = sent_files(&wc);
         let err = refuse_when_worktree_not_clean_after_gate(&wc, &pre_gate, &sent).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let message = err.to_string();
