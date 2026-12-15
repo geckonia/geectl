@@ -5601,9 +5601,9 @@ mod tests {
     }
 
     /// Find the `git` binary on PATH, before any shim is installed:
-    /// `command -v` is a shell builtin and `sh` is not available on
-    /// Windows, so scan PATH directly. The first `git` (or `git.exe`)
-    /// found wins.
+    /// `command -v` is a shell builtin, so scan PATH directly. The
+    /// first `git` (or `git.exe`) found wins.
+    #[cfg(unix)]
     fn find_real_git() -> std::path::PathBuf {
         let path = std::env::var_os("PATH").unwrap_or_default();
         for dir in std::env::split_paths(&path) {
@@ -5621,35 +5621,23 @@ mod tests {
     /// its argv to `log` and then delegates to the real git. The real
     /// git reaches the shim through the `REAL_GIT` environment
     /// variable (quoted in the shim, never interpolated into it), and
-    /// the log through `GIT_CALL_LOG`. A shell script on unix, a batch
-    /// file on Windows — a `git` script is not executable there, and
-    /// `Command::new("git")` resolves `git.bat` via PATHEXT.
+    /// the log through `GIT_CALL_LOG`. Unix-only: a shell script is
+    /// not an executable the Windows runner resolves —
+    /// `Command::new("git")` looks up `git.exe` on PATH and bypasses
+    /// a `git.bat` shim, so the counter would see zero calls.
+    #[cfg(unix)]
     fn install_git_call_shim(shim_dir: &std::path::Path, log: &std::path::Path) {
         let real_git = find_real_git();
         std::env::set_var("GIT_CALL_LOG", log);
         std::env::set_var("REAL_GIT", &real_git);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let shim = shim_dir.join("git");
-            std::fs::write(
-                &shim,
-                "#!/bin/sh\necho \"$@\" >> \"$GIT_CALL_LOG\"\nexec \"$REAL_GIT\" \"$@\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        #[cfg(windows)]
-        {
-            let shim = shim_dir.join("git.bat");
-            std::fs::write(
-                &shim,
-                "@echo off\r\necho %* >> \"%GIT_CALL_LOG%\"\r\n\"%REAL_GIT%\" %*\r\n",
-            )
-            .unwrap();
-        }
-        #[cfg(not(any(unix, windows)))]
-        panic!("git call shim is not supported on this platform");
+        use std::os::unix::fs::PermissionsExt as _;
+        let shim = shim_dir.join("git");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\necho \"$@\" >> \"$GIT_CALL_LOG\"\nexec \"$REAL_GIT\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut paths: Vec<std::path::PathBuf> =
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
         paths.insert(0, shim_dir.to_path_buf());
@@ -5706,13 +5694,20 @@ mod tests {
                 "setting {key} must succeed"
             );
         }
-        // The three provenance keys are read in one invocation:
-        // a logging `git` shim on PATH counts the calls the
-        // library makes, and the read returns the recorded values.
-        let shim_dir = tempfile::tempdir().unwrap();
-        let log = shim_dir.path().join("git-calls.log");
-        std::fs::write(&log, "").unwrap();
-        install_git_call_shim(shim_dir.path(), &log);
+        // The three provenance keys are read in one invocation. On
+        // unix a logging `git` shim on PATH counts the calls the
+        // library makes; on Windows there is no executable shim
+        // `Command::new("git")` resolves (it looks up `git.exe`,
+        // bypassing a `git.bat`), so the count is unix-only and the
+        // provenance, trace and cleanup checks stay portable.
+        #[cfg(unix)]
+        let (_shim_dir, log) = {
+            let shim_dir = tempfile::tempdir().unwrap();
+            let log = shim_dir.path().join("git-calls.log");
+            std::fs::write(&log, "").unwrap();
+            install_git_call_shim(shim_dir.path(), &log);
+            (shim_dir, log)
+        };
         let provenance = working_copy::submitted_pull_request_provenance(&root)
             .unwrap()
             .unwrap();
@@ -5721,20 +5716,24 @@ mod tests {
         assert_eq!(provenance.base_repo, "openSUSE/geectl");
         assert_eq!(provenance.base_branch, "main");
         assert_eq!(provenance.instance, "https://src.opensuse.org");
-        let calls = std::fs::read_to_string(&log).unwrap();
-        let config_calls: Vec<&str> = calls
-            .lines()
-            .filter(|line| line.contains("config --local --null --get-regexp"))
-            .collect();
-        assert_eq!(
-            config_calls.len(),
-            1,
-            "one batched read, not three: {calls}"
-        );
-        assert!(
-            !calls.contains("config --local --get geectl."),
-            "no single-key reads: {calls}"
-        );
+        #[cfg(unix)]
+        {
+            let calls = std::fs::read_to_string(&log).unwrap();
+            let calls: Vec<&str> = calls.lines().collect();
+            assert_eq!(
+                calls.len(),
+                1,
+                "one total git invocation, not a batched read plus others: {calls:?}"
+            );
+            assert!(
+                calls[0].contains("config --local --null --get-regexp"),
+                "the single call is the batched read: {calls:?}"
+            );
+            assert!(
+                calls[0].contains(r"^geectl\.[^.]+$"),
+                "the single call reads the geectl.* keys: {calls:?}"
+            );
+        }
         // With the provenance keys unset, a standalone `--get`
         // for a missing key exits 1 with trace stderr — but
         // `--get-regexp` succeeds while another `geectl.*` key
@@ -5797,8 +5796,15 @@ mod tests {
             build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
             ..Default::default()
         };
-        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &DryRun::new(false))
-            .unwrap_err();
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &reference,
+            &DryRun::new(false),
+        )
+        .unwrap_err();
         assert!(
             err.context.contains("carries no submit-time provenance"),
             "refusal names the missing provenance: {}",
