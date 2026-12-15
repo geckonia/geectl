@@ -5095,6 +5095,10 @@ impl<'a> ObsClient<'a> {
     /// read-back can lead to another POST only if the budget
     /// check passes. The 500 ms delay must fit strictly inside the
     /// remaining budget, and the deadline is checked again on wake.
+    /// The delay reads and sleeps on the client's retry clock
+    /// ([`super::client::RetryClock`]): production uses the system clock, and a
+    /// test injects a controllable one so the wake check is
+    /// deterministic instead of depending on OS sleep overshoot.
     /// In-flight requests and read-back can finish later. Confirmation is
     /// end-state-based, not attribution-based: it proves the request
     /// is in the target state, not that this call's POST put it
@@ -5119,7 +5123,7 @@ impl<'a> ObsClient<'a> {
         state: RequestState,
         budget: std::time::Duration,
     ) -> Result<(), GeectlError> {
-        let deadline = std::time::Instant::now() + budget;
+        let deadline = self.retry_clock.now() + budget;
         let mut probe = 0;
         loop {
             match self.http.post_text(url, comment, &self.credentials) {
@@ -5215,11 +5219,11 @@ impl<'a> ObsClient<'a> {
                         }
                     };
                     let delay = std::time::Duration::from_millis(500);
-                    if deadline.saturating_duration_since(std::time::Instant::now()) <= delay {
+                    if deadline.saturating_duration_since(self.retry_clock.now()) <= delay {
                         return Err(err);
                     }
-                    std::thread::sleep(delay);
-                    if std::time::Instant::now() >= deadline {
+                    self.retry_clock.sleep(delay);
+                    if self.retry_clock.now() >= deadline {
                         return Err(err);
                     }
                     self.debug.emit(&decision);

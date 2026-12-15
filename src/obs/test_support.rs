@@ -1736,6 +1736,52 @@ pub(crate) fn with_filing_spec_versions(
     )
 }
 
+/// A controllable retry clock for deadline-bounded retry tests:
+/// `sleep` advances virtual time by the requested delay plus a
+/// fixed overshoot, so a delay admitted strictly inside the
+/// budget wakes at or past the deadline — the shape the real
+/// clock reaches only via OS sleep overshoot. An overshoot of
+/// zero wakes strictly inside the budget instead, so the same
+/// clock pins both wake outcomes deterministically. `slept`
+/// records the total delay slept, which is what distinguishes
+/// a wake past the deadline from a pre-sleep refusal: both
+/// return the original error with the same calls and lines,
+/// and only the wake path slept.
+pub(crate) struct ControllableRetryClock {
+    now: std::sync::Mutex<std::time::Instant>,
+    slept: std::sync::Mutex<std::time::Duration>,
+    overshoot: std::time::Duration,
+}
+
+impl ControllableRetryClock {
+    /// A clock starting at the current time whose sleeps overshoot
+    /// by `overshoot`.
+    pub(crate) fn new(overshoot: std::time::Duration) -> Self {
+        Self {
+            now: std::sync::Mutex::new(std::time::Instant::now()),
+            slept: std::sync::Mutex::new(std::time::Duration::ZERO),
+            overshoot,
+        }
+    }
+
+    /// The total delay this clock has slept.
+    pub(crate) fn slept(&self) -> std::time::Duration {
+        *self.slept.lock().unwrap()
+    }
+}
+
+impl super::client::RetryClock for ControllableRetryClock {
+    fn now(&self) -> std::time::Instant {
+        *self.now.lock().unwrap()
+    }
+
+    fn sleep(&self, duration: std::time::Duration) {
+        *self.slept.lock().unwrap() += duration;
+        let mut now = self.now.lock().unwrap();
+        *now += duration + self.overshoot;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

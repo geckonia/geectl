@@ -26,6 +26,10 @@ pub struct ObsClient<'a> {
     pub(crate) base: String,
     pub(crate) credentials: Credentials,
     pub(crate) debug: Debug,
+    /// The clock the deadline-bounded retries read and sleep on:
+    /// the system clock in production, a controllable clock in
+    /// tests (see [`RetryClock`]).
+    pub(crate) retry_clock: std::sync::Arc<dyn RetryClock>,
     /// The parsed Factory devel-packages index, fetched once per
     /// client and shared: the index is one file read by several
     /// consultations in a single filing, so the first read
@@ -37,6 +41,35 @@ pub struct ObsClient<'a> {
     /// this client: a client for another instance never reads
     /// it, and a foreign base never fetches at all.
     pub(crate) devel_packages_memo: OnceLock<Arc<DevelPackagesIndex>>,
+}
+
+/// The clock a deadline-bounded OBS retry reads and sleeps on.
+/// Production reads the system clock and really sleeps; a test
+/// injects a controllable clock, so a delay admitted strictly
+/// inside the budget can wake at or past the deadline
+/// deterministically instead of depending on OS sleep overshoot.
+/// The seam lives on the client, not at the call site, so that
+/// every deadline-bounded retry on this client can read the same
+/// clock.
+pub(crate) trait RetryClock: Send + Sync {
+    /// The current time, on this clock's scale.
+    fn now(&self) -> std::time::Instant;
+    /// Sleep for `duration`, advancing this clock by at least that
+    /// long.
+    fn sleep(&self, duration: std::time::Duration);
+}
+
+/// The production retry clock: the system clock and a real sleep.
+pub(crate) struct SystemRetryClock;
+
+impl RetryClock for SystemRetryClock {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    fn sleep(&self, duration: std::time::Duration) {
+        std::thread::sleep(duration)
+    }
 }
 
 impl<'a> ObsClient<'a> {
@@ -55,6 +88,7 @@ impl<'a> ObsClient<'a> {
                     base: OBS_API_BASE.to_string(),
                     credentials,
                     debug: Debug::disabled(),
+                    retry_clock: std::sync::Arc::new(SystemRetryClock),
                     devel_packages_memo: OnceLock::new(),
                 })
             }
@@ -97,6 +131,7 @@ impl<'a> ObsClient<'a> {
                     base,
                     credentials,
                     debug: Debug::disabled(),
+                    retry_clock: std::sync::Arc::new(SystemRetryClock),
                     devel_packages_memo: OnceLock::new(),
                 })
             }
@@ -118,6 +153,15 @@ impl<'a> ObsClient<'a> {
     /// itself, which the caller configures separately.)
     pub fn with_debug(mut self, debug: Debug) -> Self {
         self.debug = debug;
+        self
+    }
+
+    /// Replace the retry clock: a controllable clock makes a wake
+    /// at or past the deadline deterministic (see [`RetryClock`]).
+    /// Tests use this; production keeps the system clock.
+    #[cfg(test)]
+    pub(crate) fn with_retry_clock(mut self, clock: std::sync::Arc<dyn RetryClock>) -> Self {
+        self.retry_clock = clock;
         self
     }
 
