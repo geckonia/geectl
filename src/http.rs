@@ -4856,6 +4856,26 @@ mod tests {
     }
 
     #[test]
+    fn complete_get_checks_only_the_method() {
+        // `read_request` only constructs `Complete` after
+        // finding the header terminator, so the gate trusts
+        // that and checks just the method: a complete GET
+        // passes, a complete non-GET does not, and a partial
+        // read never satisfies the gate even when it starts
+        // with a full GET head. A `Complete` without the
+        // terminator still passes — that state cannot arise
+        // from `read_request`, it only pins the arm.
+        let complete_get = RequestRead::Complete(b"GET /pkg.spec HTTP/1.1\r\n\r\n".to_vec());
+        let complete_no_terminator = RequestRead::Complete(b"GET /pkg.spec HTTP/1.1".to_vec());
+        let complete_post = RequestRead::Complete(b"POST /pkg.spec HTTP/1.1\r\n\r\n".to_vec());
+        let partial_get = RequestRead::Partial(b"GET /pkg.spec HTTP/1.1\r\n\r\n".to_vec());
+        assert!(complete_get.is_complete_get());
+        assert!(complete_no_terminator.is_complete_get());
+        assert!(!complete_post.is_complete_get());
+        assert!(!partial_get.is_complete_get());
+    }
+
+    #[test]
     fn ranged_200_chunked_http10_is_a_server_error() {
         // ureq does not dechunk HTTP/1.0: a 1.0 response carrying
         // `Transfer-Encoding: chunked` is read close-delimited,
@@ -6234,9 +6254,13 @@ mod tests {
     /// connection: the bytes read, and whether the read ran to
     /// completion (the header/body boundary plus any declared
     /// body) or stopped early on timeout, EOF or a read error.
-    /// A fixture that observes or answers on the request must
-    /// only act on `Complete`: a partial read has no request
-    /// to answer.
+    /// Only the retry fixture (`serve_attempt_responses`, via
+    /// `is_complete_get`) requires `Complete`: a partial read
+    /// is not a request to probe or answer there. The other
+    /// fixtures answer on whatever bytes arrived — `serve_once`
+    /// responds after `into_bytes()` even for a partial read —
+    /// and record the bytes verbatim, so a partial read fails
+    /// the test on the recorded value instead of passing it.
     enum RequestRead {
         /// Headers plus any declared body, all read.
         Complete(Vec<u8>),
@@ -6257,12 +6281,14 @@ mod tests {
 
         /// Whether the read completed and the request is a GET:
         /// the probe gate for `serve_attempt_responses`. A
-        /// partial read never satisfies this.
+        /// partial read never satisfies this. The `Complete`
+        /// arm checks just the method: `read_request` only
+        /// constructs `Complete` after finding the header
+        /// terminator, so re-checking it here would check the
+        /// boundary twice.
         fn is_complete_get(&self) -> bool {
             match self {
-                RequestRead::Complete(buf) => {
-                    buf.starts_with(b"GET ") && find_subslice(buf, b"\r\n\r\n").is_some()
-                }
+                RequestRead::Complete(buf) => buf.starts_with(b"GET "),
                 RequestRead::Partial(_) => false,
             }
         }
@@ -6274,7 +6300,9 @@ mod tests {
     /// unread and the recorded request incomplete. Shared by the
     /// one-shot and counting servers. The outcome says whether the
     /// read completed or stopped early on timeout, EOF or a read
-    /// error — callers that act on the request must check it.
+    /// error — only the retry fixture must check it, via
+    /// `is_complete_get`; the other fixtures answer on whatever
+    /// bytes arrived.
     fn read_request(stream: &mut std::net::TcpStream) -> RequestRead {
         use std::io::Read;
         let mut buf = Vec::new();
