@@ -372,7 +372,8 @@ pub(crate) fn same_entry(
 /// old file. Old entries are matched from the end, by normalized
 /// raw text, so a deleted or edited old entry never hides an added
 /// one — only a suffix identical to the old file's counts as old.
-/// Each span is `(separator_line, end_line)`, inclusive, covering the entry's
+/// A file absent from the old text (`None`) is all added. Each span
+/// is `(separator_line, end_line)`, inclusive, covering the entry's
 /// separator, header, and body.
 pub(crate) fn added_entry_spans(new_text: &str, old_text: Option<&str>) -> Vec<(usize, usize)> {
     let staged = parse_changes(new_text);
