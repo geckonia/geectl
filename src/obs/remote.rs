@@ -3161,7 +3161,12 @@ impl<'a> ObsClient<'a> {
     /// parent still fails loudly once the budget runs out instead of
     /// hanging. The PUT is idempotent, so a retry cannot duplicate
     /// anything. Callers pass the budget; [`ObsClient::create_package`]
-    /// passes 30 s.
+    /// passes 30 s. The budget governs retry admission, not
+    /// cancellation of an in-flight request: a retry is admitted
+    /// only when the full 500 ms delay still fits inside the
+    /// budget, and the deadline is re-checked on wake, so no PUT
+    /// starts past the deadline. Either way the original
+    /// not-found is returned.
     fn put_with_registration_retry(
         &self,
         url: &str,
@@ -3169,20 +3174,33 @@ impl<'a> ObsClient<'a> {
         budget: std::time::Duration,
     ) -> Result<String, GeectlError> {
         let deadline = std::time::Instant::now() + budget;
+        let delay = std::time::Duration::from_millis(500);
         let mut probe = 0;
         loop {
             match self.http.put(url, body, &self.credentials) {
                 Ok(body) => return Ok(body),
-                Err(err)
-                    if err.kind() == ErrorKind::NotFound
-                        && std::time::Instant::now() < deadline =>
-                {
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // Retry admission: only sleep when the full
+                    // delay still fits inside the budget, so the
+                    // next PUT cannot start past the deadline, and
+                    // re-check the deadline on wake, so a delayed
+                    // wake cannot start one past it either. Either
+                    // refusal returns the original not-found.
+                    let fits = deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .is_some_and(|remaining| remaining > delay);
+                    if !fits {
+                        return Err(err);
+                    }
+                    std::thread::sleep(delay);
+                    if std::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
                     probe += 1;
                     self.debug.emit(&format!(
                         "retry: create_package registration probe {probe}/{}: still not found",
                         Self::format_budget(budget)
                     ));
-                    std::thread::sleep(std::time::Duration::from_millis(500));
                 }
                 Err(err) => return Err(err),
             }
@@ -12558,13 +12576,14 @@ mod tests {
 
     #[test]
     fn create_package_persistent_not_found_surfaces_after_the_budget() {
-        // A genuinely missing project still fails loudly once the
-        // budget runs out: with a 400 ms budget the helper tries
-        // twice (the first failure, one 500 ms sleep, the second
-        // failure past the deadline) and returns the not-found
-        // instead of hanging. The production budget is 30 s, passed
-        // by create_package; the helper takes the budget so this
-        // test does not have to wait it out.
+        // A genuinely missing project still fails loudly instead of
+        // hanging: with a 400 ms budget the full 500 ms delay never
+        // fits inside it, so no retry is admitted and the helper
+        // returns the original not-found after one PUT — the old
+        // code slept and started the second PUT past the deadline
+        // after a delayed wake. The production budget is 30 s,
+        // passed by create_package; the helper takes the budget so
+        // this test does not have to wait it out.
         let http = FakeHttp::new().with_put_error_sequence(
             "https://api.opensuse.org/source/home:alice/foo/_meta",
             &[
@@ -12582,6 +12601,33 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(http.put_calls().len(), 1);
+    }
+
+    #[test]
+    fn create_package_registration_retry_keeps_retrying_while_registration_catches_up() {
+        // A retry admitted inside the budget still runs: with a
+        // 1000 ms budget the first not-found leaves room for the
+        // full 500 ms delay, so the helper sleeps and the second
+        // PUT succeeds once registration has caught up.
+        let http = FakeHttp::new()
+            .with_put_error_sequence(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &[ErrorKind::NotFound],
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<status code=\"ok\" />",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let body = client
+            .put_with_registration_retry(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\" />",
+                std::time::Duration::from_millis(1000),
+            )
+            .expect("the admitted retry succeeds");
+        assert_eq!(body, "<status code=\"ok\" />");
         assert_eq!(http.put_calls().len(), 2);
     }
 
