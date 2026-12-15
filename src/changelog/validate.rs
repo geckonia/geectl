@@ -25,8 +25,8 @@
 use super::files::needs_no_source_line;
 use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
-    added_parsed_spans, normalize_changes_content, parse_changes, same_entry, ChangesFile, Entry,
-    ARCHIVE_SUFFIXES, SEPARATOR_LEN,
+    added_parsed_spans, normalize_changes_content, parse_borrowed, same_entry, Entry,
+    ParsedChanges, ARCHIVE_SUFFIXES, SEPARATOR_LEN,
 };
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
@@ -691,12 +691,12 @@ impl Default for ValidateOptions<'_> {
     }
 }
 
-struct Parsed {
+struct Parsed<'a> {
     specs: BTreeMap<String, SpecInfo>,
-    changes: BTreeMap<String, ChangesFile>,
+    changes: BTreeMap<String, ParsedChanges<'a>>,
 }
 
-impl Parsed {
+impl Parsed<'_> {
     /// The spec paired with a `.changes` file, matched by stem
     /// case-insensitively: `FOO.CHANGES` pairs with `foo.spec`,
     /// as the collection already does. The returned name is the
@@ -712,7 +712,7 @@ impl Parsed {
     /// The `.changes` file paired with a local one, matched by
     /// stem case-insensitively: `FOO.CHANGES` pairs with
     /// `foo.changes`.
-    fn changes_for(&self, changes_name: &str) -> Option<&ChangesFile> {
+    fn changes_for(&self, changes_name: &str) -> Option<&ParsedChanges<'_>> {
         let wanted = stem(changes_name, ".changes");
         self.changes
             .iter()
@@ -721,14 +721,14 @@ impl Parsed {
     }
 }
 
-fn parse_snapshot(snapshot: &PackageSnapshot) -> Parsed {
+fn parse_snapshot(snapshot: &PackageSnapshot) -> Parsed<'_> {
     let mut specs = BTreeMap::new();
     let mut changes = BTreeMap::new();
     for name in snapshot.spec_names() {
         specs.insert(name.to_string(), parse_spec(&snapshot.files[name]));
     }
     for name in snapshot.changes_names() {
-        changes.insert(name.to_string(), parse_changes(&snapshot.files[name]));
+        changes.insert(name.to_string(), parse_borrowed(&snapshot.files[name]));
     }
     Parsed { specs, changes }
 }
@@ -844,19 +844,19 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
 }
 
 /// The newest entry of a `.changes` file, if it has one.
-fn newest_entry(file: &ChangesFile) -> Option<&Entry> {
+fn newest_entry<'a>(file: &'a ParsedChanges<'_>) -> Option<&'a Entry> {
     file.entries.first()
 }
 
-fn newest_timestamp(file: &ChangesFile) -> Option<i64> {
+fn newest_timestamp(file: &ParsedChanges<'_>) -> Option<i64> {
     newest_entry(file).and_then(|e| e.header.as_ref().map(|h| h.timestamp))
 }
 
 pub(crate) struct PreparedValidation<'a> {
     local: &'a PackageSnapshot,
     target: Option<&'a PackageSnapshot>,
-    parsed: Parsed,
-    target_parsed: Option<Parsed>,
+    parsed: Parsed<'a>,
+    target_parsed: Option<Parsed<'a>>,
 }
 
 impl<'a> PreparedValidation<'a> {
@@ -1162,7 +1162,7 @@ pub(crate) fn validate_prepared(
 /// repair is the minimal edit to the old header (adding a missing
 /// ` - ` separator, and a time where the header carries none) — a
 /// sanctioned exception to leaving old entries alone.
-fn check_sequence(changes_name: &str, file: &ChangesFile, report: &mut ValidationReport) {
+fn check_sequence(changes_name: &str, file: &ParsedChanges<'_>, report: &mut ValidationReport) {
     let mut last_timestamp: Option<(i64, usize)> = None;
     for entry in &file.entries {
         match &entry.header {
@@ -1406,7 +1406,7 @@ const MAX_ENTRY_BODY_LINES: usize = 20;
 /// entry, which sits on the boundary and is checked.
 fn check_entry_format(
     changes_name: &str,
-    file: &ChangesFile,
+    file: &ParsedChanges<'_>,
     entries: usize,
     report: &mut ValidationReport,
 ) {
@@ -3015,7 +3015,7 @@ fn is_unfilled_slot(line: &str) -> bool {
 /// state, so the check sees what the file holds).
 fn check_file_ending(
     changes_name: &str,
-    file: &ChangesFile,
+    file: &ParsedChanges<'_>,
     text: &str,
     report: &mut ValidationReport,
 ) {
@@ -3888,8 +3888,8 @@ fn contains_word(lower: &str, word: &str) -> bool {
 struct ReleasePair<'a> {
     name: &'a str,
     spec_name: String,
-    file: &'a ChangesFile,
-    target_file: &'a ChangesFile,
+    file: &'a ParsedChanges<'a>,
+    target_file: &'a ParsedChanges<'a>,
     old: Option<&'a str>,
     new: Option<&'a str>,
 }
@@ -4022,8 +4022,8 @@ fn check_release_coverage(
 #[allow(clippy::too_many_arguments)]
 fn check_release_range(
     name: &str,
-    file: &ChangesFile,
-    target_file: &ChangesFile,
+    file: &ParsedChanges<'_>,
+    target_file: &ParsedChanges<'_>,
     old: &str,
     new: &str,
     releases: Option<&UpstreamReleases>,
