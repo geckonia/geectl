@@ -463,30 +463,24 @@ pub fn normalize_changes_content_checked(bytes: &[u8]) -> NormalizeReport {
         TextPreamble::Plain(bytes, guessed) => (bytes, guessed),
     };
     let trailing_newline = bytes.ends_with(b"\n");
-    let mut segments: Vec<&[u8]> = bytes.split(|&byte| byte == b'\n').collect();
-    if trailing_newline {
-        segments.pop();
-    }
     let mut had_undecodable_bytes = false;
-    let mut lines: Vec<String> = segments
-        .iter()
-        .map(|segment| {
-            let (text, had_errors) = match guessed {
-                Some(encoding) => decode_mixed(segment, encoding),
-                None => (String::from_utf8_lossy(segment).into_owned(), false),
-            };
-            had_undecodable_bytes |= had_errors;
-            trim_trailing_ascii_whitespace(&text).to_string()
-        })
-        .collect();
-    if !trailing_newline {
-        while lines.last().is_some_and(|line| line.is_empty()) {
-            lines.pop();
+    let mut out = String::with_capacity(bytes.len());
+    for (i, segment) in bytes.split(|&byte| byte == b'\n').enumerate() {
+        if i != 0 {
+            out.push('\n');
         }
+        let text = match guessed {
+            Some(encoding) => {
+                let (decoded, had_errors) = decode_mixed(segment, encoding);
+                had_undecodable_bytes |= had_errors;
+                std::borrow::Cow::Owned(decoded)
+            }
+            None => String::from_utf8_lossy(segment),
+        };
+        out.push_str(trim_trailing_ascii_whitespace(&text));
     }
-    let mut out = lines.join("\n");
-    if trailing_newline {
-        out.push('\n');
+    if !trailing_newline {
+        out.truncate(out.trim_end_matches('\n').len());
     }
     NormalizeReport {
         text: out,
@@ -720,6 +714,8 @@ mod tests {
         // A trailing line that trims to empty is dropped; the newline state is kept.
         assert_eq!(normalize_changes_content(b"a\n   "), "a");
         assert_eq!(normalize_changes_content(b"a\n\n   "), "a");
+        assert_eq!(normalize_changes_content(b"a\n \t\n  \n"), "a\n\n\n");
+        assert_eq!(normalize_changes_content(b"\n \t\nb  "), "\n\nb");
         // CRLF line endings normalize to LF.
         assert_eq!(normalize_changes_content(b"a\r\nb\r\n"), "a\nb\n");
         assert_eq!(normalize_changes_content(b"a\r\nb"), "a\nb");
