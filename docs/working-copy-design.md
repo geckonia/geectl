@@ -66,6 +66,13 @@ The old flat shapes are gone: `checkout` carried `base_rev`/`base_srcmd5`, `upda
 
 ## Commit protocol
 
+OBS preview and live commit check the link before `obs_commit_inputs`
+checks the upstream revision and conflicts and derives the initial file list.
+The preview describes the current index. In live mode `run_commit_gates`
+stages service outputs, reads the candidate and checks the final staged
+state. OBS publishes the returned file list; Git commits the index after
+checking the input snapshot under the commit lock.
+
 A plain file PUT is its own revision; `commitfilelist` finalizes the
 commit.
 

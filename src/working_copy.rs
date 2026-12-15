@@ -6365,19 +6365,15 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
     ))
 }
 
-/// The post-gate outputs of the shared commit gate pipeline:
-/// the staged set after the service gate staged its changes,
-/// and the snapshot of the commit's inputs on that final state.
+/// OBS publishes the validated file list; Git commits the checked index directly.
 #[derive(Debug)]
-struct GateOutputs {
+struct GateOutputs<T> {
+    candidate: T,
     staged_files: Vec<String>,
     commit_snapshot: CommitSnapshot,
 }
 
-/// The nothing-to-commit refusal: the staged set is empty, so
-/// there is nothing for the commit to send. One construction for
-/// the pre-pipeline check, the post-gate check, and the
-/// in-pipeline check alike.
+/// OBS can have an empty staged set before or after service execution.
 fn nothing_to_commit_error() -> GeectlError {
     GeectlError::new(
         ErrorKind::NothingToCommit,
@@ -6403,14 +6399,14 @@ fn nothing_to_commit_error() -> GeectlError {
 /// `git diff --cached` against HEAD — the two reads answer
 /// different questions, so they stay per-backend and only the
 /// pipeline around them is shared.
-fn run_commit_gates(
+fn run_commit_gates<T>(
     wc: &WorkingCopy,
     client: Option<&ObsClient>,
     config: &Config,
     skips: ServiceSkips,
     require_clean_worktree: bool,
-    mut read_staged: impl FnMut(&WorkingCopy) -> Result<Vec<String>, GeectlError>,
-) -> Result<GateOutputs, GeectlError> {
+    read_staged: impl FnOnce(&WorkingCopy) -> Result<(T, Vec<String>), GeectlError>,
+) -> Result<GateOutputs<T>, GeectlError> {
     // The worktree state before the service gate runs, when the
     // opt-in flag is set: the post-gate check compares the staged
     // set against it, so a gate-staged unstaged edit refuses
@@ -6425,7 +6421,7 @@ fn run_commit_gates(
         run_service_gate(client, config, &wc.root)?;
     }
     stage_gate_changes(wc, &snapshot)?;
-    let staged_files = read_staged(wc)?;
+    let (candidate, staged_files) = read_staged(wc)?;
     // The service gate may have emptied the commit set - a gate
     // that rewrites the only staged file back to base content
     // leaves nothing to commit, and that is reported before the
@@ -6452,6 +6448,7 @@ fn run_commit_gates(
     // stale.
     let commit_snapshot = snapshot_commit_inputs(wc, &staged_files)?;
     Ok(GateOutputs {
+        candidate,
         staged_files,
         commit_snapshot,
     })
@@ -7683,6 +7680,15 @@ fn refuse_git_link(wc: &WorkingCopy) -> Result<(), GeectlError> {
     Ok(())
 }
 
+fn obs_commit_inputs(
+    wc: &WorkingCopy,
+    client: &ObsClient,
+) -> Result<(Vec<CommitFileEntry>, Vec<String>), GeectlError> {
+    refuse_when_outdated_obs(wc, client)?;
+    refuse_on_conflicts(wc)?;
+    build_commit_entries(wc)
+}
+
 /// The dry-run plan for a commit: the files it would send, and the
 /// files it would delete (a staged deletion is sent by omission).
 /// A git-backed commit lists the staged files it would commit and
@@ -7704,16 +7710,12 @@ fn record_commit_plan(
     refuse_when_worktree_not_clean_with(&plan_state, require_clean_worktree)?;
     match wc.backend {
         Backend::Obs => {
-            // The outdated check live commit_obs runs first: the
-            // plan refuses a commit the live path would refuse.
             refuse_link_to_other_project(wc)?;
             // The outdated check reads the server, so the matched
             // client is required here — after the local refusals,
             // before the first request.
             let client = require_matched_obs_client(client, instance_base)?;
-            refuse_when_outdated_obs(wc, client)?;
-            refuse_on_conflicts(wc)?;
-            let (entries, files) = build_commit_entries(wc)?;
+            let (entries, files) = obs_commit_inputs(wc, client)?;
             let sent: std::collections::HashSet<&str> =
                 entries.iter().map(|entry| entry.name.as_str()).collect();
             for name in &files {
@@ -7838,38 +7840,22 @@ fn commit_obs(
     // The client must be the checkout's own instance before any
     // other check reads the server.
     wc.check_apiurl(&client.base)?;
-    // The upstream check: the checkout's base must equal the
-    // server's latest revision, else the commit would land on top
-    // of a revision the checkout never saw.
     refuse_link_to_other_project(wc)?;
-    refuse_when_outdated_obs(wc, client)?;
-    refuse_on_conflicts(wc)?;
-    let (_, committed_files) = build_commit_entries(wc)?;
+    let (_, committed_files) = obs_commit_inputs(wc, client)?;
     if committed_files.is_empty() {
         return Err(nothing_to_commit_error());
     }
-    // One gate pipeline for both backends (see run_commit_gates).
-    // The post-gate rebuild is the entries the commit sends, so
-    // the reader keeps them instead of rebuilding them after the
-    // pipeline returns.
-    let mut entries = None;
+    // Services can change the index; publish only the post-service candidate.
     let gates = run_commit_gates(
         wc,
         Some(client),
         config,
         skips,
         require_clean_worktree,
-        |wc| {
-            let (built, files) = build_commit_entries(wc)?;
-            entries = Some(built);
-            Ok(files)
-        },
+        build_commit_entries,
     )?;
     let committed_files = gates.staged_files;
-    if committed_files.is_empty() {
-        return Err(nothing_to_commit_error());
-    }
-    let mut entries = entries.expect("the gate reader always builds the entries");
+    let mut entries = gates.candidate;
     let snapshot = gates.commit_snapshot;
     let keeplink = index_has(wc, "_link")?;
     // One validate pass: learn what the server lacks and any sha256
@@ -8745,14 +8731,9 @@ fn commit_git(
     // synthesized commit. Unstaged worktree changes are not sent:
     // the commit sends the index state plus the local commits,
     // never the worktree.
-    let gates = run_commit_gates(
-        wc,
-        client,
-        config,
-        skips,
-        require_clean_worktree,
-        staged_files,
-    )?;
+    let gates = run_commit_gates(wc, client, config, skips, require_clean_worktree, |wc| {
+        Ok(((), staged_files(wc)?))
+    })?;
     let staged = gates.staged_files;
     let snapshot = gates.commit_snapshot;
     // The commit, the gate, and the push run under the
@@ -18615,7 +18596,7 @@ mod tests {
             &Config::default(),
             ServiceSkips::all(),
             true,
-            index_file_list,
+            |wc| Ok(((), index_file_list(wc)?)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18670,7 +18651,7 @@ mod tests {
             |wc| {
                 write_file(&dir.path, "foo.spec", "Name: foo\n");
                 git(&dir.path, "add", &["foo.spec"], &[]).unwrap();
-                index_file_list(wc)
+                Ok(((), index_file_list(wc)?))
             },
         )
         .unwrap_err();
