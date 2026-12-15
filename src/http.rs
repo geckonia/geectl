@@ -725,8 +725,8 @@ fn build_agent(
 /// exactly one response, so the recorded coding is unambiguous.
 /// Each transport resets the slot on creation, so the recording
 /// belongs to the response its transport carries (see
-/// `http_recording`): a proxy leg's recording and an earlier
-/// attempt's recording never reach the guard.
+/// `http_recording`): an earlier attempt's recording never reaches
+/// the guard.
 /// `slot` receives the recording; the caller reads it after the
 /// response arrives, before the guard runs.
 fn build_recording_agent(
@@ -796,6 +796,88 @@ impl UreqClient {
             timeout,
             proxy,
         })
+    }
+
+    /// The capped read against a caller-owned recording slot:
+    /// the agent is built fresh for this call, and the slot
+    /// receives the recording the caller reads after the
+    /// response arrives, before the guard runs. Tests hold
+    /// the slot to observe the recording across attempts —
+    /// the reset on the retry's transport creation is only
+    /// observable while the call runs (see
+    /// `ranged_retry_second_attempt_recording_governs`).
+    fn get_bytes_with_headers_on_slot(
+        &self,
+        url: &str,
+        credentials: &Credentials,
+        headers: &[(&str, &str)],
+        max_bytes: usize,
+        slot: Arc<Mutex<Option<OriginalCoding>>>,
+    ) -> Result<Vec<u8>, GeectlError> {
+        // A capped read asks for identity encoding, ranged or
+        // not: a compressed response would make `Content-Range`
+        // and the byte cap refer to the encoded bytes, not the
+        // file — and the `200` fallback requires identity on the
+        // response for either request shape. The encoding is
+        // forced, not merely suggested: a caller-provided
+        // `Accept-Encoding` is dropped, since the range check in
+        // `read_ranged_body` only holds on the identity
+        // representation — and the response side verifies it there
+        // (an origin that codes the response anyway is refused).
+        let mut ranged_headers: Vec<(&str, &str)> = headers.to_vec();
+        ranged_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Accept-Encoding"));
+        ranged_headers.push(("Accept-Encoding", "identity"));
+        // The capped read runs on a recording agent built fresh for
+        // this call: its connector captures the origin's
+        // `Content-Encoding` before ureq's transparent decoding
+        // strips it, so the guard can tell an ordinary unencoded
+        // chunked response from a transparently decoded one. The
+        // agent never pools a connection, so the recording is this
+        // response's alone; the slot is read after the response
+        // arrives, before the guard runs.
+        let agent = build_recording_agent(
+            self.timeout.connect,
+            self.timeout.read,
+            Some(self.timeout.total),
+            self.proxy.clone(),
+            None,
+            None,
+            Arc::clone(&slot),
+        );
+        self.get_with_body_on(
+            &agent,
+            url,
+            credentials,
+            None,
+            &ranged_headers,
+            false,
+            false,
+            |resp, _attempt| {
+                let original = slot.lock().unwrap().clone();
+                read_ranged_body(resp, max_bytes, original.as_ref())
+            },
+            Some(
+                &mut |status: u16, response_headers: &ureq::http::header::HeaderMap| {
+                    // A range-aware server answers an empty file with
+                    // 416 and `Content-Range: bytes */0`: the file
+                    // exists and is empty, not an invalid range. Any
+                    // other 416 stays an error (see `status_action`).
+                    if status != 416 {
+                        return None;
+                    }
+                    // The range must be a single unambiguous field:
+                    // a second Content-Range can describe a
+                    // different range than the first, so a
+                    // duplicated field confirms nothing.
+                    let empty = single_header(response_headers, "content-range")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_content_range)
+                        .is_some_and(|(range, total)| range.is_none() && total == 0);
+                    empty.then(Vec::new)
+                },
+            ),
+            ERROR_BODY_DIAGNOSTIC_CAP,
+        )
     }
 
     /// Attach the debug sink: HTTP attempts, retries, and endpoint
@@ -3156,70 +3238,14 @@ impl HttpClient for UreqClient {
                 format!("byte cap must be between 1 and {MAX_BODY_BYTES}"),
             ));
         }
-        // A capped read asks for identity encoding, ranged or
-        // not: a compressed response would make `Content-Range`
-        // and the byte cap refer to the encoded bytes, not the
-        // file — and the `200` fallback requires identity on the
-        // response for either request shape. The encoding is
-        // forced, not merely suggested: a caller-provided
-        // `Accept-Encoding` is dropped, since the range check in
-        // `read_ranged_body` only holds on the identity
-        // representation — and the response side verifies it there
-        // (an origin that codes the response anyway is refused).
-        let mut ranged_headers: Vec<(&str, &str)> = headers.to_vec();
-        ranged_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Accept-Encoding"));
-        ranged_headers.push(("Accept-Encoding", "identity"));
-        // The capped read runs on a recording agent built fresh for
-        // this call: its connector captures the origin's
-        // `Content-Encoding` before ureq's transparent decoding
-        // strips it, so the guard can tell an ordinary unencoded
-        // chunked response from a transparently decoded one. The
-        // agent never pools a connection, so the recording is this
-        // response's alone; the slot is read after the response
-        // arrives, before the guard runs.
-        let slot = Arc::new(Mutex::new(None));
-        let agent = build_recording_agent(
-            self.timeout.connect,
-            self.timeout.read,
-            Some(self.timeout.total),
-            self.proxy.clone(),
-            None,
-            None,
-            Arc::clone(&slot),
-        );
-        self.get_with_body_on(
-            &agent,
+        // The slot is fresh for this call, so the recording is
+        // this call's alone (see `get_bytes_with_headers_on_slot`).
+        self.get_bytes_with_headers_on_slot(
             url,
             credentials,
-            None,
-            &ranged_headers,
-            false,
-            false,
-            |resp, _attempt| {
-                let original = slot.lock().unwrap().clone();
-                read_ranged_body(resp, max_bytes, original.as_ref())
-            },
-            Some(
-                &mut |status: u16, response_headers: &ureq::http::header::HeaderMap| {
-                    // A range-aware server answers an empty file with
-                    // 416 and `Content-Range: bytes */0`: the file
-                    // exists and is empty, not an invalid range. Any
-                    // other 416 stays an error (see `status_action`).
-                    if status != 416 {
-                        return None;
-                    }
-                    // The range must be a single unambiguous field:
-                    // a second Content-Range can describe a
-                    // different range than the first, so a
-                    // duplicated field confirms nothing.
-                    let empty = single_header(response_headers, "content-range")
-                        .and_then(|value| value.to_str().ok())
-                        .and_then(parse_content_range)
-                        .is_some_and(|(range, total)| range.is_none() && total == 0);
-                    empty.then(Vec::new)
-                },
-            ),
-            ERROR_BODY_DIAGNOSTIC_CAP,
+            headers,
+            max_bytes,
+            Arc::new(Mutex::new(None)),
         )
     }
 
@@ -4644,6 +4670,130 @@ mod tests {
         );
         let (outcome, _) = ranged_read_raw(response, 5);
         assert_eq!(outcome.unwrap(), body);
+    }
+
+    #[test]
+    fn ranged_200_chunked_leading_blank_lines_reads() {
+        // The pinned HTTP parser skips blank lines before the
+        // status line, and the recorder now does too: an ordinary
+        // unencoded chunked response whose head starts with a
+        // blank line reads, instead of refusing for the blank
+        // line alone.
+        let body = b"hello";
+        let mut response = b"\r\n".to_vec();
+        response.extend_from_slice(&raw_chunked_response(
+            "200 OK",
+            &[("Transfer-Encoding", "chunked")],
+            body,
+        ));
+        let (outcome, _) = ranged_read_raw(response, 5);
+        assert_eq!(outcome.unwrap(), body);
+    }
+
+    #[test]
+    fn ranged_200_chunked_gzip_leading_blank_lines_is_a_server_error() {
+        // The accept side above must not become a blanket accept:
+        // a coded chunked response with leading blank lines is
+        // still refused on its recorded coding.
+        let mut response = b"\r\n".to_vec();
+        response.extend_from_slice(&raw_chunked_response(
+            "200 OK",
+            &[
+                ("Content-Encoding", "gzip"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            &GZIPPED_ABCDEFGH,
+        ));
+        let (outcome, _) = ranged_read_raw(response, 28);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_retry_second_attempt_recording_governs() {
+        // The first attempt records a gzip coding (a retryable
+        // 503 with a coded chunked body); the retry connects
+        // fresh and the second attempt's identity chunked response
+        // records as identity and reads — the guard for the second
+        // attempt sees the second attempt's recording, not the
+        // first's. The reset is observed server-side: after the
+        // server reads the second request, it captures the slot
+        // before writing the second response head, so the
+        // observation is synchronised with the server and no
+        // polling thread can miss the empty slot. A missing reset
+        // would carry the first attempt's gzip into the second
+        // attempt's recording instead. The second response also
+        // carries a leading blank line, so the retry and the
+        // blank-line skip are covered together, not only by
+        // composition.
+        let first = raw_chunked_response(
+            "503 Service Unavailable",
+            &[
+                ("Content-Encoding", "gzip"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            &GZIPPED_ABCDEFGH,
+        );
+        let body = b"hello";
+        let mut second = b"\r\n".to_vec();
+        second.extend_from_slice(&raw_chunked_response(
+            "200 OK",
+            &[("Transfer-Encoding", "chunked")],
+            body,
+        ));
+        let slot: Arc<Mutex<Option<OriginalCoding>>> = Arc::new(Mutex::new(None));
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let probe_slot = Arc::clone(&slot);
+        let probe_observations = Arc::clone(&observations);
+        let probe: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |n: usize| {
+            if n == 1 {
+                let state = probe_slot
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(|coding| coding.is_identity());
+                probe_observations.lock().unwrap().push(state);
+            }
+        });
+        let (port, count, shutdown, server) =
+            serve_attempt_responses(vec![first, second], Some(probe));
+        let url = format!("http://127.0.0.1:{port}/pkg.spec");
+        let client = UreqClient::new(Timeout::default()).unwrap();
+        let outcome = client.get_bytes_with_headers_on_slot(
+            &url,
+            &Credentials::None,
+            &[("Range", "bytes=0-4")],
+            5,
+            Arc::clone(&slot),
+        );
+        assert_eq!(outcome.unwrap(), body);
+        // The server's observation, taken after the second
+        // request was read and before the second head was
+        // written: the slot was empty, so the retry's transport
+        // creation reset the first attempt's gzip.
+        assert_eq!(
+            *observations.lock().unwrap(),
+            vec![None],
+            "the slot empties on the retry"
+        );
+        // The second attempt's identity persists in the slot
+        // after the call returns.
+        assert_eq!(
+            slot.lock()
+                .unwrap()
+                .clone()
+                .map(|coding| coding.is_identity()),
+            Some(true),
+            "the second attempt's identity records after the reset"
+        );
+        shutdown.store(true, Ordering::SeqCst);
+        server.join().expect("server thread");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -7879,6 +8029,87 @@ mod tests {
         (port, count, handle)
     }
 
+    /// A loopback server that answers each connection with the
+    /// next response in `responses`, in order, and counts the
+    /// connections: for retry-path tests, where the first attempt
+    /// must fail one way and the next attempt succeed another.
+    /// After reading each request, the server calls `probe` with
+    /// the connection index, before writing the response head —
+    /// a test that needs to observe shared client state at that
+    /// moment passes a probe that captures it there, synchronised
+    /// with the server instead of polling for it. The server
+    /// stops once the caller sets the returned shutdown flag —
+    /// signal it when the client call returns, instead of joining
+    /// out the idle timer. The server stays up past the longest
+    /// backoff gap (4 s) so a retrying client still finds it on
+    /// its last attempt, and the idle timer and deadline stay as
+    /// backstops for a caller that never signals.
+    fn serve_attempt_responses(
+        responses: Vec<Vec<u8>>,
+        probe: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count_clone = count.clone();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_clone = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            let mut last_request: Option<std::time::Instant> = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let n = count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        last_request = Some(std::time::Instant::now());
+                        let response = responses
+                            .get(n as usize)
+                            .cloned()
+                            .unwrap_or_else(|| responses.last().cloned().unwrap_or_default());
+                        let probe = probe.clone();
+                        std::thread::spawn(move || {
+                            let mut stream = stream;
+                            use std::io::Write;
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                            let _ = read_request(&mut stream);
+                            if let Some(probe) = probe {
+                                probe(n as usize);
+                            }
+                            let _ = stream.write_all(&response);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if shutdown_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Some(last) = last_request {
+                            // Past the longest backoff gap (4 s) with
+                            // margin: the client may still be
+                            // sleeping before its last attempt.
+                            if last.elapsed() > std::time::Duration::from_secs(8) {
+                                break;
+                            }
+                        }
+                        if std::time::Instant::now() > deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, count, shutdown, handle)
+    }
+
     #[test]
     fn post_is_never_retried() {
         // A 500 must come back as a ServerError after exactly ONE
@@ -8968,6 +9199,18 @@ mod tests {
 
     impl ConnectProxyServer {
         fn serve(body: &'static str) -> Self {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            Self::serve_raw(response.into_bytes())
+        }
+
+        /// Answer the tunneled request with raw `response` bytes:
+        /// for responses the plain `serve` cannot express, such as
+        /// a chunked body.
+        fn serve_raw(response: Vec<u8>) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy server");
             listener.set_nonblocking(true).expect("nonblocking");
             let port = listener.local_addr().expect("local addr").port();
@@ -8994,12 +9237,7 @@ mod tests {
                 let _ = stream.flush();
                 let tunneled = read_request(&mut stream);
                 let tunneled = String::from_utf8_lossy(&tunneled).into_owned();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&response);
                 Some((connect, tunneled))
             });
             ConnectProxyServer { port, handle }
@@ -9034,6 +9272,89 @@ mod tests {
         assert!(
             connect.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"),
             "CONNECT lacks proxy credentials: {connect}"
+        );
+        assert!(
+            tunneled.starts_with("GET /test "),
+            "unexpected tunneled request: {tunneled}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_chunked_identity_through_connect_proxy_reads() {
+        // The proxy's `200 Connection Established` never reaches
+        // the recorder — the inner connector consumes it during
+        // the handshake — so the origin's identity chunked
+        // response records as identity and reads.
+        let body = b"hello";
+        let response = raw_chunked_response("200 OK", &[("Transfer-Encoding", "chunked")], body);
+        let proxy = ConnectProxyServer::serve_raw(response);
+        let proxy_url = format!("http://127.0.0.1:{}", proxy.port);
+        let client = UreqClient::with_auth_and_proxy(
+            Timeout::default(),
+            None,
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+        )
+        .unwrap();
+        let outcome = client.get_bytes_with_headers(
+            "http://example.com/test",
+            &Credentials::None,
+            &[("Range", "bytes=0-4")],
+            5,
+        );
+        assert_eq!(outcome.unwrap(), body);
+        let (connect, tunneled) = proxy.requests().expect("requests reached the proxy");
+        assert!(
+            connect.starts_with("CONNECT example.com:80 "),
+            "unexpected CONNECT line: {connect}"
+        );
+        assert!(
+            tunneled.starts_with("GET /test "),
+            "unexpected tunneled request: {tunneled}"
+        );
+    }
+
+    #[test]
+    fn ranged_200_chunked_gzip_through_connect_proxy_is_a_server_error() {
+        // The load-bearing side: had the recorder seen the
+        // proxy's `200` first, it would have stopped with the
+        // proxy's identity coding and the origin's gzip coding
+        // would never record — the coded chunked body would read
+        // as the file. The origin's gzip records instead, and the
+        // guard refuses.
+        let response = raw_chunked_response(
+            "200 OK",
+            &[
+                ("Content-Encoding", "gzip"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            &GZIPPED_ABCDEFGH,
+        );
+        let proxy = ConnectProxyServer::serve_raw(response);
+        let proxy_url = format!("http://127.0.0.1:{}", proxy.port);
+        let client = UreqClient::with_auth_and_proxy(
+            Timeout::default(),
+            None,
+            Some(ureq::Proxy::new(&proxy_url).unwrap()),
+        )
+        .unwrap();
+        let err = client
+            .get_bytes_with_headers(
+                "http://example.com/test",
+                &Credentials::None,
+                &[("Range", "bytes=0-4")],
+                28,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string()
+                .contains("does not establish identity encoding"),
+            "refusal names the identity proof: {err}"
+        );
+        let (connect, tunneled) = proxy.requests().expect("requests reached the proxy");
+        assert!(
+            connect.starts_with("CONNECT example.com:80 "),
+            "unexpected CONNECT line: {connect}"
         );
         assert!(
             tunneled.starts_with("GET /test "),

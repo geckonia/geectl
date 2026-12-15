@@ -15,8 +15,9 @@
 //! in a `RecordingTransport` that pumps bytes between ureq's
 //! buffers and the inner transport's buffers and feeds the response
 //! head to a `ResponseHeadRecorder`. The recorder parses the head
-//! (status line plus headers) as it arrives, skips interim `1xx`
-//! heads, and publishes the final head's `Content-Encoding`
+//! (status line plus headers) as it arrives, skips leading blank
+//! lines (as the pinned HTTP parser does) and interim `1xx` heads,
+//! and publishes the final head's `Content-Encoding`
 //! declaration into a shared slot. The pump never modifies,
 //! reorders, or drops a byte: it only copies — the recorded bytes
 //! are the bytes ureq parses.
@@ -26,12 +27,14 @@
 //! read and never pools a connection (`max_idle_connections(0)`),
 //! so each transport sees exactly one response. The slot is reset
 //! whenever a transport is created, so a recording belongs to the
-//! response its transport carries and no other: a CONNECT proxy's
-//! `200` (recorded by the proxy leg's transport) is wiped when the
-//! origin leg's transport is created, and an earlier retry
+//! response its transport carries and no other: an earlier retry
 //! attempt's coding is wiped when the next attempt connects — a
 //! response whose head never records leaves the slot empty rather
-//! than inheriting another response's coding. A missing recording
+//! than inheriting another response's coding. A CONNECT proxy's
+//! `200` never reaches the recorder at all: the inner connector
+//! consumes it during the CONNECT handshake, before the recording
+//! transport wraps the tunnel, so the slot can only ever hold the
+//! origin head's coding. A missing recording
 //! — the head never completed, the head was malformed, or the read
 //! did not go through a recording agent — means the guard falls
 //! back to the headers it sees, which refuse a chunked response
@@ -155,19 +158,34 @@ enum Head {
 /// The end of the first complete response head in `buf` — just
 /// past its terminating empty line — or `None` when no complete
 /// head is present yet. A line ends at `\n`, with an optional
-/// `\r` before it; an empty line ends the head. This matches the
-/// lenient line endings httparse accepts, so a server that ends
-/// its lines with bare `\n` is recorded rather than refused for
-/// its line endings alone.
+/// `\r` before it; an empty line ends the head. Leading empty
+/// lines are skipped, as httparse skips blank lines before the
+/// status line (`skip_empty_lines` in the pinned httparse
+/// 1.10.1): a head that starts with blank lines is recorded,
+/// not refused for the blanks alone. Only truly empty lines are
+/// skipped — a line of spaces is not empty, and httparse rejects
+/// it as part of the status line. This matches the lenient line
+/// endings httparse accepts, so a server that ends its lines with
+/// bare `\n` is recorded rather than refused for its line
+/// endings alone.
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     let mut start = 0;
+    // Whether a non-empty line (the status line) has been seen:
+    // an empty line ends the head only after it.
+    let mut seen_status = false;
     loop {
         let nl = buf[start..].iter().position(|&b| b == b'\n')?;
         let line_end = start + nl;
         let line = &buf[start..line_end];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
-            return Some(line_end + 1);
+            if seen_status {
+                return Some(line_end + 1);
+            }
+            // A leading empty line: skipped, as httparse skips
+            // blank lines before the status line.
+        } else {
+            seen_status = true;
         }
         start = line_end + 1;
     }
@@ -179,10 +197,18 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 /// value, and it is not identity.
 fn parse_head(head: &[u8]) -> Head {
     let mut lines = head.split(|&b| b == b'\n');
-    let Some(status) = lines.next() else {
-        return Head::Malformed;
+    // Skip the leading empty lines the head end allows before the
+    // status line, matching httparse: a head that starts with
+    // blank lines still parses.
+    let status = loop {
+        let Some(line) = lines.next() else {
+            return Head::Malformed;
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.is_empty() {
+            break line;
+        }
     };
-    let status = status.strip_suffix(b"\r").unwrap_or(status);
     let Some(code) = parse_status_code(status) else {
         return Head::Malformed;
     };
@@ -256,9 +282,9 @@ fn trim_header_value(value: &[u8]) -> &[u8] {
 /// moment the final head completes — before ureq returns the
 /// response — so the guard reads it after the response arrives.
 /// Creating the transport resets the shared slot, so the recording
-/// it publishes belongs to the response this transport carries: a
-/// CONNECT proxy leg's recording and any earlier attempt's
-/// recording are wiped before this transport's head is read.
+/// it publishes belongs to the response this transport carries:
+/// any earlier attempt's recording is wiped before this
+/// transport's head is read.
 #[derive(Debug)]
 pub struct RecordingTransport {
     inner: Box<dyn Transport>,
@@ -276,15 +302,15 @@ impl RecordingTransport {
     ) -> Self {
         // A new transport starts a new recording context: the slot
         // must not carry another response's coding into this
-        // response's guard read. The CONNECT proxy leg's transport
-        // is created first and records the proxy's `200`; the
-        // origin leg's transport is created after the tunnel is
-        // established, so this reset wipes the proxy's coding
-        // before the origin head is recorded. Likewise a retry
-        // attempt's transport wipes the previous attempt's coding.
-        // A response whose head never records then leaves the slot
-        // empty — the conservative fallback — instead of inheriting
-        // a coding that belongs to another response.
+        // response's guard read. A retry attempt's transport wipes
+        // the previous attempt's coding before the new head is
+        // recorded. (A CONNECT proxy's `200` needs no wiping: the
+        // inner connector consumes it during the handshake,
+        // before this transport wraps the tunnel, so it never
+        // reaches the recorder.) A response whose head never
+        // records then leaves the slot empty — the conservative
+        // fallback — instead of inheriting a coding that belongs
+        // to another response.
         *slot.lock().unwrap() = None;
         Self {
             inner,
@@ -536,6 +562,74 @@ mod tests {
     }
 
     #[test]
+    fn leading_blank_lines_before_status_line_record() {
+        // httparse skips blank lines before the status line, so
+        // the recorder must too: a response whose head starts with
+        // blank lines still records its coding.
+        let coding = recorded(b"\r\n\r\nHTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n")
+            .expect("a head with leading blank lines records");
+        assert!(!coding.is_identity());
+        let coding = recorded(b"\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .expect("a head with one leading blank line records");
+        assert!(coding.is_identity());
+    }
+
+    #[test]
+    fn leading_lf_only_blank_lines_before_status_line_record() {
+        let coding =
+            recorded(b"\n\nHTTP/1.1 200 OK\n\n").expect("a head with leading blank lines records");
+        assert!(coding.is_identity());
+    }
+
+    #[test]
+    fn leading_blank_lines_split_across_feeds_record() {
+        // The blanks arrive before the status line, in separate
+        // feeds: no complete head exists until the status line
+        // and headers arrive.
+        let mut recorder = ResponseHeadRecorder::new();
+        assert_eq!(recorder.feed(b"\r\n"), None);
+        assert_eq!(recorder.feed(b"\r\nHTTP/1.1 200 OK\r\n"), None);
+        let coding = recorder
+            .feed(b"Content-Encoding: gzip\r\n\r\n")
+            .expect("the head completes");
+        assert!(!coding.is_identity());
+    }
+
+    #[test]
+    fn leading_blank_lines_before_interim_head_record() {
+        // Blanks precede the interim head as well as the final
+        // one: the interim head is skipped and the final head's
+        // coding records.
+        let coding = recorded(
+            b"\r\nHTTP/1.1 100 Continue\r\n\r\n\r\nHTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n",
+        )
+        .expect("the final head records");
+        assert!(!coding.is_identity());
+    }
+
+    #[test]
+    fn blank_lines_alone_do_not_complete_the_head() {
+        // Blank lines with no status line yet are not a head: the
+        // recorder keeps waiting, and the head records once the
+        // status line arrives.
+        let mut recorder = ResponseHeadRecorder::new();
+        assert_eq!(recorder.feed(b"\r\n\r\n"), None);
+        let coding = recorder
+            .feed(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n")
+            .expect("the head completes after the blanks");
+        assert!(!coding.is_identity());
+    }
+
+    #[test]
+    fn whitespace_only_line_before_status_line_is_malformed() {
+        // httparse skips only empty lines before the status line:
+        // a line of spaces is not empty, so the head is malformed
+        // and records nothing.
+        assert_eq!(recorded(b" \r\nHTTP/1.1 200 OK\r\n\r\n"), None);
+        assert_eq!(recorded(b"\t\r\nHTTP/1.1 200 OK\r\n\r\n"), None);
+    }
+
+    #[test]
     fn lf_only_line_endings_parse() {
         let coding = recorded(b"HTTP/1.1 200 OK\nContent-Encoding: gzip\n\n")
             .expect("a complete head records");
@@ -615,38 +709,6 @@ mod tests {
         let (stub, _) = StubTransport::with_input(b"");
         let _transport = RecordingTransport::new(Box::new(stub), Arc::clone(&slot), 64, 64);
         assert_eq!(*slot.lock().unwrap(), None);
-    }
-
-    #[test]
-    fn proxy_leg_recording_does_not_survive_the_origin_transport() {
-        // The CONNECT tunnel in miniature: the proxy leg's
-        // transport records the proxy's `200` (no coding — reads
-        // as identity), then the origin leg's transport is
-        // created, which must wipe it; the origin head (gzip)
-        // then records as the origin's coding, not the proxy's.
-        let slot: Arc<Mutex<Option<OriginalCoding>>> = Arc::new(Mutex::new(None));
-        let (stub, _) = StubTransport::with_input(b"HTTP/1.1 200 OK\r\n\r\n");
-        let mut proxy = RecordingTransport::new(Box::new(stub), Arc::clone(&slot), 64, 64);
-        proxy.await_input(NextTimeout::default()).unwrap();
-        assert!(
-            slot.lock().unwrap().as_ref().unwrap().is_identity(),
-            "the proxy 200 records as identity"
-        );
-        let (stub, _) =
-            StubTransport::with_input(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n");
-        let mut origin = RecordingTransport::new(Box::new(stub), Arc::clone(&slot), 64, 64);
-        // The origin transport's creation wiped the proxy's coding.
-        assert_eq!(*slot.lock().unwrap(), None);
-        origin.await_input(NextTimeout::default()).unwrap();
-        let coding = slot
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the origin head records");
-        assert!(
-            !coding.is_identity(),
-            "the slot holds the origin coding, not the proxy's"
-        );
     }
 
     #[test]
