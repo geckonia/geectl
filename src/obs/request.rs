@@ -6024,8 +6024,8 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
         basic_credentials, payload, search_without_states, warnings_search_url,
-        with_filing_spec_versions, FakeHttp, FILING_CHANGES_BASE, FILING_CHANGES_NEW,
-        FILING_CHANGES_NEW_DEP,
+        with_filing_spec_versions, ControllableRetryClock, FakeHttp, FILING_CHANGES_BASE,
+        FILING_CHANGES_NEW, FILING_CHANGES_NEW_DEP,
     };
 
     #[test]
@@ -12401,6 +12401,101 @@ description</description>
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert_eq!(http.post_calls().len(), 1);
         assert_eq!(http.get_calls().len(), 1);
+    }
+
+    #[test]
+    fn change_state_admitted_delay_waking_past_deadline_returns_original_error_without_reissue() {
+        // An admitted 500 ms delay that wakes at or past the deadline
+        // must keep the original error, send no second POST, and emit
+        // no retry decision. The controllable clock sleeps 500 ms
+        // plus a 1 ms overshoot, so the admitted delay wakes exactly
+        // at the 501 ms deadline — the shape the real clock reaches
+        // only via OS sleep overshoot. No real time passes, so the
+        // wake path is pinned by what the clock slept and by the
+        // missing decision line, not by elapsed time: a pre-sleep
+        // refusal sleeps nothing, and a wake before the deadline
+        // emits the decision and re-issues.
+        let (debug, lines) = Debug::captured(true, false);
+        let http = FakeHttp::new().with_post_error_sequence(
+            "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+            &[
+                ErrorKind::ServerError,
+                ErrorKind::ServerError,
+                ErrorKind::ServerError,
+            ],
+        );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(
+            std::time::Duration::from_millis(1),
+        ));
+        let obs = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_debug(debug)
+            .with_retry_clock(clock.clone());
+        let err = obs
+            .post_changestate_with_retry(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "looks good",
+                42,
+                RequestState::Accepted,
+                std::time::Duration::from_millis(501),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_millis(500));
+        let got: Vec<String> = lines.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            ["retry: change_state request 42 probe 1/501ms: state unknown".to_string()]
+        );
+    }
+
+    #[test]
+    fn change_state_admitted_delay_waking_before_deadline_reissues_then_refuses() {
+        // The same admitted 500 ms delay with a clock that sleeps
+        // exactly 500 ms wakes strictly inside the 501 ms budget, so
+        // the retry emits the decision and re-issues — and the second
+        // failure then refuses, because only 1 ms of budget is left.
+        // The pair pins both wake outcomes: past the deadline the
+        // original error returns with no second POST, before it the
+        // retry re-issues once.
+        let (debug, lines) = Debug::captured(true, false);
+        let http = FakeHttp::new().with_post_error_sequence(
+            "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+            &[
+                ErrorKind::ServerError,
+                ErrorKind::ServerError,
+                ErrorKind::ServerError,
+            ],
+        );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let obs = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_debug(debug)
+            .with_retry_clock(clock.clone());
+        let err = obs
+            .post_changestate_with_retry(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "looks good",
+                42,
+                RequestState::Accepted,
+                std::time::Duration::from_millis(501),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_millis(500));
+        let got: Vec<String> = lines.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            [
+                "retry: change_state request 42 probe 1/501ms: state unknown".to_string(),
+                "decision: request 42 state unknown, re-issuing accepted".to_string(),
+                "retry: change_state request 42 probe 2/501ms: state unknown".to_string(),
+            ]
+        );
     }
 
     #[test]
