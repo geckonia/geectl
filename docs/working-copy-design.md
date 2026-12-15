@@ -123,7 +123,9 @@ returns once the push lands, without polling. The gate is the
 pull-request identity, not the scmsync URL: a checkout recorded before
 `scmsync-url` existed is still OBS/scmsync-backed, and its commit
 polls. The synthesized commit is authored `geectl <geectl@localhost>` — the identity is passed
-per-invocation, never written into the checkout's config — and is pushed as such. The push authenticates with the configured Gitea
+per-invocation, never written into the checkout's config — and is pushed as such. A plain `git commit`
+in a fresh checkout has no identity to inherit: the checkout's config names no author, so git fails
+loudly unless the user configured one. The push authenticates with the configured Gitea
 token, scoped to the Gitea instance the same way as the clone.
 Before the push, `commit` runs the pre-push sanity checks (see "Pre-push sanity checks"): a failed check blocks the push.
 
