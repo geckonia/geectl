@@ -275,22 +275,7 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
             ),
         ));
     }
-    let (success, stdout, stderr) = record_git_status(
-        dir,
-        "config",
-        &["--local", "--null", "--get-regexp", r"^geectl\.[^.]+$"],
-    )?;
-    if !success && !stderr.trim().is_empty() {
-        return Err(git_error("config", stderr.as_bytes()));
-    }
-    // Like --get, keep the last value; only NUL separates records.
-    let mut config = std::collections::HashMap::new();
-    for entry in stdout.split_terminator('\0') {
-        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        if let Some(key) = key.strip_prefix("geectl.") {
-            config.insert(key, value.trim_end_matches('\n'));
-        }
-    }
+    let config = git_config_read_all(dir)?;
     let get = |key: &str| config.get(key).map(|value| (*value).to_owned());
     let values = CONFIG_KEYS.map(get);
     let missing = values.iter().filter(|value| value.is_none()).count();
@@ -435,6 +420,38 @@ pub(crate) fn root_message(dir: &Path, root: &str) -> Result<String, GeectlError
     record_git(dir, "log", &["-1", "--format=%B", root])
 }
 
+/// Read every `geectl.*` config key in one `git config` call:
+/// the NUL-delimited `--get-regexp` output as a map. Like
+/// `--get`, the last value wins when a key is set more than
+/// once, and only NUL separates records, so a value carrying
+/// newlines cannot inject a key. A stderr on failure means the
+/// config itself is broken, and that is an error — the same rule
+/// as `git_config_get`. `--get-regexp` succeeds when any key
+/// matches, so a missing key is simply absent from the map,
+/// never a Git error — even when the invocation writes trace
+/// output to stderr.
+fn git_config_read_all(
+    dir: &Path,
+) -> Result<std::collections::HashMap<String, String>, GeectlError> {
+    let (success, stdout, stderr) = record_git_status(
+        dir,
+        "config",
+        &["--local", "--null", "--get-regexp", r"^geectl\.[^.]+$"],
+    )?;
+    if !success && !stderr.trim().is_empty() {
+        return Err(git_error("config", stderr.as_bytes()));
+    }
+    // Like --get, keep the last value; only NUL separates records.
+    let mut config = std::collections::HashMap::new();
+    for entry in stdout.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if let Some(key) = key.strip_prefix("geectl.") {
+            config.insert(key.to_owned(), value.trim_end_matches('\n').to_owned());
+        }
+    }
+    Ok(config)
+}
+
 /// Read one `geectl.*` config key. `Ok(None)` when the key is not
 /// set (a missing key is silent on stderr); a stderr on failure
 /// means the config itself is broken, and that is an error.
@@ -455,31 +472,13 @@ pub(crate) fn git_config_get(dir: &Path, key: &str) -> Result<Option<String>, Ge
 
 /// Read several `geectl.*` config keys in one `git config` call:
 /// one entry per requested key, in order, `None` for a missing
-/// key. Like `--get`, the last value wins when a key is set more
-/// than once, and only NUL separates records, so a value carrying
-/// newlines cannot inject a key. A stderr on failure means the
-/// config itself is broken, and that is an error — the same rule
-/// as `git_config_get`.
+/// key. The read goes through the shared record reader, so the
+/// three provenance keys cost one invocation, not three.
 pub(crate) fn git_config_get_many<const N: usize>(
     dir: &Path,
     keys: [&str; N],
 ) -> Result<[Option<String>; N], GeectlError> {
-    let (success, stdout, stderr) = record_git_status(
-        dir,
-        "config",
-        &["--local", "--null", "--get-regexp", r"^geectl\.[^.]+$"],
-    )?;
-    if !success && !stderr.trim().is_empty() {
-        return Err(git_error("config", stderr.as_bytes()));
-    }
-    // Like --get, keep the last value; only NUL separates records.
-    let mut config = std::collections::HashMap::new();
-    for entry in stdout.split_terminator('\0') {
-        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-        if let Some(key) = key.strip_prefix("geectl.") {
-            config.insert(key, value.trim_end_matches('\n'));
-        }
-    }
+    let config = git_config_read_all(dir)?;
     Ok(keys.map(|key| config.get(key).map(|value| (*value).to_owned())))
 }
 

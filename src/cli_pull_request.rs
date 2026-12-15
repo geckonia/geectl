@@ -3575,7 +3575,8 @@ mod tests {
     use crate::http::HttpClient;
     use crate::local_build::RootMarker;
     use crate::obs::test_support::{
-        basic_credentials, FakeHttp, RestoreVar, TestTempDir, HOME_ENV_LOCK, OBS_ENV_LOCK,
+        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, TestTempDir,
+        HOME_ENV_LOCK, OBS_ENV_LOCK,
     };
     use crate::obs::{
         parse_request, BuildResult, BuildResults, BuildVerdict, FreshnessOutcome,
@@ -5596,6 +5597,182 @@ mod tests {
         assert_eq!(
             working_copy::submitted_pull_request(&wc.root).unwrap(),
             Some(reference)
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_a_handle_without_provenance_under_git_trace() {
+        run_test_in_subprocess(
+            "cli_pull_request::tests::cleanup_with_gitea_refuses_a_handle_without_provenance_under_git_trace_subprocess_helper",
+            &[("GIT_TRACE", "1"), ("GEectl_GUARD_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `cleanup_with_gitea_refuses_a_handle_without_provenance_under_git_trace`:
+    /// GIT_TRACE is process state, and setting it in-process would
+    /// change what other tests in the shared process read from a
+    /// missing-key `--get`. Run directly it does nothing.
+    #[test]
+    fn cleanup_with_gitea_refuses_a_handle_without_provenance_under_git_trace_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, wc) = git_parts_checkout(None);
+        let reference = cleanup_gitea_reference();
+        let root = wc.root.clone();
+        // A raw `git` runner for the setup and the direct
+        // `--get` / `--get-regexp` contrast below: the library
+        // helpers refuse a missing key under trace stderr, so
+        // the fixture is written with plain config sets.
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&root)
+                .env("GIT_TRACE", "1")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        for (key, value) in [
+            ("geectl.submitted-pull-request", "gitea:openSUSE/geectl#122"),
+            (
+                "geectl.submitted-pull-request-source",
+                "scarabeus_iv/foo@change-review-state",
+            ),
+            ("geectl.submitted-pull-request-base", "openSUSE/geectl@main"),
+            (
+                "geectl.submitted-pull-request-instance",
+                "https://src.opensuse.org",
+            ),
+        ] {
+            assert!(
+                git(&["config", "--local", key, value]).status.success(),
+                "setting {key} must succeed"
+            );
+        }
+        // The three provenance keys are read in one invocation:
+        // a logging `git` shim on PATH counts the calls the
+        // library makes, and the read returns the recorded values.
+        let shim_dir = tempfile::tempdir().unwrap();
+        let log = shim_dir.path().join("git-calls.log");
+        std::fs::write(&log, "").unwrap();
+        let real_git = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let real_git = real_git.trim().to_string();
+        let shim = shim_dir.path().join("git");
+        std::fs::write(
+            &shim,
+            format!("#!/bin/sh\necho \"$@\" >> \"$GIT_CALL_LOG\"\nexec {real_git} \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("GIT_CALL_LOG", &log);
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var(
+            "PATH",
+            format!("{}:{old_path}", shim_dir.path().to_string_lossy()),
+        );
+        let provenance = working_copy::submitted_pull_request_provenance(&root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(provenance.source_repo, "scarabeus_iv/foo");
+        assert_eq!(provenance.source_branch, "change-review-state");
+        assert_eq!(provenance.base_repo, "openSUSE/geectl");
+        assert_eq!(provenance.base_branch, "main");
+        assert_eq!(provenance.instance, "https://src.opensuse.org");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let config_calls: Vec<&str> = calls
+            .lines()
+            .filter(|line| line.contains("config --local --null --get-regexp"))
+            .collect();
+        assert_eq!(
+            config_calls.len(),
+            1,
+            "one batched read, not three: {calls}"
+        );
+        assert!(
+            !calls.contains("config --local --get geectl."),
+            "no single-key reads: {calls}"
+        );
+        // With the provenance keys unset, a standalone `--get`
+        // for a missing key exits 1 with trace stderr — but
+        // `--get-regexp` succeeds while another `geectl.*` key
+        // is present, so the batched read yields `None`, never
+        // a Git error. The handle itself still reads: the key
+        // is present, so its `--get` succeeds under trace.
+        for key in [
+            "geectl.submitted-pull-request-source",
+            "geectl.submitted-pull-request-base",
+            "geectl.submitted-pull-request-instance",
+        ] {
+            assert!(
+                git(&["config", "--local", "--unset", key]).status.success(),
+                "unsetting {key} must succeed"
+            );
+        }
+        let get = git(&[
+            "config",
+            "--local",
+            "--get",
+            "geectl.submitted-pull-request-source",
+        ]);
+        assert!(!get.status.success(), "--get of a missing key exits 1");
+        assert!(
+            !String::from_utf8_lossy(&get.stderr).trim().is_empty(),
+            "--get of a missing key writes trace stderr under GIT_TRACE=1"
+        );
+        let regexp = git(&[
+            "config",
+            "--local",
+            "--null",
+            "--get-regexp",
+            r"^geectl\.[^.]+$",
+        ]);
+        assert!(regexp.status.success(), "--get-regexp succeeds");
+        assert_eq!(
+            working_copy::submitted_pull_request(&root).unwrap(),
+            Some(reference.clone())
+        );
+        assert_eq!(
+            working_copy::submitted_pull_request_provenance(&root).unwrap(),
+            None
+        );
+        // The cleanup still refuses before the Gitea read: no
+        // canned GETs, so any server read would be a transport
+        // error — the refusal must name the missing provenance,
+        // and no GET may have been attempted.
+        let http = FakeHttp::new();
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &DryRun::new(false))
+            .unwrap_err();
+        assert!(
+            err.context.contains("carries no submit-time provenance"),
+            "refusal names the missing provenance: {}",
+            err.context
+        );
+        assert!(
+            http.get_calls().is_empty(),
+            "no Gitea read before the refusal"
         );
     }
 
