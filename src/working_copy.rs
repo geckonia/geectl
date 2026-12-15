@@ -10817,32 +10817,50 @@ fn restore_autostash(wc: &WorkingCopy) -> Result<(), GeectlError> {
     ))
 }
 
-/// The dry-run plan for a resolve: the files it would stage, and
-/// whether it would continue the rebase.
-fn record_resolve_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlError> {
-    let before = unmerged_files(wc)?;
+fn resolution_inputs(wc: &WorkingCopy) -> Result<(Vec<String>, bool), GeectlError> {
+    let files = unmerged_files(wc)?;
     let in_progress = rebase_in_progress(wc)?;
-    if before.is_empty() && !in_progress {
-        if pending_target_waiting(wc)? {
-            dry_run.note("would adopt the parked update target");
-        } else {
-            dry_run.note("nothing to resolve: no conflicts and no rebase in progress");
-        }
-        return Ok(());
+    refuse_on_conflict_markers(wc, &files)?;
+    Ok((files, in_progress))
+}
+
+pub(crate) enum ResolutionPlan {
+    Continue { adopt_target: bool },
+    Stage { adopt_target: bool },
+    AdoptTarget,
+    Nothing,
+}
+
+/// The plan and CLI summary describe the same observation, even if Git moves afterwards.
+pub(crate) fn plan_resolution(
+    wc: &WorkingCopy,
+    dry_run: &DryRun,
+) -> Result<Option<ResolutionPlan>, GeectlError> {
+    if dry_run.allow(&format!("resolve conflicts in {}", wc.root.display())) {
+        return Ok(None);
     }
-    // The plan refuses what live would refuse: markers still in
-    // the tree are not stageable.
-    refuse_on_conflict_markers(wc, &before)?;
-    for file in &before {
+    let (files, in_progress) = resolution_inputs(wc)?;
+    for file in &files {
         dry_run.note(&format!("would stage {file}"));
     }
     if in_progress {
         dry_run.note("would continue the rebase");
     }
-    if pending_target_waiting(wc)? {
+    let adopt_target = pending_target_waiting(wc)?;
+    if adopt_target {
         dry_run.note("would adopt the parked update target");
+    } else if files.is_empty() && !in_progress {
+        dry_run.note("nothing to resolve: no conflicts and no rebase in progress");
     }
-    Ok(())
+    Ok(Some(if in_progress {
+        ResolutionPlan::Continue { adopt_target }
+    } else if !files.is_empty() {
+        ResolutionPlan::Stage { adopt_target }
+    } else if adopt_target {
+        ResolutionPlan::AdoptTarget
+    } else {
+        ResolutionPlan::Nothing
+    }))
 }
 
 /// Adopt a target parked by a stopped update: the resolved base
@@ -10950,13 +10968,30 @@ pub fn update_continue(
 /// Refused when no rebase is in progress. Returns `None` in
 /// dry-run.
 pub fn abort_rebase(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<()>, GeectlError> {
+    match abort_rebase_outcome(wc, dry_run)? {
+        AbortOutcome::Aborted => Ok(Some(())),
+        AbortOutcome::WouldAbort | AbortOutcome::Nothing => Ok(None),
+    }
+}
+
+pub(crate) enum AbortOutcome {
+    Aborted,
+    WouldAbort,
+    Nothing,
+}
+
+/// Keep the preview decision for callers that render a summary without probing Git again.
+pub(crate) fn abort_rebase_outcome(
+    wc: &mut WorkingCopy,
+    dry_run: &DryRun,
+) -> Result<AbortOutcome, GeectlError> {
     // The rebase check comes before the dry-run gate, like
     // `update --continue`: a dry run plans "nothing to abort"
     // instead of claiming an abort a live run would refuse.
     if !rebase_in_progress(wc)? {
         if dry_run.enabled() {
             dry_run.note("nothing to abort: no rebase is in progress");
-            return Ok(None);
+            return Ok(AbortOutcome::Nothing);
         }
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -10967,7 +11002,7 @@ pub fn abort_rebase(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<()>
         "abort the stopped rebase in {}",
         wc.root.display()
     )) {
-        return Ok(None);
+        return Ok(AbortOutcome::WouldAbort);
     }
     let (success, _, stderr) = git_status(&wc.root, "rebase", &["--abort"], &[])?;
     if !success {
@@ -10981,7 +11016,7 @@ pub fn abort_rebase(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<()>
     // The rebase is gone: restore the worktree changes the
     // stopped update stashed before rebasing.
     restore_autostash(wc)?;
-    Ok(Some(()))
+    Ok(AbortOutcome::Aborted)
 }
 
 /// Resolve the conflicts a stopped rebase left in the tree: stage
@@ -10994,12 +11029,10 @@ pub fn abort_rebase(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<()>
 /// dry-run. A conflict still in the tree after staging is an
 /// error naming the files.
 pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<String>>, GeectlError> {
-    if !dry_run.allow(&format!("resolve conflicts in {}", wc.root.display())) {
-        record_resolve_plan(wc, dry_run)?;
+    if plan_resolution(wc, dry_run)?.is_some() {
         return Ok(None);
     }
-    let before = unmerged_files(wc)?;
-    let in_progress = rebase_in_progress(wc)?;
+    let (before, in_progress) = resolution_inputs(wc)?;
     if before.is_empty() && !in_progress {
         // No conflicts and no rebase — but an autostash entry
         // from an earlier stopped update may still be waiting:
@@ -11013,9 +11046,6 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
         return Ok(Some(Vec::new()));
     }
     if !before.is_empty() {
-        // A file that still holds conflict markers is not a
-        // resolution: staging it would send the markers.
-        refuse_on_conflict_markers(wc, &before)?;
         // Stage only the files that were conflicted: unrelated
         // unstaged edits stay unstaged, and the next commit sends the
         // index state only.
