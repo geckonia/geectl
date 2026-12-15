@@ -28,7 +28,7 @@ use crate::changelog::target::{
 };
 use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
 use crate::changelog::validate::{
-    has_version_delta, scope_to_submission, validate, PackageSnapshot, Rule, ValidateOptions,
+    validate_prepared, PackageSnapshot, PreparedValidation, Rule, ValidateOptions,
 };
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
 use crate::debug::{strip_terminal_controls, Debug};
@@ -998,11 +998,11 @@ fn run_validate(
         Some(Target::Dir(path)) => Some(load_target_dir(path)?),
         None => None,
     };
-    let releases = match &target_snapshot {
-        Some(target) if has_version_delta(&local, target) => {
-            lookup_releases(&local, service_text.as_deref())
-        }
-        _ => None,
+    let prepared = PreparedValidation::new(&local, target_snapshot.as_ref());
+    let releases = if prepared.has_version_delta() {
+        lookup_releases(&local, service_text.as_deref())
+    } else {
+        None
     };
     // The NEWS lookup needs the tarball on disk, so a ref
     // validates without it — entry-needs-detail still runs, without the news note.
@@ -1031,12 +1031,7 @@ fn run_validate(
         expected_author: expected_author.as_deref(),
         ..Default::default()
     };
-    let report = validate(&local, target_snapshot.as_ref(), &options);
-    let report = if submission {
-        scope_to_submission(report, &local, target_snapshot.as_ref())
-    } else {
-        report
-    };
+    let report = validate_prepared(prepared, &options, submission);
     let skipped = report.skipped.clone();
     let target_text = match &target {
         Some(target) => format!(" {}", target_text_line(target)),
