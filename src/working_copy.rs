@@ -12264,6 +12264,28 @@ mod tests {
     }
 
     #[test]
+    fn open_keeps_the_last_config_value_with_embedded_newlines() {
+        let dir = TempDirGuard::new("record-multiline");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        git(
+            &dir.path,
+            "config",
+            &[
+                "--local",
+                "--add",
+                "geectl.project",
+                "last\ngeectl.package\nbar\n",
+            ],
+            &[],
+        )
+        .unwrap();
+        let wc = open_read(&dir.path).unwrap();
+        assert_eq!(wc.project, "last\ngeectl.package\nbar");
+        assert_eq!(wc.package, "foo");
+    }
+
+    #[test]
     fn open_rejects_a_git_record_carrying_a_base_srcmd5() {
         // A git base carries no md5: write_record stores an empty
         // `base-srcmd5` for one, so a non-empty value pairs the

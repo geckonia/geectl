@@ -275,10 +275,24 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
             ),
         ));
     }
-    let mut values: Vec<Option<String>> = Vec::new();
-    for key in CONFIG_KEYS {
-        values.push(git_config_get(dir, key)?);
+    let (success, stdout, stderr) = record_git_status(
+        dir,
+        "config",
+        &["--local", "--null", "--get-regexp", r"^geectl\.[^.]+$"],
+    )?;
+    if !success && !stderr.trim().is_empty() {
+        return Err(git_error("config", stderr.as_bytes()));
     }
+    // Like --get, keep the last value; only NUL separates records.
+    let mut config = std::collections::HashMap::new();
+    for entry in stdout.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if let Some(key) = key.strip_prefix("geectl.") {
+            config.insert(key, value.trim_end_matches('\n'));
+        }
+    }
+    let get = |key: &str| config.get(key).map(|value| (*value).to_owned());
+    let values = CONFIG_KEYS.map(get);
     let missing = values.iter().filter(|value| value.is_none()).count();
     if missing == CONFIG_KEYS.len() {
         return Err(GeectlError::new(
@@ -292,14 +306,7 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
             "the working copy record is incomplete: some geectl.* keys are missing",
         ));
     }
-    let values: Vec<String> = values.into_iter().map(|value| value.unwrap()).collect();
-    let [apiurl, project, package, backend, base_rev, base_srcmd5] =
-        <[String; 6]>::try_from(values).map_err(|_| {
-            GeectlError::new(
-                ErrorKind::WorkingCopyInconsistent,
-                "the working copy record is incomplete",
-            )
-        })?;
+    let [apiurl, project, package, backend, base_rev, base_srcmd5] = values.map(Option::unwrap);
     let backend = Backend::parse(&backend).ok_or_else(|| {
         GeectlError::new(
             ErrorKind::WorkingCopyInconsistent,
@@ -312,9 +319,9 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
     // The mtimes key is optional: a checkout recorded before
     // mtimes existed opens with an empty record, and a malformed
     // value is an inconsistent checkout, not a silent skip.
-    let mtimes = match git_config_get(dir, "mtimes")? {
+    let mtimes = match config.get("mtimes") {
         None => Vec::new(),
-        Some(encoded) => decode_mtimes(&encoded)?,
+        Some(encoded) => decode_mtimes(encoded)?,
     };
     // A git base carries no md5: the record writes an empty
     // `base-srcmd5` for one, so a non-empty value pairs a git
@@ -345,11 +352,11 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
         backend,
         base,
         mtimes,
-        scmsync_url: git_config_get(dir, "scmsync-url")?,
-        scmsync_branch: git_config_get(dir, "scmsync-branch")?.filter(|branch| !branch.is_empty()),
-        pr_ref: git_config_get(dir, "pr-ref")?.filter(|value| !value.is_empty()),
-        pr_head_repo: git_config_get(dir, "pr-head-repo")?.filter(|value| !value.is_empty()),
-        pr_head_branch: git_config_get(dir, "pr-head-branch")?.filter(|value| !value.is_empty()),
+        scmsync_url: get("scmsync-url"),
+        scmsync_branch: get("scmsync-branch").filter(|branch| !branch.is_empty()),
+        pr_ref: get("pr-ref").filter(|value| !value.is_empty()),
+        pr_head_repo: get("pr-head-repo").filter(|value| !value.is_empty()),
+        pr_head_branch: get("pr-head-branch").filter(|value| !value.is_empty()),
     };
     if backend == Backend::Obs {
         let root = root_commit(dir)?;
