@@ -705,6 +705,9 @@ struct ServiceContext {
     project: Option<String>,
     package: Option<String>,
     apiurl: Option<String>,
+    /// Whether the checkout is a pull-request checkout: it has
+    /// no OBS side to read a base from.
+    is_pull_request: bool,
 }
 
 /// Resolve the OBS coordinates for a service run: the
@@ -757,14 +760,62 @@ fn resolve_service_context(
                 project: Some(project.unwrap_or(&checkout.project).to_string()),
                 package: Some(checkout.package),
                 apiurl: Some(checkout.apiurl),
+                is_pull_request: checkout.pr_ref.as_deref().is_some_and(|pr| !pr.is_empty()),
             })
         }
         None => Ok(ServiceContext {
             project: project.map(str::to_string),
             package: None,
             apiurl: None,
+            is_pull_request: false,
         }),
     }
+}
+
+/// The precommit gate's base decision for `source_dir`: the
+/// checkout and package it reads the base for, or why it skips
+/// the read. Purely local — no client, no credentials.
+enum PrecommitBase {
+    /// A recognized checkout whose source carries a spec: the gate
+    /// reads this package's base.
+    Read { project: String, package: String },
+    /// A pull-request checkout whose source carries a spec: the
+    /// checkout has no OBS side, so there is no base to read —
+    /// the gate runs the validators with no base and no server
+    /// read, and no client is built for it.
+    NoBase { project: String, package: String },
+    /// No checkout project and package for the source directory.
+    SkipNoCheckout,
+    /// The source carries no `.spec` file.
+    SkipNoSpec,
+}
+
+/// The precommit gate's base decision for `source_dir`: the one
+/// place that decides whether the gate reads the base, shared by
+/// the gate (`run_source_validators`). The client is materialized
+/// at the read, never predicted before it. The gate re-reads the
+/// snapshot for its view, so the decision costs one extra local
+/// directory read — never a server round trip.
+fn precommit_base(source_dir: &Path, project: Option<&str>) -> Result<PrecommitBase, GeectlError> {
+    let context = resolve_service_context(source_dir, project)?;
+    let (Some(project), Some(package)) = (context.project, context.package) else {
+        return Ok(PrecommitBase::SkipNoCheckout);
+    };
+    let has_spec = EffectivePackage::new(
+        PackageSnapshot::from_dir(source_dir)
+            .map_err(|e| snapshot_read_error(source_dir, e))?
+            .files
+            .into_iter()
+            .collect(),
+    )
+    .has_spec();
+    if !has_spec {
+        return Ok(PrecommitBase::SkipNoSpec);
+    }
+    if context.is_pull_request {
+        return Ok(PrecommitBase::NoBase { project, package });
+    }
+    Ok(PrecommitBase::Read { project, package })
 }
 
 /// The outcome of one service binary run: its exit code and its
@@ -1027,12 +1078,14 @@ fn now_unix() -> u64 {
 
 /// The local-build vertical: one podman build for quick debug.
 ///
-/// The client holds the OBS client (buildinfo, buildconfig, dep
-/// downloads), the cache dir, and the engine/podman binaries (both
-/// overridable, so tests can point at stubs). The engine and podman
-/// paths default to the bare names, resolved via `PATH`.
+/// The client holds the OBS client when one was built (buildinfo,
+/// buildconfig, dep downloads) — `None` for local-only work (roots,
+/// wipes, spec parsing), which builds no client at all — the cache
+/// dir, and the engine/podman binaries (both overridable, so tests
+/// can point at stubs). The engine and podman paths default to the
+/// bare names, resolved via `PATH`.
 pub struct LocalBuild<'a> {
-    obs: &'a ObsClient<'a>,
+    obs: Option<&'a ObsClient<'a>>,
     cache_dir: PathBuf,
     cache_cap_bytes: u64,
     /// Relabel bind mounts for SELinux-enforcing hosts (see
@@ -1077,7 +1130,7 @@ impl<'a> LocalBuild<'a> {
     /// path here: the engine runs with its cwd in the source dir,
     /// so a relative cache dir would resolve inside the source tree
     /// (and a relative root would point at the wrong place).
-    pub fn new(obs: &'a ObsClient<'a>, cache_dir: PathBuf) -> Self {
+    pub fn new(obs: Option<&'a ObsClient<'a>>, cache_dir: PathBuf) -> Self {
         LocalBuild {
             obs,
             cache_dir: std::path::absolute(&cache_dir).unwrap_or(cache_dir),
@@ -1095,12 +1148,28 @@ impl<'a> LocalBuild<'a> {
         }
     }
 
+    /// The OBS client, or the refusal when the vertical was
+    /// built without one: a server read needs credentials, and a
+    /// client-less vertical has none. Local-only work never calls
+    /// this.
+    fn require_obs(&self) -> Result<&ObsClient<'a>, GeectlError> {
+        self.obs.ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            )
+        })
+    }
+
     /// A vertical resolved from the config file: `build.cache_dir`,
     /// `build.cache_cap_gib`, and `build.selinux_relabel` when set,
     /// the XDG default, the 20 GiB cap, and the relabel default
     /// from the host when the config leaves it unset (see
     /// `resolve_selinux_relabel`).
-    pub fn from_config(obs: &'a ObsClient<'a>, config: &Config) -> Result<Self, GeectlError> {
+    pub fn from_config(
+        obs: Option<&'a ObsClient<'a>>,
+        config: &Config,
+    ) -> Result<Self, GeectlError> {
         let cache_dir = match &config.build_cache_dir {
             Some(dir) => PathBuf::from(dir),
             None => default_cache_dir()?,
@@ -1703,9 +1772,9 @@ impl<'a> LocalBuild<'a> {
         // trust check, and the eviction's current-dep protection all
         // come from it. A buildinfo error means the build cannot
         // start — fail closed with the server's own text.
-        let info = self
-            .obs
-            .buildinfo(req.fetch_project(), &package, &req.repo, &req.arch)?;
+        let info =
+            self.require_obs()?
+                .buildinfo(req.fetch_project(), &package, &req.repo, &req.arch)?;
         if info.skipped_paths > 0 {
             self.debug.emit(&format!(
                 "local-build: buildinfo skipped {} malformed <path> entries or rejected mirror URLs; those repos fall back to the API",
@@ -1730,7 +1799,9 @@ impl<'a> LocalBuild<'a> {
         }
         let trusted_foreign_projects =
             self.check_trust(req.fetch_project(), &info, req.trust_all_projects)?;
-        let buildconfig = self.obs.buildconfig(req.fetch_project(), &req.repo)?;
+        let buildconfig = self
+            .require_obs()?
+            .buildconfig(req.fetch_project(), &req.repo)?;
 
         // The image is resolved before eviction: the current digest
         // is protected, and the record names the digest actually used.
@@ -2338,8 +2409,10 @@ impl<'a> LocalBuild<'a> {
         info: &crate::obs::BuildInfo,
         trust_all_projects: bool,
     ) -> Result<Vec<String>, GeectlError> {
-        let username = match self.obs.credentials() {
-            Credentials::Basic { username, .. } => Some(username.as_str()),
+        // No client means no username, so no own-home
+        // exemption: the trust check runs fail-closed.
+        let username = match self.obs.map(|obs| obs.credentials()) {
+            Some(Credentials::Basic { username, .. }) => Some(username.as_str()),
             _ => None,
         };
         let own_home = username.map(|u| format!("home:{u}"));
@@ -3510,10 +3583,8 @@ impl<'a> LocalBuild<'a> {
         arch: &str,
         info_path: &Path,
     ) -> Option<PathBuf> {
-        match self
-            .obs
-            .download_binary(project, image_package, repo, arch, PREINSTALL_INFO_FILENAME)
-        {
+        let obs = self.obs?;
+        match obs.download_binary(project, image_package, repo, arch, PREINSTALL_INFO_FILENAME) {
             Ok(bytes) if bytes.is_empty() => {
                 self.debug.emit(
                     "local-build: preinstall image info file is empty; continuing without it",
@@ -3576,10 +3647,12 @@ impl<'a> LocalBuild<'a> {
                 return false;
             }
         };
-        if let Err(e) = self
-            .obs
-            .download_binary_to_file(project, package, repo, arch, filename, &tmp)
-        {
+        let Some(obs) = self.obs else {
+            self.debug
+                .emit("local-build: no OBS client configured; dropping the preinstall image");
+            return false;
+        };
+        if let Err(e) = obs.download_binary_to_file(project, package, repo, arch, filename, &tmp) {
             let _ = fs::remove_file(&tmp);
             self.debug.emit(&format!(
                 "local-build: preinstall image download failed ({e}); dropping the image"
@@ -3645,11 +3718,9 @@ impl<'a> LocalBuild<'a> {
         if !candidates.contains(&own) {
             candidates.push(own);
         }
+        let obs = self.obs?;
         for (project, repository) in candidates {
-            let versions = match self
-                .obs
-                .binary_versions(project, repository, &req.arch, "sccache")
-            {
+            let versions = match obs.binary_versions(project, repository, &req.arch, "sccache") {
                 Ok(versions) => versions,
                 Err(e) => {
                     self.debug.emit(&format!(
@@ -3915,7 +3986,7 @@ impl<'a> LocalBuild<'a> {
                 ),
             ));
         };
-        let files = self.obs.list_binaries(
+        let files = self.require_obs()?.list_binaries(
             project,
             Some(package),
             Self::dep_repo(dep, req),
@@ -4434,7 +4505,7 @@ impl<'a> LocalBuild<'a> {
             }
         }
         match self
-            .obs
+            .require_obs()?
             .download_binary(project, package, repo, arch, filename)
         {
             Ok(bytes) => Ok(DownloadedDep::InMemory(bytes, None)),
@@ -4451,7 +4522,10 @@ impl<'a> LocalBuild<'a> {
                 // a surviving failure repeats, it does not clear.
                 let mut warm_attempts = 0;
                 let warmed = loop {
-                    match self.obs.binary_versions(project, repo, arch, &dep.name) {
+                    match self
+                        .require_obs()?
+                        .binary_versions(project, repo, arch, &dep.name)
+                    {
                         Ok(versions) => break Ok(versions),
                         Err(warm)
                             if warm.kind() == ErrorKind::Timeout
@@ -4488,7 +4562,10 @@ impl<'a> LocalBuild<'a> {
                         }
                         let mut last_err = None;
                         for name in &candidates {
-                            match self.obs.download_binary(project, package, repo, arch, name) {
+                            match self
+                                .require_obs()?
+                                .download_binary(project, package, repo, arch, name)
+                            {
                                 Ok(bytes) => {
                                     return Ok(DownloadedDep::InMemory(
                                         bytes,
@@ -4638,10 +4715,10 @@ impl<'a> LocalBuild<'a> {
         dead_mirrors: &std::sync::Mutex<std::collections::HashSet<(String, String)>>,
         mirror_key: &(String, String),
     ) -> Result<DownloadedDep, GeectlError> {
+        let obs = self.require_obs()?;
         let tmp = self
             .stream_to_temp(dir, |tmp| {
-                self.obs
-                    .download_mirror_to_file(url, tmp, crate::http::MAX_MIRROR_RPM_BYTES)
+                obs.download_mirror_to_file(url, tmp, crate::http::MAX_MIRROR_RPM_BYTES)
             })
             .inspect_err(|e| {
                 if e.kind() != ErrorKind::NotFound {
@@ -4714,9 +4791,9 @@ impl<'a> LocalBuild<'a> {
         let package = dep.package.as_deref().unwrap_or("_repository");
         let repo = Self::dep_repo(dep, req);
         let arch = Self::dep_arch(dep, req);
+        let obs = self.require_obs()?;
         let tmp = self.stream_to_temp(dir, |tmp| {
-            self.obs
-                .download_binary_to_file(project, package, repo, arch, filename, tmp)
+            obs.download_binary_to_file(project, package, repo, arch, filename, tmp)
         })?;
         Ok(DownloadedDep::Streamed(tmp, warmed_hdrmd5))
     }
@@ -10304,12 +10381,27 @@ impl<'a> LocalBuild<'a> {
         project: Option<&str>,
         registry: &ValidatorRegistry,
     ) -> Result<(Vec<String>, Vec<String>), GeectlError> {
-        let context = resolve_service_context(source_dir, project)?;
-        let (Some(project), Some(package)) = (context.project, context.package) else {
-            self.debug.emit(
-                "decision: no checkout project and package for the source directory; skipping the source-vs-base validators",
-            );
-            return Ok((Vec::new(), Vec::new()));
+        // The base decision is the shared one (`precommit_base`):
+        // the gate reads the base only for a recognized checkout
+        // whose source carries a spec; a pull-request checkout
+        // has no OBS side, so the gate runs the validators with
+        // no base and no server read instead.
+        let (project, package, read_base) = match precommit_base(source_dir, project)? {
+            PrecommitBase::Read { project, package } => (project, package, true),
+            PrecommitBase::NoBase { project, package } => (project, package, false),
+            PrecommitBase::SkipNoCheckout => {
+                self.debug.emit(
+                    "decision: no checkout project and package for the source directory; skipping the source-vs-base validators",
+                );
+                return Ok((Vec::new(), Vec::new()));
+            }
+            PrecommitBase::SkipNoSpec => {
+                self.debug.emit(&format!(
+                    "decision: no .spec file in {}; skipping the source-vs-base validators",
+                    source_dir.display()
+                ));
+                return Ok((Vec::new(), Vec::new()));
+            }
         };
         // The full package file set, not just the specs: the
         // validators compare specs, `.changes` files, and the file
@@ -10327,23 +10419,36 @@ impl<'a> LocalBuild<'a> {
                 .into_iter()
                 .collect(),
         );
-        if !new_view.has_spec() {
-            self.debug.emit(&format!(
-                "decision: no .spec file in {}; skipping the source-vs-base validators",
-                source_dir.display()
-            ));
-            return Ok((Vec::new(), Vec::new()));
-        }
         // The package does not exist on the server yet: a first
         // submission has no base, so the registry runs with no base
         // instead of skipping — the local-only rules still refuse,
-        // the base-relative rules are skipped and reported.
-        let base_view = self.base_package_files(&project, &package)?;
-        if base_view.is_none() {
+        // the base-relative rules are skipped and reported. A
+        // pull-request checkout has no OBS side at all, so the
+        // registry runs with no base and no server read — and no
+        // client is built, resolved, or consulted for it.
+        let base_view = if read_base {
+            // The client is the gate-resolved one: the CLI resolves
+            // credentials before the precommit runs, so a vertical
+            // with no client fails closed here.
+            let obs = self.obs.ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::MissingCredentials,
+                    "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+                )
+            })?;
+            let base_view = self.base_package_files(obs, &project, &package)?;
+            if base_view.is_none() {
+                self.debug.emit(&format!(
+                    "decision: no package {project}/{package} on the server; running the source-vs-base validators without a base (first submission)"
+                ));
+            }
+            base_view
+        } else {
             self.debug.emit(&format!(
-                "decision: no package {project}/{package} on the server; running the source-vs-base validators without a base (first submission)"
+                "decision: pull-request checkout {project}/{package} has no OBS side; running the source-vs-base validators without a base"
             ));
-        }
+            None
+        };
         // The URL validator downloads through this vertical, with
         // the source directory as its committed side — the local
         // files are what a download compares against. When podman
@@ -10419,16 +10524,17 @@ impl<'a> LocalBuild<'a> {
     /// never read over the API. A linked package reads its
     /// expanded file set, like the filing check: the plain listing
     /// shows only the link delta, so the spec the package builds
-    /// from lives in the link target. Reads ride the route the
-    /// credentials allow. A listed file that cannot be read fails
-    /// the check — a file that disappears between listing and read
-    /// must not silently skip it.
+    /// from lives in the link target. Reads are authenticated. A
+    /// listed file that cannot be read fails the check — a file
+    /// that disappears between listing and read must not silently
+    /// skip it.
     fn base_package_files(
         &self,
+        obs: &ObsClient,
         project: &str,
         package: &str,
     ) -> Result<Option<EffectivePackage>, GeectlError> {
-        let listing = match self.obs_listing(project, package) {
+        let listing = match self.obs_listing(obs, project, package) {
             Ok(listing) => listing,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
@@ -10437,7 +10543,7 @@ impl<'a> LocalBuild<'a> {
         // the check runs on the delta instead of failing a gate
         // for a broken link.
         let (listing, expanded) = if listing.entries.iter().any(|entry| entry.name == "_link") {
-            match self.obs_listing_expanded(project, package) {
+            match self.obs_listing_expanded(obs, project, package) {
                 Ok(expanded) => (expanded, true),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     self.debug.emit(&format!(
@@ -10460,9 +10566,9 @@ impl<'a> LocalBuild<'a> {
         for name in names {
             let text = if has_suffix_ci(name, ".spec") || has_suffix_ci(name, ".changes") {
                 if expanded {
-                    self.obs.cat_expanded(project, package, name, None)?
+                    obs.cat_expanded(project, package, name, None)?
                 } else {
-                    self.obs_file_text(project, package, name)?
+                    self.obs_file_text(obs, project, package, name)?
                 }
             } else {
                 String::new()
@@ -10472,47 +10578,43 @@ impl<'a> LocalBuild<'a> {
         Ok(Some(EffectivePackage::new(files)))
     }
 
-    /// Read one file of a package, on the route the credentials
-    /// allow. A missing file is `NotFound`, never an empty read.
+    /// Read one file of a package, authenticated. A missing
+    /// file is `NotFound`, never an empty read. The client is the
+    /// gate's materialized one — the read never builds one itself.
     fn obs_file_text(
         &self,
+        obs: &ObsClient,
         project: &str,
         package: &str,
         file: &str,
     ) -> Result<String, GeectlError> {
-        if self.obs.has_auth() {
-            self.obs.authed_cat(project, package, file)
-        } else {
-            self.obs.cat(project, package, file, None)
-        }
+        obs.authed_cat(project, package, file)
     }
 
-    /// List a package's files, on the route the credentials
-    /// allow. A missing package is `NotFound`.
-    fn obs_listing(&self, project: &str, package: &str) -> Result<DirectoryListing, GeectlError> {
-        if self.obs.has_auth() {
-            self.obs.authed_directory_listing(project, package, &[])
-        } else {
-            self.obs.directory_listing(project, package, None, false)
-        }
-    }
-
-    /// List a package's files with the link expanded, on the route
-    /// the credentials allow: the expanded form of
-    /// [`Self::obs_listing`], for the validator check — a linked
-    /// package shows the spec it builds from, not the link delta.
-    fn obs_listing_expanded(
+    /// List a package's files, authenticated. A missing
+    /// package is `NotFound`. The client is the gate's
+    /// materialized one — the read never builds one itself.
+    fn obs_listing(
         &self,
+        obs: &ObsClient,
         project: &str,
         package: &str,
     ) -> Result<DirectoryListing, GeectlError> {
-        if self.obs.has_auth() {
-            self.obs
-                .authed_directory_listing(project, package, &[("expand", "1")])
-        } else {
-            self.obs
-                .directory_listing_expanded_rev(project, package, None)
-        }
+        obs.authed_directory_listing(project, package, &[])
+    }
+
+    /// List a package's files with the link expanded,
+    /// authenticated: the expanded form of [`Self::obs_listing`],
+    /// for the validator check — a linked package shows the spec
+    /// it builds from, not the link delta. The client is the
+    /// gate's materialized one — the read never builds one itself.
+    fn obs_listing_expanded(
+        &self,
+        obs: &ObsClient,
+        project: &str,
+        package: &str,
+    ) -> Result<DirectoryListing, GeectlError> {
+        obs.authed_directory_listing(project, package, &[("expand", "1")])
     }
 
     /// Run `spec-cleaner` on `spec` in the container. `spec` is a
@@ -11305,7 +11407,7 @@ pub enum ServiceUrlOutcome {
 /// when absent.
 pub(crate) fn local_build_for_check<'a>(
     debug: &Debug,
-    client: &'a ObsClient<'a>,
+    client: Option<&'a ObsClient<'a>>,
 ) -> Result<LocalBuild<'a>, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
@@ -12809,9 +12911,9 @@ mod tests {
     #[test]
     fn new_defaults_to_twenty_gib_cap() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         assert_eq!(vertical.cache_cap_bytes(), 20 * 1024 * 1024 * 1024);
         assert_eq!(vertical.cache_dir(), dir.path().join("cache"));
     }
@@ -12825,7 +12927,7 @@ mod tests {
         // lock; without it this read could fail on their value.
         let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
         let cache = dir.path().join("configured-cache");
         let file_config = crate::config::Config {
@@ -12835,12 +12937,12 @@ mod tests {
             ..Default::default()
         };
         let effective = crate::config::effective_config(&file_config).unwrap();
-        let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
+        let vertical = LocalBuild::from_config(Some(&client), &effective.config).unwrap();
         assert_eq!(vertical.cache_dir(), cache.as_path());
         assert_eq!(vertical.cache_cap_bytes(), 40 * 1024 * 1024 * 1024);
         // Unset: the default cache dir and the 20 GiB cap.
         let effective = crate::config::effective_config(&crate::config::Config::default()).unwrap();
-        let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
+        let vertical = LocalBuild::from_config(Some(&client), &effective.config).unwrap();
         let expected = std::path::absolute(default_cache_dir().unwrap()).unwrap();
         assert_eq!(vertical.cache_dir(), expected.as_path());
         assert_eq!(vertical.cache_cap_bytes(), 20 * 1024 * 1024 * 1024);
@@ -12854,20 +12956,20 @@ mod tests {
         // `selinux_relabel_defaults_to_the_host_enforcing_state`).
         let _lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file_config = crate::config::Config {
             build_selinux_relabel: Some(true),
             ..Default::default()
         };
         let effective = crate::config::effective_config(&file_config).unwrap();
-        let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
+        let vertical = LocalBuild::from_config(Some(&client), &effective.config).unwrap();
         assert!(vertical.selinux_relabel());
         let file_config = crate::config::Config {
             build_selinux_relabel: Some(false),
             ..Default::default()
         };
         let effective = crate::config::effective_config(&file_config).unwrap();
-        let vertical = LocalBuild::from_config(&client, &effective.config).unwrap();
+        let vertical = LocalBuild::from_config(Some(&client), &effective.config).unwrap();
         assert!(!vertical.selinux_relabel());
     }
 
@@ -13328,31 +13430,31 @@ mod tests {
         // when permissive, with an explicit config value winning
         // either way.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
         let enforce = dir.path().join("enforce");
         // Enforcing host, no config value: relabel on.
         fs::write(&enforce, "1\n").unwrap();
-        let mut vertical = LocalBuild::new(&client, dir.path().join("cache"))
+        let mut vertical = LocalBuild::new(Some(&client), dir.path().join("cache"))
             .with_selinux_enforce_path(enforce.clone());
         vertical.resolve_selinux_relabel(None);
         assert!(vertical.selinux_relabel());
         // Permissive host, no config value: relabel off.
         fs::write(&enforce, "0\n").unwrap();
-        let mut vertical = LocalBuild::new(&client, dir.path().join("cache"))
+        let mut vertical = LocalBuild::new(Some(&client), dir.path().join("cache"))
             .with_selinux_enforce_path(enforce.clone());
         vertical.resolve_selinux_relabel(None);
         assert!(!vertical.selinux_relabel());
         // Explicit config wins: enforcing host + false stays off.
         fs::write(&enforce, "1\n").unwrap();
-        let mut vertical = LocalBuild::new(&client, dir.path().join("cache"))
+        let mut vertical = LocalBuild::new(Some(&client), dir.path().join("cache"))
             .with_selinux_enforce_path(enforce.clone());
         vertical.resolve_selinux_relabel(Some(false));
         assert!(!vertical.selinux_relabel());
         // Explicit config wins: permissive host + true stays on.
         fs::write(&enforce, "0\n").unwrap();
-        let mut vertical =
-            LocalBuild::new(&client, dir.path().join("cache")).with_selinux_enforce_path(enforce);
+        let mut vertical = LocalBuild::new(Some(&client), dir.path().join("cache"))
+            .with_selinux_enforce_path(enforce);
         vertical.resolve_selinux_relabel(Some(true));
         assert!(vertical.selinux_relabel());
     }
@@ -13680,9 +13782,9 @@ mod tests {
         // resolution for the same coordinates (the plan names the
         // root); the commands ride along, and nothing is created.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let source = write_source(dir.path(), "foo.spec");
         let record = vertical
             .build_chroot(
@@ -13718,9 +13820,9 @@ mod tests {
     #[test]
     fn chroot_dry_run_names_the_flavor_in_the_root() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let source = write_source(dir.path(), "foo.spec");
         fs::write(
             source.join("_multibuild"),
@@ -13749,9 +13851,9 @@ mod tests {
         // Empty commands are invalid input in both modes, never an
         // interactive shell; a zero timeout likewise.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let source = write_source(dir.path(), "foo.spec");
         let err = vertical
             .build_chroot(
@@ -13784,9 +13886,9 @@ mod tests {
     #[test]
     fn chroot_requires_a_flavor_for_multibuild() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let source = write_source(dir.path(), "foo.spec");
         fs::write(
             source.join("_multibuild"),
@@ -13824,9 +13926,9 @@ mod tests {
     #[test]
     fn chroot_refuses_a_directory_without_a_spec() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let empty = dir.path().join("empty");
         fs::create_dir_all(&empty).unwrap();
         let err = vertical
@@ -13850,9 +13952,9 @@ mod tests {
         // No build yet: the shell's marker check refuses before
         // any engine runs, so no stub podman is needed here.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDir::new();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let source = write_source(dir.path(), "foo.spec");
         let err = vertical
             .build_chroot(
@@ -13903,8 +14005,8 @@ mod tests {
         // exclusive try refuses, so no in-flight file is deleted.
         let dir = TempDir::new();
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         // A second shared hold coexists with the first: the
         // non-blocking try fails at once if the lock regressed to
         // exclusive, instead of hanging a rendezvous.
@@ -13955,7 +14057,7 @@ mod tests {
             let dir = TempDir::new();
             let http = FakeHttp::new();
             let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-            let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
             let vertical = &vertical;
             let mut req =
                 BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
@@ -14027,7 +14129,7 @@ mod tests {
             )
             .with_get_bytes(&api_url(arch, "sccache.rpm"), &sccache_rpm);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
         let (stats, rpmlist, image, sccache) = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
@@ -14117,7 +14219,7 @@ mod tests {
                 &sccache_rpm,
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
         let (stats, rpmlist, image, sccache) = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
@@ -14154,7 +14256,7 @@ mod tests {
                 .push(api_dep(&format!("dep{index}"), &binary, hdrmd5));
         }
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
         let err = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
@@ -14210,7 +14312,7 @@ mod tests {
             sysroot: false,
         });
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
         let err = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
@@ -14248,7 +14350,7 @@ mod tests {
         let binary2 = format!("dep2-1.0-1.{arch}.rpm");
         info.bdeps.push(api_dep("dep2", &binary2, hdrmd5_2));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
         let err = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
@@ -14286,7 +14388,7 @@ mod tests {
         // dep1's name is invalid: a `/` is not a path component.
         info.bdeps[1].name = "bad/name".to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
         let err = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
@@ -14330,7 +14432,7 @@ mod tests {
                 .push(api_dep(&format!("dep{index}"), &binary, hdrmd5));
         }
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
         let (stats, _, _, sccache) = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
@@ -14368,7 +14470,7 @@ mod tests {
             skipped_paths: 0,
         };
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+        let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
         let req = BuildRequest::new(dir.path().join("source"), "testproject", "standard", arch);
         let (stats, rpmlist, _, sccache) = vertical
             .prepare_deps(&req, &info, dir.path(), "foo")
@@ -14947,7 +15049,7 @@ exit 0
         }
 
         fn vertical<'a>(client: &'a ObsClient<'a>, dir: &Path, podman: PathBuf) -> LocalBuild<'a> {
-            LocalBuild::new(client, dir.join("cache")).with_podman(podman)
+            LocalBuild::new(Some(client), dir.join("cache")).with_podman(podman)
         }
 
         /// Apply a one-item eviction plan, retrying while the item's
@@ -15049,7 +15151,7 @@ exit 0
             let client = setup.client();
             let file_config = crate::config::Config::default();
             let effective = crate::config::effective_config(&file_config).unwrap();
-            let vertical = LocalBuild::from_config(&client, &effective.config)
+            let vertical = LocalBuild::from_config(Some(&client), &effective.config)
                 .unwrap()
                 .with_podman(podman);
             let workdir = dir.path().join("workdir");
@@ -20789,7 +20891,7 @@ exit 0
             let dir = TempDir::new();
             let setup = Setup::new();
             let client = setup.client();
-            let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
             let source = write_source(dir.path(), "foo.spec");
             let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
@@ -20843,7 +20945,7 @@ exit 0
             let dir = TempDir::new();
             let setup = Setup::new();
             let client = setup.client();
-            let vertical = LocalBuild::new(&client, dir.path().join("cache"));
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"));
             let source = write_source(dir.path(), "foo.spec");
             let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
             req.preinstall_image = true;
@@ -20940,7 +21042,8 @@ exit 0
             let (podman, _, _) = stub_podman(dir.path(), true);
             let setup = Setup::new();
             let client = setup.client();
-            let vertical = LocalBuild::new(&client, dir.path().join("cache")).with_podman(podman);
+            let vertical =
+                LocalBuild::new(Some(&client), dir.path().join("cache")).with_podman(podman);
             let source = write_source(dir.path(), "foo.spec");
             let mut req = BuildRequest::new(source, "testproject", "standard", host_arch());
             req.dry_run = true;
@@ -21352,7 +21455,7 @@ exit 0
             let dir = TempDir::new();
             let setup = Setup::new();
             let client = setup.client();
-            let vertical = LocalBuild::new(&client, dir.path().join("cache"))
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"))
                 .with_podman(PathBuf::from("/nonexistent/podman"));
             let source = write_source(dir.path(), "foo.spec");
             let req = BuildRequest::new(source, "testproject", "standard", host_arch());
@@ -26602,7 +26705,7 @@ if [ "$1" = "exec" ]; then
       # stub runs on the host, so the file lands in the source
       # directory's outdir of the same name.
       outdir="{SRC}/$(basename "$outdir")"
-      if [ -f "{DIR}/tarball-output" ]; then echo "output of $name" > "$outdir/foo-1.0.tar.xz"; else echo "output of $name" > "$outdir/$name.out"; fi
+      if [ -f "{DIR}/generated-foo.spec" ]; then cp "{DIR}/generated-foo.spec" "$outdir/foo.spec"; cp "{DIR}/generated-foo.changes" "$outdir/foo.changes"; elif [ -f "{DIR}/tarball-output" ]; then echo "output of $name" > "$outdir/foo-1.0.tar.xz"; else echo "output of $name" > "$outdir/$name.out"; fi
       exit 0
       ;;
   esac
@@ -28292,6 +28395,204 @@ exit 0
                 err.to_string().contains("foo.spec"),
                 "diagnostic names the file: {err}"
             );
+        }
+
+        #[test]
+        fn precommit_without_client_succeeds_when_the_gate_skips_the_base() {
+            // A checkout with no spec: the gate skips the base
+            // read, so no client is needed — a service that
+            // generates nothing leaves the gate client-free.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let registry = ValidatorRegistry::new();
+            let vertical = LocalBuild::new(None, dir.path().join("cache"))
+                .with_podman(podman)
+                .with_validators(Some(&registry));
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert!(record.warnings.is_empty());
+        }
+
+        #[test]
+        fn precommit_without_client_fails_closed_when_the_gate_reads_the_base() {
+            // A checkout with a spec: the gate reads the base, so
+            // a vertical with no client fails closed with
+            // MissingCredentials — the CLI resolves the client
+            // before the precommit runs.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let registry = ValidatorRegistry::new();
+            let vertical = LocalBuild::new(None, dir.path().join("cache"))
+                .with_podman(podman)
+                .with_validators(Some(&registry));
+            let err = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        }
+
+        #[test]
+        fn precommit_with_client_reads_the_base() {
+            // A checkout with a spec: the gate reads the base
+            // through the provided client — the client the CLI
+            // resolved before the precommit ran.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let registry = ValidatorRegistry::new();
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"></directory>",
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"))
+                .with_podman(podman)
+                .with_validators(Some(&registry));
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert!(record.warnings.is_empty());
+        }
+
+        #[test]
+        fn precommit_with_client_reads_the_base_for_a_service_generated_spec() {
+            // The bug scenario: no spec exists before the services
+            // run — a service generates the first spec, and the
+            // post-service base read uses the client the CLI
+            // resolved before the precommit ran. The gate must not
+            // fail for want of a client it never built.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("_service"),
+                "<services><service name=\"alpha\" mode=\"trylocal\"/></services>",
+            )
+            .unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            // The service's output: the first spec, staged for the
+            // stub to place into the source directory.
+            fs::write(
+                dir.path().join("generated-foo.spec"),
+                "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 1.0\n%changelog\n",
+            )
+            .unwrap();
+            fs::write(dir.path().join("generated-foo.changes"), CHANGES_NEW).unwrap();
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let registry = ValidatorRegistry::new();
+            let http = FakeHttp::new().with_get(
+                "https://api.opensuse.org/source/home:alice/foo",
+                "<directory name=\"home:alice/foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"></directory>",
+            );
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+            let vertical = LocalBuild::new(Some(&client), dir.path().join("cache"))
+                .with_podman(podman)
+                .with_validators(Some(&registry));
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert!(record.warnings.is_empty());
+            // The service generated the first spec, and the gate
+            // read the base through the provided client.
+            assert!(src.join("foo.spec").is_file(), "service generated no spec");
+        }
+
+        #[test]
+        fn precommit_pr_checkout_runs_the_gate_with_no_base_and_no_client() {
+            // A pull-request checkout has no OBS side: the gate
+            // runs the validators with no base and no server read,
+            // so no client — and no credentials — are needed. The
+            // oversized spec proves the validators ran instead of
+            // being skipped: the gate refuses it as invalid input.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(
+                src.join("foo.spec"),
+                vec![b'x'; crate::changelog::validate::MAX_VALIDATOR_FILE_BYTES + 1],
+            )
+            .unwrap();
+            fs::write(src.join("foo.changes"), CHANGES_NEW).unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let status = Command::new("git")
+                .args(["config", "--local", "geectl.pr-ref", "refs/pull/1/head"])
+                .current_dir(&src)
+                .status()
+                .expect("git runs in the fixture");
+            assert!(status.success(), "git config pr-ref failed");
+            let registry = ValidatorRegistry::new();
+            let vertical = LocalBuild::new(None, dir.path().join("cache"))
+                .with_podman(PathBuf::from("/nonexistent/podman"))
+                .with_validators(Some(&registry));
+            let err = vertical
+                .run_source_validators(&src, Some("home:alice"), &registry)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("foo.spec"),
+                "diagnostic names the file: {err}"
+            );
+        }
+
+        #[test]
+        fn precommit_without_a_client_fails_closed_when_the_gate_reads_the_base() {
+            // The gate's base decision says Read, so with no
+            // client and no factory the base read fails closed on
+            // missing credentials instead of reading anonymously.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("foo.spec"), "Name: foo\n").unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let registry = ValidatorRegistry::new();
+            let vertical = LocalBuild::new(None, dir.path().join("cache"))
+                .with_podman(podman)
+                .with_validators(Some(&registry));
+            let err = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        }
+
+        #[test]
+        fn precommit_without_a_client_succeeds_when_the_gate_skips_the_base() {
+            // The gate's base decision says Skip, so a checkout
+            // with no spec runs the gate with no client configured.
+            let dir = TempDir::new();
+            let src = dir.path().join("source");
+            fs::create_dir_all(&src).unwrap();
+            make_working_copy(&src, "home:alice", "foo", "git");
+            let (podman, _) = stub_service_podman(dir.path(), &src);
+            let registry = ValidatorRegistry::new();
+            let vertical = LocalBuild::new(None, dir.path().join("cache"))
+                .with_podman(podman)
+                .with_validators(Some(&registry));
+            let record = vertical
+                .precommit(&src, Some("home:alice"), 3600, false)
+                .unwrap();
+            assert!(record.warnings.is_empty());
         }
 
         #[test]

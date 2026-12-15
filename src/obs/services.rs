@@ -336,13 +336,12 @@ pub struct ServiceTrigger {
 }
 
 impl ObsClient<'_> {
-    /// The directory listing behind a service read: the public
-    /// listing, except for `_project`, which the public routes
-    /// cannot address — their access check looks up a Package row,
-    /// and `_project` is not one — while the authed source
-    /// endpoints resolve it via the project. A client without
-    /// credentials gets the server's 401 there, like any other
-    /// authenticated read.
+    /// The directory listing behind a service read: the
+    /// authenticated `/source/` listing, except for `_project`,
+    /// which the listing route cannot address — its access check
+    /// looks up a Package row, and `_project` is not one — while
+    /// the project-scoped endpoints resolve it via the project.
+    /// Both reads carry the client's credentials.
     fn service_directory_listing(
         &self,
         project: &str,
@@ -355,10 +354,10 @@ impl ObsClient<'_> {
         }
     }
 
-    /// The `_service` file body behind `list_services`: the public
-    /// `cat`, except for `_project`, which the public file route
-    /// likewise cannot address (same Package lookup; the authed
-    /// file endpoint resolves it via the project instead).
+    /// The `_service` file body behind `list_services`: the
+    /// authenticated `cat`, except for `_project`, which the file
+    /// route likewise cannot address (same Package lookup; the
+    /// authed file endpoint resolves it via the project instead).
     fn service_file_body(&self, project: &str, package: &str) -> Result<String, GeectlError> {
         if package == "_project" {
             self.authed_cat(project, package, "_service")
@@ -369,15 +368,14 @@ impl ObsClient<'_> {
 
     /// Read the service run state of package `package` in project
     /// `project`, from the directory listing. `Ok(None)` when the
-    /// listing carries no `<serviceinfo>` (no run recorded). The read
-    /// is public for real packages: no credentials. A missing package
+    /// listing carries no `<serviceinfo>` (no run recorded). The
+    /// read carries the client's credentials. A missing package
     /// is [`ErrorKind::NotFound`]; a listing with an unknown service
     /// code is a malformed response ([`ErrorKind::ServerError`]).
     ///
     /// The `_project` package reads the project's own service state
-    /// through the authed source endpoints instead: the public
-    /// routes cannot address `_project` at all, so a client without
-    /// credentials gets the server's 401 there. The live probe
+    /// through the authed source endpoints instead: the listing
+    /// route cannot address `_project` at all. The live probe
     /// records what the instance returns rather than asserting a
     /// state.
     pub fn service_state(
@@ -402,15 +400,13 @@ impl ObsClient<'_> {
     /// Read the stored `_service` file of package `package` in
     /// project `project` as typed service definitions. `Ok(None)`
     /// when the package has no `_service` file; `Ok(Some(vec![]))`
-    /// when the file exists and is empty. The read is public for
-    /// real packages: no credentials. A missing package is
+    /// when the file exists and is empty. The read runs through the
+    /// authenticated source endpoints. A missing package is
     /// [`ErrorKind::NotFound`]; a malformed `_service` is a
     /// fail-closed [`ErrorKind::ServerError`], never a partial list.
     ///
-    /// The `_project` package reads the project's own `_service`
-    /// file through the authed source endpoints instead: the public
-    /// routes cannot address `_project` at all, so a client without
-    /// credentials gets the server's 401 there.
+    /// The `_project` package's own `_service` file reads the same
+    /// way: the public routes cannot address `_project` at all.
     pub fn list_services(
         &self,
         project: &str,
@@ -470,17 +466,12 @@ impl ObsClient<'_> {
     /// Whether `project`/`package` is git-backed (scmsync-managed):
     /// the package meta's `<scmsync>`, else the `_scmsync.obsinfo`
     /// `url` — the same detection [`ObsClient::package_scmsync`]
-    /// offers. The meta read takes the route the credentials allow:
-    /// authenticated when held (it carries `<scmsync>`), public
-    /// otherwise (it omits `<scmsync>`, so detection then rests on
-    /// the obsinfo fallback). A missing obsinfo reads as not
-    /// git-backed; any other read error propagates.
+    /// offers. The meta read is authenticated (credentials are
+    /// required); when the meta carries no `<scmsync>`, detection
+    /// rests on the obsinfo fallback. A missing obsinfo reads as
+    /// not git-backed; any other read error propagates.
     fn package_is_scmsync(&self, project: &str, package: &str) -> Result<bool, GeectlError> {
-        let meta = if self.has_auth() {
-            self.package_meta_authenticated(project, package)?
-        } else {
-            self.package_meta(project, package)?
-        };
+        let meta = self.package_meta(project, package)?;
         Ok(self
             .package_scmsync(meta.scmsync, project, package)?
             .is_some())
@@ -498,8 +489,9 @@ impl ObsClient<'_> {
     /// Requires credentials; without them the
     /// call fails loudly before any mutation — live, the credentials
     /// check runs before the `_service` check, so a live trigger
-    /// without credentials fails as a configuration error instead
-    /// of reporting the stored file as not found. In dry-run the
+    /// without credentials fails closed with MissingCredentials
+    /// (exit 51) instead of reporting the stored file as not
+    /// found. In dry-run the
     /// trigger is recorded in the plan and nothing is triggered,
     /// and the result is `None`.
     ///
@@ -568,7 +560,7 @@ impl ObsClient<'_> {
                 ));
             }
         }
-        // Live only: credentials first, so a hidden package's public 404 cannot mask the configuration error.
+        // Live only: credentials first, so a hidden package's public 404 cannot mask the missing credentials.
         if !dry_run.enabled() && !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -666,9 +658,8 @@ mod tests {
     use crate::obs::ServiceCode;
     use std::sync::{Arc, Mutex};
 
-    const DIRECTORY_URL: &str = "https://api.opensuse.org/public/source/openSUSE:Factory/foo";
-    const SERVICE_URL: &str =
-        "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_service";
+    const DIRECTORY_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo";
+    const SERVICE_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo/_service";
     const AUTHED_DIRECTORY_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo";
     const AUTHED_SERVICE_URL: &str =
         "https://api.opensuse.org/source/openSUSE:Factory/foo/_service";
@@ -1259,7 +1250,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ),
             None,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
@@ -1279,7 +1270,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ),
             None,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
@@ -1307,7 +1298,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ),
             None,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
@@ -1323,7 +1314,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ),
             None,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .service_state("openSUSE:Factory", "foo")
@@ -1341,7 +1332,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ),
             None,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
@@ -1356,7 +1347,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     #[test]
     fn service_state_none_without_serviceinfo() {
         let http = fake_with(DIR_NO_SERVICE, None);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             None
@@ -1366,7 +1357,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     #[test]
     fn service_state_unknown_code_is_malformed() {
         let http = fake_with(&dir_with_serviceinfo("<serviceinfo code=\"weird\"/>"), None);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .service_state("openSUSE:Factory", "foo")
@@ -1375,7 +1366,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             ErrorKind::ServerError
         );
         let http = fake_with(&dir_with_serviceinfo("<serviceinfo/>"), None);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .service_state("openSUSE:Factory", "foo")
@@ -1389,7 +1380,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     fn service_state_unterminated_serviceinfo_is_malformed() {
         // An open tag that never ends.
         let http = fake_with(&dir_with_serviceinfo("<serviceinfo code=\"failed\""), None);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .service_state("openSUSE:Factory", "foo")
@@ -1399,7 +1390,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         );
         // An element that never closes.
         let http = fake_with(&dir_with_serviceinfo("<serviceinfo code=\"failed\">"), None);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .service_state("openSUSE:Factory", "foo")
@@ -1413,7 +1404,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             &dir_with_serviceinfo("<serviceinfo code=\"failed\"><error>oops</serviceinfo>"),
             None,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .service_state("openSUSE:Factory", "foo")
@@ -1427,7 +1418,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             &dir_with_serviceinfo("<serviceinfo code=\"failed\"><error/></serviceinfo>"),
             None,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.service_state("openSUSE:Factory", "foo").unwrap(),
             Some(ServiceState {
@@ -1452,7 +1443,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             "<serviceinfo code=\"failed\"><error/><error/></serviceinfo>",
         ] {
             let http = fake_with(&dir_with_serviceinfo(serviceinfo), None);
-            let client = ObsClient::new(&http);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             assert_eq!(
                 client
                     .service_state("openSUSE:Factory", "foo")
@@ -1466,7 +1457,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     #[test]
     fn service_state_missing_package_is_not_found() {
         let http = FakeHttp::new().with_get_error(DIRECTORY_URL, ErrorKind::NotFound);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .service_state("openSUSE:Factory", "foo")
@@ -1497,7 +1488,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     #[test]
     fn list_services_round_trips_the_stored_file() {
         let http = fake_with(DIR_WITH_SERVICE, Some(SV_MIXED_ALL));
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let services = client
             .list_services("openSUSE:Factory", "foo")
             .unwrap()
@@ -1506,12 +1497,12 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(services[0].name, "download_url");
         assert_eq!(services[4].name, "format_spec_file");
         assert_eq!(services[4].mode, "");
-        // Directory first, then the file: two public reads.
+        // Directory first, then the file: two authenticated reads.
         assert_eq!(
             http.get_calls(),
             vec![
-                (DIRECTORY_URL.to_string(), false),
-                (SERVICE_URL.to_string(), false),
+                (DIRECTORY_URL.to_string(), true),
+                (SERVICE_URL.to_string(), true),
             ]
         );
     }
@@ -1519,19 +1510,19 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     #[test]
     fn list_services_none_without_service_file() {
         let http = fake_with(DIR_NO_SERVICE, None);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.list_services("openSUSE:Factory", "foo").unwrap(),
             None
         );
         // No file, so no cat: one read only.
-        assert_eq!(http.get_calls(), vec![(DIRECTORY_URL.to_string(), false)]);
+        assert_eq!(http.get_calls(), vec![(DIRECTORY_URL.to_string(), true)]);
     }
 
     #[test]
     fn list_services_empty_file_is_an_empty_list() {
         let http = fake_with(DIR_WITH_SERVICE, Some("<services/>"));
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.list_services("openSUSE:Factory", "foo").unwrap(),
             Some(Vec::new())
@@ -1544,7 +1535,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             DIR_WITH_SERVICE,
             Some("<services><service mode=\"manual\"/></services>"),
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .list_services("openSUSE:Factory", "foo")
@@ -1557,7 +1548,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     #[test]
     fn list_services_missing_package_is_not_found() {
         let http = FakeHttp::new().with_get_error(DIRECTORY_URL, ErrorKind::NotFound);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .list_services("openSUSE:Factory", "foo")
@@ -1595,10 +1586,9 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     const META_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
     const OBSINFO_URL: &str =
         "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo";
-    const PUBLIC_META_URL: &str =
-        "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta";
+    const PUBLIC_META_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
     const PUBLIC_OBSINFO_URL: &str =
-        "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_scmsync.obsinfo";
+        "https://api.opensuse.org/source/openSUSE:Factory/foo/_scmsync.obsinfo";
     const META_PLAIN: &str = "<package name=\"foo\" project=\"openSUSE:Factory\"></package>";
     const META_SCMSYNC: &str = "<package name=\"foo\" project=\"openSUSE:Factory\"><scmsync>https://example.com/repo.git#main</scmsync></package>";
     const OBSINFO_WITH_URL: &str = "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.com/repo.git\nrevision: main\n";
@@ -1890,41 +1880,32 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
 
     #[test]
     fn trigger_without_credentials_fails_before_any_request() {
-        let http = FakeHttp::new().with_post(TRIGGER_URL, "<status code=\"ok\"/>");
-        let client = ObsClient::new(&http);
-        assert_eq!(
-            client
-                .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::MissingCredentials
-        );
-        assert!(http.post_calls().is_empty());
+        // Without credentials the client refuses at construction,
+        // before any request.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
     fn trigger_named_service_without_credentials_fails_before_any_request() {
-        // Live with a named service and no credentials: the
-        // configuration error, not the public-path read's 404
-        // for a credentials-only package — and no request at all
-        // goes out.
-        let http = FakeHttp::new().with_post(TRIGGER_URL, "<status code=\"ok\"/>");
-        let client = ObsClient::new(&http);
-        assert_eq!(
-            client
-                .trigger_service(
-                    "openSUSE:Factory",
-                    "foo",
-                    Some("download_url"),
-                    &DryRun::new(false),
-                )
-                .unwrap_err()
-                .kind(),
-            ErrorKind::MissingCredentials
-        );
-        assert!(http.post_calls().is_empty());
+        // Without credentials the client refuses at construction,
+        // before any request.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -2046,15 +2027,15 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     }
 
     #[test]
-    fn trigger_dry_run_without_service_file_is_not_found_on_the_public_path() {
-        // No credentials, so the existence check reads the public
+    fn trigger_dry_run_without_service_file_is_not_found_on_the_authenticated_path() {
+        // The existence check reads the authenticated
         // `_service`: the listing alone shows there is no file to
         // read, and the dry-run fails closed. The scmsync check
-        // reads the public meta and obsinfo the same way.
+        // reads the authenticated meta and obsinfo the same way.
         let http = fake_with(DIR_NO_SERVICE, None)
             .with_get(PUBLIC_META_URL, META_PLAIN)
             .with_get_error(PUBLIC_OBSINFO_URL, ErrorKind::NotFound);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert_eq!(
             client
@@ -2067,9 +2048,9 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(
             http.get_calls(),
             vec![
-                (DIRECTORY_URL.to_string(), false),
-                (PUBLIC_META_URL.to_string(), false),
-                (PUBLIC_OBSINFO_URL.to_string(), false),
+                (DIRECTORY_URL.to_string(), true),
+                (PUBLIC_META_URL.to_string(), true),
+                (PUBLIC_OBSINFO_URL.to_string(), true),
             ]
         );
         assert!(http.post_calls().is_empty());
@@ -2094,11 +2075,10 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
-        // The same failure on the public path: no credentials, so
-        // the existence check reads the public listing, and an
-        // unreadable listing fails the plan too.
+        // The same failure repeats with a fresh client: an unreadable
+        // listing fails the dry-run plan too.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         let err = client
             .trigger_service("openSUSE:Factory", "foo", None, &dry_run)
@@ -2135,12 +2115,12 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     }
 
     #[test]
-    fn trigger_dry_run_without_credentials_validates_on_the_public_path() {
-        // No credentials, so the name check reads the public
-        // `_service`: the plan is still recorded, and no POST goes
-        // out — the credentials check runs after the dry-run guard.
+    fn trigger_dry_run_validates_on_the_authenticated_path() {
+        // The name check reads the authenticated `_service`:
+        // the plan is still recorded, and no POST goes out — the
+        // credentials check runs after the dry-run guard.
         let http = fake_with(DIR_WITH_SERVICE, Some(SV_MIXED_ALL));
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         assert_eq!(
             client
@@ -2158,8 +2138,8 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         assert_eq!(
             http.get_calls(),
             vec![
-                (DIRECTORY_URL.to_string(), false),
-                (SERVICE_URL.to_string(), false),
+                (DIRECTORY_URL.to_string(), true),
+                (SERVICE_URL.to_string(), true),
             ]
         );
         assert!(http.post_calls().is_empty());
@@ -2213,15 +2193,15 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         // instead: the reads still send their requests. A dry run
         // suppresses mutations, never reads.
         let http = fake_with(DIR_WITH_SERVICE, Some(SV_MIXED_ALL));
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.service_state("openSUSE:Factory", "foo").is_ok());
         assert!(client.list_services("openSUSE:Factory", "foo").is_ok());
         assert_eq!(
             http.get_calls(),
             vec![
-                (DIRECTORY_URL.to_string(), false),
-                (DIRECTORY_URL.to_string(), false),
-                (SERVICE_URL.to_string(), false),
+                (DIRECTORY_URL.to_string(), true),
+                (DIRECTORY_URL.to_string(), true),
+                (SERVICE_URL.to_string(), true),
             ]
         );
     }
@@ -2230,7 +2210,9 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     fn debug_channel_carries_decision_lines_only() {
         let (debug, lines) = Debug::captured(true, false);
         let http = fake_with(DIR_WITH_SERVICE, Some(SV_MIXED_ALL));
-        let client = ObsClient::new(&http).with_debug(debug);
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_debug(debug);
         let _ = client.service_state("openSUSE:Factory", "foo");
         let _ = client.list_services("openSUSE:Factory", "foo");
         assert_eq!(
@@ -2253,7 +2235,9 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
             "<directory name=\"foo\"><entry name=\"_service\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1\" mtime=\"1\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"2\" mtime=\"1\"/><serviceinfo code=\"failed\"><error>secret failure text</error></serviceinfo></directory>",
             Some(SV_MIXED_ALL),
         );
-        let client = ObsClient::new(&http).with_debug(debug);
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_debug(debug);
         let _ = client.service_state("openSUSE:Factory", "foo");
         let _ = client.list_services("openSUSE:Factory", "foo");
         let lines = captured_lines(&lines);
@@ -2274,7 +2258,9 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
     fn debug_disabled_emits_nothing() {
         let (debug, lines) = Debug::captured(false, false);
         let http = fake_with(DIR_WITH_SERVICE, Some(SV_MIXED_ALL));
-        let client = ObsClient::new(&http).with_debug(debug);
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_debug(debug);
         let _ = client.service_state("openSUSE:Factory", "foo");
         let _ = client.list_services("openSUSE:Factory", "foo");
         assert!(captured_lines(&lines).is_empty());

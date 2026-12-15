@@ -56,7 +56,7 @@ pub fn create(
     }
     let package = opts.source.package;
     if !client
-        .project_meta_authenticated(opts.source.project)?
+        .project_meta(opts.source.project)?
         .repositories
         .iter()
         .any(|repo| {
@@ -185,11 +185,7 @@ pub fn create(
             .map_err(|err| at_step(err, "prepare PTF project and repository"))?;
         ensure_link(client, &project, &opts.source, pin, mode)
             .map_err(|err| at_step(err, "prepare PTF package and source link"))?;
-        if client
-            .package_meta_authenticated(&project, package)?
-            .scmsync
-            .is_some()
-        {
+        if client.package_meta(&project, package)?.scmsync.is_some() {
             return Err(invalid("existing PTF package is managed in git"));
         }
         let scratch = tempfile::tempdir().map_err(|err| {
@@ -212,7 +208,7 @@ pub fn create(
             write(&changes_path, prepared_changes.content.as_bytes())?;
             write(&patch_path, &patch)?;
             let validators = ValidatorRegistry::new();
-            LocalBuild::from_config(client, config)?
+            LocalBuild::from_config(Some(client), config)?
                 .with_debug(debug.clone())
                 .with_validators(Some(&validators))
                 .precommit(&checkout.root, Some(&project), 300, false)
@@ -242,7 +238,8 @@ pub fn create(
             working_copy::add(&checkout, &changed, mode)?;
             working_copy::commit(
                 &mut checkout,
-                client,
+                Some(client),
+                &client.base,
                 config,
                 opts.message,
                 ServiceSkips {
@@ -322,7 +319,7 @@ fn ensure_project(
     repository: &Repository,
     mode: &DryRun,
 ) -> Result<(), GeectlError> {
-    let current = match client.project_meta_authenticated(project) {
+    let current = match client.project_meta(project) {
         Ok(meta) if meta.scmsync.is_none() => meta.repositories,
         Ok(_) => return Err(invalid("existing PTF project is managed in git")),
         Err(err) if err.kind() == ErrorKind::NotFound => {

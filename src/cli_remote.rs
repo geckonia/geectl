@@ -82,8 +82,8 @@
 
 use crate::auth::{
     alias_for_url, gitea_alias_vars, read_secret_file_production, resolve_scm_token, snapshot_env,
-    Credentials, EnvGiteaAuth, EnvObsAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR,
-    GITEA_TOKEN_VAR, OBS_CREDENTIALS_HINT, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
+    Credentials, EnvGiteaAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
+    OBS_CREDENTIALS_HINT, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
 };
 use crate::branch_marker::validate_git_branch_name;
 use crate::cli_gitea;
@@ -100,11 +100,11 @@ use crate::gitea::{
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::obs::common::{
     parse_obsinfo_commit, parse_obsinfo_project_scmsync, parse_obsinfo_revision,
-    parse_obsinfo_tracking_branch,
+    parse_obsinfo_tracking_branch, validate_project_package,
 };
 use crate::obs::maintenance::refuse_devel_project_target;
 use crate::obs::remote::{
-    add_channels_option_suffix, aggregate_option_suffix, release_option_suffix,
+    add_channels_option_suffix, aggregate_option_suffix, assert_obs_revision, release_option_suffix,
 };
 use crate::obs::{
     parse_package_meta, parse_project_meta, validate_meta_devel_package,
@@ -336,8 +336,7 @@ pub enum RemoteCommand {
         remove_person: Vec<String>,
     },
     /// Show a package's meta (title, description, persons, devel project).
-    /// Reads the authenticated route when credentials are configured,
-    /// the public route otherwise.
+    /// Reads the authenticated route.
     PackageMeta {
         /// The project the package lives in.
         project: String,
@@ -350,8 +349,8 @@ pub enum RemoteCommand {
     /// `_scmsync.obsinfo` URL — so a package whose meta carries
     /// no `<scmsync>` can still report as git-backed. No scmsync
     /// anywhere is `git_backed: false`, not an error: the caller
-    /// routes to OBS. Reads the authenticated route when
-    /// credentials are configured, the public route otherwise.
+    /// routes to OBS. Reads the authenticated route; credentials
+    /// are required.
     PackageScmsync {
         /// The project the package lives in.
         project: String,
@@ -1176,241 +1175,33 @@ pub enum RemoteCommand {
         extend_package_names: bool,
     },
 }
-
-/// Whether the command is a mutation: it writes to OBS, so it
-/// needs credentials when live and plans without them in
-/// dry-run. The enumeration of the mutations, used by
-/// `remote_credentials_discarded`; keep it in sync with the
-/// mutation arms of `remote_requires_credentials`, which lists
-/// them explicitly so a new variant fails to compile until it is
-/// classified.
-fn remote_is_mutation(command: &RemoteCommand) -> bool {
-    matches!(
-        command,
-        RemoteCommand::RepoAdd { .. }
-            | RemoteCommand::RepoRemove { .. }
-            | RemoteCommand::RepoDisable { .. }
-            | RemoteCommand::RepoEnable { .. }
-            | RemoteCommand::UploadFile { .. }
-            | RemoteCommand::CreateProject { .. }
-            | RemoteCommand::CreatePackage { .. }
-            | RemoteCommand::CreateToken { .. }
-            | RemoteCommand::DeleteToken { .. }
-            | RemoteCommand::SetProjectMeta { .. }
-            | RemoteCommand::SetPackageMeta { .. }
-            | RemoteCommand::UpdatePackageMetaFromSpec { .. }
-            | RemoteCommand::ConvertToGitea { .. }
-            | RemoteCommand::DeletePackage { .. }
-            | RemoteCommand::DeleteLink { .. }
-            | RemoteCommand::DeleteFile { .. }
-            | RemoteCommand::DeleteProject { .. }
-            | RemoteCommand::UndeletePackage { .. }
-            | RemoteCommand::UndeleteProject { .. }
-            | RemoteCommand::AggregatePackage { .. }
-            | RemoteCommand::ReleasePackage { .. }
-            | RemoteCommand::ReleaseProject { .. }
-            | RemoteCommand::Lock { .. }
-            | RemoteCommand::Unlock { .. }
-            | RemoteCommand::AddChannels { .. }
-            | RemoteCommand::AddContainers { .. }
-    )
-}
-
-/// Whether the command requires credentials to run: the live
-/// mutations, which write to OBS; the reads whose library
-/// methods refuse without credentials — `ListTokens` reads the
-/// caller's own tokens; `ListProjects` and `PackageLog` have no
-/// public route; the search reads (`SearchPackages`, both the
-/// plain search and `--devel-project`, `SearchProjects`,
-/// `SearchProjectsByPerson`, `SearchPackagesByPerson`,
-/// `DevelPackages`), the owners reads (`Owners`,
-/// `OwnersForBinary`, `OwnersForPackage`, `Maintainers`,
-/// `ProjectMaintainers`),
-/// `Whois`, `GroupMembers`, the staging reads
-/// (`ListStagingProjects`, `StagingProject`) and the scmsync
-/// searches (`CountScmsyncProjects`, `ListScmsyncProjects`)
-/// refuse in the library before any request; `ListFiles` with
-/// `--include-deleted` and `ProjectDiff` with
-/// `--annotate-requests` read authenticated routes; and
-/// `MaintainersUnion` needs OBS credentials for the owners read.
-/// Every other command completes without credentials — the
-/// public reads always, the dual-route reads (`ProjectMeta`,
-/// `PackageMeta`, `PackageScmsync`) on the public route — so the
-/// strict resolve is skipped for them when nothing is set
-/// anywhere (see `remote_skip_credential_resolve`): absent is
-/// not misconfigured. The match is exhaustive on purpose, with
-/// no wildcard: a new `RemoteCommand` variant fails to compile
-/// here until it is classified, so a future read that needs
-/// credentials cannot silently default to lenient.
-fn remote_requires_credentials(command: &RemoteCommand, live: bool) -> bool {
-    match command {
-        RemoteCommand::RepoAdd { .. }
-        | RemoteCommand::RepoRemove { .. }
-        | RemoteCommand::RepoDisable { .. }
-        | RemoteCommand::RepoEnable { .. }
-        | RemoteCommand::UploadFile { .. }
-        | RemoteCommand::CreateProject { .. }
-        | RemoteCommand::CreatePackage { .. }
-        | RemoteCommand::CreateToken { .. }
-        | RemoteCommand::DeleteToken { .. }
-        | RemoteCommand::SetProjectMeta { .. }
-        | RemoteCommand::SetPackageMeta { .. }
-        | RemoteCommand::UpdatePackageMetaFromSpec { .. }
-        | RemoteCommand::ConvertToGitea { .. }
-        | RemoteCommand::DeletePackage { .. }
-        | RemoteCommand::DeleteLink { .. }
-        | RemoteCommand::DeleteFile { .. }
-        | RemoteCommand::DeleteProject { .. }
-        | RemoteCommand::UndeletePackage { .. }
-        | RemoteCommand::UndeleteProject { .. }
-        | RemoteCommand::AggregatePackage { .. }
-        | RemoteCommand::ReleasePackage { .. }
-        | RemoteCommand::ReleaseProject { .. }
-        | RemoteCommand::Lock { .. }
-        | RemoteCommand::Unlock { .. }
-        | RemoteCommand::AddChannels { .. }
-        | RemoteCommand::AddContainers { .. } => live,
-        RemoteCommand::ListFiles {
-            include_deleted, ..
-        } => *include_deleted,
-        RemoteCommand::ProjectDiff {
-            annotate_requests, ..
-        } => *annotate_requests,
-        RemoteCommand::ListTokens
-        | RemoteCommand::ListProjects
-        | RemoteCommand::PackageLog { .. }
-        | RemoteCommand::MaintainersUnion { .. }
-        | RemoteCommand::SearchPackages { .. }
-        | RemoteCommand::SearchProjects { .. }
-        | RemoteCommand::SearchProjectsByPerson { .. }
-        | RemoteCommand::SearchPackagesByPerson { .. }
-        | RemoteCommand::DevelPackages { .. }
-        | RemoteCommand::Owners { .. }
-        | RemoteCommand::OwnersForBinary { .. }
-        | RemoteCommand::OwnersForPackage { .. }
-        | RemoteCommand::Maintainers { .. }
-        | RemoteCommand::ProjectMaintainers { .. }
-        | RemoteCommand::Whois { .. }
-        | RemoteCommand::GroupMembers { .. }
-        | RemoteCommand::ListStagingProjects { .. }
-        | RemoteCommand::StagingProject { .. }
-        | RemoteCommand::CountScmsyncProjects { .. }
-        | RemoteCommand::ListScmsyncProjects { .. } => true,
-        RemoteCommand::Cat { .. }
-        | RemoteCommand::Download { .. }
-        | RemoteCommand::ListPackages { .. }
-        | RemoteCommand::LinkTarget { .. }
-        | RemoteCommand::ExpandLink { .. }
-        | RemoteCommand::DevelProject { .. }
-        | RemoteCommand::RevisionPatch { .. }
-        | RemoteCommand::DiffPackages { .. }
-        | RemoteCommand::ProjectMeta { .. }
-        | RemoteCommand::PackageMeta { .. }
-        | RemoteCommand::PackageScmsync { .. }
-        | RemoteCommand::Versions { .. } => false,
-    }
-}
-
-fn remote_skip_credential_resolve(
-    command: &RemoteCommand,
-    live: bool,
-    instances: &[(String, String)],
-) -> Result<bool, GeectlError> {
-    Ok(!remote_requires_credentials(command, live)
-        && !EnvObsAuth::obs_has_any_credential(instances)?)
-}
-
-/// Whether the command runs without the resolved credentials:
-/// the public reads always and the mutations in dry-run. This
-/// governs only the client construction in `run_remote` — a
-/// listed command's client carries no credentials, so it can
-/// only take a public route. It does NOT govern the eager
-/// credential resolve: that skip is `remote_requires_credentials`
-/// (inverted), because a read that falls back to public without
-/// credentials still takes the authenticated route when they are
-/// configured. The fallthrough is `false`: an unlisted command
-/// uses the credentials. PackageMeta and ProjectMeta are not
-/// among them: they take the authenticated route when credentials
-/// are configured, the public route otherwise (see
-/// `package_meta_for_read` and `project_meta_for_read`).
-fn remote_credentials_discarded(command: &RemoteCommand, live: bool) -> bool {
-    match command {
-        RemoteCommand::Cat { .. }
-        | RemoteCommand::Download { .. }
-        | RemoteCommand::ListPackages { .. }
-        | RemoteCommand::LinkTarget { .. }
-        | RemoteCommand::ExpandLink { .. }
-        | RemoteCommand::DevelProject { .. }
-        | RemoteCommand::RevisionPatch { .. }
-        | RemoteCommand::DiffPackages { .. } => true,
-        RemoteCommand::ListFiles {
-            include_deleted, ..
-        } => !*include_deleted,
-        RemoteCommand::ProjectDiff {
-            annotate_requests, ..
-        } => !*annotate_requests,
-        // The meta mutations read the current meta in dry-run to
-        // say whether the write would happen, so their credentials
-        // are kept even in dry-run: without them the read fails as
-        // a configuration error, like the live path. The other
-        // mutations plan without reading, so theirs stay discarded.
-        RemoteCommand::RepoDisable { .. }
-        | RemoteCommand::RepoEnable { .. }
-        | RemoteCommand::SetProjectMeta { .. }
-        | RemoteCommand::SetPackageMeta { .. }
-        | RemoteCommand::UpdatePackageMetaFromSpec { .. } => false,
-        _ if remote_is_mutation(command) => !live,
-        _ => false,
-    }
-}
-
-/// Read a package's meta for `remote package-meta`: the
-/// authenticated route when the client carries credentials, the
-/// public route otherwise. The public route caches a 404 for a
-/// package created after an earlier read of the same name, so a
-/// credentialed caller must never rely on it — and the
-/// authenticated read also carries the `<scmsync>` element the
-/// public route omits. Checkout takes the same split; this is
-/// the `remote package-meta` half of it.
-fn package_meta_for_read(
-    client: &ObsClient,
-    project: &str,
-    package: &str,
-) -> Result<PackageMeta, GeectlError> {
-    if client.has_auth() {
-        client.package_meta_authenticated(project, package)
-    } else {
-        client.package_meta(project, package)
-    }
-}
-
-/// Read a project's meta for `remote project-meta`: the
-/// authenticated route when the client carries credentials, the
-/// public route otherwise. The public route caches a 404 for a
-/// project created after an earlier read of the same name, so a
-/// credentialed caller must never rely on it — and it answers 404
-/// for a hidden (access-disabled) project even though it exists,
-/// so a create-if-missing caller that trusted it would PUT bare
-/// meta over it. The authenticated read also carries the
-/// `<scmsync>` element the public route omits. This is the
-/// `remote project-meta` half of the `package_meta_for_read` split.
-fn project_meta_for_read(client: &ObsClient, project: &str) -> Result<ProjectMeta, GeectlError> {
-    if client.has_auth() {
-        client.project_meta_authenticated(project)
-    } else {
-        client.project_meta(project)
-    }
-}
-
 /// Run a `remote` command, returning the JSON payload and its text
 /// rendering. `live` performs the group's mutations; the reads
 /// ignore it.
 ///
-/// Credentials resolve once (see `auth::resolve_for_call`); the
-/// command decides only whether the resolved credentials are used
-/// — public reads and dry-run mutations plan without them, except
-/// the meta mutations, whose dry runs read the current meta and
-/// keep their credentials (see `remote_credentials_discarded`).
+/// Credentials resolve once, strictly: every remote command talks
+/// to OBS, so a missing credential fails closed with
+/// `MissingCredentials` before any backend is contacted. The
+/// instances table rides along for the owners reads, which resolve
+/// Gitea credentials per alias.
+/// An OBS client on `http` for one `run_remote` arm. Credentials
+/// resolve strictly ([`crate::cli_arms::resolve_obs`]): a
+/// half-configured, conflicting, or malformed set fails fast here,
+/// and a missing credential fails closed with `MissingCredentials`
+/// before any backend is contacted. `run_remote` builds it once,
+/// before any arm validates or plans, so a missing credential
+/// fails closed with `MissingCredentials` before any validation
+/// runs.
+fn obs_client<'a>(
+    http: &'a UreqClient,
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<ObsClient<'a>, GeectlError> {
+    let (base, credentials) = crate::cli_arms::resolve_obs(instance)?;
+    ObsClient::with_base_and_credentials(http, &base, credentials)
+        .map(|client| client.with_debug(debug.clone()))
+}
+
 pub fn run_remote(
     command: RemoteCommand,
     debug: &Debug,
@@ -1418,33 +1209,12 @@ pub fn run_remote(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, instances) = obs_endpoint(instance)?;
-    // Credentials resolve once (see `auth::resolve_for_call`): a
-    // half-configured, conflicting, or malformed set fails fast
-    // here. The command decides only whether the resolved
-    // credentials are used — public reads and dry-run mutations
-    // plan without them (see `remote_credentials_discarded`).
-    // With `--instance` and nothing set for any scope at all,
-    // the resolve is skipped for a command that does not require
-    // credentials (see `remote_requires_credentials`): absent is
-    // not misconfigured, and the read or plan proceeds with none
-    // instead of failing the call on a credential it would not
-    // use. Anything set anywhere means the alias's absence is a
-    // misconfiguration, and the strict resolve fails closed
-    // naming the alias's variables; a live mutation always
-    // resolves strictly, so it still fails with the
-    // alias-specific guidance.
-    let resolved = match instance {
-        Some(_) if remote_skip_credential_resolve(&command, live, &instances)? => Credentials::None,
-        _ => EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
-    };
-    let credentials = if remote_credentials_discarded(&command, live) {
-        Credentials::None
-    } else {
-        resolved
-    };
-    let client =
-        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
+    // The client builds once, before any arm validates or plans:
+    // auth precedes validation, in both modes. Every arm of the
+    // remote group touches OBS, so none builds its own. The
+    // instances table is read once here for the arms that need it.
+    let client = obs_client(&http, debug, instance)?;
+    let (_, instances) = obs_endpoint(instance)?;
     match command {
         RemoteCommand::Cat {
             project,
@@ -1591,6 +1361,10 @@ pub fn run_remote(
             package,
             rev,
         } => {
+            // The revision validates after the client resolves:
+            // revision 0 reports InvalidInput once credentials resolve.
+            validate_project_package(&project, &package)?;
+            assert_obs_revision(Some(&RevisionSpec::Rev(rev)))?;
             let patch = client.revision_patch(&project, &package, rev)?;
             let payload = json!({
                 "project": project,
@@ -1609,17 +1383,17 @@ pub fn run_remote(
             Ok((payload, text))
         }
         RemoteCommand::ProjectMeta { project } => {
-            let meta = project_meta_for_read(&client, &project)?;
+            let meta = client.project_meta(&project)?;
             let payload = project_meta_json(&meta);
             Ok((payload, render_project_meta(&meta)))
         }
         RemoteCommand::PackageMeta { project, package } => {
-            let meta = package_meta_for_read(&client, &project, &package)?;
+            let meta = client.package_meta(&project, &package)?;
             let payload = package_meta_json(&meta);
             Ok((payload, render_package_meta(&meta)))
         }
         RemoteCommand::PackageScmsync { project, package } => {
-            let meta = package_meta_for_read(&client, &project, &package)?;
+            let meta = client.package_meta(&project, &package)?;
             // The obsinfo body travels with the URL when the URL
             // came from the fallback: its `trackingbranch:` line
             // names the branch the revision pins, which the
@@ -1726,7 +1500,7 @@ pub fn run_remote(
             apply_project_person_changes(&client, &project, &removals, &flags, &dry_run)?;
             let result_meta = if flags.has_person_changes() {
                 if live {
-                    client.project_meta_authenticated(&project)?
+                    client.project_meta(&project)?
                 } else {
                     // The dry-run result mirrors the live re-read:
                     // the planned removals leave the displayed meta
@@ -1849,7 +1623,7 @@ pub fn run_remote(
             )?;
             let result_meta = if flags.has_person_changes() {
                 if live {
-                    client.package_meta_authenticated(&project, &package)?
+                    client.package_meta(&project, &package)?
                 } else {
                     // The dry-run result mirrors the live re-read:
                     // the planned removals leave the displayed meta
@@ -1922,8 +1696,41 @@ pub fn run_remote(
             scmsync_base,
             force,
         } => {
-            let gitea = cli_gitea::gitea_client(&http, debug, gitea_instance.as_deref(), live)?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The Gitea client resolves before the plan: the
+            // conversion reads Gitea, and the plan requires
+            // credentials even though it clones nothing.
+            let gitea = cli_gitea::gitea_client(&http, debug, gitea_instance.as_deref())?;
+            if dry_run.enabled() {
+                return convert_to_gitea_plan(
+                    &project,
+                    &package,
+                    repo.as_deref(),
+                    org.as_deref(),
+                    branch.as_deref(),
+                    description.as_deref(),
+                    scmsync_base.as_deref(),
+                    private,
+                    &dry_run,
+                );
+            }
+            // The names — and, with --org, the derived team name
+            // and description — validate after both clients
+            // resolve: a bad name fails as InvalidInput once
+            // credentials resolve. The live path re-validates
+            // them after its server reads.
+            let names = convert_to_gitea_names(
+                &project,
+                &package,
+                repo.as_deref(),
+                org.as_deref(),
+                branch.as_deref(),
+                description.as_deref(),
+                scmsync_base.as_deref(),
+            )?;
+            if let Some(org) = org.as_deref() {
+                validate_convert_org_team(org, &names.repo)?;
+            }
             convert_to_gitea(
                 &client,
                 &gitea,
@@ -1944,6 +1751,15 @@ pub fn run_remote(
             exact,
             devel_project,
         } => {
+            // The missing-term refusal validates after the client:
+            // an invocation with neither a term nor --devel-project
+            // reports InvalidInput once credentials resolve.
+            if term.is_none() && devel_project.is_none() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "search-packages needs a term unless --devel-project is given",
+                ));
+            }
             let (matches, label, header) = match (term.as_deref(), devel_project.as_deref()) {
                 (Some(term), Some(devel)) => (
                     client.search_packages_by_devel_project(devel, Some(term))?,
@@ -2235,63 +2051,42 @@ pub fn run_remote(
                 hostsystem: vec![],
             };
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The add plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name or repository as InvalidInput.
+            ObsClient::add_repository_plan(&project, &repository, disable_publish, &dry_run)?;
+            if !live {
+                return Ok(repo_add_result(
+                    &project,
+                    &name,
+                    &repository,
+                    disable_publish,
+                    AddRepositoryOutcome::Unchanged,
+                    &dry_run,
+                ));
+            }
             let outcome =
                 client.add_repository(&project, &repository, disable_publish, &dry_run)?;
-            let payload = json!({
-                "project": project,
-                "repository": repository_json(&repository),
-                "disable_publish": disable_publish,
-                "changed": outcome.changed(),
-            });
-            let result_line = repo_add_result_line(
-                &name,
+            Ok(repo_add_result(
                 &project,
-                &arch,
-                &repository.paths,
+                &name,
+                &repository,
                 disable_publish,
-                dry_run.enabled(),
                 outcome,
-            );
-            let plan = if dry_run.enabled() {
-                Some(dry_run.plan())
-            } else {
-                None
-            };
-            Ok(mutation_result(
-                payload,
-                format!("project: {project} repository: {name}"),
-                result_line,
-                dry_run.enabled(),
-                plan,
+                &dry_run,
             ))
         }
         RemoteCommand::RepoRemove { project, name } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The remove plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name as InvalidInput.
+            ObsClient::remove_repository_plan(&project, &name, &dry_run)?;
+            if !live {
+                return Ok(repo_remove_result(&project, &name, false, &dry_run));
+            }
             let changed = client.remove_repository(&project, &name, &dry_run)?;
-            let payload = json!({
-                "project": project,
-                "repository": name,
-                "changed": changed,
-            });
-            let result_line = if dry_run.enabled() {
-                format!("dry-run: would remove repository {name} from project {project}")
-            } else if changed {
-                format!("removed repository {name} from project {project}")
-            } else {
-                format!("repository {name} not present in project {project}")
-            };
-            let plan = if dry_run.enabled() {
-                Some(dry_run.plan())
-            } else {
-                None
-            };
-            Ok(mutation_result(
-                payload,
-                format!("project: {project} repository: {name}"),
-                result_line,
-                dry_run.enabled(),
-                plan,
-            ))
+            Ok(repo_remove_result(&project, &name, changed, &dry_run))
         }
         RemoteCommand::RepoDisable {
             project,
@@ -2433,6 +2228,19 @@ pub fn run_remote(
             description,
         } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The create plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name as InvalidInput.
+            ObsClient::create_project_plan(&project, &title, &description, &dry_run)?;
+            if !live {
+                return Ok(create_project_result(
+                    &project,
+                    &title,
+                    &description,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             client.create_project(&project, &title, &description, &dry_run)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2460,6 +2268,33 @@ pub fn run_remote(
                 scmsync: scmsync.clone(),
                 force,
             };
+            // The create plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name as InvalidInput. Both paths plan — the plain
+            // create and the scmsync/force one.
+            if scmsync.is_some() || force {
+                ObsClient::create_package_with_options_plan(
+                    &project,
+                    &package,
+                    &title,
+                    &description,
+                    &options,
+                    &dry_run,
+                )?;
+            } else {
+                ObsClient::create_package_plan(&project, &package, &title, &description, &dry_run)?;
+            }
+            if !live {
+                return Ok(create_package_result(
+                    &project,
+                    &package,
+                    &title,
+                    &description,
+                    &options,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             if scmsync.is_some() || force {
                 client.create_package_with_options(
                     &project,
@@ -2510,6 +2345,18 @@ pub fn run_remote(
                 scm_token,
             };
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The create plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad option as InvalidInput.
+            ObsClient::create_token_plan(&options, &dry_run)?;
+            if !live {
+                return Ok(create_token_result(
+                    &options,
+                    None,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             let created = client.create_token(&options, &dry_run)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2529,6 +2376,16 @@ pub fn run_remote(
         }
         RemoteCommand::DeleteToken { id } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The delete plans after the client resolves: a dry-run
+            // plan requires credentials.
+            ObsClient::delete_token_plan(id, &dry_run)?;
+            if !live {
+                return Ok(delete_token_result(
+                    id,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             client.delete_token(id, &dry_run)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2627,6 +2484,18 @@ pub fn run_remote(
                 comment: comment.clone(),
             };
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The delete plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name or comment as InvalidInput.
+            ObsClient::delete_project_plan(&project, &options, &dry_run)?;
+            if !live {
+                return Ok(delete_project_result(
+                    &project,
+                    &options,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             client.delete_project(&project, &options, &dry_run)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2663,6 +2532,17 @@ pub fn run_remote(
         }
         RemoteCommand::UndeleteProject { project } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The restore plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name as InvalidInput.
+            ObsClient::undelete_project_plan(&project, &dry_run)?;
+            if !live {
+                return Ok(undelete_project_result(
+                    &project,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             client.undelete_project(&project, &dry_run)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2689,6 +2569,28 @@ pub fn run_remote(
                 force: DevelGuardBypass::from_flag(force),
             };
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The aggregate plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name or a self-target as InvalidInput.
+            ObsClient::aggregate_package_plan(
+                &source_project,
+                &source_package,
+                &target_project,
+                &target_package,
+                &options,
+                &dry_run,
+            )?;
+            if !live {
+                return Ok(aggregate_package_result(
+                    &source_project,
+                    &source_package,
+                    &target_project,
+                    &target_package,
+                    &options,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             client.aggregate_package(
                 &source_project,
                 &source_package,
@@ -2782,6 +2684,19 @@ pub fn run_remote(
             message,
         } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The lock plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name as InvalidInput.
+            ObsClient::lock_plan(&project, package.as_deref(), message.as_deref(), &dry_run)?;
+            if !live {
+                return Ok(lock_result(
+                    &project,
+                    package.as_deref(),
+                    message.as_deref(),
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             client.lock(&project, package.as_deref(), message.as_deref(), &dry_run)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2802,6 +2717,19 @@ pub fn run_remote(
             message,
         } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
+            // The unlock plans after the client resolves: a dry-run
+            // plan requires credentials, and a live run reports a
+            // bad name or a missing message as InvalidInput.
+            ObsClient::unlock_plan(&project, package.as_deref(), &message, &dry_run)?;
+            if !live {
+                return Ok(unlock_result(
+                    &project,
+                    package.as_deref(),
+                    &message,
+                    dry_run.enabled(),
+                    Some(dry_run.plan()),
+                ));
+            }
             client.unlock(&project, package.as_deref(), &message, &dry_run)?;
             let plan = if dry_run.enabled() {
                 Some(dry_run.plan())
@@ -2883,7 +2811,7 @@ fn maintainers_union(
     let owners = client.owners(project, package)?;
     let obs = obs_maintainers_with_scope(&owners, package);
     let meta = client.package_meta(project, package)?;
-    // The public meta omits `<scmsync>`, so the scmsync URL comes
+    // The meta may carry no `<scmsync>`, so the scmsync URL comes
     // from the meta-or-obsinfo detection, which also carries the
     // obsinfo body the repo resolution reads the project repo from.
     let scmsync = client.package_scmsync_with_obsinfo(meta.scmsync, project, package)?;
@@ -3034,13 +2962,9 @@ fn gitea_client_for_scmsync<'a>(
 /// Credentials are NOT resolved here: they resolve per command in
 /// `run_remote` (see `docs/cli.md` for which commands those are).
 /// That resolution distinguishes absent from misconfigured: absent
-/// credentials resolve to none — a dry-run plan proceeds without
-/// them, and only an operation that needs credentials fails closed —
-/// while a half-configured pair is a configuration error at
-/// resolution.
-/// Here the dry-run mutations need none either, but the library proves
-/// it (its dry-run guard runs before the credentials check), so nothing
-/// is swallowed.
+/// credentials fail closed with MissingCredentials, in dry-run as
+/// in live runs, while a half-configured pair is a configuration
+/// error at resolution.
 pub(crate) fn obs_endpoint(
     instance: Option<&str>,
 ) -> Result<(String, Vec<(String, String)>), GeectlError> {
@@ -3115,6 +3039,83 @@ fn repo_add_result_line(
     } else {
         format!("repository {name} already present in project {project} with the same definition{definition}{suffix}")
     }
+}
+
+/// The `repo-add` result: the requested values and whether the
+/// add changed anything, and the plan in dry-run. Shared by the
+/// live arm and the client-free dry-run plan, so the two report
+/// the same payload and line.
+fn repo_add_result(
+    project: &str,
+    name: &str,
+    repository: &Repository,
+    disable_publish: bool,
+    outcome: AddRepositoryOutcome,
+    dry_run: &DryRun,
+) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "repository": repository_json(repository),
+        "disable_publish": disable_publish,
+        "changed": outcome.changed(),
+    });
+    let result_line = repo_add_result_line(
+        name,
+        project,
+        &repository.arch,
+        &repository.paths,
+        disable_publish,
+        dry_run.enabled(),
+        outcome,
+    );
+    let plan = if dry_run.enabled() {
+        Some(dry_run.plan())
+    } else {
+        None
+    };
+    mutation_result(
+        payload,
+        format!("project: {project} repository: {name}"),
+        result_line,
+        dry_run.enabled(),
+        plan,
+    )
+}
+
+/// The `repo-remove` result: the requested values and whether the
+/// remove changed anything, and the plan in dry-run. Shared by the
+/// live arm and the client-free dry-run plan, so the two report
+/// the same payload and line.
+fn repo_remove_result(
+    project: &str,
+    name: &str,
+    changed: bool,
+    dry_run: &DryRun,
+) -> (Value, String) {
+    let payload = json!({
+        "project": project,
+        "repository": name,
+        "changed": changed,
+    });
+    let result_line = if dry_run.enabled() {
+        format!("dry-run: would remove repository {name} from project {project}")
+    } else if changed {
+        format!("removed repository {name} from project {project}")
+    } else {
+        format!("repository {name} not present in project {project}")
+    };
+    let plan = if dry_run.enabled() {
+        Some(dry_run.plan())
+    } else {
+        None
+    };
+    mutation_result(
+        payload,
+        format!("project: {project} repository: {name}"),
+        result_line,
+        dry_run.enabled(),
+        plan,
+    )
 }
 
 /// Prepend the one-line coordinate header to a text rendering
@@ -6516,7 +6517,7 @@ fn confirm_convert_sync(
     // evidence either way: the obsinfo checks above already
     // established the sync record names this convert's repo.
     if let Some(url) = client
-        .package_meta_authenticated(project, package)?
+        .package_meta(project, package)?
         .scmsync
         .filter(|url| !url.trim().is_empty())
     {
@@ -7571,10 +7572,28 @@ fn convert_push_wire_wrap_error(
     err.with_context(context)
 }
 
+/// The validated, defaulted `convert-to-gitea` names: the repo
+/// (the package name when `--repo` is absent), the branch (`main`
+/// when `--branch` is absent), the `org/repo` target the result
+/// names, the create line's target, the description, and the
+/// validated scmsync base. Derived once, so the dry-run plan and
+/// the live path validate and name the same conversion.
+struct ConvertNames {
+    repo: String,
+    branch: String,
+    target: String,
+    create_target: String,
+    description: String,
+    scmsync_base: Option<String>,
+}
+
+/// Validate the `convert-to-gitea` names and derive the defaulted
+/// ones: OBS names, Gitea repo/org names, the git branch, and the
+/// scmsync base (refused before anything is created: a base with
+/// a path or userinfo would be string-concatenated into the
+/// scmsync URL).
 #[allow(clippy::too_many_arguments)]
-fn convert_to_gitea(
-    client: &ObsClient,
-    gitea: &GiteaClient<'_>,
+fn convert_to_gitea_names(
     project: &str,
     package: &str,
     repo: Option<&str>,
@@ -7582,10 +7601,7 @@ fn convert_to_gitea(
     branch: Option<&str>,
     description: Option<&str>,
     scmsync_base: Option<&str>,
-    private: bool,
-    force: bool,
-    dry_run: &DryRun,
-) -> Result<(Value, String), GeectlError> {
+) -> Result<ConvertNames, GeectlError> {
     for (label, value) in [("project", project), ("package", package)] {
         if !valid_obs_name(value) {
             return Err(GeectlError::new(
@@ -7601,8 +7617,6 @@ fn convert_to_gitea(
         validate_gitea_name(org, "org")?;
     }
     validate_git_branch_name(branch)?;
-    // Refused before anything is created: a base with a path or
-    // userinfo would be string-concatenated into the scmsync URL.
     let scmsync_base = scmsync_base.map(validate_scmsync_base).transpose()?;
     // The repo the result names: with an org it is `org/repo`,
     // else the bare repo name under the token owner.
@@ -7619,61 +7633,149 @@ fn convert_to_gitea(
     let description = description
         .map(str::to_string)
         .unwrap_or_else(|| format!("Converted from OBS {project}/{package}"));
-    if dry_run.enabled() {
-        // The pre-check never runs in dry-run, so the derived
-        // team name and description are validated here: without
-        // it the plan would name a team the live run refuses.
-        if let Some(org) = org {
-            validate_convert_org_team(org, repo)?;
-        }
+    Ok(ConvertNames {
+        repo: repo.to_string(),
+        branch: branch.to_string(),
+        target,
+        create_target,
+        description,
+        scmsync_base,
+    })
+}
+
+/// The `convert-to-gitea` dry-run plan, over local data only:
+/// the names are validated and the plan notes the repo, team,
+/// download, commit, scmsync, and sync wait — no client is built
+/// and no server is read. The dispatch resolves the Gitea client
+/// before calling it. `convert_to_gitea` delegates its
+/// dry-run branch here.
+#[allow(clippy::too_many_arguments)]
+fn convert_to_gitea_plan(
+    project: &str,
+    package: &str,
+    repo: Option<&str>,
+    org: Option<&str>,
+    branch: Option<&str>,
+    description: Option<&str>,
+    scmsync_base: Option<&str>,
+    private: bool,
+    dry_run: &DryRun,
+) -> Result<(Value, String), GeectlError> {
+    let names = convert_to_gitea_names(
+        project,
+        package,
+        repo,
+        org,
+        branch,
+        description,
+        scmsync_base,
+    )?;
+    let ConvertNames {
+        repo,
+        branch,
+        target,
+        create_target,
+        scmsync_base,
+        ..
+    } = names;
+    // The pre-check never runs in dry-run, so the derived
+    // team name and description are validated here: without
+    // it the plan would name a team the live run refuses.
+    if let Some(org) = org {
+        validate_convert_org_team(org, &repo)?;
+    }
+    dry_run.note(&format!(
+        "would: create Gitea repository {create_target} ({}; default branch {branch}) (unverified: dry-run does not check the name is free)",
+        if private { "private" } else { "public" }
+    ));
+    if let Some(org) = org {
         dry_run.note(&format!(
-            "would: create Gitea repository {create_target} ({}; default branch {branch}) (unverified: dry-run does not check the name is free)",
-            if private { "private" } else { "public" }
-        ));
-        if let Some(org) = org {
-            dry_run.note(&format!(
-                "would: create team {repo}-maintainers in organization {org} with write access to the new repository (unverified: dry-run does not check the name is free)"
-            ));
-            dry_run.note(&format!(
-                "would: copy the maintainers of {project}/{package} into team {repo}-maintainers"
-            ));
-        }
-        dry_run.note(&format!(
-            "would: download the source files of {project}/{package}"
+            "would: create team {repo}-maintainers in organization {org} with write access to the new repository (unverified: dry-run does not check the name is free)"
         ));
         dry_run.note(&format!(
-            "would: commit the source to branch {branch} and push it to the new repository"
-        ));
-        dry_run.note(&format!(
-            "would: set the package scmsync of {project}/{package} to the new repository {target}#{branch}"
-        ));
-        if let Some(base) = &scmsync_base {
-            dry_run.note(&format!(
-                "would: the OBS backend fetches the scmsync repo from {base}"
-            ));
-        }
-        dry_run.note("would: wait for the OBS sync to land");
-        // The planned team is named in the result, like the live
-        // one: the name is derived from the repo, so it needs no
-        // server read. The members stay empty — they are only
-        // known after the pre-check resolves the OBS maintainers,
-        // which a dry-run never runs.
-        let planned_team = org.map(|_| format!("{repo}-maintainers"));
-        let empty: &[String] = &[];
-        let team_arg = planned_team.as_ref().map(|name| (name.as_str(), empty));
-        return Ok(convert_to_gitea_result(
-            project,
-            package,
-            &target,
-            branch,
-            None,
-            None,
-            None,
-            team_arg,
-            true,
-            Some(dry_run.plan()),
+            "would: copy the maintainers of {project}/{package} into team {repo}-maintainers"
         ));
     }
+    dry_run.note(&format!(
+        "would: download the source files of {project}/{package}"
+    ));
+    dry_run.note(&format!(
+        "would: commit the source to branch {branch} and push it to the new repository"
+    ));
+    dry_run.note(&format!(
+        "would: set the package scmsync of {project}/{package} to the new repository {target}#{branch}"
+    ));
+    if let Some(base) = &scmsync_base {
+        dry_run.note(&format!(
+            "would: the OBS backend fetches the scmsync repo from {base}"
+        ));
+    }
+    dry_run.note("would: wait for the OBS sync to land");
+    // The planned team is named in the result, like the live
+    // one: the name is derived from the repo, so it needs no
+    // server read. The members stay empty — they are only
+    // known after the pre-check resolves the OBS maintainers,
+    // which a dry-run never runs.
+    let planned_team = org.map(|_| format!("{repo}-maintainers"));
+    let empty: &[String] = &[];
+    let team_arg = planned_team.as_ref().map(|name| (name.as_str(), empty));
+    Ok(convert_to_gitea_result(
+        project,
+        package,
+        &target,
+        &branch,
+        None,
+        None,
+        None,
+        team_arg,
+        true,
+        Some(dry_run.plan()),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_to_gitea(
+    client: &ObsClient,
+    gitea: &GiteaClient<'_>,
+    project: &str,
+    package: &str,
+    repo: Option<&str>,
+    org: Option<&str>,
+    branch: Option<&str>,
+    description: Option<&str>,
+    scmsync_base: Option<&str>,
+    private: bool,
+    force: bool,
+    dry_run: &DryRun,
+) -> Result<(Value, String), GeectlError> {
+    if dry_run.enabled() {
+        return convert_to_gitea_plan(
+            project,
+            package,
+            repo,
+            org,
+            branch,
+            description,
+            scmsync_base,
+            private,
+            dry_run,
+        );
+    }
+    let ConvertNames {
+        repo,
+        branch,
+        description,
+        scmsync_base,
+        ..
+    } = convert_to_gitea_names(
+        project,
+        package,
+        repo,
+        org,
+        branch,
+        description,
+        scmsync_base,
+    )?;
     // The push authenticates with the Gitea token, so a missing
     // token is refused before any repo is created.
     let token = gitea.bearer_token().ok_or_else(|| {
@@ -7685,7 +7787,7 @@ fn convert_to_gitea(
     // Refuse an already git-backed package, naming the URL it
     // syncs from. A malformed scmsync record fails closed here
     // instead of reading as "not git-backed".
-    let meta = client.package_meta_authenticated(project, package)?;
+    let meta = client.package_meta(project, package)?;
     if let Some((url, _)) =
         client.package_scmsync_with_obsinfo(meta.scmsync.clone(), project, package)?
     {
@@ -7705,7 +7807,7 @@ fn convert_to_gitea(
         Some(org) => org.to_string(),
         None => gitea.current_user_login()?,
     };
-    match gitea.repo_get(&owner, repo) {
+    match gitea.repo_get(&owner, &repo) {
         Ok(_) => {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -7725,7 +7827,7 @@ fn convert_to_gitea(
     // repo that already exists, refuses before the org reads.
     let org_setup = match org {
         Some(org) => Some(convert_org_precheck(
-            client, gitea, org, project, package, repo, force,
+            client, gitea, org, project, package, &repo, force,
         )?),
         None => None,
     };
@@ -7814,7 +7916,7 @@ fn convert_to_gitea(
     // and default branch) like repo-create does.
     let created = gitea
         .repo_create(
-            repo,
+            &repo,
             &RepoCreateOptions {
                 private,
                 description: Some(description.clone()),
@@ -7841,7 +7943,7 @@ fn convert_to_gitea(
             // The setup error names the repo, the team, and the
             // exact cleanup; it propagates as written.
             let (_, team_created, members) =
-                convert_org_team_setup(gitea, org, repo, setup, force, dry_run)?;
+                convert_org_team_setup(gitea, org, &repo, setup, force, dry_run)?;
             Some((setup.team.clone(), members, team_created))
         }
         _ => None,
@@ -7855,7 +7957,7 @@ fn convert_to_gitea(
         gitea,
         project,
         package,
-        branch,
+        &branch,
         &clone_url,
         scmsync_base.as_deref(),
         token,
@@ -7871,7 +7973,7 @@ fn convert_to_gitea(
         project,
         package,
         &created.full_name,
-        branch,
+        &branch,
         Some(&head),
         Some(&scmsync_url),
         Some(lag_secs),
@@ -8280,7 +8382,7 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::obs::test_support::{
         basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, TestTempDir,
-        GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
+        GITEA_ENV_LOCK, HOME_ENV_LOCK,
     };
     use crate::obs::BuildFlag;
     use crate::obs::DevelSource;
@@ -9835,7 +9937,7 @@ mod tests {
             return;
         }
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9868,8 +9970,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                true
             )]
         );
         assert!(http.put_calls().is_empty());
@@ -10677,7 +10779,7 @@ mod tests {
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title><scmsync>https://example.org/foo#main</scmsync></package>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let meta = package_meta_for_read(&client, "openSUSE:Factory", "foo").unwrap();
+        let meta = client.package_meta("openSUSE:Factory", "foo").unwrap();
         assert_eq!(meta.name, "foo");
         assert_eq!(meta.project, "openSUSE:Factory");
         assert_eq!(
@@ -10694,618 +10796,6 @@ mod tests {
             "the credentialed package-meta read must not use the public route: {:?}",
             http.get_calls()
         );
-    }
-
-    #[test]
-    fn package_meta_read_uses_the_public_route_without_credentials() {
-        // Without credentials the read stays on the public route: the
-        // credential-free read of a public package keeps working.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
-            "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title></package>",
-        );
-        let client = ObsClient::new(&http);
-        let meta = package_meta_for_read(&client, "openSUSE:Factory", "foo").unwrap();
-        assert_eq!(meta.name, "foo");
-        assert_eq!(meta.project, "openSUSE:Factory");
-        assert!(http.get_calls().contains(&(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
-            false
-        )));
-        assert!(
-            !http
-                .get_calls()
-                .iter()
-                .any(|(url, _)| url == "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta"),
-            "the credential-free package-meta read must not use the authenticated route: {:?}",
-            http.get_calls()
-        );
-    }
-
-    #[test]
-    fn project_meta_read_uses_the_authenticated_route_with_credentials() {
-        // With credentials configured the read takes the authenticated
-        // route, never the public one: the public route keeps answering
-        // 404 for a project created after an earlier read of the same
-        // name, and answers 404 for a hidden (access-disabled) project
-        // even though it exists. The authenticated body also carries
-        // the `<scmsync>` the public route omits.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/home:alice/_meta",
-            "<project name=\"home:alice\"><title>Home</title><scmsync>https://example.org/alice#main</scmsync></project>",
-        );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let meta = project_meta_for_read(&client, "home:alice").unwrap();
-        assert_eq!(meta.name, "home:alice");
-        assert_eq!(meta.title.as_deref(), Some("Home"));
-        assert_eq!(
-            meta.scmsync.as_deref(),
-            Some("https://example.org/alice#main")
-        );
-        assert!(http.get_calls().contains(&(
-            "https://api.opensuse.org/source/home:alice/_meta".to_string(),
-            true
-        )));
-        assert!(
-            !http
-                .get_calls()
-                .iter()
-                .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/_meta"),
-            "the credentialed project-meta read must not use the public route: {:?}",
-            http.get_calls()
-        );
-    }
-
-    #[test]
-    fn project_meta_read_uses_the_public_route_without_credentials() {
-        // Without credentials the read stays on the public route: the
-        // credential-free read of a public project keeps working.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/_meta",
-            "<project name=\"home:alice\"><title>Home</title></project>",
-        );
-        let client = ObsClient::new(&http);
-        let meta = project_meta_for_read(&client, "home:alice").unwrap();
-        assert_eq!(meta.name, "home:alice");
-        assert_eq!(meta.title.as_deref(), Some("Home"));
-        assert!(http.get_calls().contains(&(
-            "https://api.opensuse.org/public/source/home:alice/_meta".to_string(),
-            false
-        )));
-        assert!(
-            !http
-                .get_calls()
-                .iter()
-                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/_meta"),
-            "the credential-free project-meta read must not use the authenticated route: {:?}",
-            http.get_calls()
-        );
-    }
-
-    #[test]
-    fn credential_requiring_commands_are_the_live_mutations_and_the_authenticated_reads() {
-        // The systemic rule: only a command that requires credentials
-        // fails the call on absent credentials. A live mutation writes
-        // to OBS; the listed reads need credentials — a token listing
-        // reads the caller's own tokens, list-projects and
-        // package-log have no public route, the flagged list-files
-        // and project-diff variants read authenticated routes,
-        // maintainers-union needs OBS credentials for the owners
-        // read, and the search, owners, whois, group, staging and
-        // scmsync-search reads refuse in the library before any
-        // request. Every other read — public or dual-route —
-        // completes without them.
-        let project_meta = parse(&["geectl", "remote", "project-meta", "home:alice"]);
-        let package_meta = parse(&["geectl", "remote", "package-meta", "P", "K"]);
-        let package_scmsync = parse(&["geectl", "remote", "package-scmsync", "P", "K"]);
-        let cat = parse(&["geectl", "remote", "cat", "P", "K", "f"]);
-        let list_files = parse(&["geectl", "remote", "list-files", "P", "K"]);
-        let project_diff = parse(&["geectl", "remote", "project-diff", "P", "Q"]);
-        let list_tokens = parse(&["geectl", "remote", "list-tokens"]);
-        let list_projects = parse(&["geectl", "remote", "list-projects"]);
-        let package_log = parse(&["geectl", "remote", "package-log", "P", "K"]);
-        let search_packages = parse(&["geectl", "remote", "search-packages", "vim"]);
-        let search_projects = parse(&["geectl", "remote", "search-projects", "vim"]);
-        let search_packages_by_person =
-            parse(&["geectl", "remote", "search-packages-by-person", "alice"]);
-        let search_projects_by_person =
-            parse(&["geectl", "remote", "search-projects-by-person", "alice"]);
-        let devel_packages = parse(&["geectl", "remote", "devel-packages", "P"]);
-        let owners = parse(&["geectl", "remote", "owners", "P", "K"]);
-        let owners_for_binary = parse(&["geectl", "remote", "owners-for-binary", "foo"]);
-        let owners_for_package = parse(&["geectl", "remote", "owners-for-package", "foo"]);
-        let maintainers = parse(&["geectl", "remote", "maintainers", "P", "K"]);
-        let whois = parse(&["geectl", "remote", "whois", "alice"]);
-        let group_members = parse(&["geectl", "remote", "group-members", "factory"]);
-        let list_staging_projects = parse(&["geectl", "remote", "list-staging-projects", "P"]);
-        let staging_project = parse(&["geectl", "remote", "staging-project", "P", "A"]);
-        let count_scmsync_projects = parse(&[
-            "geectl",
-            "remote",
-            "count-scmsync-projects",
-            "https://example.org/",
-        ]);
-        let list_scmsync_projects = parse(&[
-            "geectl",
-            "remote",
-            "list-scmsync-projects",
-            "https://example.org/",
-        ]);
-        let list_files_deleted = parse(&[
-            "geectl",
-            "remote",
-            "list-files",
-            "P",
-            "K",
-            "--include-deleted",
-        ]);
-        let project_diff_annotated = parse(&[
-            "geectl",
-            "remote",
-            "project-diff",
-            "P",
-            "Q",
-            "--annotate-requests",
-        ]);
-        let maintainers_union = parse(&["geectl", "remote", "maintainers-union", "P", "K"]);
-        // Every mutation, not just one of them: no credentials in
-        // dry-run, credentials required when live. The enumeration
-        // must stay in sync with `remote_is_mutation` — a mutation
-        // missing here is unpinned, and one missing there is
-        // unclassified.
-        let mutations = [
-            parse(&[
-                "geectl", "remote", "repo-add", "P", "R", "--arch", "x86_64", "--path", "P/R",
-            ]),
-            parse(&["geectl", "remote", "repo-remove", "P", "R"]),
-            parse(&["geectl", "remote", "repo-disable", "P", "K", "R"]),
-            parse(&["geectl", "remote", "repo-enable", "P", "K", "R"]),
-            parse(&[
-                "geectl",
-                "remote",
-                "upload-file",
-                "P",
-                "K",
-                "f",
-                "--from",
-                "/tmp/x",
-            ]),
-            parse(&[
-                "geectl",
-                "remote",
-                "create-project",
-                "P",
-                "--title",
-                "T",
-                "--description",
-                "D",
-            ]),
-            parse(&[
-                "geectl",
-                "remote",
-                "create-package",
-                "P",
-                "K",
-                "--title",
-                "T",
-                "--description",
-                "D",
-            ]),
-            parse(&[
-                "geectl",
-                "remote",
-                "create-token",
-                "--operation",
-                "runservice",
-            ]),
-            parse(&["geectl", "remote", "delete-token", "123"]),
-            parse(&["geectl", "remote", "set-project-meta", "P"]),
-            parse(&["geectl", "remote", "set-package-meta", "P", "K"]),
-            parse(&[
-                "geectl",
-                "remote",
-                "update-package-meta-from-spec",
-                "P",
-                "K",
-            ]),
-            parse(&["geectl", "remote", "convert-to-gitea", "P", "K"]),
-            parse(&["geectl", "remote", "delete-package", "P", "K"]),
-            parse(&["geectl", "remote", "delete-link", "P", "K"]),
-            parse(&["geectl", "remote", "delete-file", "P", "K", "f"]),
-            parse(&["geectl", "remote", "delete-project", "P"]),
-            parse(&["geectl", "remote", "undelete-package", "P", "K"]),
-            parse(&["geectl", "remote", "undelete-project", "P"]),
-            parse(&[
-                "geectl",
-                "remote",
-                "aggregate-package",
-                "SP",
-                "SK",
-                "TP",
-                "TK",
-            ]),
-            parse(&["geectl", "remote", "release-package", "P", "K"]),
-            parse(&["geectl", "remote", "release-project", "P"]),
-            parse(&["geectl", "remote", "lock", "P"]),
-            parse(&["geectl", "remote", "unlock", "P", "--comment", "C"]),
-            parse(&["geectl", "remote", "add-channels", "P"]),
-            parse(&["geectl", "remote", "add-containers", "P", "K"]),
-        ];
-        assert_eq!(
-            mutations.len(),
-            26,
-            "the mutations list must cover every variant `remote_is_mutation` enumerates"
-        );
-        for command in [
-            &project_meta,
-            &package_meta,
-            &package_scmsync,
-            &cat,
-            &list_files,
-            &project_diff,
-        ] {
-            assert!(
-                !remote_requires_credentials(command, false),
-                "{command:?} must not require credentials"
-            );
-            assert!(
-                !remote_requires_credentials(command, true),
-                "{command:?} must not require credentials when live"
-            );
-        }
-        for command in [
-            &list_tokens,
-            &list_projects,
-            &package_log,
-            &list_files_deleted,
-            &project_diff_annotated,
-            &maintainers_union,
-            &search_packages,
-            &search_projects,
-            &search_packages_by_person,
-            &search_projects_by_person,
-            &devel_packages,
-            &owners,
-            &owners_for_binary,
-            &owners_for_package,
-            &maintainers,
-            &whois,
-            &group_members,
-            &list_staging_projects,
-            &staging_project,
-            &count_scmsync_projects,
-            &list_scmsync_projects,
-        ] {
-            assert!(
-                remote_requires_credentials(command, false),
-                "{command:?} must require credentials"
-            );
-            assert!(
-                remote_requires_credentials(command, true),
-                "{command:?} must require credentials when live"
-            );
-        }
-        for command in &mutations {
-            assert!(
-                remote_is_mutation(command),
-                "{command:?} must be classified as a mutation"
-            );
-            assert!(
-                !remote_requires_credentials(command, false),
-                "{command:?} must not require credentials in dry-run"
-            );
-            assert!(
-                remote_requires_credentials(command, true),
-                "{command:?} must require credentials when live"
-            );
-        }
-    }
-
-    #[test]
-    fn credential_resolve_skips_only_when_nothing_is_set_anywhere() {
-        // The systemic rule in `run_remote`: with `--instance` and
-        // nothing set anywhere, a command that does not require
-        // credentials never fails the call on absent credentials —
-        // the read proceeds publicly instead. Anything set anywhere
-        // keeps the strict resolve, and a command that requires
-        // credentials never skips it.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
-        let _plain_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
-        let _plain_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
-        let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
-        let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
-        let _example_user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
-        let _example_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
-        let _example_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
-        let _example_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
-        let _example_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
-        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
-        let project_meta = parse(&["geectl", "remote", "project-meta", "home:alice"]);
-        let package_meta = parse(&["geectl", "remote", "package-meta", "P", "K"]);
-        let search_packages = parse(&["geectl", "remote", "search-packages", "vim"]);
-        let set_project_meta = parse(&["geectl", "remote", "set-project-meta", "P"]);
-        let list_tokens = parse(&["geectl", "remote", "list-tokens"]);
-        let list_projects = parse(&["geectl", "remote", "list-projects"]);
-        let package_log = parse(&["geectl", "remote", "package-log", "P", "K"]);
-        assert!(remote_skip_credential_resolve(&project_meta, false, &instances).unwrap());
-        assert!(remote_skip_credential_resolve(&package_meta, false, &instances).unwrap());
-        assert!(!remote_skip_credential_resolve(&search_packages, false, &instances).unwrap());
-        assert!(!remote_skip_credential_resolve(&set_project_meta, true, &instances).unwrap());
-        assert!(remote_skip_credential_resolve(&set_project_meta, false, &instances).unwrap());
-        assert!(!remote_skip_credential_resolve(&list_tokens, false, &instances).unwrap());
-        assert!(!remote_skip_credential_resolve(&list_projects, false, &instances).unwrap());
-        assert!(!remote_skip_credential_resolve(&package_log, false, &instances).unwrap());
-        // Anything set anywhere keeps the strict resolve.
-        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
-        assert!(!remote_skip_credential_resolve(&project_meta, false, &instances).unwrap());
-        assert!(!remote_skip_credential_resolve(&search_packages, false, &instances).unwrap());
-    }
-
-    #[test]
-    fn every_public_read_proceeds_without_credentials() {
-        // One loop over every public read: each case parses the CLI
-        // command, asserts the strict resolve is skipped with
-        // `--instance` and nothing set anywhere, AND executes the
-        // read against FakeHttp with a credential-free client,
-        // asserting it succeeds — so a public read that cannot run
-        // publicly fails here, not just at the resolve. A future
-        // public read belongs in this loop; if the mechanism does
-        // not cover it, the loop catches it. Reads that require
-        // credentials are NOT here — the search, owners, whois,
-        // group, staging and scmsync-search reads, plus
-        // list-projects, package-log, list-tokens, the live
-        // mutations, and the credential-dependent variants — see
-        // `credential_requiring_commands_are_the_live_mutations_and_the_authenticated_reads`.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
-        let _plain_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
-        let _plain_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
-        let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
-        let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
-        let _example_user = RestoreVar::remove("GEECTL_OBS_USERNAME_EXAMPLE");
-        let _example_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD_EXAMPLE");
-        let _example_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
-        let _example_key = RestoreVar::remove("GEECTL_OBS_APIKEY_EXAMPLE");
-        let _example_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE_EXAMPLE");
-        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
-        let dir = TestTempDir::new("public-reads");
-        let download_dest = dir.0.join("foo.spec");
-        let download_dest_str = download_dest.to_str().unwrap().to_string();
-        let directory = "<directory name=\"K\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"567\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"home:Admin\" package=\"K\"/><devel project=\"devel:languages:python\" package=\"K\"/></directory>";
-        let plain_directory = "<directory name=\"L\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"567\" mtime=\"1700000001\"/></directory>";
-        let project_meta = "<project name=\"P\"><title>P project</title><description>The P project</description><url>https://example.com</url><person userid=\"Admin\" role=\"maintainer\"/><repository name=\"standard\"><arch>x86_64</arch></repository></project>";
-        let package_meta = "<package name=\"K\" project=\"P\"><title>K package</title><description>A test package</description><url>https://example.com/K</url><releasename>K</releasename><devel project=\"devel:languages:python\" package=\"K\"/><person userid=\"Admin\" role=\"maintainer\"/></package>";
-        let devel_meta = "<package name=\"vim\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-vim\"/></package>";
-        let obsinfo = "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://example.org/K\nrevision: main\n";
-        let mut http = FakeHttp::new()
-            .with_get("https://api.opensuse.org/public/source/P/K/foo.spec", "Name: foo\nVersion: 1.0\n")
-            .with_get_to_file("https://api.opensuse.org/public/source/P/K/foo.spec", b"Name: foo\nVersion: 1.0\n")
-            .with_get("https://api.opensuse.org/public/source/P/K", directory)
-            .with_get("https://api.opensuse.org/public/source/P/L", plain_directory)
-            .with_get(
-                "https://api.opensuse.org/public/source/P",
-                "<directory><entry name=\"K\"/><entry name=\"L\"/></directory>",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/vim/_meta",
-                devel_meta,
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/P/K?rev=6",
-                "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"old.txt\" md5=\"00000000000000000000000000000000\"/></directory>",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/P/K?rev=7",
-                "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"new.txt\" md5=\"99999999999999999999999999999999\"/></directory>",
-            )
-            .with_get_bytes(
-                "https://api.opensuse.org/public/source/P/K/foo.spec?rev=6",
-                b"Name: K\nVersion: 1.0\n",
-            )
-            .with_get_bytes(
-                "https://api.opensuse.org/public/source/P/K/foo.spec?rev=7",
-                b"Name: K\nVersion: 1.1\n",
-            )
-            .with_get_bytes(
-                "https://api.opensuse.org/public/source/P/K/new.txt?rev=7",
-                b"fresh\n",
-            )
-            .with_get_bytes(
-                "https://api.opensuse.org/public/source/P/K/old.txt?rev=6",
-                b"stale\n",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/old/old-pkg",
-                "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/new/new-pkg",
-                "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"extra.txt\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"/></directory>",
-            )
-            .with_get_bytes(
-                "https://api.opensuse.org/public/source/old/old-pkg/foo.spec",
-                b"Version: 1.0\n",
-            )
-            .with_get_bytes(
-                "https://api.opensuse.org/public/source/new/new-pkg/foo.spec",
-                b"Version: 1.1\n",
-            )
-            .with_get_bytes(
-                "https://api.opensuse.org/public/source/new/new-pkg/extra.txt",
-                b"extra\n",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/old",
-                "<directory><entry name=\"K\"/></directory>",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/new",
-                "<directory><entry name=\"K\"/></directory>",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/old/K",
-                "<directory><entry name=\"f\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/new/K",
-                "<directory><entry name=\"f\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
-            )
-            .with_get("https://api.opensuse.org/public/source/P/_meta", project_meta)
-            .with_get("https://api.opensuse.org/public/source/P/K/_meta", package_meta)
-            .with_get(
-                "https://api.opensuse.org/public/source/P/K/_scmsync.obsinfo",
-                obsinfo,
-            );
-        for (product, version) in [
-            ("openSUSE:Factory", "2.0"),
-            ("openSUSE:Leap:16.0", "1.9"),
-            ("openSUSE:Leap:16.1", "1.9"),
-            ("openSUSE:Backports:SLE-16.0", "1.8"),
-            ("openSUSE:Backports:SLE-16.1", "1.8"),
-            ("openSUSE:Backports:SLE-15-SP7", "1.7"),
-            ("openSUSE:Backports:SLE-15-SP7:Update", "1.7"),
-            ("SUSE:SLFO:1.2", "1.9"),
-            ("SUSE:SLFO:1.3", "1.9"),
-        ] {
-            http = http.with_get(
-                &format!("https://api.opensuse.org/public/source/{product}/vim/vim.spec?expand=1"),
-                &format!("Name: vim\nVersion: {version}\nRelease: 1\n"),
-            );
-        }
-        let client = ObsClient::new(&http);
-        let download_arg = download_dest_str.as_str();
-        let cases: Vec<Vec<&str>> = vec![
-            vec!["geectl", "remote", "cat", "P", "K", "foo.spec"],
-            vec![
-                "geectl",
-                "remote",
-                "download",
-                "P",
-                "K",
-                "foo.spec",
-                "--output",
-                download_arg,
-            ],
-            vec!["geectl", "remote", "list-files", "P", "K"],
-            vec!["geectl", "remote", "list-packages", "P"],
-            vec!["geectl", "remote", "link-target", "P", "K"],
-            vec!["geectl", "remote", "expand-link", "P", "L"],
-            vec!["geectl", "remote", "devel-project", "vim"],
-            vec!["geectl", "remote", "revision-patch", "P", "K", "7"],
-            vec![
-                "geectl",
-                "remote",
-                "diff-packages",
-                "old",
-                "old-pkg",
-                "new",
-                "new-pkg",
-            ],
-            vec!["geectl", "remote", "project-diff", "old", "new"],
-            vec!["geectl", "remote", "project-meta", "P"],
-            vec!["geectl", "remote", "package-meta", "P", "K"],
-            vec!["geectl", "remote", "package-scmsync", "P", "K"],
-            vec!["geectl", "remote", "versions", "vim"],
-        ];
-        for args in &cases {
-            let command = parse(args);
-            assert!(
-                remote_skip_credential_resolve(&command, false, &instances).unwrap(),
-                "{args:?} must proceed without credentials"
-            );
-            // Execute the read with a credential-free client: the
-            // call below is the library method the dispatch runs
-            // for this command.
-            match &command {
-                RemoteCommand::Cat {
-                    project,
-                    package,
-                    file,
-                    ..
-                } => {
-                    assert_eq!(
-                        client.cat(project, package, file, None).unwrap(),
-                        "Name: foo\nVersion: 1.0\n"
-                    );
-                }
-                RemoteCommand::Download {
-                    project,
-                    package,
-                    file,
-                    ..
-                } => {
-                    client
-                        .download_source_to_file(project, package, file, None, &download_dest)
-                        .unwrap();
-                    assert_eq!(
-                        std::fs::read_to_string(&download_dest).unwrap(),
-                        "Name: foo\nVersion: 1.0\n"
-                    );
-                }
-                RemoteCommand::ListFiles {
-                    project, package, ..
-                } => {
-                    client.list_files(project, package, None, false).unwrap();
-                }
-                RemoteCommand::ListPackages { project } => {
-                    client.list_packages(project).unwrap();
-                }
-                RemoteCommand::LinkTarget { project, package } => {
-                    client.link_target(project, package).unwrap();
-                }
-                RemoteCommand::ExpandLink {
-                    project, package, ..
-                } => {
-                    client.expand_link(project, package, None).unwrap();
-                }
-                RemoteCommand::DevelProject {
-                    package,
-                    target_project,
-                } => {
-                    let target = target_project.as_deref().unwrap_or("openSUSE:Factory");
-                    client.devel_project(target, package).unwrap();
-                }
-                RemoteCommand::RevisionPatch {
-                    project,
-                    package,
-                    rev,
-                } => {
-                    client.revision_patch(project, package, *rev).unwrap();
-                }
-                RemoteCommand::DiffPackages {
-                    old_project,
-                    old_package,
-                    new_project,
-                    new_package,
-                } => {
-                    client
-                        .diff_packages(old_project, old_package, new_project, new_package)
-                        .unwrap();
-                }
-                RemoteCommand::ProjectDiff { old, new, .. } => {
-                    client.project_diff(old, new, &[], &[], false).unwrap();
-                }
-                RemoteCommand::ProjectMeta { project } => {
-                    project_meta_for_read(&client, project).unwrap();
-                }
-                RemoteCommand::PackageMeta { project, package } => {
-                    package_meta_for_read(&client, project, package).unwrap();
-                }
-                RemoteCommand::PackageScmsync { project, package } => {
-                    let meta = package_meta_for_read(&client, project, package).unwrap();
-                    client
-                        .package_scmsync_with_obsinfo(meta.scmsync, project, package)
-                        .unwrap();
-                }
-                RemoteCommand::Versions { package } => {
-                    client.package_versions(package).unwrap();
-                }
-                other => panic!(
-                    "public-read loop case parsed to a command the loop does not execute: {other:?}"
-                ),
-            }
-        }
     }
 
     fn full_project_meta() -> ProjectMeta {
@@ -15435,7 +14925,6 @@ mod tests {
         assert_eq!(client.base_url(), "https://src.opensuse.org");
         assert_eq!(parsed.owner, "pool");
         assert_eq!(parsed.repo, "systemd");
-        assert!(client.has_auth());
         let repo = client.repo_get("pool", "systemd").unwrap();
         assert_eq!(repo.full_name, "pool/systemd");
         // The recorded bearer proves the alias token — the
@@ -18520,25 +18009,14 @@ mod tests {
 
     #[test]
     fn convert_to_gitea_refuses_a_missing_gitea_token() {
+        // No unauthenticated Gitea client exists: the
+        // construction itself refuses with MissingCredentials
+        // before any backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let gitea = GiteaClient::with_base_planning(&http, "https://example.com").unwrap();
-        let dry_run = DryRun::new(false);
-        let err = convert_to_gitea(
-            &obs,
-            &gitea,
-            "home:alice",
-            "foo",
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            false,
-            &dry_run,
-        )
-        .unwrap_err();
+        let err =
+            GiteaClient::with_base(&http, "https://example.com", crate::auth::Credentials::None)
+                .err()
+                .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }

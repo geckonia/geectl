@@ -3044,8 +3044,9 @@ impl ObsClient<'_> {
             ));
         }
         // The credential gate runs before any read: `project_meta`
-        // is a public anonymous GET, and it must not precede the
-        // fail-closed gate the way `project_config` enforces it.
+        // is an authenticated read that fails closed without
+        // credentials, so the read must never precede this gate —
+        // the way `project_config` enforces it.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -4558,11 +4559,11 @@ mod tests {
         let mut outcome = eval_two_section("Support: foo\n", "Prefer: -foo\n", "x86_64");
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"foo\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -4598,11 +4599,11 @@ mod tests {
         let mut outcome = eval_two_section("", "Prefer: nosuchpkg\n", "x86_64");
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"foo\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory></directory>",
             )
             .with_get(
@@ -4640,11 +4641,11 @@ mod tests {
         let mut outcome = eval_two_section("", "Prefer: somebinary\n", "x86_64");
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"foo\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory></directory>",
             )
             .with_get(
@@ -4687,17 +4688,14 @@ mod tests {
         );
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch><path project=\"home:test\" repository=\"standard\"/></repository></project>";
         let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
                 "https://api.opensuse.org/build/home:test/standard/_buildconfig",
                 &buildconfig,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory><entry name=\"foo\"/></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -4757,17 +4755,14 @@ mod tests {
         );
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch><path project=\"home:test\" repository=\"standard\"/></repository></project>";
         let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
                 "https://api.opensuse.org/build/home:test/standard/_buildconfig",
                 &buildconfig,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory><entry name=\"foo\"/></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -4791,7 +4786,7 @@ mod tests {
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch></repository></project>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
+                "https://api.opensuse.org/source/home:test/_meta",
                 meta,
             )
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
@@ -4800,7 +4795,7 @@ mod tests {
                 &buildconfig,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory><entry name=\"foo\"/></directory>",
             )
             // The owner lookup only runs when the package list does not resolve
@@ -4841,15 +4836,14 @@ mod tests {
     #[test]
     fn validate_fails_closed_without_credentials_and_issues_no_request() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:test/_meta",
+            "https://api.opensuse.org/source/home:test/_meta",
             &meta_with_repositories(1, true),
         );
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .validate_project_config("home:test")
-            .expect_err("validate without credentials must fail");
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("validate without credentials must fail at construction");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.context.contains("without OBS credentials"));
+        assert!(err.context.contains("no OBS credentials configured"));
         assert!(
             http.get_calls().is_empty(),
             "no anonymous request is attempted: {:?}",
@@ -4860,15 +4854,14 @@ mod tests {
     #[test]
     fn clean_fails_closed_without_credentials_and_issues_no_request() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:test/_meta",
+            "https://api.opensuse.org/source/home:test/_meta",
             &meta_with_repositories(1, true),
         );
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .clean_project_config("home:test", &DryRun::new(true), false)
-            .expect_err("clean without credentials must fail");
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("clean without credentials must fail at construction");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.context.contains("without OBS credentials"));
+        assert!(err.context.contains("no OBS credentials configured"));
         assert!(
             http.get_calls().is_empty(),
             "no anonymous request is attempted: {:?}",
@@ -4879,7 +4872,7 @@ mod tests {
     #[test]
     fn validate_refuses_a_project_above_the_repository_bound() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:test/_meta",
+            "https://api.opensuse.org/source/home:test/_meta",
             &meta_with_repositories(33, false),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -4892,17 +4885,14 @@ mod tests {
         // Only the meta read ran: no config fetch, no buildconfig fetch.
         let calls = http.get_calls();
         let urls: Vec<&str> = calls.iter().map(|(url, _)| url.as_str()).collect();
-        assert_eq!(
-            urls,
-            ["https://api.opensuse.org/public/source/home:test/_meta"]
-        );
+        assert_eq!(urls, ["https://api.opensuse.org/source/home:test/_meta"]);
     }
 
     #[test]
     fn validate_accepts_a_project_at_the_repository_bound() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
+                "https://api.opensuse.org/source/home:test/_meta",
                 &meta_with_repositories(32, false),
             )
             .with_get("https://api.opensuse.org/source/home:test/_config", "");
@@ -4935,10 +4925,7 @@ mod tests {
         };
         let (debug, lines) = Debug::captured(true, false);
         let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
                 "https://api.opensuse.org/build/home:test/standard/_buildconfig",
@@ -4949,7 +4936,7 @@ mod tests {
                 &buildconfig("other"),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory><entry name=\"foo\"/></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials())
@@ -4977,17 +4964,14 @@ mod tests {
         );
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch><path project=\"home:test\" repository=\"standard\"/></repository></project>";
         let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
                 "https://api.opensuse.org/build/home:test/standard/_buildconfig",
                 &buildconfig,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory><entry name=\"foo\"/></directory>",
             )
             .with_put(
@@ -5020,17 +5004,14 @@ mod tests {
         );
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch><path project=\"home:test\" repository=\"standard\"/></repository></project>";
         let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
                 "https://api.opensuse.org/build/home:test/standard/_buildconfig",
                 &buildconfig,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory><entry name=\"foo\"/></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -5052,17 +5033,14 @@ mod tests {
         let buildconfig = "### from home:test\n%define _repository standard\n%define _project home:test\n%define _is_this_project 1\n%define foo bar\n";
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch><path project=\"home:test\" repository=\"standard\"/></repository></project>";
         let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
                 "https://api.opensuse.org/build/home:test/standard/_buildconfig",
                 buildconfig,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -5086,17 +5064,14 @@ mod tests {
         let buildconfig = "\n";
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch><path project=\"home:test\" repository=\"standard\"/></repository></project>";
         let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
                 "https://api.opensuse.org/build/home:test/standard/_buildconfig",
                 buildconfig,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -5202,7 +5177,7 @@ mod tests {
     fn trailing_comment_words_are_not_resolution_checked() {
         let mut outcome = eval_own("Prefer: realpkg # note\n", "x86_64");
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:test",
+            "https://api.opensuse.org/source/home:test",
             "<directory><entry name=\"realpkg\"/></directory>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -5245,7 +5220,7 @@ mod tests {
     fn ignore_and_conflict_resolve_the_package_part() {
         let mut outcome = eval_own("Ignore: realpkg:repo\nConflict: realpkg:other\n", "x86_64");
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:test",
+            "https://api.opensuse.org/source/home:test",
             "<directory><entry name=\"realpkg\"/></directory>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -5269,7 +5244,7 @@ mod tests {
         let mut outcome = eval_own("Ignore: missing:repo\n", "x86_64");
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory></directory>",
             )
             .with_get(
@@ -5341,21 +5316,18 @@ mod tests {
         );
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"standard\"/><path project=\"home:test\" repository=\"standard\"/></repository></project>";
         FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
                 "https://api.opensuse.org/build/home:test/standard/_buildconfig",
                 &buildconfig,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"foo\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory></directory>",
             )
     }
@@ -5390,13 +5362,10 @@ mod tests {
 
     fn clean_http(own: &str, meta: &str, buildconfigs: &[(&str, &str)]) -> FakeHttp {
         let mut http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get("https://api.opensuse.org/source/home:test/_config", own)
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory><entry name=\"foo\"/></directory>",
             );
         for (repo, buildconfig) in buildconfigs {
@@ -6162,10 +6131,7 @@ mod tests {
         let changed = "Prefer: foo\nPrefer: !bar\nPrefer: baz\n";
         let meta = "<project name=\"home:test\"><repository name=\"standard\"><arch>x86_64</arch><path project=\"home:test\" repository=\"standard\"/></repository></project>";
         let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:test/_meta",
-                meta,
-            )
+            .with_get("https://api.opensuse.org/source/home:test/_meta", meta)
             .with_get_sequence(
                 "https://api.opensuse.org/source/home:test/_config",
                 &[own, changed],
@@ -6175,7 +6141,7 @@ mod tests {
                 &one_repo_buildconfig(own),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:test",
+                "https://api.opensuse.org/source/home:test",
                 "<directory><entry name=\"foo\"/></directory>",
             )
             .with_put(

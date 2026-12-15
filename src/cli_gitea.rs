@@ -6,11 +6,11 @@
 //! the typed values, and the text renderer prints the same values in
 //! a human-readable form.
 //!
-//! A dry-run preview needs no token: the planning client reads
-//! public repositories unauthenticated, and a live run fails closed
+//! Every run needs a token: the client construction fails closed
 //! without a Bearer <redacted> (`GEECTL_GITEA_TOKEN` or
-//! `GEECTL_GITEA_TOKEN_FILE`). A half-configured or malformed token
-//! fails in dry-run too — the resolution is the same in both modes.
+//! `GEECTL_GITEA_TOKEN_FILE`), in dry-run as in live runs. A
+//! half-configured or malformed token fails in dry-run too — the
+//! resolution is the same in both modes.
 //! Per-instance Gitea credentials (one token per configured Gitea
 //! instance, on the alias model): the host stays configured and
 //! `--instance` selects the alias token.
@@ -40,18 +40,17 @@
 //! server sent permissions, while admin and pull stay JSON-only.
 //! The JSON payload remains the complete record in every case.
 
-use crate::auth::Credentials;
 use crate::cli_pull_request::payload_json;
 use crate::config::DEFAULT_GITEA_URL;
 use crate::debug::{strip_terminal_controls_marked, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{
-    convert_scmsync_url, parse_gitea_repo, parse_scmsync_url, require_credentials_for_url,
-    validate_gitea_name, validate_scmsync_base, write_permission_denied, CleanupForkEntry,
-    CleanupForkOutcome, CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient,
-    GiteaCommitStatus, GiteaOwner, GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry,
-    GiteaUser, PoolResolution, RepoCreateFromTemplateOptions, RepoCreateOptions,
-    ShippedHistoryGuardBypass, TruncationReason, POOL_ORG,
+    convert_scmsync_url, parse_gitea_repo, parse_scmsync_url, validate_gitea_name,
+    validate_scmsync_base, write_permission_denied, CleanupForkEntry, CleanupForkOutcome,
+    CleanupForksResult, ForkRepoOptions, GiteaBranch, GiteaClient, GiteaCommitStatus, GiteaOwner,
+    GiteaRepository, GiteaTeam, GiteaTree, GiteaTreeEntry, GiteaUser, PoolResolution,
+    RepoCreateFromTemplateOptions, RepoCreateOptions, ShippedHistoryGuardBypass, TruncationReason,
+    POOL_ORG,
 };
 use crate::http::{HttpClient, Timeout, UreqClient};
 use crate::maintainership::{MaintainerInfo, Maintainership};
@@ -308,39 +307,6 @@ pub enum GiteaCommand {
     BuildComment(BuildCommentArgs),
 }
 
-impl GiteaCommand {
-    /// Whether the command is an act (a mutation): only a dry-run
-    /// act plans without a token. Exhaustive — a new variant must
-    /// be classified here, so it cannot silently misclassify as a
-    /// read and build the strict client in dry-run.
-    fn is_act(&self) -> bool {
-        match self {
-            GiteaCommand::RepoCreate(_)
-            | GiteaCommand::RepoDelete { .. }
-            | GiteaCommand::RepoFork(_)
-            | GiteaCommand::CleanupForks { .. }
-            | GiteaCommand::PoolCreate(_)
-            | GiteaCommand::BranchCreate { .. }
-            | GiteaCommand::BuildComment(_) => true,
-            GiteaCommand::RepoGet { .. }
-            | GiteaCommand::RepoList(_)
-            | GiteaCommand::RepoSearch { .. }
-            | GiteaCommand::Whoami
-            | GiteaCommand::BranchList { .. }
-            | GiteaCommand::BranchGet { .. }
-            | GiteaCommand::BranchHead { .. }
-            | GiteaCommand::PoolResolve { .. }
-            | GiteaCommand::RawFile { .. }
-            | GiteaCommand::CommitStatuses { .. }
-            | GiteaCommand::Maintainers { .. }
-            | GiteaCommand::RepoTree { .. }
-            | GiteaCommand::TeamList { .. }
-            | GiteaCommand::TeamListMembers { .. }
-            | GiteaCommand::TeamMemberGet { .. } => false,
-        }
-    }
-}
-
 /// Arguments for `gitea repo-list`.
 #[derive(Debug, Args)]
 pub struct RepoListArgs {
@@ -455,41 +421,137 @@ pub fn run_gitea(
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    // build-comment refuses an OBS ref before any credential
-    // resolution, like it did under pull-request: the build link
-    // belongs on a Gitea pull request, and the library refuses
-    // again as enforcement.
-    if let GiteaCommand::BuildComment(args) = &command {
-        let reference: PullRequestRef = args.reference.parse()?;
-        if let PullRequestRef::Obs(id) = &reference {
-            return Err(GeectlError::new(
-                ErrorKind::UnsupportedFlagForBackend,
-                format!(
-                    "build-comment posts the build link on a Gitea pull request; {id} is an OBS submit request"
-                ),
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    // The Gitea client builds before any arm validates or plans:
+    // auth precedes validation, in both modes. Reads are always
+    // live: they need the token (see `gitea_client`).
+    let client = gitea_client(&http, debug, instance)?;
+    // The build-comment link forms after the Gitea client: a
+    // non-production host, or a non-bare --web-base override,
+    // fails as InvalidInput once credentials resolve.
+    let build_comment_link = if let GiteaCommand::BuildComment(args) = &command {
+        let (base, _) = crate::cli_build::obs_endpoint(instance)?;
+        Some(package_show_url(
+            &args.project,
+            &args.package,
+            &base,
+            args.web_base.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    // The pool-create arguments validate after the Gitea client:
+    // a bad --project, --org, --template, --package or
+    // --scmsync-base fails as InvalidInput once credentials
+    // resolve, and a dry-run plan requires the token — the plan
+    // reads no server.
+    if let GiteaCommand::PoolCreate(args) = &command {
+        if !live {
+            let dry_run = DryRun::new(true).with_debug(debug.clone());
+            return pool_create_plan(args, &dry_run);
+        }
+        pool_create_names(args)?;
+    }
+    // The repo-create and branch-create arguments validate after
+    // the Gitea client, like pool-create: a bad name, org, branch
+    // or --from fails as InvalidInput once the token resolves,
+    // and a dry-run plan requires the token — the plan reads no
+    // server. The plan functions validate and note the plan; the
+    // live arms below only run the create.
+    if let GiteaCommand::RepoCreate(args) = &command {
+        let options = RepoCreateOptions {
+            private: args.private,
+            description: args.description.clone(),
+            default_branch: args.default_branch.clone(),
+            org: args.org.clone(),
+        };
+        let dry_run = DryRun::new(!live).with_debug(debug.clone());
+        GiteaClient::repo_create_plan(&args.name, &options, &dry_run)?;
+        if !live {
+            return Ok(repo_create_result(args, None, &dry_run));
+        }
+    }
+    if let GiteaCommand::BranchCreate {
+        owner,
+        repo,
+        branch,
+        from,
+    } = &command
+    {
+        let dry_run = DryRun::new(!live).with_debug(debug.clone());
+        GiteaClient::branch_create_plan(owner, repo, branch, from.as_deref(), &dry_run)?;
+        if !live {
+            return Ok(branch_create_result(
+                owner, repo, branch, from, None, &dry_run,
             ));
         }
     }
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    // Reads are always live: they need the token, so they never
-    // build the planning client — only a dry-run act plans without
-    // one (see `gitea_client` and `GiteaCommand::is_act`).
-    let client_live = live || !command.is_act();
-    let client = gitea_client(&http, debug, instance, client_live)?;
+    // The repo-delete and repo-fork arguments validate after
+    // the Gitea client, like repo-create and branch-create: a bad
+    // name or a missing --force fails as InvalidInput once the
+    // token resolves, and a dry-run plan requires the token —
+    // the plan reads no server. The plan functions validate and
+    // note the plan; the live arms below only run the delete or
+    // the fork.
+    if let GiteaCommand::RepoDelete {
+        owner,
+        repo,
+        force,
+        destroy_shipped_history,
+    } = &command
+    {
+        let bypass = ShippedHistoryGuardBypass::from_flag(*destroy_shipped_history);
+        let dry_run = DryRun::new(!live).with_debug(debug.clone());
+        GiteaClient::repo_delete_plan(owner, repo, *force, bypass, &dry_run)?;
+        if !live {
+            return Ok(repo_delete_result(
+                owner,
+                repo,
+                *force,
+                *destroy_shipped_history,
+                None,
+                &dry_run,
+            ));
+        }
+    }
+    if let GiteaCommand::RepoFork(args) = &command {
+        let options = ForkRepoOptions {
+            new_name: args.new_name.clone(),
+            organization: args.organization.clone(),
+        };
+        let dry_run = DryRun::new(!live).with_debug(debug.clone());
+        GiteaClient::fork_repo_plan(&args.owner, &args.repo, &options, &dry_run)?;
+        if !live {
+            return Ok(repo_fork_result(args, None, &dry_run));
+        }
+    }
+    if let GiteaCommand::RepoSearch { query } = &command {
+        // A blank query fails as InvalidInput after the client
+        // resolves: the read needs the token, and the validation
+        // runs after it.
+        GiteaClient::validate_repo_search_query(query)?;
+    }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match command {
         GiteaCommand::BuildComment(args) => {
             let reference: PullRequestRef = args.reference.parse()?;
+            // The OBS ref is refused after the Gitea client
+            // resolves: the build link belongs on a Gitea pull
+            // request, and the library refuses again as enforcement.
+            if let PullRequestRef::Obs(id) = &reference {
+                return Err(GeectlError::new(
+                    ErrorKind::UnsupportedFlagForBackend,
+                    format!(
+                        "build-comment posts the build link on a Gitea pull request; {id} is an OBS submit request"
+                    ),
+                ));
+            }
             let (base, instances) = crate::cli_build::obs_endpoint(instance)?;
-            // The link forms before the results read: a
-            // non-production host fails before any network, and
-            // a non-bare override fails the same way.
-            let link = package_show_url(
-                &args.project,
-                &args.package,
-                &base,
-                args.web_base.as_deref(),
-            )?;
+            // Formed after the client build above, so an invalid
+            // --web-base fails as InvalidInput once credentials
+            // resolve.
+            let link =
+                build_comment_link.expect("BuildComment link is formed after the client resolves");
             let query = ResultsQuery {
                 package: Some(args.package.clone()),
                 ..Default::default()
@@ -577,37 +639,7 @@ pub fn run_gitea(
                 org: args.org.clone(),
             };
             let created = client.repo_create(&args.name, &options, &dry_run)?;
-            let payload = json!({
-                "name": args.name,
-                "private": args.private,
-                "description": args.description,
-                "default_branch": args.default_branch,
-                "org": args.org,
-                "repository": created.as_ref().map(gitea_repository_json),
-            });
-            let target = match &args.org {
-                Some(org) => format!("{org}/{}", args.name),
-                None => args.name.clone(),
-            };
-            let result_line = repo_create_result_line(
-                created.as_ref(),
-                &args.name,
-                args.private,
-                &args.default_branch,
-                &args.org,
-            );
-            let plan = if dry_run.enabled() {
-                Some(dry_run.plan())
-            } else {
-                None
-            };
-            Ok(mutation_result(
-                payload,
-                format!("repo: {target}"),
-                result_line,
-                dry_run.enabled(),
-                plan,
-            ))
+            Ok(repo_create_result(&args, created.as_ref(), &dry_run))
         }
         GiteaCommand::RepoDelete {
             owner,
@@ -640,8 +672,11 @@ pub fn run_gitea(
             // the base the way the scmsync host check does, so a
             // non-canonical but equivalent base still matches.
             if !dry_run.enabled() && force && is_production_gitea_base(client.base()) {
-                let existing = client.repo_get(&owner, &repo)?;
+                // The OBS client resolves before the guard's first
+                // request: a forced production deletion without OBS
+                // credentials fails closed before any read.
                 let obs = obs_client_for_delete(&http, debug)?;
+                let existing = client.repo_get(&owner, &repo)?;
                 if owner.eq_ignore_ascii_case("pool") {
                     refuse_pool_repo_delete_if_shipped(&obs, &existing.name, bypass)?;
                 }
@@ -654,28 +689,13 @@ pub fn run_gitea(
                 )?;
             }
             let deleted = client.repo_delete(&owner, &repo, force, bypass, &dry_run)?;
-            let payload = json!({
-                "owner": owner,
-                "repo": repo,
-                "force": force,
-                "destroy_shipped_history": destroy_shipped_history,
-                "deleted": deleted,
-            });
-            let result_line = match &deleted {
-                Some(name) => format!("deleted repository {owner}/{name}"),
-                None => format!("dry-run: would delete repository {owner}/{repo}"),
-            };
-            let plan = if dry_run.enabled() {
-                Some(dry_run.plan())
-            } else {
-                None
-            };
-            Ok(mutation_result(
-                payload,
-                format!("owner: {owner} repo: {repo}"),
-                result_line,
-                dry_run.enabled(),
-                plan,
+            Ok(repo_delete_result(
+                &owner,
+                &repo,
+                force,
+                destroy_shipped_history,
+                deleted.as_ref(),
+                &dry_run,
             ))
         }
         GiteaCommand::RepoFork(args) => {
@@ -684,26 +704,7 @@ pub fn run_gitea(
                 organization: args.organization.clone(),
             };
             let forked = client.fork_repo(&args.owner, &args.repo, &options, &dry_run)?;
-            let payload = json!({
-                "owner": args.owner,
-                "repo": args.repo,
-                "new_name": args.new_name,
-                "organization": args.organization,
-                "repository": forked.as_ref().map(gitea_repository_json),
-            });
-            let result_line = repo_fork_result_line(forked.as_ref(), &args.owner, &args.repo);
-            let plan = if dry_run.enabled() {
-                Some(dry_run.plan())
-            } else {
-                None
-            };
-            Ok(mutation_result(
-                payload,
-                format!("owner: {} repo: {}", args.owner, args.repo),
-                result_line,
-                dry_run.enabled(),
-                plan,
-            ))
+            Ok(repo_fork_result(&args, forked.as_ref(), &dry_run))
         }
         GiteaCommand::BranchList { owner, repo } => {
             let branches = client.branch_list(&owner, &repo)?;
@@ -758,31 +759,13 @@ pub fn run_gitea(
         } => {
             let created =
                 client.branch_create(&owner, &repo, &branch, from.as_deref(), &dry_run)?;
-            let payload = json!({
-                "owner": owner,
-                "repo": repo,
-                "branch": branch,
-                "from": from,
-                "created": created.as_ref().map(gitea_branch_json),
-            });
-            let result_line = match &created {
-                Some(created) => format!(
-                    "created branch {owner}/{repo}@{} at {}",
-                    created.name, created.commit.id
-                ),
-                None => format!("dry-run: would create branch {branch} on {owner}/{repo}"),
-            };
-            let plan = if dry_run.enabled() {
-                Some(dry_run.plan())
-            } else {
-                None
-            };
-            Ok(mutation_result(
-                payload,
-                format!("owner: {owner} repo: {repo}"),
-                result_line,
-                dry_run.enabled(),
-                plan,
+            Ok(branch_create_result(
+                &owner,
+                &repo,
+                &branch,
+                &from,
+                created.as_ref(),
+                &dry_run,
             ))
         }
         GiteaCommand::PoolResolve { package, release } => {
@@ -797,7 +780,7 @@ pub fn run_gitea(
             ))
         }
         GiteaCommand::PoolCreate(args) => {
-            let obs = obs_client(&http, debug, live, instance)?;
+            let obs = obs_client(&http, debug, instance)?;
             pool_create(&client, &obs, &args, &dry_run)
         }
         GiteaCommand::RawFile {
@@ -883,7 +866,7 @@ pub fn run_gitea(
             Ok(team_member_result(id, &member))
         }
         GiteaCommand::CleanupForks { user } => {
-            let result = crate::cli_request::with_client(debug, false, instance, |obs| {
+            let result = crate::cli_request::with_client(debug, instance, |obs| {
                 client.cleanup_forks(obs, user.as_deref(), &dry_run)
             })?;
             let mut payload = cleanup_forks_json(&result, &dry_run);
@@ -1090,7 +1073,7 @@ fn obs_client_for_delete<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_production_obs_for_plan(false)?;
+    let (obs_url, credentials) = crate::cli_arms::resolve_production_obs()?;
     ObsClient::with_base_and_credentials(http, &obs_url, credentials)
         .map(|client| client.with_debug(debug.clone()))
 }
@@ -1098,23 +1081,20 @@ fn obs_client_for_delete<'a>(
 /// An `ObsClient` for the call's OBS base (`--instance` when
 /// flagged, else config file / env / default) with the environment
 /// OBS credentials for that URL, reporting on the debug channel.
-/// Credentials resolve through the shared absent-vs-misconfigured
-/// gate (`cli_arms::resolve_obs_for_plan`): a dry run with nothing
-/// configured for any scope at all resolves to `None`, and a live
-/// call always resolves strictly — a half-configured pair fails
+/// Credentials resolve through the shared strict resolution
+/// ([`cli_arms::resolve_obs`]): a missing credential fails closed
+/// before any backend is contacted — a half-configured pair fails
 /// fast here, even in dry-run, and with `--instance`, a missing
-/// credential for the flagged instance fails fast here too. The
-/// operations fail closed themselves when they need credentials.
+/// credential for the flagged instance fails fast here too.
 /// Only `pool-create` uses this — the `gitea` group otherwise
 /// talks to Gitea alone (the deletion guards use the
 /// production-pinned client above).
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_obs_for_plan(!live, instance)?;
+    let (obs_url, credentials) = crate::cli_arms::resolve_obs(instance)?;
     ObsClient::with_base_and_credentials(http, &obs_url, credentials)
         .map(|client| client.with_debug(debug.clone()))
 }
@@ -1139,7 +1119,7 @@ fn refuse_pool_repo_delete_if_shipped(
     let mut blockers: Vec<String> = Vec::new();
     // Dropped from Factory: present means not dropped. A 404 is
     // absence; any other read failure fails closed.
-    match obs.package_meta_authenticated("openSUSE:Factory", package) {
+    match obs.package_meta("openSUSE:Factory", package) {
         Ok(_) => {
             if !bypass.bypasses() {
                 blockers.push(
@@ -1212,7 +1192,7 @@ fn resolve_scmsync_source_packages(
     }
     let mut matched: Vec<(String, String)> = Vec::new();
     for candidate in &candidates {
-        let meta = obs.package_meta_authenticated(&candidate.project, &candidate.name)?;
+        let meta = obs.package_meta(&candidate.project, &candidate.name)?;
         let Some(scmsync) =
             obs.package_scmsync_for_forward(meta.scmsync, &candidate.project, &candidate.name)?
         else {
@@ -1276,7 +1256,7 @@ fn refuse_delete_of_scmsync_source_repo(
         // Factory). A 404 is absence; any other read failure
         // fails closed.
         if project == FACTORY_PROJECT {
-            match obs.package_meta_authenticated(FACTORY_PROJECT, &package) {
+            match obs.package_meta(FACTORY_PROJECT, &package) {
                 Ok(_) => {
                     if !bypass.bypasses() {
                         blockers.push(format!(
@@ -1337,42 +1317,25 @@ fn refuse_delete_of_scmsync_source_repo(
 }
 
 /// A `GiteaClient` for the configured Gitea instance (config file /
-/// env / default) with the Bearer token resolved for that URL — the
+/// env / default) with the Bearer <redacted> resolved for that URL — the
 /// matching alias's variables when the URL is named in `[instances]`,
 /// the plain variables otherwise — reporting on the debug channel.
 /// With `--instance`, strictly the flagged alias's variables (see
 /// `resolve_gitea_for_instance`); the host stays the configured URL.
-/// A dry run with no token configured for any scope plans with none
-/// instead of failing on the absent alias. A half-configured or
-/// malformed token fails here, in dry-run too.
-/// Without a token, a live run fails closed; a dry run builds the
-/// planning client instead (see [`GiteaClient::with_base_planning`]):
-/// the plan reads public repositories and files nothing, so it
-/// needs no credential. `live` says whether this run performs
-/// live work: reads pass true — they always need the token —
-/// and only a dry-run act passes false. The one construction
-/// for the `gitea` group, the `pull-request` group's Gitea
-/// backend, and the `meta` group's Gitea arm, so the
-/// credential resolution cannot drift between them.
+/// The resolution is always strict ([`cli_arms::resolve_gitea`]): a
+/// missing token fails closed before any backend is contacted, in
+/// dry-run as in live runs. A half-configured or malformed token
+/// fails here, in dry-run too. The one construction for the `gitea`
+/// group, the `pull-request` group's Gitea backend, and the `meta`
+/// group's Gitea arm, so the credential resolution cannot drift
+/// between them.
 pub(crate) fn gitea_client<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,
     instance: Option<&str>,
-    live: bool,
 ) -> Result<GiteaClient<'a>, GeectlError> {
-    let (base, instances, credentials) = crate::cli_arms::resolve_gitea_for_plan(live, instance)?;
-    // A dry-run plan reads to plan against and files nothing, so
-    // it needs no token: with none configured, the planning client
-    // reads public repositories unauthenticated. Live, a missing
-    // token fails closed with the alias-aware guidance.
-    let client = match credentials {
-        Credentials::None if !live => GiteaClient::with_base_planning(http, &base)?,
-        Credentials::None => {
-            let credentials = require_credentials_for_url(credentials, &base, &base, &instances)?;
-            GiteaClient::with_base(http, &base, credentials)?
-        }
-        credentials => GiteaClient::with_base(http, &base, credentials)?,
-    };
+    let (_base, _instances, credentials) = crate::cli_arms::resolve_gitea(instance)?;
+    let client = GiteaClient::with_base(http, &_base, credentials)?;
     Ok(client.with_debug(debug.clone()))
 }
 
@@ -1623,6 +1586,236 @@ fn render_pool_resolution(resolved: &PoolResolution) -> String {
 const DEFAULT_POOL_ORG: &str = POOL_ORG;
 const DEFAULT_POOL_TEMPLATE: &str = "pool/new_package";
 
+/// The pool-create arguments after local validation: the org and
+/// template with their defaults applied, the template split into
+/// owner and repo, and the scmsync base validated. The org and
+/// template borrow the arguments; the rest is owned.
+struct PoolCreateNames<'a> {
+    org: &'a str,
+    template: &'a str,
+    template_owner: String,
+    template_repo: String,
+    scmsync_base: Option<String>,
+}
+
+/// Validate the pool-create arguments: the template parses as
+/// `owner/repo`, the org and package are valid Gitea names, the
+/// project is a valid OBS name, and the scmsync base — when given —
+/// is a bare base with no path or userinfo.
+fn pool_create_names(args: &PoolCreateArgs) -> Result<PoolCreateNames<'_>, GeectlError> {
+    let org = args.org.as_deref().unwrap_or(DEFAULT_POOL_ORG);
+    let template = args.template.as_deref().unwrap_or(DEFAULT_POOL_TEMPLATE);
+    let (template_owner, template_repo) = parse_gitea_repo(template)?;
+    validate_gitea_name(org, "org")?;
+    validate_gitea_name(&args.package, "package")?;
+    if !valid_obs_name(&args.project) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid OBS project name: {:?}", args.project),
+        ));
+    }
+    // Refused before anything is created: a base with a path or
+    // userinfo would be string-concatenated into the scmsync URL.
+    let scmsync_base = args
+        .scmsync_base
+        .as_deref()
+        .map(validate_scmsync_base)
+        .transpose()?;
+    Ok(PoolCreateNames {
+        org,
+        template,
+        template_owner,
+        template_repo,
+        scmsync_base,
+    })
+}
+
+/// The `repo-create` result: the requested values, the created
+/// repository when one was created, and the plan in dry-run.
+/// Shared by the live arm and the client-free dry-run plan, so the
+/// two report the same payload and line.
+fn repo_create_result(
+    args: &RepoCreateArgs,
+    created: Option<&GiteaRepository>,
+    dry_run: &DryRun,
+) -> (Value, String) {
+    let payload = json!({
+        "name": args.name,
+        "private": args.private,
+        "description": args.description,
+        "default_branch": args.default_branch,
+        "org": args.org,
+        "repository": created.map(gitea_repository_json),
+    });
+    let target = match &args.org {
+        Some(org) => format!("{org}/{}", args.name),
+        None => args.name.clone(),
+    };
+    let result_line = repo_create_result_line(
+        created,
+        &args.name,
+        args.private,
+        &args.default_branch,
+        &args.org,
+    );
+    let plan = if dry_run.enabled() {
+        Some(dry_run.plan())
+    } else {
+        None
+    };
+    mutation_result(
+        payload,
+        format!("repo: {target}"),
+        result_line,
+        dry_run.enabled(),
+        plan,
+    )
+}
+
+/// The `branch-create` result: the requested values, the created
+/// branch when one was created, and the plan in dry-run. Shared by
+/// the live arm and the client-free dry-run plan, so the two report
+/// the same payload and line.
+fn branch_create_result(
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    from: &Option<String>,
+    created: Option<&GiteaBranch>,
+    dry_run: &DryRun,
+) -> (Value, String) {
+    let payload = json!({
+        "owner": owner,
+        "repo": repo,
+        "branch": branch,
+        "from": from,
+        "created": created.map(gitea_branch_json),
+    });
+    let result_line = match created {
+        Some(created) => format!(
+            "created branch {owner}/{repo}@{} at {}",
+            created.name, created.commit.id
+        ),
+        None => format!("dry-run: would create branch {branch} on {owner}/{repo}"),
+    };
+    let plan = if dry_run.enabled() {
+        Some(dry_run.plan())
+    } else {
+        None
+    };
+    mutation_result(
+        payload,
+        format!("owner: {owner} repo: {repo}"),
+        result_line,
+        dry_run.enabled(),
+        plan,
+    )
+}
+
+/// The `repo-delete` result: the requested values, the deleted
+/// repository name when one was deleted, and the plan in dry-run.
+/// Shared by the live arm and the client-free dry-run plan, so the
+/// two report the same payload and line.
+fn repo_delete_result(
+    owner: &str,
+    repo: &str,
+    force: bool,
+    destroy_shipped_history: bool,
+    deleted: Option<&String>,
+    dry_run: &DryRun,
+) -> (Value, String) {
+    let payload = json!({
+        "owner": owner,
+        "repo": repo,
+        "force": force,
+        "destroy_shipped_history": destroy_shipped_history,
+        "deleted": deleted,
+    });
+    let result_line = match deleted {
+        Some(name) => format!("deleted repository {owner}/{name}"),
+        None => format!("dry-run: would delete repository {owner}/{repo}"),
+    };
+    let plan = if dry_run.enabled() {
+        Some(dry_run.plan())
+    } else {
+        None
+    };
+    mutation_result(
+        payload,
+        format!("owner: {owner} repo: {repo}"),
+        result_line,
+        dry_run.enabled(),
+        plan,
+    )
+}
+
+/// The `repo-fork` result: the requested values, the forked
+/// repository when one was created, and the plan in dry-run.
+/// Shared by the live arm and the client-free dry-run plan, so the
+/// two report the same payload and line.
+fn repo_fork_result(
+    args: &RepoForkArgs,
+    forked: Option<&GiteaRepository>,
+    dry_run: &DryRun,
+) -> (Value, String) {
+    let payload = json!({
+        "owner": args.owner,
+        "repo": args.repo,
+        "new_name": args.new_name,
+        "organization": args.organization,
+        "repository": forked.map(gitea_repository_json),
+    });
+    let result_line = repo_fork_result_line(forked, &args.owner, &args.repo);
+    let plan = if dry_run.enabled() {
+        Some(dry_run.plan())
+    } else {
+        None
+    };
+    mutation_result(
+        payload,
+        format!("owner: {} repo: {}", args.owner, args.repo),
+        result_line,
+        dry_run.enabled(),
+        plan,
+    )
+}
+
+/// The pool-create dry-run plan: the steps the live run would
+/// perform, recorded from local data alone — no server is read.
+/// The CLI resolves the token before calling it.
+fn pool_create_plan(
+    args: &PoolCreateArgs,
+    dry_run: &DryRun,
+) -> Result<(Value, String), GeectlError> {
+    let names = pool_create_names(args)?;
+    dry_run.note(&format!(
+        "would: create Gitea repository {}/{} from template {} (with git content) (unverified: dry-run does not check the template exists or the name is free)",
+        names.org, args.package, names.template
+    ));
+    dry_run.note(&format!(
+        "would: create OBS package {}/{} tracking the new repository's default branch",
+        args.project, args.package
+    ));
+    if let Some(base) = &names.scmsync_base {
+        dry_run.note(&format!(
+            "would: the OBS backend fetches the scmsync repo from {base}"
+        ));
+    }
+    dry_run.note("would: verify the package reports as git-backed");
+    Ok(pool_create_result(
+        &args.package,
+        &args.project,
+        names.template,
+        names.org,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Some(dry_run.plan()),
+    ))
+}
+
 /// Create a package from the pool template: generate the pool
 /// repository from the template (with its Git Content files),
 /// create the OBS package tracking it, and verify the package
@@ -1648,52 +1841,16 @@ fn pool_create(
     args: &PoolCreateArgs,
     dry_run: &DryRun,
 ) -> Result<(Value, String), GeectlError> {
-    let org = args.org.as_deref().unwrap_or(DEFAULT_POOL_ORG);
-    let template = args.template.as_deref().unwrap_or(DEFAULT_POOL_TEMPLATE);
-    let (template_owner, template_repo) = parse_gitea_repo(template)?;
-    validate_gitea_name(org, "org")?;
-    validate_gitea_name(&args.package, "package")?;
-    if !valid_obs_name(&args.project) {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("invalid OBS project name: {:?}", args.project),
-        ));
-    }
-    // Refused before anything is created: a base with a path or
-    // userinfo would be string-concatenated into the scmsync URL.
-    let scmsync_base = args
-        .scmsync_base
-        .as_deref()
-        .map(validate_scmsync_base)
-        .transpose()?;
     if dry_run.enabled() {
-        dry_run.note(&format!(
-            "would: create Gitea repository {org}/{} from template {template} (with git content) (unverified: dry-run does not check the template exists or the name is free)",
-            args.package
-        ));
-        dry_run.note(&format!(
-            "would: create OBS package {}/{} tracking the new repository's default branch",
-            args.project, args.package
-        ));
-        if let Some(base) = &scmsync_base {
-            dry_run.note(&format!(
-                "would: the OBS backend fetches the scmsync repo from {base}"
-            ));
-        }
-        dry_run.note("would: verify the package reports as git-backed");
-        return Ok(pool_create_result(
-            &args.package,
-            &args.project,
-            template,
-            org,
-            None,
-            None,
-            None,
-            None,
-            true,
-            Some(dry_run.plan()),
-        ));
+        return pool_create_plan(args, dry_run);
     }
+    let PoolCreateNames {
+        org,
+        template,
+        template_owner,
+        template_repo,
+        scmsync_base,
+    } = pool_create_names(args)?;
     // The repo pre-check: a repo of this name under the org
     // already existing is a refusal naming it, not a 409 from the
     // generate. Only a NotFound proceeds — any other read failure
@@ -1955,7 +2112,7 @@ fn pool_create_wire_error(
         )
         .with_status_opt(err.status());
     }
-    match obs.package_meta_authenticated(project, package) {
+    match obs.package_meta(project, package) {
         Ok(_) => GeectlError::new(
             err.kind(),
             format!(
@@ -2156,7 +2313,7 @@ fn pool_create_wire_and_verify(
     // verification read still leaves that package behind, and the
     // error says so: a probe from the caller cannot prove it when
     // the same read keeps failing.
-    let meta = obs.package_meta_authenticated(project, package).map_err(|err| {
+    let meta = obs.package_meta(project, package).map_err(|err| {
         PoolCreateWireFailure::package_created(
             GeectlError::new(
                 err.kind(),
@@ -2571,6 +2728,7 @@ fn build_comment_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Credentials;
     use crate::cli::{Cli, Command};
     use crate::gitea::{
         GiteaAccessMode, GiteaBranchCommit, GiteaOwner, GiteaParent, GiteaPermissions,

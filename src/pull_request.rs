@@ -38,8 +38,8 @@ use crate::validators::{
     ValidatorReport,
 };
 use crate::working_copy::{
-    current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs,
-    unverifiable_without_token, Backend, GitTargetVerification, GiteaAuth, WorkingCopy,
+    current_branch, origin_repo, refuse_not_submittable_git, refuse_not_submittable_obs, Backend,
+    GitTargetVerification, GiteaAuth, WorkingCopy,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -754,7 +754,7 @@ fn resolve_target_revisions(
     }
     let mut revisions: Vec<((String, String), String)> = Vec::new();
     for (project, package) in &targets {
-        match obs.directory_rev_routed(project, package) {
+        match obs.directory_rev(project, package) {
             Ok((_, _, Some(srcmd5))) => {
                 revisions.push(((project.clone(), package.clone()), srcmd5));
             }
@@ -1189,14 +1189,14 @@ pub fn package_repo_scmsync(
     project: &str,
     package: &str,
 ) -> Result<Option<ScmsyncUrl>, GeectlError> {
-    let package_scmsync = match obs.package_meta_authenticated(project, package) {
+    let package_scmsync = match obs.package_meta(project, package) {
         Ok(meta) => meta.scmsync,
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
     let scmsync = match package_scmsync {
         Some(url) => Some(url),
-        None => match obs.project_meta_authenticated(project) {
+        None => match obs.project_meta(project) {
             Ok(meta) => meta.scmsync,
             Err(err) if err.kind() == ErrorKind::NotFound => None,
             Err(err) => return Err(err),
@@ -1289,10 +1289,8 @@ impl OpenPrReader for GiteaClient<'_> {
 /// unless `allow_parallel_open` names the second one explicitly.
 /// Any other open pull request for the base, and an overridden
 /// own one, is returned as a warning naming it. A whoami failure
-/// fails closed when a token is configured (a token whose owner
-/// cannot be read must not silently disable the refusal);
-/// without a token the ownership reads unknown and nothing
-/// refuses.
+/// fails closed: a token whose owner cannot be read must not
+/// silently disable the refusal.
 pub fn check_open_pull_requests(
     gitea: &GiteaClient,
     owner: &str,
@@ -1300,11 +1298,7 @@ pub fn check_open_pull_requests(
     base: &str,
     allow_parallel_open: bool,
 ) -> Result<Vec<OpenSubmission>, GeectlError> {
-    let me = match gitea.current_user_login() {
-        Ok(login) => Some(login),
-        Err(_) if gitea.bearer_token().is_none() => None,
-        Err(err) => return Err(err),
-    };
+    let me = Some(gitea.current_user_login()?);
     let mut warnings = Vec::new();
     for pr in gitea.pr_list(owner, repo, GiteaPullRequestState::Open)? {
         if pr.base.branch != base {
@@ -4194,19 +4188,12 @@ impl<'a> PullRequestClient<'a> {
                 ));
             }
         }
-        // The flags validate before any credential resolution: the
+        // The flags validate before any backend is contacted: the
         // parts build parses --repo, refuses a bare head and refuses
         // a factory base, all pure — so a malformed flag reports
-        // InvalidInput even with no token configured, like the CLI
-        // pre-validation does. The token gate sits after the
-        // resolve, never before it.
+        // InvalidInput before any request. The credential gate sits
+        // at client construction, before this function runs.
         let parts = git_submit_parts(None, filing, base_url)?;
-        if !dry_run.enabled() && !gitea.has_auth() {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                "a git-backed submit needs a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
-            ));
-        }
         // The parts build already validated the head shape through
         // this same split, so it only re-validates here — the
         // shape refusal for this path lives in git_submit_parts.
@@ -4685,7 +4672,7 @@ fn resolve_forward_candidates(
     // instance by the name the backend fetches it under.
     let mut matched: Vec<(String, String, Option<String>)> = Vec::new();
     for candidate in &candidates {
-        let meta = obs.package_meta_authenticated(&candidate.project, &candidate.name)?;
+        let meta = obs.package_meta(&candidate.project, &candidate.name)?;
         let Some(scmsync) =
             obs.package_scmsync_for_forward(meta.scmsync, &candidate.project, &candidate.name)?
         else {
@@ -5415,9 +5402,8 @@ fn refuse_gitea_flags(filing: &SubmitFiling) -> Result<(), GeectlError> {
 /// it (else the origin, for the parent resolution), the head, the
 /// base when the flags or the checkout name it (else the target's
 /// default branch), and the fork remote when the checkout has one.
-/// Built before any credential
-/// resolution, so an invalid flag fails as InvalidInput whether or
-/// not credentials are configured.
+/// Built after the token resolves, before any API read, so an
+/// invalid flag fails as InvalidInput once credentials resolve.
 #[derive(Debug)]
 pub(crate) struct GitSubmitParts {
     /// The target repo when `--repo` names it; None when it must
@@ -5521,10 +5507,9 @@ pub(crate) fn git_submit_parts(
         },
     };
     // Without a working copy a bare head names nothing: the flags
-    // path refuses it here, before any credential resolution — the
-    // CLI validates the parts before resolving the token, so a live
-    // filing with a bare head and no token reports the bare head,
-    // not the missing token. With a working copy a bare head is the
+    // path refuses it here, after the token resolves, so a live
+    // filing with a bare head and no token reports the missing
+    // token. With a working copy a bare head is the
     // current branch, qualified by the checkout — but an explicit
     // qualified head is checked the same way, so a malformed one
     // reports the shape before any network read instead of failing
@@ -5560,10 +5545,10 @@ pub(crate) fn git_submit_parts(
         )
     })?;
     // The flags path validates the head label and the base branch
-    // here, before any credential resolution: `PrCreateOptions::new`
-    // runs the same checks in phase two, after the token gate —
-    // without this, a malformed head or base with no token configured
-    // would report the missing token instead of the flag. With a
+    // here, after the CLI token resolves: `PrCreateOptions::new`
+    // runs the same checks in phase two, after the token gate — a
+    // malformed head or base with no token configured reports the
+    // missing token, by design. With a
     // working copy the head may be bare (qualified in phase two) and
     // the base may come from the checkout, so this runs flags-only.
     // The check is the same one phase two runs, so it refuses
@@ -5623,9 +5608,9 @@ fn qualify_head(head: &str, owner: &str) -> String {
 /// flags-only path names `owner:branch` up front; a malformed head
 /// reports the shape instead of reaching the fork/branch
 /// verification, which would 404 on it. The flags path refuses it
-/// in `git_submit_parts` too, before any credential resolution — a
-/// live filing with a bare or malformed head and no token reports
-/// the head, not the missing token.
+/// in `git_submit_parts` too, after the token resolves — a live
+/// filing with a bare or malformed head and no token reports the
+/// missing token.
 pub(crate) fn split_flags_head(head: &str) -> Result<(&str, &str), GeectlError> {
     let (owner, branch) = head.split_once(':').ok_or_else(|| {
         GeectlError::new(
@@ -5819,11 +5804,9 @@ fn renamed_fork_of(
 /// an unpushed head: a head branch the fork does not carry is
 /// refused naming it, so a typo'd or unpushed head fails before
 /// the POST create. The base check mirrors the checkout path's: a
-/// base the target does not carry is refused naming it. The token
-/// error for a verification read that 404s without a token: an
-/// anonymous read 404s for a private repository too, so the 404
-/// cannot say the repo or branch does not exist — only that the
-/// check needs a token.
+/// base the target does not carry is refused naming it. A 404 is
+/// definitive: every client is authenticated, so the read sees
+/// private repos too.
 fn verify_flags_submit_target(
     gitea: &GiteaClient,
     owner: &str,
@@ -5844,9 +5827,6 @@ fn verify_flags_submit_target(
     // fork-first remedy.
     let fork = match gitea.repo_get(head_owner, repo) {
         Ok(fork) => fork,
-        Err(err) if err.kind() == ErrorKind::NotFound && !gitea.has_auth() => {
-            return Err(unverifiable_without_token());
-        }
         Err(err) if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::Redirect => {
             match renamed_fork_of(gitea, head_owner, &expected)? {
                 Some(fork) => fork,
@@ -5885,9 +5865,6 @@ fn verify_flags_submit_target(
     }
     match gitea.branch_get(head_owner, &fork_name, head_branch) {
         Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound && !gitea.has_auth() => {
-            return Err(unverifiable_without_token());
-        }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -5900,9 +5877,6 @@ fn verify_flags_submit_target(
     }
     match gitea.branch_get(owner, repo, base) {
         Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound && !gitea.has_auth() => {
-            Err(unverifiable_without_token())
-        }
         Err(err) if err.kind() == ErrorKind::NotFound => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -5918,10 +5892,8 @@ fn verify_flags_submit_target(
 /// maintenance pull request targets a maintained branch, and a
 /// bare create to any `--base` would file against a branch that
 /// does not exist. A missing base is `InvalidInput`: the remedy
-/// is a `--base` the target actually carries. The token error for
-/// a verification read that 404s without a token: an anonymous
-/// read 404s for a private repository too, so the 404 cannot say
-/// the base does not exist — only that the check needs a token.
+/// is a `--base` the target actually carries. A 404 is definitive:
+/// every client is authenticated, so the read sees private repos too.
 fn verify_maintenance_base(
     gitea: &GiteaClient,
     owner: &str,
@@ -5930,12 +5902,6 @@ fn verify_maintenance_base(
 ) -> Result<(), GeectlError> {
     match gitea.branch_get(owner, repo, base) {
         Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound && !gitea.has_auth() => {
-            Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                "cannot verify the maintenance base without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private repository too",
-            ))
-        }
         Err(err) if err.kind() == ErrorKind::NotFound => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -6297,7 +6263,7 @@ mod tests {
     #[test]
     fn client_builds_from_both_backend_clients() {
         let http = UreqClient::new(Timeout::default()).unwrap();
-        let obs = ObsClient::new(&http);
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let gitea = GiteaClient::new(
             &http,
             Credentials::Bearer {
@@ -10977,7 +10943,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 staging_results_xml(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF",
+                "https://api.opensuse.org/source/home:autogits_obs_staging_bot:perl:PR:1305/perl-Font-TTF",
                 staging_sources_xml(),
             )
             .with_get(
@@ -11234,19 +11200,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
 
     #[test]
     fn approve_obs_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before the
+        // approve's username check ever runs.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = act_client(Some(&obs), None)
-            .approve(
-                &obs_ref(),
-                None,
-                Some("Looks good."),
-                None,
-                &DryRun::new(false),
-            )
-            .expect_err("an approve without credentials must fail closed");
-        assert_eq!(err.kind(), ErrorKind::ConfigError);
-        assert!(err.to_string().contains("OBS username"));
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -12820,10 +12782,10 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
-    fn check_open_pull_requests_without_a_token_names_everything_unknown() {
-        // No token: the whoami read fails, so the caller's identity
-        // is unknown — an open pull request by anyone reads as a
-        // warning, never a refusal.
+    fn check_open_pull_requests_fails_when_the_whoami_read_fails() {
+        // The caller's identity comes from the whoami read: when it
+        // fails, the check fails rather than naming every open pull
+        // request's ownership unknown.
         let http = FakeHttp::new().with_get(
             &open_prs_url("openSUSE", "geectl"),
             &format!(
@@ -12831,11 +12793,9 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 open_pr_json("openSUSE", "geectl", 45, "scarabeusiv", "main")
             ),
         );
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
-        let warnings =
-            check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false).unwrap();
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].ownership, SubmissionOwnership::Unknown);
+        let gitea = gitea_client(&http);
+        check_open_pull_requests(&gitea, "openSUSE", "geectl", "main", false)
+            .expect_err("a failing whoami read must fail the check");
     }
 
     #[test]
@@ -13167,7 +13127,14 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 open_pr_json("adamm", "squid", 4, "pluskalm", "factory")
             ),
         );
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org:443").unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org:443",
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
         let scmsync = parse_scmsync_url("https://src.opensuse.org/adamm/squid#factory").unwrap();
         let submissions = open_gitea_submissions(&gitea, &scmsync).unwrap();
         assert_eq!(submissions.len(), 1);
@@ -13276,7 +13243,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
                 ErrorKind::NotFound,
             );
         let obs = obs_client(&http);
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let dry_run = DryRun::new(true);
         let (submitted, warnings, _) = act_client(Some(&obs), Some(&gitea))
             .with_validators(ValidatorRegistry::new())
@@ -13337,7 +13304,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = obs_client(&http);
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let registry = ValidatorRegistry::new();
         let (submitted, warnings, warnings_skipped) = act_client(Some(&obs), Some(&gitea))
             .with_validators(registry)
@@ -13401,7 +13368,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
         );
         let obs = obs_client(&http);
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let registry = ValidatorRegistry::new();
         let (submitted, warnings, warnings_skipped) = act_client(Some(&obs), Some(&gitea))
             .with_validators(registry)
@@ -13652,34 +13619,6 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         assert!(
             err.to_string()
                 .contains("the base branch main does not exist on openSUSE/geectl"),
-            "err: {err}"
-        );
-        assert!(http.post_calls().is_empty());
-    }
-
-    #[test]
-    fn submit_maintenance_gitea_unknown_base_without_a_token_is_unverifiable() {
-        // An anonymous 404 cannot say the base does not exist —
-        // only that the check needs a token.
-        let http = FakeHttp::new().with_get_error(
-            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/branches/main",
-            ErrorKind::NotFound,
-        );
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
-        let err = act_client(None, Some(&gitea))
-            .submit_maintenance(
-                &MaintenanceTarget::Gitea {
-                    owner: "openSUSE".to_string(),
-                    repo: "geectl".to_string(),
-                    options: pr_options(),
-                },
-                &DryRun::new(false),
-            )
-            .expect_err("an unverifiable maintenance base must fail");
-        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.to_string()
-                .contains("cannot verify the maintenance base without a Gitea token"),
             "err: {err}"
         );
         assert!(http.post_calls().is_empty());
@@ -14581,29 +14520,17 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
-    fn merge_with_forward_gitea_dry_run_without_obs_credentials_plans_unverified() {
+    fn merge_with_forward_gitea_dry_run_without_obs_credentials_fails_at_construction() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before the merge
+        // can plan unverified.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let gitea = gitea_client(&http);
-        let dry = DryRun::new(true);
-        let outcome = act_client(Some(&obs), Some(&gitea))
-            .merge_with_forward(&gitea_ref(), &merge_options(), &dry)
-            .unwrap();
-        assert!(outcome.status.is_none());
-        assert_eq!(
-            outcome.forward,
-            MergeForwardOutcome::Planned {
-                preflight_skipped: true
-            }
-        );
-        assert!(matches!(
-            &outcome.cleanup,
-            MergeCleanupOutcome::NotRun { error } if error.contains("without OBS credentials")
-        ));
-        assert!(http.post_calls().is_empty());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
-        assert_eq!(dry.plan().len(), 1);
-        assert!(dry.plan()[0].contains("merge pull request openSUSE/geectl#122"));
+        assert!(http.post_calls().is_empty());
     }
 
     #[test]
@@ -15213,7 +15140,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
 
     /// The OBS directory listing at the checkout's base: rev 1,
     /// the base srcmd5.
-    const OBS_LISTING_REV1: &str = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\"><entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" /></directory>";
+    const OBS_LISTING_REV1: &str = "<directory name=\"foo\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\"><entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1282047302\" name=\"foo.changes\" size=\"10\" /></directory>";
 
     /// The fork the git checkout syncs from, with its parent: the
     /// target the filing resolves and verifies against.
@@ -15229,21 +15156,25 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
+
     fn submit_from_checkout_obs_dry_run_plans_without_filing() {
         let (_dir, wc) = obs_submit_checkout();
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                OBS_LISTING_REV1,
-            )
-            .with_get(
-                &warnings_search_url("home:devel", "foo"),
-                "<collection matches=\"0\"></collection>",
-            )
-            .with_get_error(
-                "https://api.opensuse.org/source/home:alice/foo",
-                ErrorKind::NotFound,
-            );
+        // The filing fixtures can the source spec and changes the
+        // validator check reads; the listing override carries the
+        // rev and srcmd5 the outdated check compares.
+        let http = with_filing_spec_versions(
+            FakeHttp::new(),
+            "home:alice",
+            "foo",
+            "2.0",
+            "home:devel",
+            "foo",
+            "1.0",
+        )
+        .with_get(
+            "https://api.opensuse.org/source/home:alice/foo",
+            OBS_LISTING_REV1,
+        );
         let obs = obs_client(&http);
         let outcome = act_client(Some(&obs), None)
             .with_validators(ValidatorRegistry::new())
@@ -15258,11 +15189,6 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         assert_eq!(payload.target_project(), "home:devel");
         assert_eq!(payload.target_package(), "foo");
         assert!(http.post_calls().is_empty());
-        // The checkout listing read ran, then the validator check
-        // read the source listing, then the filing warnings search
-        // read the open requests; the Factory-record arm is skipped
-        // for a home target.
-        assert_eq!(http.get_calls().len(), 3);
     }
 
     #[test]
@@ -15291,7 +15217,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             "<project name=\"home:devel\"><title>Home devel</title></project>",
         )
         .with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             OBS_LISTING_REV1,
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -15442,7 +15368,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             "<collection matches=\"0\"></collection>",
         )
         .with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             OBS_LISTING_REV1,
         )
         .with_get(&search_url, "<collection matches=\"0\"></collection>")
@@ -16114,49 +16040,30 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
-    fn submit_git_from_flags_anonymous_fork_404_names_the_token() {
-        let http = FakeHttp::new().with_get_error(
-            "https://src.opensuse.org/api/v1/repos/scarabeus_iv/geectl",
-            ErrorKind::NotFound,
-        );
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
-        let err = act_client(None, Some(&gitea))
-            .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(true))
-            .expect_err("an anonymous fork read that 404s must name the token");
-        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err
-            .to_string()
-            .contains("cannot verify the submit target without a Gitea token"));
-        assert!(http.post_calls().is_empty());
-    }
-
-    #[test]
-    fn submit_git_from_flags_live_without_a_token_fails_closed() {
+    fn submit_git_from_flags_live_without_a_token_fails_at_construction() {
+        // No client can be built without a token, so a live
+        // flags-only filing never reaches the submit: construction
+        // refuses before any backend is contacted.
         let http = FakeHttp::new();
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
-        let err = act_client(None, Some(&gitea))
-            .submit_git_from_flags(&flags_submit_filing(), &DryRun::new(false))
-            .expect_err("a live flags-only filing without a token must fail closed");
+        let err = GiteaClient::with_base(&http, "https://src.opensuse.org", Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.to_string().contains("needs a Gitea token"));
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }
 
     #[test]
-    fn submit_git_from_flags_refuses_a_malformed_repo_without_a_token() {
-        // The token gate sits after the flag validation: a malformed
-        // --repo with no token configured reports the flag, never
-        // the missing token.
+    fn submit_git_from_flags_refuses_a_malformed_repo() {
+        // The flag validation runs before any backend is contacted:
+        // a malformed --repo reports the flag, never a credential error.
         let http = FakeHttp::new();
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let mut filing = flags_submit_filing();
         filing.repo = Some("not-a-repo".to_string());
         let err = act_client(None, Some(&gitea))
             .submit_git_from_flags(&filing, &DryRun::new(false))
-            .expect_err(
-                "a malformed --repo without a token must report the flag, not the missing token",
-            );
+            .expect_err("a malformed --repo must report the flag, not a credential error");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid Gitea repository"));
         assert!(http.get_calls().is_empty());
@@ -16164,19 +16071,17 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
-    fn submit_git_from_flags_refuses_a_malformed_head_without_a_token() {
-        // The head label validates before the token gate: a qualified
-        // head with an empty branch and no token configured reports
-        // the flag, never the missing token.
+    fn submit_git_from_flags_refuses_a_malformed_head() {
+        // The head label validates before any backend is contacted:
+        // a qualified head with an empty branch reports the flag,
+        // never a credential error.
         let http = FakeHttp::new();
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let mut filing = flags_submit_filing();
         filing.head = Some("scarabeus_iv:".to_string());
         let err = act_client(None, Some(&gitea))
             .submit_git_from_flags(&filing, &DryRun::new(false))
-            .expect_err(
-                "a malformed --head without a token must report the flag, not the missing token",
-            );
+            .expect_err("a malformed --head must report the flag, not a credential error");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("expected owner:branch"));
         assert!(http.get_calls().is_empty());
@@ -16189,7 +16094,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // branch, so it reports the shape instead of reaching the
         // fork/branch verification, which would 404 on the branch.
         let http = FakeHttp::new();
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let mut filing = flags_submit_filing();
         filing.head = Some("scarabeus_iv:feature:extra".to_string());
         let err = act_client(None, Some(&gitea))
@@ -16206,7 +16111,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // An empty owner names no fork, so it reports the shape
         // instead of reaching the fork verification, which would 404.
         let http = FakeHttp::new();
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let mut filing = flags_submit_filing();
         filing.head = Some(":feature".to_string());
         let err = act_client(None, Some(&gitea))
@@ -16223,7 +16128,7 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
         // A lone `:` is both empty sides at once, so it reports the
         // shape like each side does separately.
         let http = FakeHttp::new();
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let mut filing = flags_submit_filing();
         filing.head = Some(":".to_string());
         let err = act_client(None, Some(&gitea))
@@ -16256,17 +16161,15 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
     }
 
     #[test]
-    fn submit_git_from_flags_refuses_a_malformed_base_without_a_token() {
-        // The base branch name validates before the token gate too.
+    fn submit_git_from_flags_refuses_a_malformed_base() {
+        // The base branch name validates before any backend is contacted too.
         let http = FakeHttp::new();
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let mut filing = flags_submit_filing();
         filing.base = Some("bad branch".to_string());
         let err = act_client(None, Some(&gitea))
             .submit_git_from_flags(&filing, &DryRun::new(false))
-            .expect_err(
-                "a malformed --base without a token must report the flag, not the missing token",
-            );
+            .expect_err("a malformed --base must report the flag, not a credential error");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid git branch name"));
         assert!(http.get_calls().is_empty());

@@ -44,7 +44,7 @@
 //! `crate::membership`).
 
 use crate::debug::{strip_terminal_controls_marked, Debug};
-use crate::error::GeectlError;
+use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaUser;
 use crate::http::{Timeout, UreqClient};
 use crate::membership::{
@@ -120,9 +120,9 @@ pub fn run_person(
     let _ = live;
     match command {
         PersonCommand::Search(args) => {
-            // The backend is parsed and the query validated
-            // before any credential resolution, like the
-            // pull-request group's search.
+            // The backend parse is routing: it decides which
+            // client the gate resolves. The query validates
+            // after the gate, inside each arm.
             let backend = match &args.backend {
                 Some(backend) => Some(backend.parse::<PersonBackend>()?),
                 None => None,
@@ -131,15 +131,14 @@ pub fn run_person(
                 query: args.query.clone(),
                 backend,
             };
-            query.validate()?;
             match query.backend {
-                Some(PersonBackend::Obs) => {
-                    crate::cli_arms::with_obs(debug, true, instance, |obs| {
-                        search_with(&PersonClient::new(Some(obs), None), &query, &[])
-                    })
-                }
+                Some(PersonBackend::Obs) => crate::cli_arms::with_obs(debug, instance, |obs| {
+                    query.validate()?;
+                    search_with(&PersonClient::new(Some(obs), None), &query, &[])
+                }),
                 Some(PersonBackend::Gitea) => {
-                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
+                        query.validate()?;
                         search_with(&PersonClient::new(None, Some(gitea)), &query, &[])
                     })
                 }
@@ -148,8 +147,9 @@ pub fn run_person(
                     // credentials is skipped and the search runs
                     // on the other arm, instead of failing the
                     // whole search on the missing one. With
-                    // neither arm the library fails closed naming
-                    // the missing credentials.
+                    // neither arm the gate fails closed before
+                    // the query validates, naming the missing
+                    // credentials.
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let mut skipped = Vec::new();
@@ -161,6 +161,16 @@ pub fn run_person(
                     if gitea.is_none() {
                         skipped.push(PersonBackend::Gitea);
                     }
+                    if obs.is_none() && gitea.is_none() {
+                        return Err(GeectlError::new(
+                            ErrorKind::MissingCredentials,
+                            format!(
+                                "cannot search for a person on OBS without OBS credentials {}",
+                                crate::auth::OBS_CREDENTIALS_HINT
+                            ),
+                        ));
+                    }
+                    query.validate()?;
                     search_with(
                         &PersonClient::new(obs.as_ref(), gitea.as_ref()),
                         &query,
@@ -170,9 +180,9 @@ pub fn run_person(
             }
         }
         PersonCommand::Memberships(args) => {
-            // The kind and backend are parsed and the query
-            // validated before any credential resolution, like the
-            // search above.
+            // The kind and backend parses are routing: they
+            // decide which client the gate resolves. The query
+            // validates after the gate, inside each arm.
             let kind = match &args.kind {
                 Some(kind) => Some(kind.parse::<MembershipKind>()?),
                 None => None,
@@ -187,21 +197,20 @@ pub fn run_person(
                 kind,
                 backend,
             };
-            query.validate()?;
             match backend {
-                Some(PersonBackend::Obs) => {
-                    crate::cli_arms::with_obs(debug, true, instance, |obs| {
-                        let searched = searched_kinds(&query, true, false);
-                        memberships_with(
-                            &MembershipClient::new(Some(obs), None),
-                            &query,
-                            &[],
-                            &searched,
-                        )
-                    })
-                }
+                Some(PersonBackend::Obs) => crate::cli_arms::with_obs(debug, instance, |obs| {
+                    query.validate()?;
+                    let searched = searched_kinds(&query, true, false);
+                    memberships_with(
+                        &MembershipClient::new(Some(obs), None),
+                        &query,
+                        &[],
+                        &searched,
+                    )
+                }),
                 Some(PersonBackend::Gitea) => {
-                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
+                        query.validate()?;
                         let searched = searched_kinds(&query, false, true);
                         memberships_with(
                             &MembershipClient::new(None, Some(gitea)),
@@ -216,8 +225,8 @@ pub fn run_person(
                     // credentials is skipped and the list runs on
                     // the other arm, instead of failing the whole
                     // list on the missing one. With neither arm
-                    // the library fails closed naming the missing
-                    // credentials.
+                    // the gate fails closed before the query
+                    // validates, naming the missing credentials.
                     let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let mut skipped = Vec::new();
@@ -229,6 +238,16 @@ pub fn run_person(
                     if gitea.is_none() {
                         skipped.push(PersonBackend::Gitea);
                     }
+                    if obs.is_none() && gitea.is_none() {
+                        return Err(GeectlError::new(
+                            ErrorKind::MissingCredentials,
+                            format!(
+                                "cannot list memberships for a person on OBS without OBS credentials {}",
+                                crate::auth::OBS_CREDENTIALS_HINT
+                            ),
+                        ));
+                    }
+                    query.validate()?;
                     let searched = searched_kinds(&query, obs.is_some(), gitea.is_some());
                     memberships_with(
                         &MembershipClient::new(obs.as_ref(), gitea.as_ref()),

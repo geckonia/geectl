@@ -1027,8 +1027,8 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Require credentials for a meta write's read: without them the
-    /// plan fails as a configuration error instead of printing a
-    /// write it cannot verify.
+    /// plan fails closed with MissingCredentials (exit 51) instead
+    /// of printing a write it cannot verify.
     fn require_meta_write_credentials(&self, what: &str) -> Result<(), GeectlError> {
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -1078,7 +1078,7 @@ impl<'a> ObsClient<'a> {
     /// when the write changed something else. Requires credentials;
     /// without them the call fails loudly before any request. In
     /// dry-run the write is recorded in the plan and nothing is
-    /// written — the guard runs before the credentials check, like
+    /// written — the guard answers before the method's internal credentials check, like
     /// `create_package`. Repository validation runs on what will
     /// actually be written: a dry run reads the current meta and
     /// validates only the repositories it changes, exactly as the
@@ -1526,7 +1526,7 @@ impl<'a> ObsClient<'a> {
     /// Disabling a repository that is already disabled writes
     /// nothing and reports no change. Requires credentials. In
     /// dry-run the disable is recorded in the plan and nothing is
-    /// written — the guard runs before the credentials check, like
+    /// written — the guard answers before the method's internal credentials check, like
     /// `set_package_meta`. `bypass` bypasses the opt-in
     /// devel-project write guard.
     pub fn disable_package_repository(
@@ -1598,8 +1598,8 @@ impl<'a> ObsClient<'a> {
         refuse_devel_project_target(self, project, package, operation, bypass)?;
         let verb = if enable { "enable" } else { "disable" };
         // The read needs credentials, like the live path's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a write it cannot verify.
+        // without them the plan fails closed with MissingCredentials
+        // (exit 51) instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -1683,8 +1683,7 @@ impl<'a> ObsClient<'a> {
     /// nothing changed.
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the update is recorded in the
-    /// plan and nothing is written — the guard runs before the
-    /// credentials check, like `create_package`.
+    /// plan and nothing is written — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent updates package meta from the spec after editing the
     /// spec, so the meta shown on the server matches the package
@@ -1797,7 +1796,7 @@ impl<'a> ObsClient<'a> {
     /// a skip against the stale read. Requires credentials; without
     /// them the call fails loudly before any request. In dry-run the
     /// grant is recorded in the plan and nothing is written — the
-    /// guard runs before the credentials check, like `create_package`.
+    /// guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent grants a role directly when the grant needs no
     /// review: the request-based `file_add_role` asks for a role
@@ -1819,8 +1818,8 @@ impl<'a> ObsClient<'a> {
         validate_role(role, &format!("project {project:?}"))?;
         let grantees = grantee_phrase(grant)?;
         // The read needs credentials, like the live path's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a write it cannot verify.
+        // without them the plan fails closed with MissingCredentials
+        // (exit 51) instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -1899,8 +1898,8 @@ impl<'a> ObsClient<'a> {
         validate_role(role, &format!("package {project:?}/{package:?}"))?;
         let grantees = grantee_phrase(grant)?;
         // The read needs credentials, like the live path's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a write it cannot verify.
+        // without them the plan fails closed with MissingCredentials
+        // (exit 51) instead of printing a write it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -1965,7 +1964,7 @@ impl<'a> ObsClient<'a> {
     /// block. Requires credentials;
     /// without them the call fails loudly before any request. In
     /// dry-run the removal is recorded in the plan and nothing is
-    /// written — the guard runs before the credentials check, like
+    /// written — the guard answers before the method's internal credentials check, like
     /// `create_package`.
     ///
     /// An agent removes a role directly when the removal needs no
@@ -2004,8 +2003,8 @@ impl<'a> ObsClient<'a> {
             ));
         }
         // The read needs credentials, like the live path's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a removal it cannot verify.
+        // without them the plan fails closed with MissingCredentials
+        // (exit 51) instead of printing a removal it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -2100,8 +2099,8 @@ impl<'a> ObsClient<'a> {
             ));
         }
         // The read needs credentials, like the live path's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a removal it cannot verify.
+        // without them the plan fails closed with MissingCredentials
+        // (exit 51) instead of printing a removal it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -4218,11 +4217,9 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
         use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let meta = parse_project_meta(PROJECT_META).unwrap();
-        let err = client
-            .set_project_meta("home:scarabeus_iv", &meta, &DryRun::new(false))
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
@@ -5031,20 +5028,19 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidInput
         );
-        let no_auth = ObsClient::with_base(&http, "https://api.opensuse.org").unwrap();
-        assert_eq!(
-            no_auth
-                .disable_package_repository(
-                    "home:scarabeus_iv",
-                    "foo",
-                    "openSUSE_Tumbleweed",
-                    &dry_run,
-                    DevelGuardBypass::Enforce,
-                )
-                .unwrap_err()
-                .kind(),
-            ErrorKind::MissingCredentials
-        );
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        use crate::auth::Credentials;
+        let err = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::None,
+        )
+        .err()
+        .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -5701,18 +5697,14 @@ mod tests {
 
     #[test]
     fn update_package_meta_from_spec_requires_credentials() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
         use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .update_package_meta_from_spec(
-                "home:scarabeus_iv",
-                "foo",
-                None,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
@@ -5728,7 +5720,7 @@ mod tests {
             return;
         }
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
         );
         let client = update_client(&http);
@@ -5748,8 +5740,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                true
             )]
         );
         assert!(http.put_calls().is_empty());
@@ -5776,7 +5768,7 @@ mod tests {
         }
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
             )
             .with_get(
@@ -6152,14 +6144,12 @@ mod tests {
     }
 
     #[test]
-    fn role_remove_project_live_without_force_reports_the_force_refusal_without_credentials() {
-        // The live-only force guard runs before the credential
-        // check: a no-force live call without credentials reports
-        // the confirmation refusal, not a credential error, and
-        // pays for no reads.
+    fn role_remove_project_live_without_force_reports_the_force_refusal() {
+        // The live-only force guard runs before any server read: a
+        // no-force live call reports the confirmation refusal, not
+        // a credential error, and pays for no reads.
         let http = FakeHttp::new();
-        use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .role_remove_project(
                 "home:scarabeus_iv",
@@ -6421,13 +6411,12 @@ mod tests {
     }
 
     #[test]
-    fn role_remove_package_live_without_force_reports_the_force_refusal_without_credentials() {
-        // The live-only force guard runs before the credential
-        // check: a no-force live call without credentials reports
-        // the confirmation refusal, not a credential error.
+    fn role_remove_package_live_without_force_reports_the_force_refusal() {
+        // The live-only force guard runs before any server read: a
+        // no-force live call reports the confirmation refusal, not
+        // a credential error.
         let http = FakeHttp::new();
-        use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .role_remove_package(
                 "home:scarabeus_iv",
@@ -6444,70 +6433,56 @@ mod tests {
 
     #[test]
     fn role_add_project_requires_credentials() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
         use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .role_add_project(
-                "home:scarabeus_iv",
-                &RoleGrant::person("alice", "maintainer"),
-                &[],
-                &DryRun::new(false),
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
     #[test]
     fn role_add_package_requires_credentials() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
         use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .role_add_package(
-                "home:scarabeus_iv",
-                "foo",
-                &RoleGrant::person("alice", "maintainer"),
-                &[],
-                &DryRun::new(false),
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
     #[test]
     fn role_remove_project_requires_credentials() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
         use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .role_remove_project(
-                "home:scarabeus_iv",
-                &RoleGrant::person("alice", "maintainer"),
-                true,
-                &DryRun::new(false),
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
     #[test]
     fn role_remove_package_requires_credentials() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
         use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .role_remove_package(
-                "home:scarabeus_iv",
-                "foo",
-                &RoleGrant::person("alice", "maintainer"),
-                true,
-                &DryRun::new(false),
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }

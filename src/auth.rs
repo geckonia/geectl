@@ -48,7 +48,7 @@ use std::sync::OnceLock;
 /// shows the variant and the non-secret fields, and redacts the secrets.
 #[derive(Clone)]
 pub enum Credentials {
-    /// No credentials. Public reads only.
+    /// No credentials configured.
     None,
     /// Username and password, sent as HTTP Basic auth.
     Basic { username: String, password: String },
@@ -97,7 +97,7 @@ pub trait AuthProvider: Send + Sync {
     fn credentials(&self) -> Result<Credentials, GeectlError>;
 }
 
-/// No credentials. Public reads only.
+/// No credentials configured.
 pub struct NoAuth;
 
 impl AuthProvider for NoAuth {
@@ -564,8 +564,9 @@ fn read_secret_file(path: &Path, read_file: FileReader<'_>) -> Result<String, Ge
 /// - `GEECTL_OBS_USERNAME` + `GEECTL_OBS_PASSWORD_FILE` (a file whose
 ///   whole content is the password).
 ///
-/// Returns [`Credentials::None`] when nothing is configured — public
-/// reads need no credentials. A half-configured pair (a username with
+/// Returns [`Credentials::None`] when nothing is configured —
+/// client construction refuses it with `MissingCredentials`.
+/// A half-configured pair (a username with
 /// no password source, or a password source with no username) is a
 /// `ConfigError`: silently dropping half the credential would fail
 /// later with a confusing auth error. Both password sources set is a
@@ -887,7 +888,7 @@ pub fn obs_alias_vars(alias: &str) -> (String, String, String, String, String) {
 ///    credentials are never forwarded to another instance.
 ///
 /// When nothing is configured at all the result is [`Credentials::None`]:
-/// public reads and dry runs need no credentials.
+/// client construction refuses it with `MissingCredentials`.
 pub fn resolve_obs_basic_for_url(
     url: &str,
     default_url: &str,
@@ -1090,7 +1091,7 @@ pub fn obs_instance_vars_set(alias: &str, vars: VarLookup<'_>) -> bool {
 /// instance.
 ///
 /// When nothing is configured at all the result is [`Credentials::None`]:
-/// public reads and dry runs need no credentials.
+/// client construction refuses it with `MissingCredentials`.
 pub fn resolve_obs_for_url(
     url: &str,
     default_url: &str,
@@ -1387,7 +1388,7 @@ pub fn resolve_gitea_for_instance(
 /// Resolve Gitea credentials strictly for one named instance,
 /// when the alias carries a token at all — the optional-token
 /// form of [`resolve_gitea_for_instance`]. `None` when neither
-/// alias token variable is set: a public operation proceeds
+/// alias token variable is set: an optional-arm operation proceeds
 /// without one, like the no-flag path when nothing is configured
 /// at all. A set-but-misconfigured alias token still fails
 /// closed, and an unknown alias fails naming the known aliases.
@@ -1427,7 +1428,7 @@ pub fn resolve_gitea_for_instance_optional(
 ///    credentials are never forwarded to another instance.
 ///
 /// When nothing is configured at all the result is [`Credentials::None`]:
-/// public reads and dry runs need no credentials.
+/// client construction refuses it with `MissingCredentials`.
 pub fn resolve_gitea_bearer_for_url(
     url: &str,
     default_url: &str,
@@ -2078,7 +2079,7 @@ impl EnvObsAuth {
     /// process environment — the plain variables or any configured
     /// alias's — the absent-vs-misconfigured split for the
     /// `--instance` gates: nothing set anywhere is absent, and a
-    /// dry-run plan or public read proceeds with none; anything
+    /// lenient identity lookup proceeds with none; anything
     /// set anywhere means the flagged alias's absence is a
     /// misconfiguration, and the strict resolve fails closed
     /// naming the alias's variables. One snapshot over the plain
@@ -2217,7 +2218,7 @@ impl EnvGiteaAuth {
     /// Gitea credentials strictly for one named instance from the
     /// process environment, when the alias carries a token at all —
     /// the `--instance` path for a token that is optional. `None`
-    /// when neither alias token variable is set: a public operation
+    /// when neither alias token variable is set: an optional-arm operation
     /// proceeds without one, like the no-flag path when nothing is
     /// configured at all. A set-but-misconfigured alias token (both
     /// variables set, an unreadable token file) still fails closed,
@@ -2242,9 +2243,8 @@ impl EnvGiteaAuth {
     /// Whether any Gitea token variable is set anywhere in the
     /// process environment — the plain variables or any configured
     /// alias's — the same absent-vs-misconfigured split as the
-    /// OBS side, for the `gitea` group's dry-run planning client:
-    /// nothing set anywhere plans with none; anything set
-    /// anywhere means the flagged alias's absence is a
+    /// OBS side: nothing set anywhere resolves to none; anything
+    /// set anywhere means the flagged alias's absence is a
     /// misconfiguration, and the strict resolve fails closed
     /// naming the alias's variables.
     pub fn gitea_has_any_token(instances: &[(String, String)]) -> Result<bool, GeectlError> {
@@ -2630,7 +2630,7 @@ mod tests {
     }
     #[test]
     fn optional_instance_token_is_none_when_the_alias_sets_nothing() {
-        // The public-operation form: neither alias variable set
+        // The optional-arm form: neither alias variable set
         // reads as no token, even with a plain token configured —
         // the plain token belongs to the default instance and is
         // never borrowed for the flagged alias.
@@ -2788,7 +2788,7 @@ mod tests {
     #[test]
     fn gitea_unmatched_url_with_nothing_configured_is_none() {
         // Nothing configured anywhere: a second instance with no
-        // token is public reads, not an error — the failure only
+        // token resolves to none, not an error — the failure only
         // bites when credentials exist for another instance.
         let map = vars(&[]);
         let creds = resolve_gitea_bearer_for_url(

@@ -4,25 +4,27 @@
 //! unscoped search's skipped arm. The unscoped-search prelude
 //! lives here too: the try-client pair, the `with_obs` /
 //! `with_gitea` closure runners, and the skipped-arm reason,
-//! so the two searches share one "which arm runs" rule.
+//! so the two searches share one "which arm runs" rule. The
+//! handle-routed pull-request leaves gate on
+//! `require_any_pull_request_arm` here too, so a bad handle
+//! fails only once credentials resolve.
 //!
-//! The builders above this resolver keep their own credential
-//! policies — a dry-run mutation plans without credentials while
-//! a plan step that needs one reports the lack, a merge's
-//! forward carries the absence, an unscoped search skips the
-//! arm — but they all resolve (base, credentials) the same way,
-//! so a change to the resolution, or to the skipped wording,
-//! lands once, not once per command.
+//! Every remote operation needs its credentials: the resolvers
+//! below are always strict — a missing credential fails closed
+//! with `MissingCredentials` at client construction, before any
+//! backend is contacted, in dry-run as in live runs. The only
+//! exception is an absent arm: the try-client pair returns `None`
+//! when an unflagged arm has no credentials configured, and the
+//! caller skips that arm instead of building a client for it.
 //!
-//! The absent-vs-misconfigured gate (`resolve_obs_for_plan`) lives
-//! here too: every OBS client for a call that may discard its
-//! credentials resolves through it, with only the call site's
-//! discards predicate differing.
+//! The strict resolution lives here: every OBS/Gitea client for
+//! a call resolves through it, so a change to the resolution, or
+//! to the skipped wording, lands once, not once per command.
 
 use crate::auth::{url_for_alias, Credentials, EnvGiteaAuth, EnvObsAuth};
 use crate::config::{self, DEFAULT_GITEA_URL, DEFAULT_OBS_URL};
 use crate::debug::Debug;
-use crate::error::GeectlError;
+use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
 use crate::http::{Timeout, UreqClient};
 use crate::obs::ObsClient;
@@ -39,9 +41,9 @@ pub use crate::backend::{parse_backend, unknown_value, Arm};
 /// what a failure means. `Ok(Credentials::None)` is "nothing
 /// configured", not an error. The resolution is the one
 /// mode-independent rule (see `auth::resolve_for_call`). The
-/// instances ride along so a dry-run gate can tell "nothing
-/// configured anywhere" from a half-set pair before running
-/// the strict resolution.
+/// instances ride along so the caller can tell a flagged alias's
+/// absence from a misconfiguration before running the strict
+/// resolution.
 pub type ArmCredentials = (
     String,
     Vec<(String, String)>,
@@ -56,29 +58,38 @@ pub fn obs_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentials
     Ok((base, file_config.instances, resolve))
 }
 
-/// The absent-vs-misconfigured credential gate, shared by every
-/// call site that builds an OBS client for a call that may discard
-/// its credentials: the configured base URL and the environment
-/// credentials for the instance — except that a call that discards
-/// its credentials resolves none when nothing is configured for any
-/// scope at all. The strict call would fail the plan on a credential
-/// it throws away, so the gate resolves none before it runs. A
-/// flagged instance stays strict whenever anything is configured
-/// anywhere — only nothing-configured-anywhere plans without one —
-/// and a half-configured, conflicting, or malformed set fails fast
-/// here with a `ConfigError`, in dry-run too.
-///
-/// `discards` is the call site's predicate: `plan` for a dry-run
-/// mutation that plans without credentials, `!live` for a dry-run
-/// plan, the per-leaf formula for a working-copy leaf. The call
-/// sites keep only their predicate; the gate lives here once.
-pub fn resolve_obs_for_plan(
-    discards: bool,
-    instance: Option<&str>,
-) -> Result<(String, Credentials), GeectlError> {
-    let (base, instances, resolve) = obs_base_and_credentials(instance)?;
-    let credentials = gate_obs_credentials(discards, &instances, resolve)?;
+/// The strict OBS resolution, shared by every call site that
+/// builds an OBS client: the configured base URL and the
+/// environment credentials for the instance. A missing credential
+/// fails closed with `MissingCredentials` naming what to set —
+/// the flagged alias's variables when an alias is flagged, the
+/// plain variables otherwise — before any backend is contacted.
+/// A half-configured, conflicting, or malformed set fails fast
+/// here with a `ConfigError`, in dry-run too. The alias is
+/// validated before the resolution: an unknown alias fails as
+/// unknown-instance even when nothing is configured.
+pub fn resolve_obs(instance: Option<&str>) -> Result<(String, Credentials), GeectlError> {
+    let (base, _instances, resolve) = obs_base_and_credentials(instance)?;
+    let credentials = require_obs_credentials(resolve)?;
     Ok((base, credentials))
+}
+
+/// Turn an unjudged OBS resolution into a strict one: a missing
+/// credential is `MissingCredentials`, not an unauthenticated
+/// client.
+fn require_obs_credentials(
+    resolve: Result<Credentials, GeectlError>,
+) -> Result<Credentials, GeectlError> {
+    match resolve? {
+        Credentials::None => Err(GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!(
+                "no OBS credentials configured {}",
+                crate::auth::OBS_CREDENTIALS_HINT
+            ),
+        )),
+        credentials => Ok(credentials),
+    }
 }
 
 /// The production OBS base and credentials for the deletion
@@ -91,109 +102,55 @@ pub fn resolve_obs_for_plan(
 /// [`DEFAULT_OBS_URL`] and the credentials resolve unflagged
 /// for it (the matching alias's variables when one names the
 /// production URL, else the plain variables); without them the
-/// reads fail closed themselves. The absent-vs-misconfigured
-/// gate is the same as [`resolve_obs_for_plan`].
-pub fn resolve_production_obs_for_plan(
-    discards: bool,
-) -> Result<(String, Credentials), GeectlError> {
+/// resolution fails closed with `MissingCredentials`.
+pub fn resolve_production_obs() -> Result<(String, Credentials), GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let resolve = EnvObsAuth::credentials_for_call(DEFAULT_OBS_URL, None, &file_config.instances);
-    let credentials = gate_obs_credentials(discards, &file_config.instances, resolve)?;
+    let credentials = require_obs_credentials(resolve)?;
     Ok((DEFAULT_OBS_URL.to_string(), credentials))
 }
 
-/// The absent-vs-misconfigured credential gate over an
-/// already-resolved endpoint: the same gate as
-/// [`resolve_obs_for_plan`], but the base and instances come from
-/// the caller instead of a fresh config read — a caller that
-/// already resolved its endpoints must not re-read the config
-/// for the gate, or the gate's base and the client's base become
-/// two sources of truth for one URL.
-pub fn gate_obs_credentials_for_endpoint(
-    discards: bool,
-    base: &str,
-    instance: Option<&str>,
-    instances: &[(String, String)],
-) -> Result<Credentials, GeectlError> {
-    let resolve = EnvObsAuth::credentials_for_call(base, instance, instances);
-    gate_obs_credentials(discards, instances, resolve)
-}
-
-/// Pure gate core, for tests: the absent-vs-misconfigured resolve
-/// over an already-computed strict resolution. The strict
-/// resolution is computed before the gate runs (see
-/// [`obs_base_and_credentials`]) and discarded when the gate
-/// fires — unobservable, because with nothing configured anywhere
-/// the strict call reads no secret file and yields none for an
-/// unflagged call, or the missing-alias error for a flagged one,
-/// and the gate returns none either way.
-fn gate_obs_credentials(
-    discards: bool,
-    instances: &[(String, String)],
-    resolve: Result<Credentials, GeectlError>,
-) -> Result<Credentials, GeectlError> {
-    if discards && !EnvObsAuth::obs_has_any_credential(instances)? {
-        Ok(Credentials::None)
-    } else {
-        resolve
-    }
-}
-
-/// The Gitea resolution for a plan: the configured base URL,
+/// The Gitea resolution for a call: the configured base URL,
 /// the config file's `[instances]` table, and the environment
 /// token for the instance.
-pub type GiteaPlanResolution = (String, Vec<(String, String)>, Credentials);
+pub type GiteaResolution = (String, Vec<(String, String)>, Credentials);
 
-/// The absent-vs-misconfigured credential gate for Gitea, the
-/// mirror of [`resolve_obs_for_plan`]: the configured base URL,
-/// the config file's `[instances]` table, and the environment
-/// token for the instance — except that a dry-run plan with no
-/// token configured for any scope plans with none. A flagged
-/// instance stays strict whenever anything is configured
-/// anywhere — only nothing-configured-anywhere plans without
-/// one — and a half-configured, conflicting, or malformed set
-/// fails fast here with a `ConfigError`, in dry-run too. The
-/// alias is validated before the gate: an unknown alias must
-/// fail as unknown-instance even when nothing is configured —
-/// otherwise the gate would match first and plan anonymously
-/// against a typoed alias. The instances ride along so the
-/// caller's live-without-a-token refusal can name the alias's
-/// variables.
-pub fn resolve_gitea_for_plan(
-    live: bool,
-    instance: Option<&str>,
-) -> Result<GiteaPlanResolution, GeectlError> {
+/// The strict Gitea resolution, the mirror of [`resolve_obs`]:
+/// the configured base URL, the config file's `[instances]`
+/// table, and the environment token for the instance. A missing
+/// token fails closed with `MissingCredentials` naming the
+/// alias's variables when an alias is flagged, the plain
+/// variables otherwise — before any backend is contacted. A
+/// half-configured, conflicting, or malformed set fails fast
+/// here with a `ConfigError`, in dry-run too. The alias is
+/// validated before the resolution: an unknown alias must fail
+/// as unknown-instance even when nothing is configured. The
+/// instances ride along so the caller can name the alias's
+/// variables in its own refusal.
+pub fn resolve_gitea(instance: Option<&str>) -> Result<GiteaResolution, GeectlError> {
     let (base, instances, resolve) = gitea_base_and_credentials(instance)?;
     if let Some(alias) = instance {
         let _ = url_for_alias(&instances, alias)?;
     }
-    let credentials = gate_gitea_credentials(live, &instances, resolve)?;
+    let credentials = match resolve? {
+        Credentials::None => {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
+            ));
+        }
+        credentials => credentials,
+    };
     Ok((base, instances, credentials))
-}
-
-/// The Gitea gate core: a dry-run plan with no token configured
-/// for any scope plans with none; anything set anywhere means
-/// the flagged alias's absence is a misconfiguration, and the
-/// strict resolve fails closed naming the alias's variables. A
-/// live run never takes the gate.
-fn gate_gitea_credentials(
-    live: bool,
-    instances: &[(String, String)],
-    resolve: Result<Credentials, GeectlError>,
-) -> Result<Credentials, GeectlError> {
-    if !live && !EnvGiteaAuth::gitea_has_any_token(instances)? {
-        Ok(Credentials::None)
-    } else {
-        resolve
-    }
 }
 
 /// The configured Gitea base URL, the config file's `[instances]`
 /// table, and the environment token resolution for it: the same
 /// unjudged shape as the OBS arm — the caller decides what a
 /// failure, or `Credentials::None`, means. The instances ride
-/// along with the OBS builder's, for the same dry-run gate.
+/// along with the OBS builder's, for the alias validation and
+/// the optional-arm resolution.
 pub fn gitea_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentials, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
@@ -214,57 +171,46 @@ pub fn gitea_base_and_credentials(instance: Option<&str>) -> Result<ArmCredentia
 /// Build the OBS client from the effective config and the
 /// environment credentials for the configured base URL, wiring
 /// the debug sink through. The client borrows the transport, so
-/// both live in this scope and the caller runs inside it.
-/// `plan` is the call site's predicate: true when the call
-/// discards its credentials and a dry-run plan prints without
-/// them, false when the call needs credentials like a live
-/// filing does — the shared absent-vs-misconfigured gate
-/// ([`resolve_obs_for_plan`]) decides. Half-set or malformed
-/// still fails fast — only no credential configured anywhere
-/// resolves to none.
+/// both live in this scope and the caller runs inside it. The
+/// resolution is always strict ([`resolve_obs`]): a missing
+/// credential fails closed before any backend is contacted.
+/// Half-set or malformed still fails fast.
 pub fn obs_client_from<'a>(
     http: &'a UreqClient,
     debug: &Debug,
-    plan: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let (base, credentials) = resolve_obs_for_plan(plan, instance)?;
+    let (base, credentials) = resolve_obs(instance)?;
     Ok(ObsClient::with_base_and_credentials(http, &base, credentials)?.with_debug(debug.clone()))
 }
 
 /// Run `f` with an OBS client for the configured instance. The
 /// client borrows the transport, so both live in this scope and
-/// the caller runs inside it. `live` is the call site's predicate,
-/// matching [`with_gitea`]: true on live runs, false on dry-run
-/// plans. The runner inverts it for [`obs_client_from`], whose
-/// `plan` is the opposite polarity (true discards credentials) —
-/// passing `live` here is correct wherever the call site already
-/// passes `live` to `with_gitea`, which is how the shared `plan`
-/// parameter invited getting the polarity backwards.
+/// the caller runs inside it. The resolution is always strict
+/// ([`resolve_obs`]): a missing credential fails closed before
+/// any backend is contacted, in dry-run as in live runs.
 pub fn with_obs<T>(
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client_from(&http, debug, !live, instance)?;
+    let client = obs_client_from(&http, debug, instance)?;
     f(&client)
 }
 
 /// Run `f` with a `GiteaClient` for the configured instance.
 /// The client borrows the transport, so both live in this scope
-/// and the caller runs inside it. `live` is the call site's
-/// predicate: a live read fails closed without a token, a
-/// dry-run plan builds without one.
+/// and the caller runs inside it. The resolution is always strict
+/// ([`resolve_gitea`]): a missing token fails closed before any
+/// backend is contacted, in dry-run as in live runs.
 pub fn with_gitea<T>(
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
     f: impl FnOnce(&GiteaClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
+    let client = crate::cli_gitea::gitea_client(&http, debug, instance)?;
     f(&client)
 }
 
@@ -352,6 +298,78 @@ pub fn try_gitea_client<'a>(
     ))
 }
 
+/// Build the Gitea client for a caller whose Gitea arm is optional,
+/// or `None` when the flagged alias carries no token / nothing is
+/// configured: the arm is absent, not an unauthenticated client, so
+/// the caller degrades instead of aborting. A set-but-malformed
+/// alias still fails closed either way. Without a flagged alias
+/// the behaviour matches [`try_gitea_client`]: no token configured
+/// anywhere is the absent arm.
+pub fn try_gitea_client_optional<'a>(
+    http: &'a UreqClient,
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<Option<GiteaClient<'a>>, GeectlError> {
+    let (base, instances, resolve) = gitea_base_and_credentials(instance)?;
+    if let Some(alias) = instance {
+        // The optional arm: a flagged alias with no token is the
+        // absent arm, not an error and not an unauthenticated
+        // client. The optional resolver is what tells missing
+        // from malformed: nothing set resolves none, a half-set
+        // alias still fails closed here.
+        match EnvGiteaAuth::credentials_for_instance_optional(alias, &instances)? {
+            None => return Ok(None),
+            Some(credentials) => {
+                return Ok(Some(
+                    GiteaClient::with_base(http, &base, credentials)
+                        .map(|client| client.with_debug(debug.clone()))?,
+                ));
+            }
+        }
+    }
+    let credentials = resolve?;
+    if instance.is_none() && matches!(credentials, Credentials::None) {
+        return Ok(None);
+    }
+    Ok(Some(
+        GiteaClient::with_base(http, &base, credentials)
+            .map(|client| client.with_debug(debug.clone()))?,
+    ))
+}
+
+/// Fail closed unless at least one pull-request arm has
+/// credentials: the preliminary gate for the handle-routed leaves
+/// (`show`, `diff`, `comments`, `comment`, the review actions,
+/// the level acts, `merge`), which parse the handle to route to
+/// the arm. With neither arm configured the call fails closed
+/// with `MissingCredentials` before the handle parses — an
+/// invalid handle fails as `InvalidInput` only once credentials
+/// resolve. Either arm present lets the parse run; the routed arm
+/// then strict-resolves, so a single-arm config still routes to
+/// its arm and refuses the other. A resolution failure
+/// (half-set, malformed, unknown alias) still fails fast here.
+/// The tried clients are discarded: the routed arm strict-resolves
+/// its own client after the parse.
+pub fn require_any_pull_request_arm(
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<(), GeectlError> {
+    let obs_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let obs = try_obs_client_optional(&obs_http, debug, instance)?;
+    let gitea = try_gitea_client_optional(&gitea_http, debug, instance)?;
+    if obs.is_none() && gitea.is_none() {
+        return Err(GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!(
+                "cannot run a pull-request operation without OBS or Gitea credentials: set OBS credentials {} or a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
+                crate::auth::OBS_CREDENTIALS_HINT
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Why an unscoped search skipped an arm, for the payload and
 /// the text note: the arm had no credentials configured. The
 /// wording lives once in [`Arm`], so the two `skipped` payloads
@@ -366,7 +384,7 @@ mod tests {
     use super::*;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
-        basic_credentials, RestoreVar, TestTempDir, GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
+        RestoreVar, TestTempDir, GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
     };
     use crate::person::PersonBackend;
     use crate::pull_request::PullRequestBackend;
@@ -405,107 +423,20 @@ mod tests {
         ]
     }
 
-    fn strict_error() -> Result<Credentials, GeectlError> {
-        Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            "strict resolution failed".to_string(),
-        ))
-    }
-
     #[test]
-    fn gate_for_endpoint_resolves_from_the_given_base() {
-        // The endpoint gate takes the base and instances as given:
-        // a half-set pair for the flagged alias fails here, and
-        // nothing configured anywhere resolves none when the call
-        // discards its credentials.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _clear = clear_obs_env();
-        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
-        let resolved = gate_obs_credentials_for_endpoint(
-            true,
-            "https://api.example.org",
-            Some("example"),
-            &instances,
-        )
-        .unwrap();
-        assert!(matches!(resolved, Credentials::None));
-        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
-        let err = gate_obs_credentials_for_endpoint(
-            true,
-            "https://api.example.org",
-            Some("example"),
-            &instances,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-    }
-
-    #[test]
-    fn gate_discards_nothing_configured_resolves_none() {
-        // The gate's reason to exist: a discarding call with
-        // nothing configured anywhere resolves none, and the
-        // strict failure it would have thrown away never surfaces.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _env = clear_obs_env();
-        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
-        assert!(matches!(
-            gate_obs_credentials(true, &instances, strict_error()).unwrap(),
-            Credentials::None
-        ));
-    }
-
-    #[test]
-    fn gate_discards_something_configured_is_strict() {
-        // Anything set anywhere means the flagged alias's absence
-        // is a misconfiguration: the strict resolution runs, and
-        // its failure propagates.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _env = clear_obs_env();
-        let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
-        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
-        assert!(gate_obs_credentials(true, &instances, strict_error()).is_err());
-        assert!(
-            matches!(gate_obs_credentials(true, &instances, Ok(basic_credentials())).unwrap(), Credentials::Basic { ref username, ref password } if username == "scarabeus_iv" && password == "secret")
-        );
-    }
-
-    #[test]
-    fn gate_strict_never_discards() {
-        // A call that keeps its credentials never takes the gate,
-        // even with nothing configured anywhere: the strict
-        // resolution runs as it stands.
-        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _env = clear_obs_env();
-        let instances = vec![("example".to_string(), "https://api.example.org".to_string())];
-        assert!(matches!(
-            gate_obs_credentials(false, &instances, Ok(Credentials::None)).unwrap(),
-            Credentials::None
-        ));
-        assert!(gate_obs_credentials(false, &instances, strict_error()).is_err());
-    }
-
-    #[test]
-    fn with_obs_live_false_plans_without_credentials_and_live_true_fails_closed() {
-        // The runner's polarity: `live` matches `with_gitea`, and
-        // the runner inverts it for the plan gate — a dry-run plan
-        // builds without credentials, a live run fails closed
-        // without them. The inversion that passed `live` as `plan`
-        // gave live runs the discarding client and dry runs the
-        // strict one; this pins the runner, not the gate. The case
-        // must be a flagged instance: unflagged, the strict
-        // resolution yields none too, so the two polarities are
-        // indistinguishable at construction — only the flagged
-        // call fails the live side with the missing-alias error.
+    fn with_obs_without_credentials_fails_closed() {
+        // The runner is always strict now: a call without
+        // credentials fails closed before the closure runs, in
+        // dry-run as in live runs. The case is a flagged instance,
+        // so the failure names the alias variables.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = TestTempDir::new("with-obs-polarity");
+        let dir = TestTempDir::new("with-obs-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
         let debug = Debug::new(false, false);
-        let planned = with_obs(&debug, false, Some("example"), |_obs| Ok(42)).unwrap();
-        assert_eq!(planned, 42);
         let ran = std::cell::Cell::new(false);
-        let err = with_obs(&debug, true, Some("example"), |_obs| {
+        let err = with_obs(&debug, Some("example"), |_obs| {
             ran.set(true);
             Ok(())
         })
@@ -614,31 +545,33 @@ mod tests {
     }
 
     #[test]
-    fn resolve_obs_for_plan_discards_without_any_credential() {
-        // A discarding call for a flagged instance with nothing
-        // configured anywhere plans without it: the base is the
-        // alias's URL, the credentials none.
+    fn resolve_obs_without_any_credential_fails_closed() {
+        // Nothing configured anywhere: the strict resolution fails
+        // closed naming the plain variables, before any backend is
+        // contacted.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("discards");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
-        let (base, credentials) = resolve_obs_for_plan(true, Some("example")).unwrap();
-        assert_eq!(base, "https://api.example.org");
-        assert!(matches!(credentials, Credentials::None));
+        let err = resolve_obs(None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("no OBS credentials configured"),
+            "{err}"
+        );
     }
 
     #[test]
-    fn resolve_obs_for_plan_strict_with_flagged_instance_and_nothing_configured_fails() {
-        // The same call kept strict fails closed: the flagged
-        // alias has no credentials, and nothing-configured-anywhere
-        // only excuses a call that discards them.
+    fn resolve_obs_with_flagged_instance_and_nothing_configured_fails() {
+        // A flagged alias with no credentials fails closed:
+        // the strict resolution names the alias variables.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("strict");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
-        let err = resolve_obs_for_plan(false, Some("example")).unwrap_err();
+        let err = resolve_obs(Some("example")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
@@ -648,17 +581,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_obs_for_plan_discards_with_something_configured_stays_strict() {
+    fn resolve_obs_with_something_configured_fails_closed() {
         // A plain variable set anywhere means the flagged alias's
-        // absence is a misconfiguration, even for a discarding
-        // call: the strict failure propagates.
+        // absence is a misconfiguration: the strict failure
+        // propagates.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("stays-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
         let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
-        let err = resolve_obs_for_plan(true, Some("example")).unwrap_err();
+        let err = resolve_obs(Some("example")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.context.contains("GEECTL_OBS_USERNAME_EXAMPLE"),
@@ -668,9 +601,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_obs_for_plan_resolves_the_flagged_alias_credentials() {
-        // The flagged alias's own pair resolves, for a discarding
-        // call as for a strict one.
+    fn resolve_obs_resolves_the_flagged_alias_credentials() {
+        // The flagged alias's own pair resolves.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("alias-pair");
@@ -678,7 +610,7 @@ mod tests {
         let _env = clear_obs_env();
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME_EXAMPLE", "alice");
         let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD_EXAMPLE", "secret");
-        let (base, credentials) = resolve_obs_for_plan(true, Some("example")).unwrap();
+        let (base, credentials) = resolve_obs(Some("example")).unwrap();
         assert_eq!(base, "https://api.example.org");
         assert!(
             matches!(credentials, Credentials::Basic { ref username, .. } if username == "alice"),
@@ -687,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_production_obs_for_plan_pins_the_base_and_plain_credentials() {
+    fn resolve_production_obs_pins_the_base_and_plain_credentials() {
         // The deletion guards read production OBS state: the base
         // is pinned to the production URL even though a
         // non-production alias is configured, and the credentials
@@ -700,7 +632,7 @@ mod tests {
         let _env = clear_obs_env();
         let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
         let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
-        let (base, credentials) = resolve_production_obs_for_plan(false).unwrap();
+        let (base, credentials) = resolve_production_obs().unwrap();
         assert_eq!(base, DEFAULT_OBS_URL);
         assert!(
             matches!(credentials, Credentials::Basic { ref username, .. } if username == "alice"),
@@ -749,32 +681,35 @@ mod tests {
     }
 
     #[test]
-    fn resolve_gitea_for_plan_dry_run_without_any_token_plans_with_none() {
-        // A dry-run plan for a flagged instance with nothing
-        // configured anywhere plans without a token: the base is
-        // the configured URL, the credentials none.
+    fn resolve_gitea_without_any_token_fails_closed() {
+        // Nothing configured anywhere: the strict resolution fails
+        // closed naming the plain variables, before any backend is
+        // contacted.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-plan-none");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
-        let (base, _, credentials) = resolve_gitea_for_plan(false, Some("example")).unwrap();
-        assert_eq!(base, DEFAULT_GITEA_URL);
-        assert!(matches!(credentials, Credentials::None));
+        let err = resolve_gitea(None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.to_string().contains("no Gitea token configured"),
+            "{err}"
+        );
     }
 
     #[test]
-    fn resolve_gitea_for_plan_dry_run_with_something_configured_stays_strict() {
+    fn resolve_gitea_with_something_configured_fails_closed() {
         // A plain token set anywhere means the flagged alias's
-        // absence is a misconfiguration, even for a dry-run plan:
-        // the strict failure propagates.
+        // absence is a misconfiguration: the strict failure
+        // propagates.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-stays-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
         let _plain_token = RestoreVar::set("GEECTL_GITEA_TOKEN", "secret");
-        let err = resolve_gitea_for_plan(false, Some("example")).unwrap_err();
+        let err = resolve_gitea(Some("example")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains("GEECTL_GITEA_TOKEN_EXAMPLE"),
@@ -783,16 +718,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_gitea_for_plan_live_with_flagged_instance_and_nothing_configured_fails() {
-        // A live run never takes the gate: the flagged alias has
-        // no token, and nothing-configured-anywhere only excuses
-        // a dry-run plan.
+    fn resolve_gitea_with_flagged_instance_and_nothing_configured_fails() {
+        // A flagged alias with no token fails closed.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-live-strict");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
-        let err = resolve_gitea_for_plan(true, Some("example")).unwrap_err();
+        let err = resolve_gitea(Some("example")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(
             err.to_string().contains("GEECTL_GITEA_TOKEN_EXAMPLE"),
@@ -801,16 +734,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_gitea_for_plan_dry_run_resolves_the_flagged_alias_token() {
-        // The flagged alias's own token resolves, for a dry-run
-        // plan as for a live run.
+    fn resolve_gitea_resolves_the_flagged_alias_token() {
+        // The flagged alias's own token resolves.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-alias-token");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
         let _token = RestoreVar::set("GEECTL_GITEA_TOKEN_EXAMPLE", "secret");
-        let (base, _, credentials) = resolve_gitea_for_plan(false, Some("example")).unwrap();
+        let (base, _, credentials) = resolve_gitea(Some("example")).unwrap();
         assert_eq!(base, DEFAULT_GITEA_URL);
         assert!(
             matches!(credentials, Credentials::Bearer { ref token } if token == "secret"),
@@ -819,16 +751,16 @@ mod tests {
     }
 
     #[test]
-    fn resolve_gitea_for_plan_unknown_alias_fails_before_the_gate() {
+    fn resolve_gitea_unknown_alias_fails_as_unknown_instance() {
         // An unknown alias fails as unknown-instance even when
-        // nothing is configured: the gate must not match first
-        // and plan anonymously against a typoed alias.
+        // nothing is configured: the alias is validated before
+        // the resolution runs.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("gitea-unknown-alias");
         let _config = guard_example_config(&dir);
         let _env = clear_gitea_env();
-        let err = resolve_gitea_for_plan(false, Some("typo")).unwrap_err();
+        let err = resolve_gitea(Some("typo")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(
             err.to_string().contains("unknown instance \"typo\""),
@@ -837,17 +769,20 @@ mod tests {
     }
 
     #[test]
-    fn resolve_production_obs_for_plan_without_credentials_yields_none() {
-        // Nothing configured anywhere: the base is still pinned,
-        // and the credentials are none — the guard reads fail
-        // closed themselves instead of erroring here.
+    fn resolve_production_obs_without_credentials_fails_closed() {
+        // Nothing configured anywhere: the pinned base still
+        // resolves, but the credentials fail closed — the guards
+        // never read production state without them.
         let _lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _obs_lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TestTempDir::new("production-pin-none");
         let _config = guard_example_config(&dir);
         let _env = clear_obs_env();
-        let (base, credentials) = resolve_production_obs_for_plan(false).unwrap();
-        assert_eq!(base, DEFAULT_OBS_URL);
-        assert!(matches!(credentials, Credentials::None));
+        let err = resolve_production_obs().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("no OBS credentials configured"),
+            "{err}"
+        );
     }
 }

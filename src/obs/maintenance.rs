@@ -892,7 +892,7 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let matches = patchinfo_matches(&self.list_packages_authenticated(project)?);
+        let matches = patchinfo_matches(&self.list_packages(project)?);
         let name = match matches.len() {
             0 => "patchinfo".to_string(),
             1 if !force => {
@@ -921,7 +921,7 @@ impl<'a> ObsClient<'a> {
         }
         let url = build_url(&self.base, &["source", project], &query);
         self.http.post(&url, "", &self.credentials)?;
-        let after = patchinfo_matches(&self.list_packages_authenticated(project)?);
+        let after = patchinfo_matches(&self.list_packages(project)?);
         match after.len() {
             1 => {
                 let name = after[0].clone();
@@ -998,7 +998,7 @@ impl<'a> ObsClient<'a> {
                 ),
             ));
         }
-        let packages = self.list_packages_authenticated(project)?;
+        let packages = self.list_packages(project)?;
         if !packages.iter().any(|name| name == package) {
             return Err(GeectlError::new(
                 ErrorKind::NotFound,
@@ -1312,13 +1312,17 @@ mod tests {
 
     #[test]
     fn maintained_instances_without_credentials_fails_closed() {
+        // Without credentials the client refuses at construction,
+        // before any request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .maintained_instances("foo", &MaintenanceBranchOptions::new())
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -1404,29 +1408,6 @@ mod tests {
         assert_eq!(
             dry.plan(),
             vec!["[dry-run] unverified: could not check whether openSUSE:Factory is a maintained product (maintenance lookup failed); live may refuse this write".to_string()]
-        );
-        assert!(http.post_calls().is_empty());
-    }
-
-    #[test]
-    fn maintained_product_guard_dry_run_marks_a_missing_credentials_check() {
-        // Dry-run without credentials: the guard cannot run the
-        // lookup at all, so it records the gap in the plan like the
-        // failed-lookup path instead of promising the write.
-        let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let dry = DryRun::new(true);
-        refuse_maintained_product_target(
-            &client,
-            "openSUSE:Factory",
-            "copy-package",
-            &dry,
-            GuardRoute::ServerMediated,
-        )
-        .unwrap();
-        assert_eq!(
-            dry.plan(),
-            vec!["[dry-run] unverified: could not check whether openSUSE:Factory is a maintained product (no credentials configured); live may refuse this write".to_string()]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -1552,14 +1533,17 @@ mod tests {
 
     #[test]
     fn maintenance_branch_without_credentials_fails_closed() {
+        // Without credentials the client refuses at construction,
+        // before any request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let dry = DryRun::new(false);
-        let err = client
-            .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &dry)
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -1916,20 +1900,17 @@ mod tests {
 
     #[test]
     fn create_incident_without_credentials_fails_closed() {
+        // Without credentials the client refuses at construction,
+        // before any request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let dry = DryRun::new(false);
-        let err = client
-            .create_maintenance_incident(
-                Some("openSUSE:Maintenance"),
-                None,
-                Some("maintenance update"),
-                false,
-                &dry,
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -2243,23 +2224,16 @@ mod tests {
 
     #[test]
     fn maintained_product_target_git_backed_fails_closed_without_credentials() {
-        // Strict callers (a git-backed commit on a non-PR checkout)
-        // push to Gitea and OBS syncs it later, so without OBS
-        // credentials the guard cannot clear the target from the
-        // name alone: it errors instead. A `home:` project is
-        // still allowed - it is never a maintained product.
+        // Without OBS credentials the client refuses at
+        // construction, before the guard runs. A `home:` project
+        // is still allowed - it is never a maintained product.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = refuse_maintained_product_target(
-            &client,
-            "openSUSE:Factory",
-            "commit",
-            &DryRun::new(false),
-            GuardRoute::GitBacked,
-        )
-        .unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.to_string().contains("without OBS credentials"));
+        assert!(http.get_calls().is_empty());
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(refuse_maintained_product_target(
             &client,
             "home:alice",
@@ -2268,7 +2242,6 @@ mod tests {
             GuardRoute::GitBacked
         )
         .is_ok());
-        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -2309,12 +2282,12 @@ mod tests {
     }
 
     #[test]
-    fn maintained_product_target_git_backed_dry_run_plans_without_credentials() {
-        // Dry-run planning needs no server: a git-backed commit
-        // without credentials plans from the name instead of
-        // erroring — only the live run fails closed.
-        let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+    fn maintained_product_target_git_backed_dry_run_plans_with_an_empty_lookup() {
+        // Dry-run planning with an empty maintenance lookup
+        // plans from the lookup instead of erroring — only the
+        // live run fails closed.
+        let http = FakeHttp::new().with_maintenance_search_empty("openSUSE:Factory");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(refuse_maintained_product_target(
             &client,
             "openSUSE:Factory",
@@ -2323,7 +2296,6 @@ mod tests {
             GuardRoute::GitBacked,
         )
         .is_ok());
-        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -2368,14 +2340,12 @@ mod tests {
     }
 
     #[test]
-    fn maintained_product_target_without_credentials_decides_from_the_name() {
-        // The lookup needs credentials; without them the guard
-        // decides from the name alone, without a request — no
-        // write is possible without credentials anyway, and a later live
-        // run re-checks with the lookup once credentials
-        // exist. A name the predicate matches is still refused.
-        let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+    fn maintained_product_target_decides_from_the_name_with_an_empty_lookup() {
+        // The guard decides from the name alone when the lookup
+        // finds nothing: a name the predicate matches is still
+        // refused, and a later live run re-checks with the lookup.
+        let http = FakeHttp::new().with_maintenance_search_empty("openSUSE:Factory");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(refuse_maintained_product_target(
             &client,
             "openSUSE:Factory",
@@ -2393,7 +2363,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
-        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -2477,10 +2446,10 @@ mod tests {
             "link-to-branch",
         ] {
             let http = FakeHttp::new().with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
             );
-            let client = ObsClient::new(&http);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             let err = refuse_devel_project_target(
                 &client,
                 "devel:languages:python",
@@ -2517,7 +2486,7 @@ mod tests {
         // Guard off: a devel-project target writes, with no HTTP
         // at all — the lookup never runs.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(refuse_devel_project_target(
             &client,
             "devel:languages:python",
@@ -2550,10 +2519,10 @@ mod tests {
             return;
         }
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = refuse_devel_project_target(
             &client,
             "devel:languages:python",
@@ -2589,7 +2558,7 @@ mod tests {
             return;
         }
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(refuse_devel_project_target(
             &client,
             "devel:languages:python",
@@ -2625,7 +2594,7 @@ mod tests {
         // recorded as the package's devel project — the lookup
         // never runs.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(refuse_devel_project_target(
             &client,
             "home:alice",
@@ -2658,10 +2627,10 @@ mod tests {
             return;
         }
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(refuse_devel_project_target(
             &client,
             "devel:tools",
@@ -2696,14 +2665,14 @@ mod tests {
         // Factory at all) has nothing to protect.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "bar devel:tools\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(refuse_devel_project_target(
             &client,
             "devel:languages:python",
@@ -2737,10 +2706,10 @@ mod tests {
         // Any failed lookup other than a 404 stays an error, never
         // a silent allow.
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             ErrorKind::ServerError,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = refuse_devel_project_target(
             &client,
             "devel:languages:python",
@@ -2787,7 +2756,7 @@ mod tests {
             "openSUSE:Maintenance:1234",
         ] {
             let http = FakeHttp::new();
-            let client = ObsClient::new(&http);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             assert!(
                 refuse_devel_project_target(
                     &client,
@@ -3070,11 +3039,11 @@ mod tests {
 
     #[test]
     fn patchinfo_dry_run_plans_with_zero_http() {
-        // The plan needs neither credentials nor I/O: the
-        // dry-run check runs before the credential check and
-        // the probe, so even an uncredentialed client plans.
+        // The client carries credentials: the dry-run check
+        // answers before the method's internal credential check
+        // and the probe, with no I/O.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::default();
         assert_eq!(
             client
@@ -3123,7 +3092,7 @@ mod tests {
         // vs force=1 re-create), so the plan — text and JSON
         // alike — must carry the flag.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::default();
         assert_eq!(
             client
@@ -3142,14 +3111,17 @@ mod tests {
 
     #[test]
     fn patchinfo_create_without_credentials_is_a_missing_credentials_error() {
+        // Without credentials the client refuses at construction,
+        // before any request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .patchinfo_create(PATCHINFO_PROJECT, false, &DryRun::new(false))
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]

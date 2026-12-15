@@ -18,9 +18,9 @@ use crate::http::HttpClient;
 /// The client holds the HTTP client and the OBS credentials — an
 /// API token (Bearer) or a username/password pair (Basic) —
 /// resolved by the caller through geectl's auth surface, e.g.
-/// `EnvObsAuth`. The public reads need no credentials; the
-/// credentialed reads and the filing POST need them and fail loudly
-/// without them.
+/// `EnvObsAuth`. Every remote read and the filing POST need
+/// credentials and fail loudly without them: there is no
+/// unauthenticated client.
 pub struct ObsClient<'a> {
     pub(crate) http: &'a dyn HttpClient,
     pub(crate) base: String,
@@ -40,43 +40,16 @@ pub struct ObsClient<'a> {
 }
 
 impl<'a> ObsClient<'a> {
-    /// A client for the production OBS API, with no credentials
-    /// (public reads only).
-    pub fn new(http: &'a dyn HttpClient) -> Self {
-        ObsClient {
-            http,
-            base: OBS_API_BASE.to_string(),
-            credentials: Credentials::None,
-            debug: Debug::disabled(),
-            devel_packages_memo: OnceLock::new(),
-        }
-    }
-
-    /// A client for a custom OBS API base (a test instance), with no
-    /// credentials. The base must be `https://` with a host, or
-    /// `http://` on a loopback host.
-    pub fn with_base(http: &'a dyn HttpClient, base: &str) -> Result<Self, GeectlError> {
-        validate_base(base)?;
-        Ok(ObsClient {
-            http,
-            base: base.trim_end_matches('/').to_string(),
-            credentials: Credentials::None,
-            debug: Debug::disabled(),
-            devel_packages_memo: OnceLock::new(),
-        })
-    }
-
-    /// A client with OBS credentials (for the authenticated
-    /// endpoints: the open-SR search and filing a submit request).
-    /// Accepts `Credentials::Basic`, `Credentials::Bearer`, and
-    /// `Credentials::None`; an SSH key cannot authenticate OBS and
-    /// is refused.
+    /// A client with OBS credentials. Accepts `Credentials::Basic`
+    /// and `Credentials::Bearer`; no credentials and an SSH key
+    /// cannot authenticate OBS and are refused with
+    /// `MissingCredentials`.
     pub fn with_credentials(
         http: &'a dyn HttpClient,
         credentials: Credentials,
     ) -> Result<Self, GeectlError> {
         match &credentials {
-            Credentials::None | Credentials::Basic { .. } | Credentials::Bearer { .. } => {
+            Credentials::Basic { .. } | Credentials::Bearer { .. } => {
                 Ok(ObsClient {
                     http,
                     base: OBS_API_BASE.to_string(),
@@ -85,6 +58,10 @@ impl<'a> ObsClient<'a> {
                     devel_packages_memo: OnceLock::new(),
                 })
             }
+            Credentials::None => Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            )),
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 "OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
@@ -92,23 +69,41 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// The canonical OBS API base for `base`: validated like a
+    /// client base, with trailing slashes stripped — the spelling
+    /// a client stores, so a base written without a client (a
+    /// checkout record, an instance check) compares equal to a
+    /// client's base. Client-free: a caller that only names the
+    /// instance canonicalizes without constructing a client or
+    /// resolving credentials.
+    pub fn normalize_base(base: &str) -> Result<String, GeectlError> {
+        validate_base(base)?;
+        Ok(base.trim_end_matches('/').to_string())
+    }
+
     /// A client for a custom OBS API base with OBS credentials.
+    /// No credentials are refused with `MissingCredentials`, like
+    /// an SSH key.
     pub fn with_base_and_credentials(
         http: &'a dyn HttpClient,
         base: &str,
         credentials: Credentials,
     ) -> Result<Self, GeectlError> {
-        validate_base(base)?;
+        let base = Self::normalize_base(base)?;
         match &credentials {
-            Credentials::None | Credentials::Basic { .. } | Credentials::Bearer { .. } => {
+            Credentials::Basic { .. } | Credentials::Bearer { .. } => {
                 Ok(ObsClient {
                     http,
-                    base: base.trim_end_matches('/').to_string(),
+                    base,
                     credentials,
                     debug: Debug::disabled(),
                     devel_packages_memo: OnceLock::new(),
                 })
             }
+            Credentials::None => Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            )),
             Credentials::SshKey { .. } => Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
                 "OBS accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
@@ -149,12 +144,25 @@ mod tests {
     use crate::obs::test_support::{basic_credentials, FakeHttp};
 
     #[test]
+    fn normalize_base_strips_trailing_slashes() {
+        assert_eq!(
+            ObsClient::normalize_base("https://api.opensuse.org/").unwrap(),
+            "https://api.opensuse.org"
+        );
+        assert_eq!(
+            ObsClient::normalize_base("https://api.opensuse.org").unwrap(),
+            "https://api.opensuse.org"
+        );
+        assert!(ObsClient::normalize_base("https://api.opensuse.org/evil").is_err());
+    }
+
+    #[test]
     fn with_credentials_rejects_ssh_key_only() {
         // An SSH key alone cannot authenticate an HTTP request, so it
         // is refused at construction - as MissingCredentials per the
         // boundary in error.rs (a configured credential that cannot
-        // authenticate this arm), not ConfigError. Basic, Bearer, and
-        // None are accepted.
+        // authenticate this arm), not ConfigError. Basic and Bearer
+        // are accepted; no credentials are refused the same way.
         let http = FakeHttp::new();
         assert!(ObsClient::with_credentials(
             &http,
@@ -183,20 +191,66 @@ mod tests {
         .expect("an SSH-key-only client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(ObsClient::with_credentials(&http, basic_credentials()).is_ok());
-        assert!(ObsClient::with_credentials(&http, Credentials::None).is_ok());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let err = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::None,
+        )
+        .err()
+        .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
     fn custom_base_must_be_https_or_loopback_http() {
         let http = FakeHttp::new();
-        assert!(ObsClient::with_base(&http, "https://api.opensuse.org").is_ok());
-        assert!(ObsClient::with_base(&http, "http://127.0.0.1:3000").is_ok());
-        assert!(ObsClient::with_base(&http, "http://localhost:3000").is_ok());
-        assert!(ObsClient::with_base(&http, "http://example.com").is_err());
-        assert!(ObsClient::with_base(&http, "http://127.0.0.1.evil.com").is_err());
+        assert!(ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            basic_credentials()
+        )
+        .is_ok());
+        assert!(ObsClient::with_base_and_credentials(
+            &http,
+            "http://127.0.0.1:3000",
+            basic_credentials()
+        )
+        .is_ok());
+        assert!(ObsClient::with_base_and_credentials(
+            &http,
+            "http://localhost:3000",
+            basic_credentials()
+        )
+        .is_ok());
+        assert!(ObsClient::with_base_and_credentials(
+            &http,
+            "http://example.com",
+            basic_credentials()
+        )
+        .is_err());
+        assert!(ObsClient::with_base_and_credentials(
+            &http,
+            "http://127.0.0.1.evil.com",
+            basic_credentials()
+        )
+        .is_err());
         // A bracketed-host spoof is not loopback.
-        assert!(ObsClient::with_base(&http, "http://[::1]evil.com").is_err());
-        assert!(ObsClient::with_base(&http, "api.opensuse.org").is_err());
+        assert!(ObsClient::with_base_and_credentials(
+            &http,
+            "http://[::1]evil.com",
+            basic_credentials()
+        )
+        .is_err());
+        assert!(ObsClient::with_base_and_credentials(
+            &http,
+            "api.opensuse.org",
+            basic_credentials()
+        )
+        .is_err());
     }
 
     #[test]
@@ -216,13 +270,18 @@ mod tests {
             "http://user@127.0.0.1:3000",
         ] {
             assert!(
-                ObsClient::with_base(&http, base).is_err(),
+                ObsClient::with_base_and_credentials(&http, base, basic_credentials()).is_err(),
                 "{base} must be refused"
             );
         }
         // A trailing slash is stripped, not a path: the client built
         // from it points at the bare base.
-        let client = ObsClient::with_base(&http, "https://api.opensuse.org/").unwrap();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org/",
+            basic_credentials(),
+        )
+        .unwrap();
         let url = client.search_url("foo").unwrap();
         assert!(url.starts_with("https://api.opensuse.org/search/request?match="));
         assert!(!url.contains("/evil"));

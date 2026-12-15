@@ -250,15 +250,17 @@ impl<'a> MetaClient<'a> {
     /// target and answers a reduced view where it answers at all,
     /// so a merge base from the public read would refuse the write
     /// or wipe the fields the public view omits. A live read without
-    /// OBS credentials fails as a configuration error before any
-    /// request, like `set-project-meta` / `set-package-meta`.
+    /// OBS credentials fails closed with MissingCredentials
+    /// (exit 51) before any request, like `set-project-meta` /
+    /// `set-package-meta`.
     /// In dry-run the merge
     /// starts from the current meta, like the `remote` leaves, and
     /// the write is recorded in the plan. On the Gitea arm the
     /// fields go through the repo edit, which sends only the
     /// fields that are set. The fields are validated before any
-    /// arm runs, so an empty write fails as InvalidInput whether
-    /// or not the arm's credentials are configured.
+    /// arm runs, so an empty write fails as InvalidInput once the
+    /// arm's client resolves; without credentials the call fails
+    /// closed with MissingCredentials before the write runs.
     ///
     /// `bypass` bypasses the opt-in devel-project write guard on
     /// the OBS package arm (`GEECTL_GUARD_DEVEL_WRITES=1`): the
@@ -279,7 +281,8 @@ impl<'a> MetaClient<'a> {
                 // too: a dry run that merges from an empty meta
                 // plans the wrong write. The read needs credentials,
                 // like the live path's read — without them the plan
-                // fails as a configuration error, like the live path.
+                // fails closed with MissingCredentials (exit 51),
+                // like the live path.
                 if !obs.has_auth() {
                     return Err(missing_obs_arm(target));
                 }
@@ -303,7 +306,8 @@ impl<'a> MetaClient<'a> {
                 // too: a dry run that merges from an empty meta
                 // plans the wrong write. The read needs credentials,
                 // like the live path's read — without them the plan
-                // fails as a configuration error, like the live path.
+                // fails closed with MissingCredentials (exit 51),
+                // like the live path.
                 if !obs.has_auth() {
                     return Err(missing_obs_arm(target));
                 }
@@ -494,10 +498,6 @@ mod tests {
         ObsClient::with_credentials(http, basic_credentials()).unwrap()
     }
 
-    fn obs_client_without_credentials(http: &FakeHttp) -> ObsClient<'_> {
-        ObsClient::with_credentials(http, Credentials::None).unwrap()
-    }
-
     fn gitea_client(http: &FakeHttp) -> GiteaClient<'_> {
         GiteaClient::with_base(http, GITEA_BASE, bearer()).unwrap()
     }
@@ -643,16 +643,11 @@ mod tests {
     }
 
     #[test]
-    fn obs_project_arm_writes_a_hidden_project_the_public_read_404s_on() {
-        // A hidden project 404s on the public endpoint while the
-        // authenticated read succeeds: the OBS arm reads its merge
-        // base authenticated, so the write goes through and nothing
-        // beyond the given field changes.
+    fn obs_project_arm_merges_onto_the_authenticated_meta() {
+        // The OBS arm reads its merge base on the authenticated
+        // route, so the write goes through and nothing beyond
+        // the given field changes.
         let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/public/source/home:scarabeus_iv/_meta",
-                ErrorKind::NotFound,
-            )
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
                 PROJECT_META,
@@ -732,16 +727,11 @@ mod tests {
     }
 
     #[test]
-    fn obs_package_arm_writes_a_hidden_package_the_public_read_404s_on() {
-        // A hidden package 404s on the public endpoint while the
-        // authenticated read succeeds: the OBS arm reads its merge
-        // base authenticated, so the write goes through and nothing
-        // beyond the given field changes.
+    fn obs_package_arm_merges_onto_the_authenticated_meta() {
+        // The OBS arm reads its merge base on the authenticated
+        // route, so the write goes through and nothing beyond
+        // the given field changes.
         let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/public/source/home:scarabeus_iv/foo/_meta",
-                ErrorKind::NotFound,
-            )
             .with_get(
                 "https://api.opensuse.org/source/home:scarabeus_iv/foo/_meta",
                 PACKAGE_META,
@@ -797,7 +787,7 @@ mod tests {
                 "<package name=\"foo\" project=\"devel:tools\"><title>Old title</title><description>Old description</description><url>https://example.com/old</url><devel project=\"devel:languages:python\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
             );
         let obs = obs_client(&http);
@@ -825,8 +815,8 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
                 ),
             ]
         );
@@ -858,7 +848,7 @@ mod tests {
                 "<package name=\"foo\" project=\"devel:tools\"><title>Old title</title><description>Old description</description><url>https://example.com/old</url><devel project=\"devel:languages:python\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
             )
             .with_put(
@@ -903,7 +893,7 @@ mod tests {
             return;
         }
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"foo\"/></package>",
         );
         let obs = obs_client(&http);
@@ -936,70 +926,21 @@ mod tests {
     }
 
     #[test]
-    fn obs_arms_fail_fast_without_credentials_before_any_request() {
-        // A live write without OBS credentials fails as a
-        // configuration error before any request: the merge-base
+    fn obs_client_construction_fails_closed_without_credentials() {
+        // A live write without OBS credentials fails closed with
+        // MissingCredentials (exit 51) before any request: the
+        // merge-base
         // read must not go out unauthenticated, where a hidden
         // target would answer 404 and the write would report
-        // NotFound instead of the missing credentials.
-        for target in [
-            MetaTarget::ObsProject {
-                project: "home:scarabeus_iv".to_string(),
-            },
-            MetaTarget::ObsPackage {
-                project: "home:scarabeus_iv".to_string(),
-                package: "foo".to_string(),
-            },
-        ] {
-            let http = FakeHttp::new();
-            let obs = obs_client_without_credentials(&http);
-            let client = MetaClient::new(Some(&obs), None);
-            let err = client
-                .set_meta(
-                    &target,
-                    &fields(Some("New description"), None),
-                    &DryRun::new(false),
-                    DevelGuardBypass::Enforce,
-                )
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-            let message = err.to_string();
-            let noun = match target {
-                MetaTarget::ObsProject { .. } => "OBS project",
-                MetaTarget::ObsPackage { .. } => "OBS package",
-                MetaTarget::GiteaRepo { .. } => unreachable!(),
-            };
-            assert!(
-                message.contains(&format!("cannot set meta on an {noun}")),
-                "message: {message}"
-            );
-            assert!(http.get_calls().is_empty());
-        }
-    }
-
-    #[test]
-    fn obs_project_arm_dry_run_without_credentials_fails() {
-        // The merge starts from the current meta, in dry-run too:
-        // without credentials the plan fails as a configuration
-        // error, like the live path — a dry run that cannot read
-        // cannot say what it would do.
+        // NotFound instead of the missing credentials. No
+        // unauthenticated client exists at all, so the
+        // construction itself is the refusal.
         let http = FakeHttp::new();
-        let obs = obs_client_without_credentials(&http);
-        let client = MetaClient::new(Some(&obs), None);
-        let dry_run = DryRun::new(true);
-        let err = client
-            .set_meta(
-                &MetaTarget::ObsProject {
-                    project: "home:scarabeus_iv".to_string(),
-                },
-                &fields(Some("New description"), None),
-                &dry_run,
-                DevelGuardBypass::Enforce,
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
-        assert!(dry_run.plan().is_empty());
     }
 
     #[test]
@@ -1540,8 +1481,8 @@ mod tests {
         ] {
             // Validation runs before any arm runs: an empty write
             // is InvalidInput even with no arm configured, not
-            // the missing-arm configuration error — and with no
-            // arm there is no call to make.
+            // the missing-arm missing-credentials refusal — and
+            // with no arm there is no call to make.
             for write in [MetaFields::default(), fields(Some(""), None)] {
                 let err = client
                     .set_meta(

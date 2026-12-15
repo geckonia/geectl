@@ -147,7 +147,7 @@ Encoding is a property of the builder.
 ## The HTTP client (`src/http.rs`)
 
 Every request carries a bounded connect timeout (default 10s) and a bounded read timeout (default 30s), unconditional on library version. The timeout values are documented defaults, overridable by explicit config. The event stream is the exception: it reads with a 90 s per-read timeout and no global deadline — a server-sent event feed idles between events — and the caller waits at most the open timeout for the stream to answer.
-Retry policy, as a single documented constant: only idempotent methods are retried (GET, HEAD, PUT), on retryable HTTP response statuses (408, 429, and 5xx), up to 3 times with doubling backoff. Those statuses are not the only retry triggers: transport failures also retry. A timeout before any response arrives retries for a download and for PUT; a timeout while reading the response body retries only for a download — a PUT's response-body read failure is terminal, as is a timeout on a GET read into memory. An HTTP 408 response is a retryable response status, not a request timeout — the server answered, so it retries as a response status, while a request timeout means the client gave up before any response arrived. At the transport layer, POST, PATCH, and DELETE are never retried — no idempotency-key mechanism exists — and each runs as a single attempt. A caller may still reissue a mutation as a new attempt after reading back state: OBS `change_state` reads back state before reissuing its POST, and skips the POST when read-back confirms the target state; when read-back fails and the outcome is unknown, it may reissue within the retry budget — unless the POST and the read-back both fail with a network error (`NetworkError`), which fails fast instead. A timeout on either leg does not meet that guard; a POST timeout followed by read-back confirming the target state returns success without another POST, and an inconclusive read-back can lead to another POST only if the budget check passes. The budget is checked after the read-back and before the retry delay, so the next POST can land after the deadline. `post_json` (JSON body, `Content-Type: application/json`) returns every non-2xx status immediately on first attempt. Non-idempotent mutations (POST, PATCH, DELETE) never retry at the transport; PUT retries under the idempotent policy above. Two other calls retry beyond that policy, on a not-found the generic retry would not touch: the registration PUT (`put_with_registration_retry`, which retries a not-found while its budget lasts because the server answers before its backend registers a just-created parent) and the product-visibility re-read (`ensure_product_visible`, a second GET, authenticated when credentials are held, so a hidden product reads as present after a public 404).
+Retry policy, as a single documented constant: only idempotent methods are retried (GET, HEAD, PUT), on retryable HTTP response statuses (408, 429, and 5xx), up to 3 times with doubling backoff. Those statuses are not the only retry triggers: transport failures also retry. A timeout before any response arrives retries for a download and for PUT; a timeout while reading the response body retries only for a download — a PUT's response-body read failure is terminal, as is a timeout on a GET read into memory. An HTTP 408 response is a retryable response status, not a request timeout — the server answered, so it retries as a response status, while a request timeout means the client gave up before any response arrived. At the transport layer, POST, PATCH, and DELETE are never retried — no idempotency-key mechanism exists — and each runs as a single attempt. A caller may still reissue a mutation as a new attempt after reading back state: OBS `change_state` reads back state before reissuing its POST, and skips the POST when read-back confirms the target state; when read-back fails and the outcome is unknown, it may reissue within the retry budget — unless the POST and the read-back both fail with a network error (`NetworkError`), which fails fast instead. A timeout on either leg does not meet that guard; a POST timeout followed by read-back confirming the target state returns success without another POST, and an inconclusive read-back can lead to another POST only if the budget check passes. The budget is checked after the read-back and before the retry delay, so the next POST can land after the deadline. `post_json` (JSON body, `Content-Type: application/json`) returns every non-2xx status immediately on first attempt. Non-idempotent mutations (POST, PATCH, DELETE) never retry at the transport; PUT retries under the idempotent policy above. Two other calls retry beyond that policy, on a not-found the generic retry would not touch: the registration PUT (`put_with_registration_retry`, which retries a not-found while its budget lasts because the server answers before its backend registers a just-created parent) and the product-visibility re-read (`ensure_product_visible`, one authenticated meta read deciding whether the product is visible to this caller, so a hidden product reads as present instead of reading as absent).
 Non-2xx statuses are converted to a `GeectlError` at this layer, before any caller sees the body. 404 maps to `NotFound`, 401/403/407 to `AuthFailed`, 408 maps to `Timeout`, 409 maps to `AlreadyExists`, 410 maps to `NotFound`, 429 maps to `RateLimited`, other 4xx map to `InvalidInput`, 5xx map to `ServerError`, and anything else maps to `ServerError`. The mapping names the error kind only: whether the request retries on that status is the retry policy above, so a POST that answers 408, 429, or 5xx fails at once with that kind instead of retrying. One body-driven exception: a 403 whose body carries the search result-limit marker (`code="search_results_exceed_configured_limit"`) maps to `ResultLimitExceeded`, not `AuthFailed` — the caller narrows the search instead of checking credentials. The event feed is the exception: it maps 429 to `RateLimited` and every other non-2xx status to `ServerError` - it does not share the status table above. Automatic redirects are disabled for ordinary requests: a 3xx is a `Redirect` error naming the `Location` when the response carries one, and the `Authorization` header is never forwarded to a redirect target. The event feed does not share this rule: it maps every non-2xx status except 429 to `ServerError`, so a 3xx on the feed is a `ServerError`, not a `Redirect`. Mirror downloads are the exception — they follow up to 5 same-scheme redirects to the backing store, single-shot with no retries, and never send credentials past the first hop. An OBS request search the server refuses for exceeding its configured result limit is re-read page by page (`limit` and `offset`, 1000 rows a page, at most 100 pages without a caller-set limit); past the cap it fails as `SearchTooBroad`, naming the match to narrow.
 Auth refresh happens before the body is consumed, or the body is buffered and replayable by construction. A retry after 401 proceeds only when the body is byte-identical.
 
@@ -224,7 +224,7 @@ expression), and `ReviewTarget` (who a review is asked of).
 
 Behaviour rules (from the openSUSE packaging guide):
 
-A submit request targets the DEVEL project, or Factory from the recorded devel project and package — or, when the target records no devel project at all, from the source as given, with the output naming the change-devel command that records the source as the devel (a home/branch source names no proposed devel). Every target is verified live at filing against the target package meta: the source must be the recorded devel when one is recorded, and a recorded devel naming another project or package refuses the filing. A non-Factory target is also verified live at filing against the Factory package meta: the Factory record must name the target as the package's devel when it records one, and a record naming another project or package refuses the filing, naming the change-devel command that records the target as the devel; with no record the filing proceeds and the output names that command. A home/branch source filing to a non-Factory target is never the recorded devel, so it files without verification; an unflagged non-Factory dry-run without credentials plans with a note instead of verifying; a flagged --instance with nothing configured fails closed (exit 51). A 404 on the target package read probes the target project: an unknown project refuses, a missing package proceeds as a first submission.
+A submit request targets the DEVEL project, or Factory from the recorded devel project and package — or, when the target records no devel project at all, from the source as given, with the output naming the change-devel command that records the source as the devel (a home/branch source names no proposed devel). Every target is verified live at filing against the target package meta: the source must be the recorded devel when one is recorded, and a recorded devel naming another project or package refuses the filing. A non-Factory target is also verified live at filing against the Factory package meta: the Factory record must name the target as the package's devel when it records one, and a record naming another project or package refuses the filing, naming the change-devel command that records the target as the devel; with no record the filing proceeds and the output names that command. A home/branch source filing to a non-Factory target is never the recorded devel, so it files without verification; a dry-run without credentials fails closed (exit 51), like a live filing. A flagged --instance with nothing configured fails closed (exit 51). A 404 on the target package read probes the target project: an unknown project refuses, a missing package proceeds as a first submission.
 A live filing from a git-backed source verifies the source is current first: the OBS side must carry the git head, read once from the source `_scmsync.obsinfo` against the Gitea branch head. A stale source, a missing obsinfo, or an obsinfo with no `commit:` refuses the filing, naming both SHAs and the remedy (wait for the git→OBS sync and retry); a scmsync URL on another Gitea host refuses too. The check is live-only — a dry-run plan still prints "would file" — and off with no Gitea token configured, in which case the filing proceeds exactly as before and the skip is the filing's freshness outcome, recorded on the debug channel too. The expected head resolves lazily, through the resolver the CLI wires, after the source is found git-backed (meta `<scmsync>` or `_scmsync.obsinfo` fallback), so a malformed `gitea_url`/instance config fails only a git-backed filing, never an OBS-native one.
 Regular flow: Home -> devel -> Factory -> updates. Devel projects have maintainers and owners, and they are allowed to skip the home step: Devel -> Factory -> updates. That is the legitimate path — the devel project's maintainers and owners work in devel directly and submit straight to Factory. The develprj check exists because only the devel project may submit to Factory when one is recorded; with none recorded the submit proceeds and names the fix.
 Filing supersedes the open submit requests for the payload's hop — the same source and target — from the authenticated user. `SrFiling::file` files the new request first, then supersedes each open one for that hop with it; the supersede is unconditional within the hop — a second filing at the same head files and supersedes again. An open request for the same package from another source, or aimed at another target, stays open. The filing POST pins `source_rev` (`addrevision=1`), so the request freezes the exact source it was filed against and the server refuses to file when the source is broken; forwards file through the same POST. Every submit and forward runs a post-create sweep after the create: the sweep re-reads the open submit requests for the hop once and supersedes any older own one the pre-create read did not see, so the newer filing wins. A foreign duplicate found by the sweep turns the filed request into an error exit naming the new id first, in the stable `filed <kind> <id>:` form (`FiledForeignDuplicate`, exit 47) — the request stands, so the caller must not retry the filing. The open-request check is also available on its own as `ObsClient::has_open_sr`.
@@ -346,8 +346,9 @@ mirrors the server (`PackageService::FileVerifier`: `/` and a leading
 `.` are excluded; at least two characters; `_meta` and `_attribute`
 are reserved).
 All three are DryRun-guarded like the delete: in dry-run the
-creation or upload is recorded in the plan only, and is
-credential-free.
+creation or upload is recorded in the plan only. The client is
+still built, so the operation needs credentials like any other
+remote operation.
 
 Branching, copying, and linking are the agent's package-duplication
 operations, and they are one operation each whether the package is
@@ -400,8 +401,8 @@ by the server at build time: a bad map builds as broken. Consumers see typed val
 boundary the typed surface is built on.
 
 Remote reads: the read surface for inspecting what the distribution
-holds, all typed. The public reads (see Credentials below) run
-credential-free. `cat` reads one file at a revision (`rev`);
+holds, all typed. The reads run authenticated (see Credentials below).
+`cat` reads one file at a revision (`rev`);
 `download_source_to_file` streams one file to disk at a revision (a number or a srcmd5),
 bypassing the transport's 100 MiB body cap and UTF-8 check, so a source tarball
 downloads; the
@@ -431,8 +432,7 @@ The credentialed reads require credentials, and an
 unexpected response is an error. A 400 or 404 on the package-only
 search returns no owners: no owner root project holds the package.
 The package search leaves `limit` unset, so it returns every hit the
-server reports. A 403 surfaces as `AuthFailed`, including on public
-reads: a search-cap 403 on a public read is an auth failure. `project_diff`
+server reports. A 403 surfaces as `AuthFailed`. `project_diff`
 classifies every package in either project — identical, differs,
 only-in-old, only-in-new — with a per-file unified diff for the
 packages that differ, optionally annotated with the open submit
@@ -521,21 +521,17 @@ error (unknown project/package), as it is for the histories, the
 buildinfo, the dependency info, a download, and a fileinfo. A
 malformed document is a server error.
 
-Credentials: the public reads (devel project, devel version, file
-and directory reads (except the deleted-package listing), meta (public route), link target, project diff (unannotated), package diff, revision patch, repository list)
-run credential-free; the package log, the top-level project listing, the
-maintained-instances listing, the open-SR search, the package and project
-search, the owner search, and reading a person, plus the authenticated meta read and the filing POST,
-superseding, deleting, creating, and uploading, repository add and
-remove, and every `/build` read,
-and every request read and act (show, log, search, state change,
-review, comment, diff) need OBS credentials; missing credentials fail the call —
-except the package log, the top-level project listing, the
-deleted-package listing (`list_files` with `include_deleted`), and
-the `_project` service reads, which read with whatever credentials the
-client carries and surface the server's 401/403. OBS accepts Basic
-credentials or a Bearer token. Client construction accepts Basic or
-Bearer only. Requests carry credentials over cleartext http only to a
+Credentials: every remote operation needs OBS credentials — reads
+(devel project, devel version, file and directory reads, meta, link
+target, project diff, package diff, revision patch, repository list,
+package log, top-level project listing, maintained-instances listing,
+open-SR search, package and project search, owner search, reading a
+person) and writes (filing POST, superseding, deleting, creating,
+uploading, repository add and remove, every `/build` read, and every
+request read and act) alike. Client construction refuses without
+credentials (`MissingCredentials`, exit 51) before any backend is
+contacted, in dry-run as in live runs. OBS accepts Basic
+credentials or a Bearer <redacted> Requests carry credentials over cleartext http only to a
 loopback host (the transport guard in `http.rs`).
 
 Dry-run is the default (`DryRun::default()`): every
@@ -653,10 +649,11 @@ TLS-free, and a self-signed certificate fails geectl's always-on TLS
 verification. The instance is
 loopback-only (the harness rejects any non-loopback URL outright),
 ephemeral (created fresh per run, destroyed after), and the
-credentials are ephemeral (the OBS development default). The read
-tests run unauthenticated; the mutation tests authenticate with the
-bootstrap admin credentials, sent to the same loopback-only ephemeral
-instance. The harness talks to the instance
+credentials are ephemeral (the OBS development default). The raw
+probes in tests/live.rs (/about, /public/source existence checks)
+run unauthenticated; every ObsClient read and mutation test
+authenticates with the bootstrap admin credentials, sent to the same
+loopback-only ephemeral instance. The harness talks to the instance
 through `UreqClient` directly, bypassing `UrlBuilder` (which rejects
 `http://` bases) — the exception is confined to those two files.
 

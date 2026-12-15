@@ -331,7 +331,7 @@ fn real_podman_build_of_fixture_package_succeeds() {
     let source = staged.path().to_path_buf();
     let mut request = BuildRequest::new(source, "geectl:e2e", "standard", std::env::consts::ARCH);
     request.privileged = shape == Shape::Privileged;
-    let record = LocalBuild::new(&client, cache.path().to_path_buf())
+    let record = LocalBuild::new(Some(&client), cache.path().to_path_buf())
         .with_debug(debug)
         .build(&request)
         .expect("local build succeeds");
@@ -459,7 +459,7 @@ fn service_chain_of_checked_in_service_file_runs() {
     // SELinux state, as `from_config` does: without it the
     // container cannot read the bind-mounted source directory on
     // an enforcing host, and every service glob matches nothing.
-    let build = LocalBuild::new(&client, cache.path().to_path_buf())
+    let build = LocalBuild::new(Some(&client), cache.path().to_path_buf())
         .with_selinux_relabel(selinux_enforcing())
         .with_debug(debug);
     // The checked-in _service carries its services as manual

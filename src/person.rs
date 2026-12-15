@@ -58,9 +58,9 @@ pub struct PersonSearch {
 }
 
 impl PersonSearch {
-    /// Check the query before any arm runs: an empty query fails
-    /// as invalid input whether or not credentials are
-    /// configured. A quote in the query is not refused here — both
+    /// Check the query after the gate, before any arm runs: an
+    /// empty query fails as invalid input once credentials
+    /// resolve. A quote in the query is not refused here — both
     /// arms answer it: the OBS arm renders it through
     /// xpath_string_literal, the Gitea arm URL-encodes it.
     pub fn validate(&self) -> Result<(), GeectlError> {

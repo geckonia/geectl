@@ -27,7 +27,7 @@ use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::GiteaClient;
 use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec, OBS_API_BASE};
+use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec};
 use crate::plan::mutation_result;
 use crate::pull_request::{PullRequestClient, PullRequestRef, PullRequestTarget};
 use crate::table::with_header;
@@ -42,7 +42,6 @@ use std::path::{Path, PathBuf};
 /// instances, the flagged instance when `--instance` names one,
 /// and the effective config (for the commit service gate).
 struct Endpoints {
-    obs_base: String,
     instances: Vec<(String, String)>,
     instance: Option<String>,
     config: config::Config,
@@ -52,93 +51,29 @@ fn endpoints(instance: Option<&str>) -> Result<Endpoints, GeectlError> {
     let path = config::config_path()?;
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
-    let obs_base = match instance {
-        Some(alias) => config::obs_base_url(Some(alias), &file_config)?,
-        None => effective
-            .config
-            .obs_url
-            .clone()
-            .unwrap_or_else(|| OBS_API_BASE.to_string()),
-    };
     Ok(Endpoints {
-        obs_base,
         instances: file_config.instances,
         instance: instance.map(str::to_string),
         config: effective.config,
     })
 }
 
-/// Whether the leaf uses OBS credentials: `pull`, `checkout` and
-/// `adopt` read authed routes, `commit`, `update` and `push`
-/// mutate, but only when live — a dry-run commit, update or push
-/// plans against public routes and local git reads, like the rest;
-/// the rest read public routes. The single source of truth for the
-/// credential
-/// wiring, pinned by the `leaf_credential_wiring` test; read only
-/// through `obs_client`, which is the single choke point.
-/// Credentials resolve for every leaf (see `obs_client`): a
-/// half-configured, conflicting, or malformed set fails fast even
-/// for a leaf that plans without them; an absent alias resolves to
-/// none only when nothing is configured anywhere, and fails closed
-/// otherwise.
-fn needs_obs_credentials(leaf: &str, live: bool) -> bool {
-    match leaf {
-        "pull" | "checkout" | "adopt" => true,
-        "commit" | "update" | "push" => live,
-        _ => false,
-    }
-}
-
 /// An OBS client on `http`: the endpoint's credentials,
-/// resolved once for every leaf (see `auth::resolve_for_call`)
-/// — a half-configured, conflicting, or malformed set fails
-/// fast here, in dry-run too — and used only for a leaf that
-/// needs them, per `needs_obs_credentials`. A dry-run `pull`
-/// or `checkout` without credentials 401s on exactly the
-/// servers the credential fix was for, so their plans read
-/// authed routes. `push` and live `update` proceed
-/// credential-less when nothing is configured anywhere: a
-/// credential-less pull-request checkout still pushes, and its
-/// sync poll reads the public route instead — and update's live
-/// OBS reads are public-route reads, like push's, so an update
-/// with no credentials anywhere proceeds on them as before.
+/// resolved strictly ([`cli_arms::resolve_obs`]) — a
+/// half-configured, conflicting, or malformed set fails fast
+/// here, in dry-run too, and a missing credential fails closed
+/// before any backend is contacted. Every working-copy leaf
+/// that touches OBS builds its client here, in both modes; a
+/// leaf that never touches OBS builds none. The client is built
+/// on the resolved base, so the credentials always match the
+/// URL they were resolved for.
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     endpoints: &Endpoints,
-    leaf: &str,
-    live: bool,
     debug: &Debug,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    // The discards predicate, per leaf: with `--instance` the
-    // flagged instance's credentials resolve strictly from the
-    // alias's own variables — but only when anything is set for
-    // any scope at all. With no OBS credential configured
-    // anywhere, an absent alias resolves to none for a leaf that
-    // never uses the credentials, and for live `push` and
-    // `update`, whose OBS reads are public-route reads, instead
-    // of failing the call on a credential it would throw away.
-    // Anything set anywhere means the alias's absence is a
-    // misconfiguration, and the strict resolve fails closed
-    // naming the alias's variables. The gate runs on the
-    // endpoint's own base and instances (see
-    // `cli_arms::gate_obs_credentials_for_endpoint`), never on a
-    // second config read — the gate's base and the client's base
-    // are one URL. A half-configured, conflicting, or malformed
-    // set still fails fast here, in dry-run too.
-    let discards = endpoints.instance.is_some()
-        && (!needs_obs_credentials(leaf, live) || ((leaf == "push" || leaf == "update") && live));
-    let resolved = crate::cli_arms::gate_obs_credentials_for_endpoint(
-        discards,
-        &endpoints.obs_base,
-        endpoints.instance.as_deref(),
-        &endpoints.instances,
-    )?;
-    let credentials = if needs_obs_credentials(leaf, live) {
-        resolved
-    } else {
-        Credentials::None
-    };
-    ObsClient::with_base_and_credentials(http, &endpoints.obs_base, credentials)
+    let (base, credentials) = crate::cli_arms::resolve_obs(endpoints.instance.as_deref())?;
+    ObsClient::with_base_and_credentials(http, &base, credentials)
         .map(|client| client.with_debug(debug.clone()))
 }
 
@@ -239,6 +174,126 @@ fn gitea_auth_ref(auth: &Option<GiteaCredentials>) -> Option<working_copy::Gitea
     })
 }
 
+/// The Gitea transport credential, required: neither a token nor
+/// a key configured fails closed with `MissingCredentials` here,
+/// before the leaf validates or touches the network. The key is
+/// additive: it authenticates the git transport, it does not
+/// replace the token — an http(s) origin still needs a token,
+/// which the library re-checks at the operation.
+fn require_gitea_auth(endpoints: &Endpoints) -> Result<GiteaCredentials, GeectlError> {
+    gitea_auth(endpoints, endpoints.instance.as_deref())?.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::MissingCredentials,
+            "no Gitea token or SSH key configured (GEECTL_GITEA_TOKEN[_FILE] or GEECTL_GITEA_SSH_KEY[_FILE])",
+        )
+    })
+}
+
+/// The OBS client a working-copy leaf needs, decided from the
+/// checkout the gate opens. The gate resolves the client before
+/// the leaf validates, plans, mutates, or reads the server; a
+/// leaf that needs none builds none.
+enum ObsNeed {
+    /// Every checkout needs the client (`pull`).
+    Always,
+    /// Every checkout except a pull-request checkout, which has
+    /// no OBS side to sync (`commit`, `push`).
+    UnlessPr,
+    /// Only an OBS-backend checkout, or a pinned git-backed one
+    /// whose obsinfo revision reads from the server (`update`).
+    IfObsBackedOrPinned,
+}
+
+/// The Gitea transport credential a working-copy leaf needs,
+/// decided from the checkout the gate opens.
+enum GiteaNeed {
+    /// Any git network I/O needs a credential: neither a token
+    /// nor a key configured fails closed here (`push`).
+    Strict,
+    /// Only a git-backed checkout does git network I/O (`update`,
+    /// `commit`).
+    IfGitBacked,
+    /// No git network I/O (`pull`, `diff`).
+    Never,
+}
+
+/// The entry gate for working-copy leaves that touch a backend:
+/// the opened checkout, the configured OBS base string, and the
+/// clients the leaf needs, resolved before any validation,
+/// planning, mutation, or network happens. The gate opens the
+/// checkout first — a local metadata read — because the
+/// required-client set depends on the checkout (a pull-request
+/// checkout has no OBS side; an unpinned git-backed checkout
+/// needs no OBS client); no validation, planning, mutation, or
+/// network runs before the gate resolves. `checkout`,
+/// `checkout-pr`, and `adopt` create checkouts rather than
+/// opening one, so they resolve their clients directly — the OBS
+/// client strictly, the transport credential leniently (a public
+/// or ambient-agent clone) — before any validation runs. A
+/// missing checkout fails the leaf's own way
+/// (`WorkingCopyNotFound`) before any
+/// credential resolution, and a checkout recorded under another
+/// instance refuses on the configured base string before any
+/// client exists. The library re-validates each client against
+/// the checkout at the operation.
+struct WorkingCopyGate<'a> {
+    wc: WorkingCopy,
+    obs_base: String,
+    client: Option<ObsClient<'a>>,
+    auth: Option<GiteaCredentials>,
+}
+
+fn gate_working_copy<'a>(
+    http: &'a UreqClient,
+    endpoints: &Endpoints,
+    debug: &Debug,
+    live: bool,
+    obs_need: ObsNeed,
+    gitea_need: GiteaNeed,
+) -> Result<WorkingCopyGate<'a>, GeectlError> {
+    let wc = open_working_copy(live, None)?;
+    let (obs_base, _) = crate::cli_build::obs_endpoint(endpoints.instance.as_deref())?;
+    let obs_base = ObsClient::normalize_base(&obs_base)?;
+    // A checkout recorded under another instance refuses here,
+    // before any client exists; the library re-checks the same
+    // string once the call runs.
+    wc.check_apiurl(&obs_base)?;
+    let client = match obs_need {
+        ObsNeed::Always => Some(obs_client(http, endpoints, debug)?),
+        ObsNeed::UnlessPr => {
+            if working_copy::is_pull_request_checkout(&wc) {
+                None
+            } else {
+                Some(obs_client(http, endpoints, debug)?)
+            }
+        }
+        ObsNeed::IfObsBackedOrPinned => {
+            if working_copy::update_needs_obs_client(&wc) {
+                Some(obs_client(http, endpoints, debug)?)
+            } else {
+                None
+            }
+        }
+    };
+    let auth = match gitea_need {
+        GiteaNeed::Strict => Some(require_gitea_auth(endpoints)?),
+        GiteaNeed::IfGitBacked => {
+            if matches!(wc.backend, Backend::Git) {
+                Some(require_gitea_auth(endpoints)?)
+            } else {
+                None
+            }
+        }
+        GiteaNeed::Never => None,
+    };
+    Ok(WorkingCopyGate {
+        wc,
+        obs_base,
+        client,
+        auth,
+    })
+}
+
 /// The current directory: the checkout root for every leaf but
 /// `checkout`.
 fn current_dir() -> Result<PathBuf, GeectlError> {
@@ -324,10 +379,17 @@ pub fn adopt(
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
-    let client = obs_client(&http, &endpoints, "adopt", live, debug)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    // The Gitea token resolves for the plan too: in dry-run an
-    // absent token is none, a malformed one fails fast.
+    // The gate resolves the OBS client and the transport
+    // credential before the scan or the adopt plans: auth
+    // precedes validation, in both modes. The recursive scan
+    // classifies osc checkouts against the configured base and
+    // converts nothing in dry-run, but it is a remote-capable
+    // operation — its dry-run plan resolves credentials too.
+    // The adopt clones from a public or ambient-agent origin
+    // when no Gitea credential is configured, so the transport
+    // credential stays lenient here.
+    let client = obs_client(&http, &endpoints, debug)?;
     let auth = gitea_auth(&endpoints, instance)?;
     let auth = gitea_auth_ref(&auth);
     let dir = match dir {
@@ -335,8 +397,11 @@ pub fn adopt(
         None => current_dir()?,
     };
     if recursive {
+        let (obs_base, _) = crate::cli_build::obs_endpoint(instance)?;
+        let obs_base = ObsClient::normalize_base(&obs_base)?;
         let report = working_copy::adopt_recursive(
-            &client,
+            Some(&client),
+            &obs_base,
             &endpoints.instances,
             &dir,
             auth.as_ref(),
@@ -480,20 +545,25 @@ pub fn checkout(
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let endpoints = endpoints(instance)?;
+    // The clients resolve before any validation runs: auth
+    // precedes validation, in both modes. The checkout clones
+    // from a public or ambient-agent origin when no Gitea
+    // credential is configured, so the transport credential
+    // stays lenient here.
+    let client = obs_client(&http, &endpoints, debug)?;
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    let auth = gitea_auth(&endpoints, instance)?;
+    let auth = gitea_auth_ref(&auth);
     if package.is_none() && rev.is_some() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "checkout --rev needs a package: a revision pin is per package",
         ));
     }
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let endpoints = endpoints(instance)?;
-    let client = obs_client(&http, &endpoints, "checkout", live, debug)?;
-    let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    // The Gitea token resolves for the plan too: in dry-run an
-    // absent token is none, a malformed one fails fast.
-    let auth = gitea_auth(&endpoints, instance)?;
-    let auth = gitea_auth_ref(&auth);
+    // The revision parses after the gate: a bad --rev fails as
+    // InvalidInput once credentials resolve.
     let rev = rev.map(RevisionSpec::parse).transpose()?;
     let dir = current_dir()?;
     match package {
@@ -648,7 +718,7 @@ fn checkout_project_result(
 
 /// The refusal for an OBS handle: `checkout-pr` checks out a
 /// Gitea pull request, never an OBS submit request. Refused by the
-/// public leaf before any resolution and again in the cores, as
+/// public leaf after the gate resolves and again in the cores, as
 /// enforcement — the pull-request group's `build-comment` refuses
 /// its OBS handle the same way.
 fn obs_reference_error(id: u64) -> GeectlError {
@@ -665,49 +735,55 @@ fn obs_reference_error(id: u64) -> GeectlError {
 /// `geectl.pr-head-branch`. Dry-run by default: the plan names the
 /// reference and the target, and clones nothing — the head repo and
 /// branch are known only after `pr_get`, so they are live-only
-/// detail, and a dry-run resolves no clients or credentials.
-/// `--live` builds the Gitea client (which fails closed without a
-/// token, like the pull-request group's Gitea arm) and clones.
+/// detail. Both modes build the Gitea client first (which fails
+/// closed without a token, like the pull-request group's Gitea
+/// arm); `--live` clones.
+/// The OBS base comes from the configured instance without OBS
+/// credentials: the checkout contacts Gitea, and the OBS handle
+/// is used only for its configured base when checking and writing
+/// local metadata.
 pub fn checkout_pr(
     reference: &str,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    // The handle is parsed before any credential resolution, so an
-    // invalid handle fails as InvalidInput whether or not
-    // credentials are configured (the pull-request group parses its
-    // handles the same way).
-    let reference: PullRequestRef = reference.parse()?;
-    if let PullRequestRef::Obs(id) = &reference {
-        return Err(obs_reference_error(*id));
-    }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let dir = current_dir()?;
+    // The gate resolves the Gitea client and the transport
+    // credential before the handle parses: auth precedes
+    // validation, in both modes. The checkout contacts Gitea
+    // for the pull request and clones from a public or
+    // ambient-agent origin when no credential is configured,
+    // so the transport credential stays lenient here; the OBS
+    // base only names the instance the record is associated
+    // with, and needs no OBS credentials.
+    let (obs_base, _) = crate::cli_build::obs_endpoint(instance)?;
+    let gitea = crate::cli_gitea::gitea_client(&http, debug, instance)?;
+    let auth = gitea_auth(&endpoints, instance)?;
+    let auth = gitea_auth_ref(&auth);
+    // The handle parses after the gate: an invalid handle fails
+    // as InvalidInput once credentials resolve (the pull-request
+    // group parses its handles the same way).
+    let reference: PullRequestRef = reference.parse()?;
+    if let PullRequestRef::Obs(id) = &reference {
+        return Err(obs_reference_error(*id));
+    }
     if live {
-        let obs = obs_client(&http, &endpoints, "checkout-pr", live, debug)?;
-        let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, live)?;
-        // A live checkout-pr clones: resolving the Gitea token
-        // here is live-only, like `checkout`.
-        let auth = gitea_auth(&endpoints, instance)?;
-        let auth = gitea_auth_ref(&auth);
-        checkout_pr_with(&obs, &gitea, &reference, &dir, auth.as_ref())
+        checkout_pr_with(&obs_base, &gitea, &reference, &dir, auth.as_ref())
     } else {
-        // A dry-run checkout-pr clones nothing and resolves no
-        // clients or credentials: the plan names only the
-        // reference and the target.
         checkout_pr_dry_run(&reference, &dir, &dry_run)
     }
 }
 
 /// The live `checkout-pr` core over the clients the public leaf
-/// builds: the OBS client names the instance the record is
+/// builds: the OBS base names the instance the record is
 /// associated with, the Gitea client resolves the pull request.
-/// The OBS handle is refused again here, as enforcement.
+/// The OBS reference is refused again here, as enforcement.
 pub(crate) fn checkout_pr_with(
-    obs: &ObsClient,
+    obs_base: &str,
     gitea: &GiteaClient,
     reference: &PullRequestRef,
     dir: &Path,
@@ -718,7 +794,7 @@ pub(crate) fn checkout_pr_with(
         PullRequestRef::Obs(id) => return Err(obs_reference_error(*id)),
     };
     let target = working_copy::checkout_target(dir, owner, repo)?;
-    let wc = working_copy::checkout_pull_request(obs, gitea, reference, dir, auth)?;
+    let wc = working_copy::checkout_pull_request(obs_base, gitea, reference, dir, auth)?;
     Ok(checkout_pr_result(
         reference,
         owner,
@@ -849,17 +925,31 @@ pub fn update(
     }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
-    let client = obs_client(&http, &endpoints, "update", live, debug)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    // The Gitea token resolves for the plan too: in dry-run an
-    // absent token is none, a malformed one fails fast.
-    let auth = gitea_auth(&endpoints, instance)?;
-    let auth = gitea_auth_ref(&auth);
-    let mut wc = open_working_copy(live, Some(&client))?;
+    // The gate resolves the clients the update needs — the OBS
+    // client for an OBS-backend checkout or a pinned git-backed
+    // one, the Gitea transport credential for a git-backed one —
+    // before the revision parses or the update plans: auth
+    // precedes validation, in both modes.
+    let mut gate = gate_working_copy(
+        &http,
+        &endpoints,
+        debug,
+        live,
+        ObsNeed::IfObsBackedOrPinned,
+        GiteaNeed::IfGitBacked,
+    )?;
+    // The revision parses after the gate: a bad --rev fails as
+    // InvalidInput once credentials resolve. The update itself
+    // re-parses it when it resolves the target.
+    if let Some(rev) = rev {
+        RevisionSpec::parse(rev)?;
+    }
+    let auth = gitea_auth_ref(&gate.auth);
     // The pull-request target read for the update: built from the
-    // configured Gitea credentials, and read only when the checkout
-    // backs a recorded pull request — a checkout without one never
-    // constructs the client.
+    // gate-resolved Gitea credentials, and read only when the
+    // checkout backs a recorded pull request — a checkout without
+    // one never constructs the client.
     let pr_target = |reference: &PullRequestRef| -> Result<PullRequestTarget, GeectlError> {
         let Some(auth) = auth.as_ref() else {
             return Err(update_needs_gitea_credentials(reference));
@@ -868,7 +958,7 @@ pub fn update(
             return Err(update_needs_gitea_credentials(reference));
         };
         let gitea = GiteaClient::with_base(
-            client.http,
+            &http,
             auth.url,
             Credentials::Bearer {
                 token: token.to_string(),
@@ -880,9 +970,17 @@ pub fn update(
             target: pr.target,
         })
     };
-    let report = working_copy::update(&mut wc, &client, rev, auth.as_ref(), &dry_run, &pr_target)?;
+    let report = working_copy::update(
+        &mut gate.wc,
+        gate.client.as_ref(),
+        &gate.obs_base,
+        rev,
+        auth.as_ref(),
+        &dry_run,
+        &pr_target,
+    )?;
     Ok(update_result(
-        &wc,
+        &gate.wc,
         report.as_ref(),
         dry_run.enabled(),
         plan_of(&dry_run),
@@ -1131,13 +1229,13 @@ pub fn diff(debug: &Debug, instance: Option<&str>) -> Result<(Value, String), Ge
     let wc = open_working_copy(false, None)?;
     // The link read runs only on a linked checkout: an unlinked
     // `diff` stays purely local — no HTTP client, no config, no
-    // credentials — exactly as before. The client carries no
-    // credentials: the link-target read is a public listing plus
-    // public downloads.
+    // credentials — exactly as before. A linked `diff` reads the
+    // link target from the server, so it resolves credentials
+    // strictly like every other OBS-touching leaf.
     let (diff, note) = if working_copy::is_linked(&wc)? {
         let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
         let endpoints = endpoints(instance)?;
-        let client = obs_client(&http, &endpoints, "diff", false, debug)?;
+        let client = obs_client(&http, &endpoints, debug)?;
         working_copy::diff(&wc, Some(&client))?
     } else {
         working_copy::diff(&wc, None)?
@@ -1291,24 +1389,32 @@ pub fn commit(
     instance: Option<&str>,
     bypass: DevelGuardBypass,
 ) -> Result<(Value, String), GeectlError> {
-    // Refused before anything is resolved: an empty message
-    // aborts the git commit and sends an empty comment on the
-    // OBS path, and neither needs a client or credentials first.
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let endpoints = endpoints(instance)?;
+    let dry_run = DryRun::new(!live).with_debug(debug.clone());
+    // The gate resolves the clients the commit needs — the OBS
+    // client for every checkout except a pull-request checkout,
+    // which has no OBS side to sync, the Gitea transport
+    // credential for a git-backed one — before the message
+    // validates or the commit plans: auth precedes validation,
+    // in both modes.
+    let mut gate = gate_working_copy(
+        &http,
+        &endpoints,
+        debug,
+        live,
+        ObsNeed::UnlessPr,
+        GiteaNeed::IfGitBacked,
+    )?;
+    // Refused after the gate: an empty message aborts the git
+    // commit and sends an empty comment on the OBS path.
     if message.trim().is_empty() {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "commit needs a non-empty --message",
         ));
     }
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let endpoints = endpoints(instance)?;
-    let client = obs_client(&http, &endpoints, "commit", live, debug)?;
-    let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    // The Gitea token resolves for the plan too: in dry-run an
-    // absent token is none, a malformed one fails fast.
-    let auth = gitea_auth(&endpoints, instance)?;
-    let auth = gitea_auth_ref(&auth);
-    let mut wc = open_working_copy(live, Some(&client))?;
+    let auth = gitea_auth_ref(&gate.auth);
     // `--no-service` is the combined shorthand: both halves at
     // once. Each split flag skips its own half only.
     let skips = working_copy::ServiceSkips {
@@ -1316,8 +1422,9 @@ pub fn commit(
         server: noservice || no_server_services,
     };
     let report = working_copy::commit(
-        &mut wc,
-        &client,
+        &mut gate.wc,
+        gate.client.as_ref(),
+        &gate.obs_base,
         &endpoints.config,
         message,
         skips,
@@ -1328,7 +1435,7 @@ pub fn commit(
         bypass,
     )?;
     Ok(commit_result(
-        &wc,
+        &gate.wc,
         report.as_ref(),
         dry_run.enabled(),
         plan_of(&dry_run),
@@ -1417,15 +1524,23 @@ pub fn pull(
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
-    // `pull` resolves credentials even in dry-run (see
-    // `obs_client`): its plan reads the authed expanded routes,
-    // and the plan is read-only.
-    let client = obs_client(&http, &endpoints, "pull", live, debug)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    let mut wc = open_working_copy(live, Some(&client))?;
-    let report = working_copy::pull(&mut wc, &client, &dry_run)?;
+    // The gate resolves the OBS client before the pull plans or
+    // reads: `pull` resolves credentials even in dry-run, its
+    // plan reads the authed expanded routes, and the plan is
+    // read-only.
+    let mut gate = gate_working_copy(
+        &http,
+        &endpoints,
+        debug,
+        live,
+        ObsNeed::Always,
+        GiteaNeed::Never,
+    )?;
+    let client = gate.client.as_ref().expect("pull gate resolves OBS");
+    let report = working_copy::pull(&mut gate.wc, client, &dry_run)?;
     Ok(pull_result(
-        &wc,
+        &gate.wc,
         report.as_ref(),
         dry_run.enabled(),
         plan_of(&dry_run),
@@ -1583,22 +1698,37 @@ pub fn push(
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let endpoints = endpoints(instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    let mut wc = open_working_copy(live, None)?;
-    // The preflight refuses before any credential resolves: an
-    // OBS-native checkout or a detached HEAD needs no
-    // credential, and resolving one first would fail those with
-    // a credential error. The client builds after it — the
-    // recorded-instance check still runs inside
-    // `working_copy::push`, after its own preflight.
-    working_copy::push_preflight(&wc)?;
-    let client = obs_client(&http, &endpoints, "push", live, debug)?;
-    // The Gitea token resolves for the plan too: in dry-run an
-    // absent token is none, a malformed one fails fast.
-    let auth = gitea_auth(&endpoints, instance)?;
-    let auth = gitea_auth_ref(&auth);
-    let pushed = working_copy::push(&mut wc, &client, auth.as_ref(), &dry_run)?;
+    // The gate resolves the clients the push needs — the OBS
+    // client for every checkout except a pull-request checkout,
+    // which has no OBS side to sync, the Gitea transport
+    // credential unconditionally — before the preflight or the
+    // push plans: auth precedes validation, in both modes. A
+    // dry-run push resolves the OBS client too: the plan reads
+    // the server only when it moves the base, but the gate does
+    // not know that before the preflight runs.
+    let mut gate = gate_working_copy(
+        &http,
+        &endpoints,
+        debug,
+        live,
+        ObsNeed::UnlessPr,
+        GiteaNeed::Strict,
+    )?;
+    // The preflight refuses after the gate: an OBS-native
+    // checkout or a detached HEAD. The recorded-instance check
+    // still runs inside `working_copy::push`, after its own
+    // preflight.
+    working_copy::push_preflight(&gate.wc)?;
+    let auth = gitea_auth_ref(&gate.auth);
+    let pushed = working_copy::push(
+        &mut gate.wc,
+        gate.client.as_ref(),
+        &gate.obs_base,
+        auth.as_ref(),
+        &dry_run,
+    )?;
     Ok(push_result(
-        &wc,
+        &gate.wc,
         pushed.as_ref(),
         dry_run.enabled(),
         plan_of(&dry_run),
@@ -1655,7 +1785,7 @@ fn push_result(
 mod tests {
     use super::*;
     use crate::obs::test_support::{
-        FakeHttp, RestoreVar, TestTempDir, HOME_ENV_LOCK, OBS_ENV_LOCK,
+        FakeHttp, RestoreVar, TestTempDir, GITEA_ENV_LOCK, HOME_ENV_LOCK, OBS_ENV_LOCK,
     };
     use crate::working_copy::StatusEntry;
 
@@ -2231,7 +2361,6 @@ mod tests {
         let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
         let http = FakeHttp::new();
         let endpoints = Endpoints {
-            obs_base: "https://api.example.org".to_string(),
             instances: vec![("example".to_string(), "https://api.example.org".to_string())],
             instance: Some("example".to_string()),
             config: config::Config {
@@ -2245,46 +2374,27 @@ mod tests {
                 build_selinux_relabel: None,
             },
         };
-        let client = obs_client(&http, &endpoints, "diff", false, &Debug::disabled()).unwrap();
+        let client = obs_client(&http, &endpoints, &Debug::disabled()).unwrap();
         assert_eq!(client.base, "https://api.example.org");
     }
 
     #[test]
-    fn leaf_credential_wiring_pins_which_leaves_need_credentials() {
-        // `pull`, `checkout` and `adopt` need OBS credentials in
-        // both modes; `commit`, `update` and `push` only when live
-        // — a dry-run plans against public routes and local git
-        // reads; the rest read public routes.
-        for leaf in ["pull", "checkout", "adopt"] {
-            assert!(needs_obs_credentials(leaf, true));
-            assert!(needs_obs_credentials(leaf, false));
-        }
-        for leaf in ["commit", "update", "push"] {
-            assert!(needs_obs_credentials(leaf, true));
-            assert!(!needs_obs_credentials(leaf, false));
-        }
-        for leaf in ["status", "diff", "checkout-pr"] {
-            assert!(!needs_obs_credentials(leaf, true));
-            assert!(!needs_obs_credentials(leaf, false));
-        }
-    }
-
-    #[test]
-    fn obs_client_resolves_credentials_in_dry_run_for_checkout_and_pull() {
-        // `checkout` and `pull` resolve OBS credentials even in dry-run; `diff` reads public routes only.
+    fn obs_client_fails_closed_without_credentials() {
+        // Every OBS-touching working-copy leaf resolves strictly:
+        // with nothing configured, the client construction fails
+        // with MissingCredentials before any backend is contacted,
+        // in dry-run as in live runs.
         let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _config_dir = TestTempDir::new("dry-run-creds");
+        let _config_dir = TestTempDir::new("no-creds");
         let _config = guard_example_config(&_config_dir);
         let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
-        let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
-        // An ambient API key or password file would refuse the Basic pair; keep them out.
-        let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
-        let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let _user = RestoreVar::remove("GEECTL_OBS_USERNAME");
+        let _pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
         let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
+        let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
         let http = FakeHttp::new();
         let endpoints = Endpoints {
-            obs_base: "https://api.example.org".to_string(),
             instances: vec![],
             instance: None,
             config: config::Config {
@@ -2298,31 +2408,53 @@ mod tests {
                 build_selinux_relabel: None,
             },
         };
-        assert!(
-            obs_client(&http, &endpoints, "checkout", false, &Debug::disabled())
-                .unwrap()
-                .has_auth()
-        );
-        assert!(
-            obs_client(&http, &endpoints, "pull", false, &Debug::disabled())
-                .unwrap()
-                .has_auth()
-        );
-        assert!(
-            !obs_client(&http, &endpoints, "diff", false, &Debug::disabled())
-                .unwrap()
-                .has_auth()
-        );
+        let err = obs_client(&http, &endpoints, &Debug::disabled())
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
-    fn obs_client_live_update_without_any_credential_proceeds_without_the_alias() {
-        // Live `update` reads public OBS routes, like `push`:
-        // with no OBS credential configured anywhere, an
-        // `--instance` flag does not fail the call on the absent
-        // alias — the client is credential-less and the reads go
-        // public, as on main, where update never resolved
-        // credentials.
+    fn obs_client_resolves_credentials_in_dry_run_for_checkout_and_pull() {
+        // The client resolves OBS credentials even in dry-run, and
+        // refuses without them.
+        let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _config_dir = TestTempDir::new("dry-run-creds");
+        let _config = guard_example_config(&_config_dir);
+        let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
+        let _pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
+        // An ambient API key or password file would refuse the Basic pair; keep them out.
+        let _api_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
+        let _api_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
+        let _pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE");
+        let http = FakeHttp::new();
+        let endpoints = Endpoints {
+            instances: vec![],
+            instance: None,
+            config: config::Config {
+                obs_url: None,
+                gitea_url: None,
+                format: None,
+                identity: None,
+                instances: vec![],
+                build_cache_dir: None,
+                build_cache_cap_gib: None,
+                build_selinux_relabel: None,
+            },
+        };
+        assert!(obs_client(&http, &endpoints, &Debug::disabled())
+            .unwrap()
+            .has_auth());
+    }
+
+    #[test]
+    fn obs_client_live_update_without_any_credential_fails_closed() {
+        // Live `update` reads OBS routes, like `push`: with no OBS
+        // credential configured anywhere, an `--instance` flag
+        // fails the call with MissingCredentials instead of
+        // building a credential-less client.
         let _config_lock = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _config_dir = TestTempDir::new("live-update-no-creds");
         let _config = guard_example_config(&_config_dir);
@@ -2339,7 +2471,6 @@ mod tests {
         let _alias_pass_file = RestoreVar::remove("GEECTL_OBS_PASSWORD_FILE_EXAMPLE");
         let http = FakeHttp::new();
         let endpoints = Endpoints {
-            obs_base: "https://api.example.org".to_string(),
             instances: vec![("example".to_string(), "https://api.example.org".to_string())],
             instance: Some("example".to_string()),
             config: config::Config {
@@ -2353,11 +2484,11 @@ mod tests {
                 build_selinux_relabel: None,
             },
         };
-        assert!(
-            !obs_client(&http, &endpoints, "update", true, &Debug::disabled())
-                .unwrap()
-                .has_auth()
-        );
+        let err = obs_client(&http, &endpoints, &Debug::disabled())
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
     }
 
     #[test]
@@ -2471,6 +2602,10 @@ mod tests {
 
     #[test]
     fn commit_rejects_an_empty_message_before_any_resolution() {
+        // The gate opens the checkout before the message check, so
+        // with no checkout in the cwd the run fails
+        // WorkingCopyNotFound. The InvalidInput half is pinned at
+        // the CLI by `commit_empty_message_fails_with_credentials`.
         let err = commit(
             "",
             false,
@@ -2484,7 +2619,7 @@ mod tests {
             DevelGuardBypass::Enforce,
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyNotFound);
         let err = commit(
             "   ",
             false,
@@ -2498,7 +2633,7 @@ mod tests {
             DevelGuardBypass::Enforce,
         )
         .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyNotFound);
     }
 
     fn wc_pr() -> WorkingCopy {
@@ -2615,13 +2750,9 @@ mod tests {
 
     #[test]
     fn checkout_pr_with_refuses_an_obs_reference() {
+        // The refusal needs no OBS client: the base string is
+        // all the leaf takes from the OBS side.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_base_and_credentials(
-            &http,
-            "https://api.opensuse.org",
-            Credentials::None,
-        )
-        .unwrap();
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -2631,7 +2762,7 @@ mod tests {
         )
         .unwrap();
         let err = checkout_pr_with(
-            &obs,
+            "https://api.opensuse.org",
             &gitea,
             &PullRequestRef::Obs(123),
             Path::new("/tmp"),
@@ -2647,23 +2778,32 @@ mod tests {
 
     #[test]
     fn checkout_pr_refuses_an_obs_reference_before_any_resolution() {
-        // The refusal fires before any config or credential
-        // resolution: it is reachable with no config at all.
+        // Auth precedes the backend refusal: with no token the
+        // gate fails closed (51). The UnsupportedFlag half is
+        // pinned at the CLI by
+        // `checkout_pr_obs_reference_fails_without_credentials`.
+        // The token is cleared, not assumed absent: the CI test
+        // job runs with a provisioned Gitea token in the
+        // environment, which would pass the gate.
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _token = RestoreVar::remove("GEECTL_GITEA_TOKEN");
+        let _token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
         let err = checkout_pr("obs:123", &Debug::disabled(), false, None).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
-        assert!(
-            err.to_string().contains("is an OBS submit request"),
-            "message: {err}"
-        );
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]
     fn checkout_pr_refuses_an_invalid_handle_before_any_resolution() {
+        // Auth precedes the handle parse: with no token the gate
+        // fails closed (51). The InvalidInput half is pinned at
+        // the CLI by `checkout_pr_invalid_handle_fails`.
+        // The token is cleared, not assumed absent: the CI test
+        // job runs with a provisioned Gitea token in the
+        // environment, which would pass the gate.
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _token = RestoreVar::remove("GEECTL_GITEA_TOKEN");
+        let _token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
         let err = checkout_pr("nonsense", &Debug::disabled(), false, None).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string().contains("invalid pull-request handle"),
-            "message: {err}"
-        );
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 }

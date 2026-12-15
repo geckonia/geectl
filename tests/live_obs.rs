@@ -23,8 +23,9 @@
 //! - the instance is ephemeral (created fresh per run, destroyed after),
 //! - the credentials are the ephemeral OBS development defaults
 //!   (Admin / opensuse), never a real credential, and
-//! - the public reads use no auth at all; the authenticated reads send
-//!   only those ephemeral defaults to the same loopback-only instance.
+//! - the public-route existence checks use no auth at all; the
+//!   authenticated reads send only those ephemeral defaults to the same
+//!   loopback-only instance.
 //!
 //! The harness talks to the instance through geectl's own `ObsClient`
 //! (over `UreqClient`), with the instance's base URL — the client
@@ -272,15 +273,6 @@ fn live_credentials() -> Credentials {
     let password =
         std::env::var("GEECTL_LIVE_OBS_PASSWORD").unwrap_or_else(|_| "opensuse".to_string());
     Credentials::Basic { username, password }
-}
-
-/// A client for the live instance, with no credentials (public
-/// reads only).
-fn live_client(base: &str) -> ObsClient<'_> {
-    let http = Box::leak(Box::new(
-        UreqClient::new(Timeout::default()).expect("default timeout is valid"),
-    ));
-    ObsClient::with_base(http, base).expect("the live base is a loopback http URL")
 }
 
 /// A client for the live instance, authenticated with the
@@ -644,7 +636,7 @@ fn live_obs_devel_project_missing_is_none() {
     // the 404 is about the package only.
     let authed = live_client_authed(&base);
     let project = create_source_branch(&authed, &live_package());
-    let client = live_client(&base);
+    let client = live_client_authed(&base);
     assert_eq!(
         client
             .devel_project(&project, "geectl-live-no-such-package")
@@ -695,9 +687,9 @@ fn live_devel_project_returns_pair() {
             DevelGuardBypass::Enforce,
         )
         .expect("set the devel on the live instance");
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     assert_eq!(
-        public
+        reader
             .devel_project(&factory, &package)
             .expect("devel lookup on the live instance"),
         Some(DevelRecord {
@@ -720,7 +712,7 @@ fn live_devel_project_returns_pair() {
         )
         .expect("set the devel without a package on the live instance");
     assert_eq!(
-        public
+        reader
             .devel_project(&factory, &package)
             .expect("devel lookup on the live instance"),
         Some(DevelRecord {
@@ -752,7 +744,7 @@ fn live_devel_project_returns_pair() {
         )
         .expect("set the cross-package devel on the live instance");
     assert_eq!(
-        public
+        reader
             .devel_project(&factory, &package)
             .expect("devel lookup on the live instance"),
         Some(DevelRecord {
@@ -1528,8 +1520,8 @@ fn wait_until_link_target(
 }
 
 /// A file uploaded through geectl reads back through `cat`, at the
-/// current revision and at an earlier one. The reads are public: no
-/// credentials.
+/// current revision and at an earlier one. The reads run through the
+/// authenticated client.
 #[test]
 fn live_cat_reads_back_uploaded_file() {
     let Some(base) = live_url() else {
@@ -1560,15 +1552,15 @@ fn live_cat_reads_back_uploaded_file() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload the second spec on the live instance");
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     assert_eq!(
-        public
+        reader
             .cat(&source_project, &package, "geectl-live-pkg.spec", None)
             .expect("cat the current revision on the live instance"),
         v2
     );
     assert_eq!(
-        public
+        reader
             .cat(
                 &source_project,
                 &package,
@@ -1579,7 +1571,7 @@ fn live_cat_reads_back_uploaded_file() {
         v1
     );
     assert_eq!(
-        public
+        reader
             .cat(
                 &source_project,
                 &package,
@@ -1600,7 +1592,7 @@ fn live_cat_reads_back_uploaded_file() {
         .expect("revision 1 in the history");
     let srcmd5 = rev1.srcmd5.clone().expect("revision 1 carries a srcmd5");
     assert_eq!(
-        public
+        reader
             .cat(
                 &source_project,
                 &package,
@@ -1615,7 +1607,7 @@ fn live_cat_reads_back_uploaded_file() {
 /// A spec file uploaded through geectl reads back through the
 /// capped read: a cap past the file returns it whole, byte for
 /// byte, and a cap short of the file refuses with the typed kind.
-/// The read is public: no credentials. The refusal proves the
+/// The read runs through the authenticated client. The refusal proves the
 /// bound end to end against a real OBS, whether or not the server
 /// honors the Range header — an ignored Range still returns the
 /// whole file, and the client-side cap refuses it.
@@ -1638,9 +1630,9 @@ fn live_cat_bytes_capped_reads_back_uploaded_file() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload the spec on the live instance");
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     assert_eq!(
-        public
+        reader
             .cat_bytes_capped(
                 &source_project,
                 &package,
@@ -1651,7 +1643,7 @@ fn live_cat_bytes_capped_reads_back_uploaded_file() {
             .expect("capped read of the uploaded spec on the live instance"),
         v1.as_bytes()
     );
-    let err = public
+    let err = reader
         .cat_bytes_capped(&source_project, &package, "geectl-live-pkg.spec", None, 4)
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
@@ -1659,8 +1651,8 @@ fn live_cat_bytes_capped_reads_back_uploaded_file() {
 
 /// A binary file uploaded through geectl downloads back through
 /// `download_source_to_file`, at the current revision and at an
-/// earlier one, with the byte count. The download is public: no
-/// credentials. The bytes include NULs, which `cat` cannot carry.
+/// earlier one, with the byte count. The download runs through the
+/// authenticated client. The bytes include NULs, which `cat` cannot carry.
 #[test]
 fn live_download_reads_back_uploaded_file() {
     let Some(base) = live_url() else {
@@ -1691,16 +1683,16 @@ fn live_download_reads_back_uploaded_file() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload the second binary on the live instance");
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     let path = std::env::temp_dir().join(format!("geectl-live-download-{}.bin", unique_suffix()));
     let _ = std::fs::remove_file(&path);
-    let written = public
+    let written = reader
         .download_source_to_file(&source_project, &package, "geectl-live.bin", None, &path)
         .expect("download the current revision on the live instance");
     assert_eq!(written, v2.len() as u64);
     assert_eq!(std::fs::read(&path).unwrap(), v2);
     let _ = std::fs::remove_file(&path);
-    let written = public
+    let written = reader
         .download_source_to_file(
             &source_project,
             &package,
@@ -1715,7 +1707,7 @@ fn live_download_reads_back_uploaded_file() {
 }
 
 /// The directory listing and the project listing read back what was
-/// uploaded and created, through the public reads.
+/// uploaded and created, through the authenticated reads.
 #[test]
 fn live_list_files_and_packages_read_back() {
     let Some(base) = live_url() else {
@@ -1744,8 +1736,8 @@ fn live_list_files_and_packages_read_back() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload b.spec on the live instance");
-    let public = live_client(&base);
-    let listing = public
+    let reader = live_client_authed(&base);
+    let listing = reader
         .list_files(&source_project, &package, None, false)
         .expect("list the package files on the live instance");
     let names: Vec<&str> = listing
@@ -1757,7 +1749,7 @@ fn live_list_files_and_packages_read_back() {
         names.contains(&"a.spec") && names.contains(&"b.spec"),
         "the listing must hold both uploaded files; got {names:?}"
     );
-    let packages = public
+    let packages = reader
         .list_packages(&source_project)
         .expect("list the project packages on the live instance");
     assert!(
@@ -1798,11 +1790,11 @@ fn live_list_files_at_revision() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload b.spec on the live instance");
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     let rev1_spec = RevisionSpec::Rev(1);
     let rev2_spec = RevisionSpec::Rev(2);
     let names_at = |rev: Option<&RevisionSpec>| {
-        public
+        reader
             .list_files(&source_project, &package, rev, false)
             .expect("list the package files on the live instance")
             .entries
@@ -1869,8 +1861,8 @@ fn live_list_files_include_deleted_reads_a_deleted_package() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload a.spec on the live instance");
-    let public = live_client(&base);
-    let live = public
+    let reader = live_client_authed(&base);
+    let live = reader
         .list_files(&source_project, &package, None, false)
         .expect("list the live package files on the live instance");
     assert!(
@@ -1892,7 +1884,7 @@ fn live_list_files_include_deleted_reads_a_deleted_package() {
     // The deletion runs through the backend, so the plain listing
     // must be awaited gone before the deleted listing is read.
     wait_until_gone(&base, &format!("{source_project}/{package}"));
-    let err = public
+    let err = reader
         .list_files(&source_project, &package, None, false)
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -2025,8 +2017,8 @@ fn live_revision_patch_diffs_revisions() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload the second spec on the live instance");
-    let public = live_client(&base);
-    let patch = public
+    let reader = live_client_authed(&base);
+    let patch = reader
         .revision_patch(&source_project, &package, 2)
         .expect("diff revision 2 on the live instance");
     assert_eq!(patch.rev, 2);
@@ -2046,7 +2038,7 @@ fn live_revision_patch_diffs_revisions() {
         "the diff must add the new version; got {}",
         patch.files[0].diff
     );
-    let first = public
+    let first = reader
         .revision_patch(&source_project, &package, 1)
         .expect("diff revision 1 on the live instance");
     assert!(
@@ -2065,8 +2057,8 @@ fn live_revision_patch_rev1_missing_package_errors() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    let public = live_client(&base);
-    let err = public
+    let reader = live_client_authed(&base);
+    let err = reader
         .revision_patch(&source_project, "geectl-live-no-such-package", 1)
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotFound);
@@ -2081,8 +2073,8 @@ fn live_meta_reads_back() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    let public = live_client(&base);
-    let project_meta = public
+    let reader = live_client_authed(&base);
+    let project_meta = reader
         .project_meta(&source_project)
         .expect("read the project meta on the live instance");
     assert_eq!(project_meta.name, source_project);
@@ -2090,7 +2082,7 @@ fn live_meta_reads_back() {
         project_meta.title.as_deref(),
         Some("geectl live test branch")
     );
-    let package_meta = public
+    let package_meta = reader
         .package_meta(&source_project, &package)
         .expect("read the package meta on the live instance");
     assert_eq!(package_meta.name, package);
@@ -2277,9 +2269,9 @@ fn live_link_target_reads_linkinfo() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload the _link file on the live instance");
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     assert_eq!(
-        wait_until_link_target(&public, &source_project, &link_package),
+        wait_until_link_target(&reader, &source_project, &link_package),
         (source_project, target_package)
     );
 }
@@ -2345,8 +2337,8 @@ fn live_project_diff_classifies() {
         &new_only,
         "Name: new-only\nVersion: 1.0\n",
     );
-    let public = live_client(&base);
-    let diffs = public
+    let reader = live_client_authed(&base);
+    let diffs = reader
         .project_diff(&old_project, &new_project, &[], &[], false)
         .expect("diff the two projects on the live instance");
     let status = |name: &str| {
@@ -2372,8 +2364,8 @@ fn live_project_diff_classifies() {
 }
 
 /// `diff_packages` diffs two differently-named packages across two
-/// projects, through the public reads: a modified file and a file
-/// added on the new side.
+/// projects, through the authenticated reads: a modified file and a
+/// file added on the new side.
 #[test]
 fn live_diff_packages_diffs_two_packages() {
     let Some(base) = live_url() else {
@@ -2429,8 +2421,8 @@ fn live_diff_packages_diffs_two_packages() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload an added file on the live instance");
-    let public = live_client(&base);
-    let patches = public
+    let reader = live_client_authed(&base);
+    let patches = reader
         .diff_packages(&old_project, &old_package, &new_project, &new_package)
         .expect("diff the two packages on the live instance");
     assert_eq!(
@@ -4682,20 +4674,20 @@ fn live_create_package_with_scmsync() {
     assert!(meta.contains("<scmsync>https://mygitea1.com#main</scmsync>"));
 }
 
-/// The public `_scmsync.obsinfo` read against a real server: the
+/// The authenticated `_scmsync.obsinfo` read against a real server: the
 /// live instance has no Factory, so a scratch project stands in
 /// for a Factory package. The obsinfo file is uploaded (the sync
-/// bridge never runs on the throwaway instance), then the public
-/// read returns its bytes, the scmsync read composes
+/// bridge never runs on the throwaway instance), then the
+/// authenticated read returns its bytes, the scmsync read composes
 /// `url#revision` from them, a malformed file fails closed, and
 /// a package with no obsinfo at all reads as not git-backed.
 #[test]
-fn live_scmsync_obsinfo_public_shape_and_malformed() {
+fn live_scmsync_obsinfo_shape_and_malformed() {
     let Some(base) = live_url() else {
         return;
     };
     let authed = live_client_authed(&base);
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     let package = live_package();
     let project = create_source_branch(&authed, &package);
     // No obsinfo yet: not git-backed, not an error.
@@ -4718,11 +4710,11 @@ fn live_scmsync_obsinfo_public_shape_and_malformed() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload the obsinfo on the live instance");
-    // The public route returns the file's bytes, credential-free.
+    // The authenticated read returns the file's bytes.
     assert_eq!(
-        public
+        reader
             .cat(&project, &package, "_scmsync.obsinfo", None)
-            .expect("read the obsinfo back on the public route"),
+            .expect("read the obsinfo back through the authenticated client"),
         body
     );
     assert_eq!(
@@ -5113,12 +5105,22 @@ mod tests {
         // at that base (not at the production API), and must refuse a
         // non-loopback http base.
         let http = UreqClient::new(Timeout::default()).expect("default timeout is valid");
-        let client = ObsClient::with_base(&http, "http://127.0.0.1:3000").unwrap();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "http://127.0.0.1:3000",
+            live_credentials(),
+        )
+        .unwrap();
         assert_eq!(
             client.search_url("foo").unwrap(),
             "http://127.0.0.1:3000/search/request?match=action%2Ftarget%2F%40package%3D%27foo%27%20and%20%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29"
         );
-        assert!(ObsClient::with_base(&http, "http://example.com").is_err());
+        assert!(ObsClient::with_base_and_credentials(
+            &http,
+            "http://example.com",
+            live_credentials()
+        )
+        .is_err());
     }
 
     #[test]
@@ -7491,9 +7493,9 @@ fn live_dependson_empty_for_a_fresh_repository() {
     );
 }
 
-/// The repository list on the server, read as a public read: a fresh
-/// project has none, and the added repository reads back with its
-/// name, architectures, and path.
+/// The repository list on the server, read through the authenticated
+/// client: a fresh project has none, and the added repository reads
+/// back with its name, architectures, and path.
 #[test]
 fn live_list_repositories_reads_back_the_added_repo() {
     let Some(base) = live_url() else {
@@ -7502,8 +7504,8 @@ fn live_list_repositories_reads_back_the_added_repo() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    // The repository list is a public read: no credentials.
-    let client = live_client(&base);
+    // The repository list is an authenticated read of the project meta.
+    let client = live_client_authed(&base);
     assert!(
         client
             .list_repositories(&source_project)
@@ -7566,7 +7568,7 @@ fn live_add_repository_round_trips() {
             .changed(),
         "adding a new repository reports a change"
     );
-    let client = live_client(&base);
+    let client = live_client_authed(&base);
     let repos = client
         .list_repositories(&source_project)
         .expect("repository list after adding a repository");
@@ -7629,7 +7631,7 @@ fn live_full_repository_shape_round_trips() {
             .changed(),
         "adding a new repository reports a change"
     );
-    let client = live_client(&base);
+    let client = live_client_authed(&base);
     let repos = client
         .list_repositories(&source_project)
         .expect("repository list after adding a repository");
@@ -7671,7 +7673,7 @@ fn live_remove_repository_round_trips() {
             .changed(),
         "adding a new repository reports a change"
     );
-    let client = live_client(&base);
+    let client = live_client_authed(&base);
     assert_eq!(
         client
             .list_repositories(&source_project)
@@ -7761,7 +7763,7 @@ fn live_disable_repository_for_package_round_trips() {
         "disabling a repository reports a change"
     );
     let meta = authed
-        .package_meta_authenticated(&source_project, &package)
+        .package_meta(&source_project, &package)
         .expect("read the package meta on the live instance");
     assert_eq!(
         meta.build,
@@ -7772,7 +7774,7 @@ fn live_disable_repository_for_package_round_trips() {
         }],
         "the disable must read back as a repository-scoped build flag"
     );
-    let client = live_client(&base);
+    let client = live_client_authed(&base);
     assert_eq!(
         client
             .list_repositories(&source_project)
@@ -7782,7 +7784,7 @@ fn live_disable_repository_for_package_round_trips() {
         "the project keeps the repository: only the package is affected"
     );
     let other_meta = authed
-        .package_meta_authenticated(&source_project, &other_package)
+        .package_meta(&source_project, &other_package)
         .expect("read the second package meta on the live instance");
     assert!(
         other_meta.build.is_empty(),
@@ -7802,7 +7804,7 @@ fn live_disable_repository_for_package_round_trips() {
         "re-enabling a disabled repository reports a change"
     );
     let meta = authed
-        .package_meta_authenticated(&source_project, &package)
+        .package_meta(&source_project, &package)
         .expect("read the package meta after re-enabling");
     assert!(
         meta.build.is_empty(),
@@ -7957,8 +7959,8 @@ fn live_list_services_round_trips_stored_file() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload _service on the live instance");
-    let public = live_client(&base);
-    let services = public
+    let reader = live_client_authed(&base);
+    let services = reader
         .list_services(&source_project, &package)
         .expect("list services on the live instance")
         .expect("the uploaded _service must be present");
@@ -8001,8 +8003,8 @@ fn live_list_services_osc_fixture_parses() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload the osc fixture _service on the live instance");
-    let public = live_client(&base);
-    let services = public
+    let reader = live_client_authed(&base);
+    let services = reader
         .list_services(&source_project, &package)
         .expect("list services on the live instance")
         .expect("the uploaded _service must be present");
@@ -8021,9 +8023,9 @@ fn live_list_services_none_without_service_file() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     assert_eq!(
-        public
+        reader
             .list_services(&source_project, &package)
             .expect("list services on the live instance"),
         None
@@ -8039,9 +8041,9 @@ fn live_list_services_missing_package_is_not_found() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     assert_eq!(
-        public
+        reader
             .list_services(&source_project, "no-such-package")
             .unwrap_err()
             .kind(),
@@ -8091,9 +8093,9 @@ fn live_service_state_none_on_fresh_package() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     assert_eq!(
-        public
+        reader
             .service_state(&source_project, &package)
             .expect("read service state on the live instance"),
         None
@@ -8109,9 +8111,9 @@ fn live_service_state_missing_package_is_not_found() {
     let authed = live_client_authed(&base);
     let package = live_package();
     let source_project = create_source_branch(&authed, &package);
-    let public = live_client(&base);
+    let reader = live_client_authed(&base);
     assert_eq!(
-        public
+        reader
             .service_state(&source_project, "no-such-package")
             .unwrap_err()
             .kind(),
@@ -9639,7 +9641,8 @@ fn live_working_copy_checkout_edit_commit_update() {
     assert_eq!(entries[0].code, working_copy::StatusCode::Modified);
     let report = working_copy::commit(
         &mut wc,
-        &client,
+        Some(&client),
+        &base,
         &Config::default(),
         "Update to version 2",
         ServiceSkips::none(),
@@ -9680,7 +9683,8 @@ fn live_working_copy_checkout_edit_commit_update() {
         .expect("upload the v3 spec to the live instance");
     let update = working_copy::update(
         &mut wc,
-        &client,
+        Some(&client),
+        &base,
         None,
         None,
         &DryRun::new(false),
@@ -9705,7 +9709,7 @@ fn live_working_copy_checkout_edit_commit_update() {
 }
 
 /// Checkout by source md5 records the numeric revision: the live
-/// directory listing echoes the md5 as `rev`, and the public
+/// directory listing echoes the md5 as `rev`, and the authenticated
 /// `_history` read resolves it — the checkout is clean afterwards.
 #[test]
 fn live_working_copy_checkout_by_md5_records_the_numeric_revision() {
@@ -9819,7 +9823,8 @@ fn live_working_copy_submit_files_a_request() {
         .expect("stage the edit");
     working_copy::commit(
         &mut wc,
-        &client,
+        Some(&client),
+        &base,
         &Config::default(),
         "Update to version 2",
         ServiceSkips::none(),
@@ -9904,7 +9909,8 @@ fn live_pull_request_submit_cli_files_a_request() {
         .expect("stage the edit");
     working_copy::commit(
         &mut wc,
-        &client,
+        Some(&client),
+        &base,
         &Config::default(),
         "Update to version 2",
         ServiceSkips::none(),
@@ -10197,20 +10203,19 @@ fn live_working_copy_diff_shows_the_link_target_content_diff() {
     let link_section = out.split("Link diff").nth(1).expect("the link section");
     assert!(link_section.contains(staged_notes), "diff: {out}");
     assert!(!link_section.contains(link_notes), "diff: {out}");
-    // The link-target read is a public listing plus public
-    // downloads: the same section comes back with no credentials.
-    let public = live_client(&base);
-    let (public_out, public_note) = working_copy::diff(&wc, Some(&public))
-        .expect("diff the linked checkout without credentials");
+    // The link section repeats identically through the authenticated
+    // client: the same section comes back on a second diff.
+    let (again_out, again_note) =
+        working_copy::diff(&wc, Some(&client)).expect("diff the linked checkout again");
     assert!(
-        public_note.is_none(),
-        "the public link read has no skip note: {public_note:?}"
+        again_note.is_none(),
+        "the link read has no skip note: {again_note:?}"
     );
     assert!(
-        public_out.contains(&format!(
+        again_out.contains(&format!(
             "Link diff ({source_project}/{package} at {source_srcmd5}):"
         )),
-        "diff: {public_out}"
+        "diff: {again_out}"
     );
 }
 

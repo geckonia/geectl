@@ -25,10 +25,10 @@
 //!
 //! Credentials resolve once per call: a half-configured,
 //! conflicting, or malformed set fails fast with a configuration
-//! error before any work, and a call that discards its credentials
-//! resolves to none when nothing is configured for any scope at
-//! all — a dry-run act plans without them, while an operation that
-//! needs credentials fails closed without them.
+//! error before any work, and a dry-run act resolves its arm's
+//! credentials like a live act and fails closed without them; only
+//! the documented optional arms (search arms, merge forward
+//! preflight) degrade, naming the gap in the plan.
 //!
 //! Coordinate header (design rule 1): every text rendering opens
 //! with one header line echoing the query coordinates — the
@@ -593,14 +593,15 @@ pub fn run_pull_request_output(
     let mut exit_code = 0u8;
     let (payload, text) = match command {
         PullRequestCommand::Show { reference } => {
-            // The handle is parsed before any credential
-            // resolution, so an invalid handle fails as
-            // InvalidInput whether or not credentials are
-            // configured (the request group's search arm validates
-            // its filters this way).
+            // Credentials resolve first: with neither arm
+            // configured the call fails closed before the handle
+            // parses, and an invalid handle fails as InvalidInput
+            // only once credentials resolve; the arm's client
+            // resolves before the read runs.
+            crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
-                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
                     // The target-revision diagnostics live on the
                     // uniform client's debug sink, so the show path
                     // wires the CLI sink through — a client built
@@ -611,33 +612,32 @@ pub fn run_pull_request_output(
                     )
                 }),
                 PullRequestRef::Gitea { .. } => {
-                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
                         show_with(&PullRequestClient::new(None, Some(gitea)), &reference)
                     })
                 }
             }
         }
         PullRequestCommand::Diff { reference, xml } => {
-            // The handle is parsed before any credential
-            // resolution, so an invalid handle fails as
-            // InvalidInput whether or not credentials are
-            // configured; the --xml refusal on a Gitea ref is
-            // decided the same way.
+            // Credentials resolve first: with neither arm
+            // configured the call fails closed before the handle
+            // parses, and an invalid handle fails as InvalidInput
+            // only once credentials resolve; the arm's client
+            // resolves before the --xml refusal or the read runs.
+            crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
             let reference: PullRequestRef = reference.parse()?;
-            if xml {
-                if let PullRequestRef::Gitea { .. } = &reference {
-                    return Err(GeectlError::new(
-                        ErrorKind::UnsupportedFlagForBackend,
-                        "--xml does not apply to a Gitea pull request: a Gitea pull request has no request XML",
-                    ));
-                }
-            }
             match &reference {
-                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
                     diff_with(&PullRequestClient::new(Some(obs), None), &reference, xml)
                 }),
                 PullRequestRef::Gitea { .. } => {
-                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
+                        if xml {
+                            return Err(GeectlError::new(
+                                ErrorKind::UnsupportedFlagForBackend,
+                                "--xml does not apply to a Gitea pull request: a Gitea pull request has no request XML",
+                            ));
+                        }
                         diff_with(&PullRequestClient::new(None, Some(gitea)), &reference, xml)
                     })
                 }
@@ -666,10 +666,11 @@ pub fn run_pull_request_output(
             },
         ),
         PullRequestCommand::Comment(args) => {
+            crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, live, instance, |obs| {
+                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let comment =
                         client.comment(&reference, &args.body, args.parent.as_deref(), &dry_run)?;
@@ -679,7 +680,7 @@ pub fn run_pull_request_output(
                     ))
                 }),
                 PullRequestRef::Gitea { .. } => {
-                    crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
                         let client = PullRequestClient::new(None, Some(gitea));
                         let comment = client.comment(
                             &reference,
@@ -696,21 +697,20 @@ pub fn run_pull_request_output(
             }
         }
         PullRequestCommand::Edit(args) => {
-            // The OBS ref is refused before any credential
-            // resolution, so the refusal is reachable without
-            // credentials — the library refuses again, as
-            // enforcement.
-            let reference: PullRequestRef = args.reference.parse()?;
-            if let PullRequestRef::Obs(id) = &reference {
-                return Err(GeectlError::new(
-                    ErrorKind::UnsupportedFlagForBackend,
-                    format!(
-                        "edit changes the title and body of a Gitea pull request; {id} is an OBS submit request"
-                    ),
-                ));
-            }
+            // The handle parses after the Gitea client resolves;
+            // the OBS ref is refused inside the closure — the
+            // library refuses again, as enforcement.
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+            crate::cli_arms::with_gitea(debug, instance, |gitea| {
+                let reference: PullRequestRef = args.reference.parse()?;
+                if let PullRequestRef::Obs(id) = &reference {
+                    return Err(GeectlError::new(
+                        ErrorKind::UnsupportedFlagForBackend,
+                        format!(
+                            "edit changes the title and body of a Gitea pull request; {id} is an OBS submit request"
+                        ),
+                    ));
+                }
                 let client = PullRequestClient::new(None, Some(gitea));
                 let pr = client.edit(
                     &reference,
@@ -725,9 +725,10 @@ pub fn run_pull_request_output(
             })
         }
         PullRequestCommand::Comments { reference } => {
+            crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
             let reference: PullRequestRef = reference.parse()?;
             match &reference {
-                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, true, instance, |obs| {
+                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let comments = client.comments(&reference)?;
                     Ok((
@@ -736,7 +737,7 @@ pub fn run_pull_request_output(
                     ))
                 }),
                 PullRequestRef::Gitea { .. } => {
-                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
                         let client = PullRequestClient::new(None, Some(gitea));
                         let comments = client.comments(&reference)?;
                         Ok((
@@ -747,38 +748,31 @@ pub fn run_pull_request_output(
                 }
             }
         }
-        PullRequestCommand::PrBuildStatus(args) => {
+        PullRequestCommand::PrBuildStatus(args) => with_both(debug, instance, |obs, gitea| {
             let reference: PullRequestRef = args.reference.parse()?;
             refuse_obs_ref(&reference, "pr-build-status")?;
-            with_both(debug, instance, |obs, gitea| {
-                let client = PullRequestClient::new(Some(obs), Some(gitea));
-                let status = client.build_status(
-                    &reference,
-                    &VerdictScope::default(),
-                    args.deadline_secs,
-                )?;
-                Ok((
-                    build_status_payload(&reference, &status)?,
-                    build_status_text(&reference, &status),
-                ))
-            })
-        }
-        PullRequestCommand::PrStaging { reference } => {
+            let client = PullRequestClient::new(Some(obs), Some(gitea));
+            let status =
+                client.build_status(&reference, &VerdictScope::default(), args.deadline_secs)?;
+            Ok((
+                build_status_payload(&reference, &status)?,
+                build_status_text(&reference, &status),
+            ))
+        }),
+        PullRequestCommand::PrStaging { reference } => with_both(debug, instance, |obs, gitea| {
             let reference: PullRequestRef = reference.parse()?;
             refuse_obs_ref(&reference, "pr-staging")?;
-            with_both(debug, instance, |obs, gitea| {
-                let client = PullRequestClient::new(Some(obs), Some(gitea));
-                let staging = client.staging(&reference)?;
-                Ok((
-                    staging_payload(&reference, &staging)?,
-                    staging_text(&reference, &staging),
-                ))
-            })
-        }
+            let client = PullRequestClient::new(Some(obs), Some(gitea));
+            let staging = client.staging(&reference)?;
+            Ok((
+                staging_payload(&reference, &staging)?,
+                staging_text(&reference, &staging),
+            ))
+        }),
         PullRequestCommand::Validate { reference } => {
-            let reference: PullRequestRef = reference.parse()?;
-            refuse_obs_ref(&reference, "validate")?;
             with_gitea_try_obs(debug, instance, |obs, gitea| {
+                let reference: PullRequestRef = reference.parse()?;
+                refuse_obs_ref(&reference, "validate")?;
                 let client = PullRequestClient::new(obs, Some(gitea));
                 let validation = client.validate_gitea(&reference)?;
                 exit_code = validate_exit_code(validation.verdict);
@@ -789,10 +783,11 @@ pub fn run_pull_request_output(
             })
         }
         PullRequestCommand::RequestReview(args) => {
+            crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, live, instance, |obs| {
+                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let outcome = client.request_review(
                         &reference,
@@ -806,7 +801,7 @@ pub fn run_pull_request_output(
                     ))
                 }),
                 PullRequestRef::Gitea { .. } => {
-                    crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
                         let client = PullRequestClient::new(None, Some(gitea));
                         let outcome = client.request_review(
                             &reference,
@@ -823,10 +818,11 @@ pub fn run_pull_request_output(
             }
         }
         PullRequestCommand::CancelReviewRequest(args) => {
+            crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
             let reference: PullRequestRef = args.reference.parse()?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             match &reference {
-                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, live, instance, |obs| {
+                PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
                     let client = PullRequestClient::new(Some(obs), None);
                     let cancelled = client.cancel_review_request(
                         &reference,
@@ -841,7 +837,7 @@ pub fn run_pull_request_output(
                     ))
                 }),
                 PullRequestRef::Gitea { .. } => {
-                    crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
                         let client = PullRequestClient::new(None, Some(gitea));
                         let cancelled = client.cancel_review_request(
                             &reference,
@@ -859,50 +855,15 @@ pub fn run_pull_request_output(
             }
         }
         PullRequestCommand::Merge(args) => {
-            let method = match &args.method {
-                Some(method) => Some(method.parse::<GiteaMergeMethod>()?),
-                None => None,
-            };
             let message = args.message.as_deref();
             let forward_message = args.forward_message.as_deref();
-            // Backend-only options are refused before any
-            // credential resolution, so the refusal is reachable
-            // without credentials — the library refuses again, as
-            // enforcement. `review_target` validates the same way.
+            // Credentials resolve first: the any-arm check fails
+            // closed before the handle parses. Each merge leaf
+            // resolves its clients first, then refuses its
+            // backend-only options — the library refuses again, as
+            // enforcement.
+            crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
             let reference: PullRequestRef = args.reference.parse()?;
-            match &reference {
-                PullRequestRef::Obs(_) => {
-                    if let Some(method) = method {
-                        return Err(GeectlError::new(
-                            ErrorKind::UnsupportedFlagForBackend,
-                            format!(
-                                "--method {} does not apply to an OBS submit request: OBS has no merge style",
-                                method.as_str()
-                            ),
-                        ));
-                    }
-                    if args.no_forward {
-                        return Err(GeectlError::new(
-                            ErrorKind::UnsupportedFlagForBackend,
-                            "--no-forward does not apply to an OBS submit request: the merge always forwards after accepting",
-                        ));
-                    }
-                    if args.scmsync_base.is_some() {
-                        return Err(GeectlError::new(
-                            ErrorKind::UnsupportedFlagForBackend,
-                            "--scmsync-base does not apply to an OBS submit request: it belongs to a Gitea pull request",
-                        ));
-                    }
-                }
-                PullRequestRef::Gitea { .. } => {
-                    if args.force {
-                        return Err(GeectlError::new(
-                            ErrorKind::UnsupportedFlagForBackend,
-                            "--force does not apply to a Gitea pull request: the merge API takes no force flag",
-                        ));
-                    }
-                }
-            }
             // The OBS arm merges with the accept-coupled forward:
             // the merge accepts and forwards after accepting, and
             // a refused forward is reported with the accepted
@@ -915,7 +876,10 @@ pub fn run_pull_request_output(
                     debug,
                     *id,
                     message,
+                    args.method.as_deref(),
                     args.force,
+                    args.no_forward,
+                    args.scmsync_base.as_deref(),
                     forward_message,
                     &args.allow_missing_factory_dep,
                     live,
@@ -925,7 +889,8 @@ pub fn run_pull_request_output(
                     debug,
                     &args.reference,
                     message,
-                    method,
+                    args.method.as_deref(),
+                    args.force,
                     args.no_forward,
                     args.scmsync_base.as_deref(),
                     forward_message,
@@ -974,37 +939,20 @@ pub fn run_pull_request_output(
         PullRequestCommand::Submit(args) => submit(args, debug, live, instance),
         PullRequestCommand::Cleanup => cleanup(debug, live, instance),
         PullRequestCommand::Search(args) => {
-            // The filters are parsed and validated before any
-            // credential resolution, like the handle above.
+            // The backend parses to route to the arm; the rest of
+            // the query validates after the arm's client resolves
+            // for a scoped search. The unscoped search builds the
+            // query after the arms are tried: each arm is optional
+            // there, and with neither arm the library fails closed.
             let backend = match &args.backend {
                 Some(backend) => Some(backend.parse::<PullRequestBackend>()?),
                 None => None,
             };
-            let mut states = Vec::new();
-            for state in &args.state {
-                states.push(state.parse::<PullRequestStatus>()?);
-            }
-            let repo = match &args.repo {
-                Some(repo) => Some(parse_gitea_repo(repo)?),
-                None => None,
-            };
-            let query = PullRequestSearch {
-                backend,
-                states,
-                creator: args.creator.clone(),
-                reviewer: args.reviewer.clone(),
-                repo,
-            };
             let reviewer_groups = &args.reviewer_group;
-            // The group values validate here, before any
-            // credential resolution, so an invalid group gets
-            // the same diagnostic with or without credentials —
-            // as `request search` validates its filters.
-            query.validate_with_reviewer_groups(reviewer_groups)?;
-            let coordinates = search_args_coordinates(&args, reviewer_groups);
-            match query.backend {
+            match backend {
                 Some(PullRequestBackend::Obs) => {
-                    crate::cli_arms::with_obs(debug, true, instance, |obs| {
+                    crate::cli_arms::with_obs(debug, instance, |obs| {
+                        let (query, coordinates) = search_query(&args)?;
                         search_with(
                             &PullRequestClient::new(Some(obs), None),
                             &query,
@@ -1014,7 +962,8 @@ pub fn run_pull_request_output(
                     })
                 }
                 Some(PullRequestBackend::Gitea) => {
-                    crate::cli_arms::with_gitea(debug, true, instance, |gitea| {
+                    crate::cli_arms::with_gitea(debug, instance, |gitea| {
+                        let (query, coordinates) = search_query(&args)?;
                         search_with(
                             &PullRequestClient::new(None, Some(gitea)),
                             &query,
@@ -1036,6 +985,25 @@ pub fn run_pull_request_output(
                     let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
                     let obs = crate::cli_arms::try_obs_client(&obs_http, debug, instance)?;
                     let gitea = crate::cli_arms::try_gitea_client(&gitea_http, debug, instance)?;
+                    // The gate fails when neither arm has
+                    // credentials: the search cannot run at all,
+                    // so it fails closed before the query
+                    // validates — as a scoped search without its
+                    // arm does.
+                    if obs.is_none() && gitea.is_none() {
+                        return Err(GeectlError::new(
+                            ErrorKind::MissingCredentials,
+                            format!(
+                                "cannot read an OBS pull request without OBS credentials {}",
+                                crate::auth::OBS_CREDENTIALS_HINT
+                            ),
+                        ));
+                    }
+                    // The query builds after the arms are tried:
+                    // a bad flag fails as InvalidInput once the
+                    // arms resolve, and as MissingCredentials
+                    // when neither arm has credentials.
+                    let (query, coordinates) = search_query(&args)?;
                     search_with(
                         &PullRequestClient::new(obs.as_ref(), gitea.as_ref()),
                         &query,
@@ -1051,6 +1019,37 @@ pub fn run_pull_request_output(
         text,
         exit_code,
     })
+}
+
+/// The search query from the flags: the backend, states,
+/// creator, reviewer and repo parse, and the reviewer groups
+/// validate. A scoped search calls this after its arm's client
+/// resolves; the unscoped search calls it after the arms are
+/// tried.
+fn search_query(args: &SearchArgs) -> Result<(PullRequestSearch, String), GeectlError> {
+    let backend = match &args.backend {
+        Some(backend) => Some(backend.parse::<PullRequestBackend>()?),
+        None => None,
+    };
+    let mut states = Vec::new();
+    for state in &args.state {
+        states.push(state.parse::<PullRequestStatus>()?);
+    }
+    let repo = match &args.repo {
+        Some(repo) => Some(parse_gitea_repo(repo)?),
+        None => None,
+    };
+    let query = PullRequestSearch {
+        backend,
+        states,
+        creator: args.creator.clone(),
+        reviewer: args.reviewer.clone(),
+        repo,
+    };
+    let reviewer_groups = &args.reviewer_group;
+    query.validate_with_reviewer_groups(reviewer_groups)?;
+    let coordinates = search_args_coordinates(args, reviewer_groups);
+    Ok((query, coordinates))
 }
 
 /// The OBS client for a Gitea merge's forward, or `None` when
@@ -1077,9 +1076,8 @@ fn merge_obs_client<'a>(
     ))
 }
 
-/// Refuse an OBS handle for a Gitea-only staging read before
-/// any credential resolution, so the refusal is reachable
-/// without credentials — the library refuses again, as
+/// Refuse an OBS handle for a Gitea-only staging read after
+/// the clients resolve — the library refuses again, as
 /// enforcement.
 fn refuse_obs_ref(reference: &PullRequestRef, verb: &str) -> Result<(), GeectlError> {
     if let PullRequestRef::Obs(id) = reference {
@@ -1100,8 +1098,8 @@ fn with_both<T>(
     f: impl FnOnce(&ObsClient, &GiteaClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let obs = crate::cli_arms::obs_client_from(&http, debug, false, instance)?;
-    let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, true)?;
+    let obs = crate::cli_arms::obs_client_from(&http, debug, instance)?;
+    let gitea = crate::cli_gitea::gitea_client(&http, debug, instance)?;
     f(&obs, &gitea)
 }
 
@@ -1119,7 +1117,7 @@ fn with_gitea_try_obs<T>(
     f: impl FnOnce(Option<&ObsClient>, &GiteaClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let gitea = crate::cli_gitea::gitea_client(&http, debug, instance, true)?;
+    let gitea = crate::cli_gitea::gitea_client(&http, debug, instance)?;
     let obs = crate::cli_arms::try_obs_client_optional(&http, debug, instance)?;
     f(obs.as_ref(), &gitea)
 }
@@ -1128,10 +1126,9 @@ fn with_gitea_try_obs<T>(
 /// directory. The checkout opens first (a local read, no
 /// credentials), and the filing goes through the library's
 /// `submit_from_checkout`, which resolves the arm from the
-/// checkout backend. The flags are validated before any
-/// credential resolution — like the other arms validate their
-/// handles and targets first — by building the target once
-/// here; the library rebuilds it when it files.
+/// checkout backend. The clients resolve before any flag
+/// validation — the target is built once here after the gate;
+/// the library rebuilds it when it files.
 /// `--instance` selects the account on both arms: the OBS instance
 /// on the OBS arm, the Gitea token on the Gitea arm; the Gitea host
 /// stays the configured one.
@@ -1150,7 +1147,7 @@ fn submit(
     // the checkout supplies the rest, and a directory without a
     // geectl checkout record is refused as before.
     if submit_has_complete_git_flags(&filing) {
-        return submit_git_from_flags(&filing, debug, live, instance, &dry_run);
+        return submit_git_from_flags(&filing, debug, instance, &dry_run);
     }
     let wc = if live {
         working_copy::open(&current_dir()?)
@@ -1159,46 +1156,46 @@ fn submit(
     }?;
     match wc.backend {
         Backend::Obs => {
-            // The flags are validated before any credential
-            // resolution, so an invalid flag fails as InvalidInput
-            // without credentials and without a network read. The
-            // target is rebuilt inside `submit_from_checkout`;
-            // this call only validates.
-            let _ = crate::pull_request::obs_submit_target(&wc, &filing)?;
-            // The freshness check's expected head resolves lazily,
-            // live-only, after the source is found git-backed (meta
-            // `<scmsync>` or `_scmsync.obsinfo` fallback): a dry-run
-            // plan reads nothing, so no resolver is wired there;
-            // live, the filing path resolves the head through the
-            // resolver, so a malformed `gitea_url` / instance config
-            // never fails an OBS-native filing that never reaches
-            // Gitea.
-            let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            let resolve_scm_head =
-                GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
-            // The filing path verifies the devel record for every
-            // target — Factory or devel — against the Factory package
-            // meta, so a dry-run plan needs credentials like a live
-            // filing does: the credential-less plan exception no longer
-            // applies to any filing.
-            // The OBS arm's warnings read the target package's pull
-            // requests too, so it runs with a Gitea client when one
-            // builds (token, else planning client). A client that
-            // does not build leaves the Gitea part off rather than
-            // failing an OBS-native filing — the build error rides
-            // the client, so the skipped part names the cause in
-            // the JSON and the text, and in dry-run on the plan.
-            let (gitea, gitea_error) =
-                match crate::cli_gitea::gitea_client(&gitea_http, debug, instance, false) {
-                    Ok(client) => (Some(client), None),
-                    Err(err) => {
-                        debug.emit(&format!(
-                            "decision: no Gitea client for the open-submission warnings: {err}"
-                        ));
-                        (None, Some(err))
-                    }
-                };
-            crate::cli_arms::with_obs(debug, true, instance, |obs| {
+            crate::cli_arms::with_obs(debug, instance, |obs| {
+                // The flags are validated after the client
+                // resolves, so an invalid flag fails as InvalidInput
+                // once credentials resolve and without a network
+                // read. The target is rebuilt inside
+                // `submit_from_checkout`; this call only validates.
+                let _ = crate::pull_request::obs_submit_target(&wc, &filing)?;
+                // The freshness check's expected head resolves
+                // lazily, live-only, after the source is found
+                // git-backed (meta `<scmsync>` or
+                // `_scmsync.obsinfo` fallback): a dry-run plan
+                // reads nothing, so no resolver is wired there;
+                // live, the filing path resolves the head through
+                // the resolver, so a malformed `gitea_url` /
+                // instance config never fails an OBS-native filing
+                // that never reaches Gitea.
+                let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+                let resolve_scm_head =
+                    GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
+                // The filing path verifies the devel record for every
+                // target — Factory or devel — against the Factory package
+                // meta, so a dry-run plan needs credentials like a live
+                // filing does: the plan never builds without them.
+                // The OBS arm's warnings read the target package's pull
+                // requests too, so it runs with a Gitea client when one
+                // builds (token, else no client). A client that
+                // does not build leaves the Gitea part off rather than
+                // failing an OBS-native filing — the build error rides
+                // the client, so the skipped part names the cause in
+                // the JSON and the text, and in dry-run on the plan.
+                let (gitea, gitea_error) =
+                    match crate::cli_gitea::gitea_client(&gitea_http, debug, instance) {
+                        Ok(client) => (Some(client), None),
+                        Err(err) => {
+                            debug.emit(&format!(
+                                "decision: no Gitea client for the open-submission warnings: {err}"
+                            ));
+                            (None, Some(err))
+                        }
+                    };
                 // The source-vs-base validator registry: the
                 // built-ins run on every OBS-arm filing, live and
                 // dry-run alike.
@@ -1230,39 +1227,35 @@ fn submit(
         }
         Backend::Git => {
             let (base, instances) = gitea_instance()?;
-            // The base validates before any credential is resolved:
-            // a configured base with a path is the base's own error,
-            // not a misleading "no token configured".
-            validate_gitea_base(&base)?;
-            // The flags are validated before any credential
-            // resolution, as on the OBS arm: the target build's
-            // first phase validates the flags and the origin host
-            // against the base. The parts are rebuilt inside
-            // `submit_from_checkout`; this call only validates.
-            let _ = crate::pull_request::git_submit_parts(Some(&wc), &filing, &base)?;
             // The token is resolved once, alias-aware, and shared
             // by the API client and the pre-filing fetch, so the
             // two can never disagree (a plain-vars client against
             // an alias-vars fetch, or the reverse). The fetch runs
             // only live; in dry-run the token serves the client
-            // alone, and with none configured the plan builds the
-            // planning client instead — the same rule as the OBS
-            // arm's dry-run plan, which prints without
-            // credentials. A half-configured or malformed token
-            // fails here, in dry-run too.
-            let token = gitea_token_for(&base, &instances, instance, live)?;
+            // alone. A missing token fails closed before any
+            // backend is contacted, in dry-run as in live runs; a
+            // half-configured or malformed token fails here, in
+            // dry-run too. The base and the flags validate after
+            // it: auth precedes validation, in both modes.
+            let token = gitea_token_for(&base, &instances, instance)?;
             let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            let gitea = match &token {
-                Some(token) => GiteaClient::with_base(
-                    &http,
-                    &base,
-                    Credentials::Bearer {
-                        token: token.clone(),
-                    },
-                ),
-                None => GiteaClient::with_base_planning(&http, &base),
-            }?
+            let gitea = GiteaClient::with_base(
+                &http,
+                &base,
+                Credentials::Bearer {
+                    token: token.clone(),
+                },
+            )?
             .with_debug(debug.clone());
+            // The base validates after the token: a configured
+            // base with a path is the base's own error. The flags
+            // validate after it too, as on the OBS arm: the target
+            // build's first phase validates the flags and the
+            // origin host against the base. The parts are rebuilt
+            // inside `submit_from_checkout`; this call only
+            // validates.
+            validate_gitea_base(&base)?;
+            let _ = crate::pull_request::git_submit_parts(Some(&wc), &filing, &base)?;
             // The SSH key rides along when one is configured, so
             // a submit from an SSH-origin checkout authenticates
             // with it; a misconfigured key fails closed here, like
@@ -1277,7 +1270,7 @@ fn submit(
             let outcome = client.submit_from_checkout(
                 &wc,
                 &filing,
-                token.as_deref(),
+                Some(token.as_str()),
                 ssh_key.as_deref(),
                 &dry_run,
             )?;
@@ -1313,47 +1306,40 @@ fn submit_has_complete_git_flags(filing: &SubmitFiling) -> bool {
 /// or filed like the checkout path's Git arm but without the
 /// checkout — no origin fetch, no SSH key (nothing fetches),
 /// and no submitted-PR record (there is no checkout record to
-/// write it to). The flags are validated before any credential
-/// resolution, as on the checkout path.
+/// write it to). The token resolves before the flags validate,
+/// as on the checkout path.
 fn submit_git_from_flags(
     filing: &SubmitFiling,
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
     dry_run: &DryRun,
 ) -> Result<(Value, String), GeectlError> {
     let (base, instances) = gitea_instance()?;
-    // The base validates before any credential is resolved:
-    // a configured base with a path is the base's own error,
-    // not a misleading "no token configured".
-    validate_gitea_base(&base)?;
-    // The flags are validated before any credential resolution,
-    // as on the checkout path: the target build's first phase
-    // validates the flags and the origin host against the base.
-    // The parts are rebuilt inside `submit_git_from_flags`;
-    // this call only validates — including the bare-head refusal,
-    // so a live filing with a bare head and no token reports the
-    // bare head, not the missing token.
-    let _ = crate::pull_request::git_submit_parts(None, filing, &base)?;
-    // The token serves the client alone: there is no fetch, so
-    // no SSH key rides along. In dry-run, with none configured,
-    // the plan builds the planning client instead — the same
-    // rule as the checkout path's dry-run plan, which prints
-    // without credentials. A half-configured or malformed token
-    // fails here, in dry-run too.
-    let token = gitea_token_for(&base, &instances, instance, live)?;
+    // The token resolves before any flag validation: auth
+    // precedes validation, in both modes. The token serves the
+    // client alone: there is no fetch, so no SSH key rides
+    // along. A missing token fails closed before any backend is
+    // contacted, in dry-run as in live runs; a half-configured
+    // or malformed token fails here, in dry-run too.
+    let token = gitea_token_for(&base, &instances, instance)?;
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let gitea = match &token {
-        Some(token) => GiteaClient::with_base(
-            &http,
-            &base,
-            Credentials::Bearer {
-                token: token.clone(),
-            },
-        ),
-        None => GiteaClient::with_base_planning(&http, &base),
-    }?
+    let gitea = GiteaClient::with_base(
+        &http,
+        &base,
+        Credentials::Bearer {
+            token: token.clone(),
+        },
+    )?
     .with_debug(debug.clone());
+    // The base and the flags validate after the token: a
+    // configured base with a path is the base's own error, and
+    // the target build's first phase validates the flags and
+    // the origin host against the base. The parts are rebuilt
+    // inside `submit_git_from_flags`; this call only validates
+    // — including the bare-head refusal, so a live filing with
+    // a bare head and a token reports the bare head.
+    validate_gitea_base(&base)?;
+    let _ = crate::pull_request::git_submit_parts(None, filing, &base)?;
     let client = PullRequestClient::new(None, Some(&gitea)).with_debug(debug.clone());
     let outcome = client.submit_git_from_flags(filing, dry_run)?;
     Ok((
@@ -1408,9 +1394,10 @@ fn current_dir() -> Result<std::path::PathBuf, GeectlError> {
 
 /// The configured Gitea instance URL and the config file's
 /// `[instances]` table, for the alias-aware token resolution.
-/// Config only — no credentials are read here, so the target build
-/// (flag validation, origin-host check) can run before any
-/// credential resolution. The base is the effective Gitea URL, not
+/// Config only — no credentials are read here. The token
+/// resolution that follows reads the flagged alias's variables;
+/// the target build (flag validation, origin-host check) runs
+/// after it. The base is the effective Gitea URL, not
 /// the flagged alias's URL: the submit arm is dual-backend like
 /// the working-copy leaves — the alias URL names the OBS host,
 /// while the checkout's origin lives on the Gitea host — so the
@@ -1433,39 +1420,28 @@ fn gitea_instance() -> Result<(String, Vec<(String, String)>), GeectlError> {
 /// resolution the submit arm shares between its API client and its
 /// pre-filing fetch.
 /// The Gitea token for the submit: resolved once, alias-aware,
-/// for the API client and the pre-filing fetch. Live, a missing
-/// token fails closed — the fetch authenticates with it. In
-/// dry-run, a missing token resolves to none and the plan builds
-/// the planning client instead; a half-configured or malformed
-/// token fails here, in dry-run too.
+/// for the API client and the pre-filing fetch. A missing token
+/// fails closed before any backend is contacted, in dry-run as in
+/// live runs; a half-configured or malformed token fails here, in
+/// dry-run too.
 fn gitea_token_for(
     base: &str,
     instances: &[(String, String)],
     instance: Option<&str>,
-    live: bool,
-) -> Result<Option<String>, GeectlError> {
-    // The alias is validated before the dry-run gate below: an
-    // unknown alias must fail as unknown-instance even when
-    // nothing is configured — otherwise the gate would match
-    // first and plan anonymously against a typoed alias.
+) -> Result<String, GeectlError> {
+    // The alias is validated before the strict resolution below:
+    // an unknown alias must fail as unknown-instance even when
+    // nothing is configured — otherwise the refusal would match
+    // first and hide the typoed alias.
     if let Some(alias) = instance {
         let _ = crate::auth::url_for_alias(instances, alias)?;
-    }
-    // A dry run with no token configured for any scope resolves
-    // to none before the strict call: the strict call would fail
-    // an aliased plan on the absent alias even though the plan
-    // needs no token at all. Half-set or malformed still fails
-    // fast — only no token configured anywhere resolves to none.
-    if !live && !EnvGiteaAuth::gitea_has_any_token(instances)? {
-        return Ok(None);
     }
     let credentials = match instance {
         Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, instances)?,
         None => EnvGiteaAuth::credentials_for_url(base, base, instances)?,
     };
     match credentials {
-        Credentials::Bearer { token } => Ok(Some(token)),
-        Credentials::None if !live => Ok(None),
+        Credentials::Bearer { token } => Ok(token),
         _ => Err(GeectlError::new(
             ErrorKind::MissingCredentials,
             "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
@@ -1475,9 +1451,9 @@ fn gitea_token_for(
 
 /// The review target for an act: `None` when no target flag
 /// was given (the review asked of the acting user), else the
-/// target the flags name. Built before any credential
-/// resolution, so an invalid flag fails as InvalidInput whether
-/// or not credentials are configured.
+/// target the flags name. Built after the arm's client resolves,
+/// so an invalid flag fails as InvalidInput once credentials
+/// resolve.
 fn review_target(
     user: Option<&str>,
     group: Option<&str>,
@@ -1491,8 +1467,9 @@ fn review_target(
 }
 
 /// One review act (`approve` / `request-changes`) through the
-/// uniform client: the handle and the target are validated before
-/// any credential resolution, like `show`.
+/// uniform client: the any-arm check fails closed before the handle
+/// parses; the target and the --commit refusal validate after the
+/// arm's client resolves.
 #[allow(clippy::too_many_arguments)]
 fn review_act_with(
     args: ReviewActArgs,
@@ -1510,31 +1487,35 @@ fn review_act_with(
         &DryRun,
     ) -> Result<Option<ReviewOpinion>, GeectlError>,
 ) -> Result<(Value, String), GeectlError> {
+    // Credentials resolve first: the any-arm check fails closed
+    // before the handle parses. The --commit refusal and the review
+    // target validate after the arm's client resolves — the library
+    // refuses again, as enforcement.
+    crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
     let reference: PullRequestRef = args.reference.parse()?;
-    // A `--commit` pin is Gitea-only (see
-    // `PullRequestClient::commit_pin_supported`): refuse it on an
-    // OBS ref before any credential resolution, like the merge
-    // leaf refuses its backend-only options — the library refuses
-    // again, as enforcement.
-    if let Some(commit) = args.commit.as_deref() {
-        if !PullRequestClient::commit_pin_supported(&reference) {
-            return Err(GeectlError::new(
-                ErrorKind::UnsupportedFlagForBackend,
-                format!(
-                    "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
-                ),
-            ));
-        }
-    }
-    let target = review_target(
-        args.user.as_deref(),
-        args.group.as_deref(),
-        args.project.as_deref(),
-        args.package.as_deref(),
-    )?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match &reference {
-        PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
+            // A `--commit` pin is Gitea-only (see
+            // `PullRequestClient::commit_pin_supported`): refuse it
+            // on an OBS ref after the client resolves, like the
+            // merge leaf refuses its backend-only options.
+            if let Some(commit) = args.commit.as_deref() {
+                if !PullRequestClient::commit_pin_supported(&reference) {
+                    return Err(GeectlError::new(
+                        ErrorKind::UnsupportedFlagForBackend,
+                        format!(
+                            "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
+                        ),
+                    ));
+                }
+            }
+            let target = review_target(
+                args.user.as_deref(),
+                args.group.as_deref(),
+                args.project.as_deref(),
+                args.package.as_deref(),
+            )?;
             let client = PullRequestClient::new(Some(obs), None);
             let opinion = act(
                 &client,
@@ -1557,31 +1538,45 @@ fn review_act_with(
                 ),
             ))
         }),
-        PullRequestRef::Gitea { .. } => {
-            crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
-                let client = PullRequestClient::new(None, Some(gitea));
-                let opinion = act(
-                    &client,
+        PullRequestRef::Gitea { .. } => crate::cli_arms::with_gitea(debug, instance, |gitea| {
+            if let Some(commit) = args.commit.as_deref() {
+                if !PullRequestClient::commit_pin_supported(&reference) {
+                    return Err(GeectlError::new(
+                        ErrorKind::UnsupportedFlagForBackend,
+                        format!(
+                            "--commit {commit} does not apply to a submit request: OBS reviews are not pinned to a commit"
+                        ),
+                    ));
+                }
+            }
+            let target = review_target(
+                args.user.as_deref(),
+                args.group.as_deref(),
+                args.project.as_deref(),
+                args.package.as_deref(),
+            )?;
+            let client = PullRequestClient::new(None, Some(gitea));
+            let opinion = act(
+                &client,
+                &reference,
+                target.as_ref(),
+                args.message.as_deref(),
+                args.commit.as_deref(),
+                &dry_run,
+            )?;
+            Ok((
+                review_act_payload(&reference, &opinion, args.commit.as_deref(), &dry_run)?,
+                review_act_text(
+                    present,
+                    past,
                     &reference,
-                    target.as_ref(),
+                    &opinion,
                     args.message.as_deref(),
                     args.commit.as_deref(),
                     &dry_run,
-                )?;
-                Ok((
-                    review_act_payload(&reference, &opinion, args.commit.as_deref(), &dry_run)?,
-                    review_act_text(
-                        present,
-                        past,
-                        &reference,
-                        &opinion,
-                        args.message.as_deref(),
-                        args.commit.as_deref(),
-                        &dry_run,
-                    ),
-                ))
-            })
-        }
+                ),
+            ))
+        }),
     }
 }
 
@@ -1651,7 +1646,10 @@ fn merge_obs(
     debug: &Debug,
     id: u64,
     message: Option<&str>,
+    method: Option<&str>,
     force: bool,
+    no_forward: bool,
+    scmsync_base: Option<&str>,
     forward_message: Option<&str>,
     allow_missing_factory_dep: &[String],
     live: bool,
@@ -1659,7 +1657,31 @@ fn merge_obs(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let reference = PullRequestRef::Obs(id);
-    crate::cli_arms::with_obs(debug, live, instance, |obs| {
+    crate::cli_arms::with_obs(debug, instance, |obs| {
+        // Backend-only options refuse after the client resolves:
+        // --method, --no-forward and --scmsync-base belong to a
+        // Gitea pull request — the library refuses again, as
+        // enforcement.
+        if let Some(method) = method {
+            return Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                format!(
+                    "--method {method} does not apply to an OBS submit request: OBS has no merge style"
+                ),
+            ));
+        }
+        if no_forward {
+            return Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                "--no-forward does not apply to an OBS submit request: the merge always forwards after accepting",
+            ));
+        }
+        if scmsync_base.is_some() {
+            return Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                "--scmsync-base does not apply to an OBS submit request: it belongs to a Gitea pull request",
+            ));
+        }
         // The source-vs-base validator registry: the built-ins run
         // on the accept-coupled forward, live and dry-run alike.
         let validators = ValidatorRegistry::new();
@@ -1749,7 +1771,8 @@ fn merge_gitea(
     debug: &Debug,
     reference: &str,
     message: Option<&str>,
-    method: Option<GiteaMergeMethod>,
+    method: Option<&str>,
+    force: bool,
     no_forward: bool,
     scmsync_base: Option<&str>,
     forward_message: Option<&str>,
@@ -1766,7 +1789,21 @@ fn merge_gitea(
     // merge before anything runs.
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let obs = merge_obs_client(&http, debug, instance)?;
-    crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+    crate::cli_arms::with_gitea(debug, instance, |gitea| {
+        // --force refuses after the client resolves: the merge
+        // API takes no force flag — the library refuses again,
+        // as enforcement. The --method parses here too, so a bad
+        // method fails as InvalidInput once credentials resolve.
+        if force {
+            return Err(GeectlError::new(
+                ErrorKind::UnsupportedFlagForBackend,
+                "--force does not apply to a Gitea pull request: the merge API takes no force flag",
+            ));
+        }
+        let method = match method {
+            Some(method) => Some(method.parse::<GiteaMergeMethod>()?),
+            None => None,
+        };
         // The source-vs-base validator registry: the built-ins run
         // on the merge's forward, live and dry-run alike.
         let validators = ValidatorRegistry::new();
@@ -1957,7 +1994,7 @@ fn merge_gitea_cleanup_text(outcomes: &[AcceptCleanupOutcome], dry_run: &DryRun)
 
 /// One pull-request-level act (`merge` / `decline` /
 /// `withdraw` / `reopen`) through the uniform client: the handle
-/// is validated before any credential resolution, like `show`.
+/// parses after the any-arm credential check, like `show`.
 #[allow(clippy::too_many_arguments)]
 fn level_act_with(
     reference: String,
@@ -1969,10 +2006,11 @@ fn level_act_with(
     message: Option<&str>,
     act: impl FnOnce(&PullRequestClient, &PullRequestRef, &DryRun) -> Result<ActOutcome, GeectlError>,
 ) -> Result<(Value, String), GeectlError> {
+    crate::cli_arms::require_any_pull_request_arm(debug, instance)?;
     let reference: PullRequestRef = reference.parse()?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match &reference {
-        PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(_) => crate::cli_arms::with_obs(debug, instance, |obs| {
             let client = PullRequestClient::new(Some(obs), None);
             let outcome = act(&client, &reference, &dry_run)?;
             Ok((
@@ -1980,16 +2018,14 @@ fn level_act_with(
                 level_act_text(present, past, &reference, &outcome, message, &dry_run),
             ))
         }),
-        PullRequestRef::Gitea { .. } => {
-            crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
-                let client = PullRequestClient::new(None, Some(gitea));
-                let outcome = act(&client, &reference, &dry_run)?;
-                Ok((
-                    level_act_payload(&reference, &outcome, &dry_run)?,
-                    level_act_text(present, past, &reference, &outcome, message, &dry_run),
-                ))
-            })
-        }
+        PullRequestRef::Gitea { .. } => crate::cli_arms::with_gitea(debug, instance, |gitea| {
+            let client = PullRequestClient::new(None, Some(gitea));
+            let outcome = act(&client, &reference, &dry_run)?;
+            Ok((
+                level_act_payload(&reference, &outcome, &dry_run)?,
+                level_act_text(present, past, &reference, &outcome, message, &dry_run),
+            ))
+        }),
     }
 }
 
@@ -2215,45 +2251,50 @@ fn cleanup(
         working_copy::open_read(&current_dir()?)
     }?;
     if let Some(id) = working_copy::submitted_request(&wc.root)? {
-        return crate::cli_arms::with_obs(debug, live, instance, |obs| {
+        // The dry-run plan reads the local record and the local
+        // build roots only, with no server read — but the plan
+        // still resolves the client first: auth precedes the plan,
+        // in both modes.
+        return crate::cli_arms::with_obs(debug, instance, |obs| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let effective = config::effective_config(&file_config)?;
-            cleanup_with(obs, &effective.config, &wc, id, &dry_run)
+            cleanup_with(Some(obs), &effective.config, &wc, id, &dry_run)
         });
     }
     let Some(reference) = working_copy::submitted_pull_request(&wc.root)? else {
         return cleanup_result(&wc.project, &wc.package, None, None, &[], false, &dry_run);
     };
     match &reference {
-        PullRequestRef::Obs(id) => crate::cli_arms::with_obs(debug, live, instance, |obs| {
+        PullRequestRef::Obs(id) => crate::cli_arms::with_obs(debug, instance, |obs| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let effective = config::effective_config(&file_config)?;
-            cleanup_with(obs, &effective.config, &wc, *id, &dry_run)
+            cleanup_with(Some(obs), &effective.config, &wc, *id, &dry_run)
         }),
-        PullRequestRef::Gitea { .. } => {
-            crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
-                let path = config::config_path()?;
-                let file_config = config::load_config_at(&path)?;
-                let effective = config::effective_config(&file_config)?;
-                // The wipe is local: the OBS client only supplies the
-                // local-build vertical, so it needs no credentials.
-                let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-                let base = config::obs_base_url(instance, &file_config)?;
-                let obs = ObsClient::with_base(&http, &base)?;
-                let client = PullRequestClient::new(None, Some(gitea));
-                cleanup_with_gitea(&obs, &client, &effective.config, &wc, &reference, &dry_run)
-            })
-        }
+        PullRequestRef::Gitea { .. } => crate::cli_arms::with_gitea(debug, instance, |gitea| {
+            let path = config::config_path()?;
+            let file_config = config::load_config_at(&path)?;
+            let effective = config::effective_config(&file_config)?;
+            // The wipe is local: the local-build vertical
+            // runs without an OBS client, so no OBS client is
+            // built here at all.
+            let client = PullRequestClient::new(None, Some(gitea));
+            cleanup_with_gitea(None, &client, &effective.config, &wc, &reference, &dry_run)
+        }),
     }
 }
 
 /// The cleanup body over an already-built client: the state gate
 /// and the wipe. Separated from `cleanup` so tests can drive it
 /// with a canned request read.
+/// The OBS client is `Some` on the CLI path: the gate resolves it
+/// before the plan runs, even though the plan reads the local
+/// record and the local build roots only, with no server read.
+/// `None` is the test seam for a caller that plans from local
+/// state only.
 fn cleanup_with(
-    obs: &ObsClient,
+    obs: Option<&ObsClient>,
     effective_config: &config::Config,
     wc: &working_copy::WorkingCopy,
     id: u64,
@@ -2286,6 +2327,14 @@ fn cleanup_with(
             dry_run,
         );
     }
+    // Past the dry-run return the client is present: the
+    // caller passes None only for a dry-run plan.
+    let Some(obs) = obs else {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "live cleanup needs the OBS client",
+        ));
+    };
     let request = obs.show_request(&id.to_string())?;
     // The recorded request must be the one filed from this
     // checkout: a stale or hand-edited record pointing at a
@@ -2398,7 +2447,7 @@ fn cleanup_with(
 /// stays. Separated from `cleanup` so tests can drive it with a
 /// canned pull-request read.
 fn cleanup_with_gitea(
-    obs: &ObsClient,
+    obs: Option<&ObsClient>,
     client: &PullRequestClient,
     effective_config: &config::Config,
     wc: &working_copy::WorkingCopy,
@@ -4125,10 +4174,10 @@ mod tests {
 
     #[test]
     fn search_empty_reviewer_group_fails_before_credential_lookup() {
-        // The group values validate in the preflight, so the
-        // diagnostic is the request-search one whether or not
-        // credentials are configured — never a missing-arm
-        // error masking the invalid input.
+        // Auth precedes the query build for a scoped backend, so
+        // with no credentials the gate fails closed (51). The
+        // InvalidInput half is pinned at the CLI by
+        // `pull_request_search_empty_reviewer_group_fails_with_credentials`.
         let args = SearchArgs {
             backend: Some("obs".to_string()),
             state: Vec::new(),
@@ -4144,10 +4193,7 @@ mod tests {
             None,
         )
         .expect_err("an empty reviewer group must fail in the preflight");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("an XPath reviewer group value must not be empty"));
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     fn fixture_opinion() -> ReviewOpinion {
@@ -5212,7 +5258,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, text) = cleanup_with(&client, &cfg, &wc, 1398492, &dry_run).unwrap();
+        let (payload, text) = cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
         assert_eq!(payload["state"], "accepted");
         assert_eq!(payload["recorded"], "obs:1398492");
         assert_eq!(payload["roots"][0]["status"], "wiped");
@@ -5238,7 +5284,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, text) = cleanup_with(&client, &cfg, &wc, 1398492, &dry_run).unwrap();
+        let (payload, text) = cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
         assert_eq!(payload["state"], "review");
         assert_eq!(payload["roots"][0]["status"], "pending");
         assert_eq!(payload["record_cleared"], false);
@@ -5268,7 +5314,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err = cleanup_with(&client, &cfg, &wc, 1398492, &dry_run).unwrap_err();
+        let err = cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("not filed from home:alice/foo"));
         assert!(root.join("stale-output").exists());
@@ -5292,7 +5338,7 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(true);
-        let (payload, text) = cleanup_with(&client, &cfg, &wc, 1398492, &dry_run).unwrap();
+        let (payload, text) = cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap();
         assert_eq!(payload["state"], serde_json::Value::Null);
         assert_eq!(payload["roots"][0]["status"], "planned");
         assert_eq!(payload["dry_run"], true);
@@ -5404,7 +5450,7 @@ mod tests {
         };
         let dry_run = DryRun::new(false);
         let (payload, text) =
-            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
         assert_eq!(payload["state"], "merged");
         assert_eq!(payload["recorded"], "gitea:openSUSE/geectl#122");
         assert_eq!(payload["roots"][0]["status"], "wiped");
@@ -5458,7 +5504,7 @@ mod tests {
         };
         let dry_run = DryRun::new(false);
         let (payload, _) =
-            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
         assert_eq!(payload["roots"][0]["status"], "wiped");
         assert!(!root.join("stale-output").exists());
     }
@@ -5499,7 +5545,7 @@ mod tests {
         };
         let dry_run = DryRun::new(false);
         let (payload, _) =
-            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
         assert_eq!(payload["roots"][0]["status"], "wiped");
         assert_eq!(payload["record_cleared"], true);
         assert!(!root.join("stale-output").exists());
@@ -5541,7 +5587,7 @@ mod tests {
         };
         let dry_run = DryRun::new(false);
         let (payload, text) =
-            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
         assert_eq!(payload["state"], "open");
         assert_eq!(payload["roots"][0]["status"], "pending");
         assert_eq!(payload["record_cleared"], false);
@@ -5590,7 +5636,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err =
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("not filed from home:alice/foo"));
         assert!(root.join("stale-output").exists());
@@ -5637,7 +5684,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err =
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("not filed from home:alice/foo"));
         assert!(root.join("stale-output").exists());
@@ -5679,7 +5727,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err =
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err
             .to_string()
@@ -5716,7 +5765,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err =
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err
             .to_string()
@@ -5760,7 +5810,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err =
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("filed on another Gitea instance"));
         assert!(root.join("stale-output").exists());
@@ -5809,7 +5860,8 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err = cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err =
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("no source repo on the server"));
         assert!(root.join("stale-output").exists());
@@ -5848,7 +5900,7 @@ mod tests {
         };
         let dry_run = DryRun::new(true);
         let (payload, text) =
-            cleanup_with_gitea(&obs, &client, &cfg, &wc, &reference, &dry_run).unwrap();
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
         assert_eq!(payload["state"], serde_json::Value::Null);
         assert_eq!(payload["roots"][0]["status"], "planned");
         assert_eq!(payload["dry_run"], true);

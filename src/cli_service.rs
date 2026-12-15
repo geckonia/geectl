@@ -97,11 +97,7 @@ pub fn run_service(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let plan = match &command {
-        ServiceCommand::List { .. } | ServiceCommand::State { .. } => false,
-        ServiceCommand::Trigger { .. } => !live,
-    };
-    let client = obs_client(&http, debug, plan, instance)?;
+    let client = obs_client(&http, debug, instance)?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     match command {
         ServiceCommand::List { project, package } => {
@@ -174,24 +170,18 @@ pub fn run_service(
 
 /// An `ObsClient` for the effective OBS base (config file / env /
 /// default) with the environment OBS credentials for that URL,
-/// reporting on the debug channel. Credentials resolve through the
-/// shared absent-vs-misconfigured gate
-/// (`cli_arms::resolve_obs_for_plan`): a call that discards its
-/// credentials (`plan` — a dry-run trigger) with nothing configured
-/// for any scope at all resolves to `None`. The List and State reads
-/// always resolve strictly. A flagged instance stays strict whenever
-/// anything is configured anywhere, and a live call always resolves
-/// strictly — a half-configured pair fails fast here, even for the
-/// reads, and with `--instance`, a missing credential for the flagged
-/// instance fails fast here too. The operations fail closed themselves
-/// when they need credentials.
+/// reporting on the debug channel. Credentials resolve strictly
+/// through the shared resolver (`cli_arms::resolve_obs`): a
+/// half-configured pair fails fast here, even for the reads, and
+/// with `--instance`, a missing credential for the flagged
+/// instance fails fast here too. The operations fail closed
+/// themselves when they need credentials.
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,
-    plan: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_obs_for_plan(plan, instance)?;
+    let (obs_url, credentials) = crate::cli_arms::resolve_obs(instance)?;
 
     ObsClient::with_base_and_credentials(http, &obs_url, credentials)
         .map(|client| client.with_debug(debug.clone()))

@@ -2,12 +2,14 @@
 //!
 //! These run the built binary via `cargo test` (using
 //! `CARGO_BIN_EXE_geectl`, set by Cargo for integration tests).
-//! Dry-run mutations need no network and no credentials — the
-//! library records the plan before any HTTP — so they run fully
-//! offline in an isolated environment, except `try-change-state`,
-//! whose dry run reads the request back first and so needs
-//! credentials and a server. Reads refuse without credentials
-//! before any request, with MissingCredentials (exit 51).
+//! Dry-run mutations need no network — the library records
+//! the plan before any HTTP — but they do need credentials: the
+//! gate resolves the client before planning, so they run fully
+//! offline in an isolated environment with credentials configured,
+//! except `try-change-state`, whose dry run reads the request back
+//! first and so needs credentials and a server. Reads refuse
+//! without credentials before any request, with MissingCredentials
+//! (exit 51).
 
 use serde_json::json;
 use std::fs;
@@ -282,12 +284,20 @@ fn request_list_with_project_without_credentials_fails_with_missing_credentials_
 }
 
 #[test]
-fn request_list_with_package_without_project_fails_before_credentials() {
-    // `--package` names a package inside a project, so it is
-    // refused before any credential resolution.
+fn request_list_with_package_without_project_fails_closed_without_credentials() {
+    // Auth precedes validation: `--package` names a package
+    // inside a project, so it is refused after the client
+    // resolves — closed (51) with no credentials configured,
+    // and as InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = ["request", "list", "--package", "foo"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "list", "--package", "foo"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -295,13 +305,20 @@ fn request_list_with_package_without_project_fails_before_credentials() {
 }
 
 #[test]
-fn request_list_with_invalid_since_fails_before_credentials() {
-    // The date is validated while the search is built, before any
-    // credential resolution, so a bad date fails as InvalidInput
-    // even with no credentials configured.
+fn request_list_with_invalid_since_fails_closed_without_credentials() {
+    // Auth precedes validation: the date validates while the
+    // search builds after the client resolves, so a bad date
+    // fails closed (51) with no credentials configured, and as
+    // InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = ["request", "list", "--since", "garbage"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "list", "--since", "garbage"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -309,10 +326,20 @@ fn request_list_with_invalid_since_fails_before_credentials() {
 }
 
 #[test]
-fn request_list_with_zero_limit_fails_before_credentials() {
+fn request_list_with_zero_limit_fails_closed_without_credentials() {
+    // Auth precedes validation: the limit validates while the
+    // search builds after the client resolves, so a zero limit
+    // fails closed (51) with no credentials configured, and as
+    // InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = ["request", "list", "--limit", "0"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "list", "--limit", "0"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -321,12 +348,18 @@ fn request_list_with_zero_limit_fails_before_credentials() {
 
 #[test]
 fn request_forward_check_without_pair_or_mine_or_batch_fails() {
-    // The mode is chosen before any credential resolution, so no
-    // pair and no --mine and no --batch fails as InvalidInput even
-    // with no credentials configured.
+    // Auth precedes validation: no pair and no --mine and no
+    // --batch fails closed (51) with no credentials configured,
+    // and as InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = ["request", "forward-check"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "forward-check"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -335,15 +368,24 @@ fn request_forward_check_without_pair_or_mine_or_batch_fails() {
 
 #[test]
 fn request_forward_check_with_mine_and_pair_fails() {
+    // Auth precedes validation: --mine with a pair fails closed
+    // (51) with no credentials configured, and as InvalidInput
+    // once they resolve.
     let dir = TempDir::new();
+    let args = [
+        "request",
+        "forward-check",
+        "devel:Tools",
+        "python-foo",
+        "--mine",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "request",
-            "forward-check",
-            "devel:Tools",
-            "python-foo",
-            "--mine",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -352,16 +394,25 @@ fn request_forward_check_with_mine_and_pair_fails() {
 
 #[test]
 fn request_forward_check_with_since_without_mine_fails() {
+    // Auth precedes validation: --since without --mine fails
+    // closed (51) with no credentials configured, and as
+    // InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = [
+        "request",
+        "forward-check",
+        "devel:Tools",
+        "python-foo",
+        "--since",
+        "2026-11-01",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "request",
-            "forward-check",
-            "devel:Tools",
-            "python-foo",
-            "--since",
-            "2026-11-01",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -370,9 +421,18 @@ fn request_forward_check_with_since_without_mine_fails() {
 
 #[test]
 fn request_forward_check_with_invalid_since_with_mine_fails() {
+    // Auth precedes validation: a bad --since fails closed (51)
+    // with no credentials configured, and as InvalidInput once
+    // they resolve.
     let dir = TempDir::new();
+    let args = ["request", "forward-check", "--mine", "--since", "garbage"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "forward-check", "--mine", "--since", "garbage"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -398,14 +458,23 @@ fn request_forward_check_with_invalid_deadline_secs_fails() {
 
 #[test]
 fn request_forward_check_with_missing_batch_fails() {
+    // Auth precedes validation: a missing batch file fails closed
+    // (51) with no credentials configured, and as InvalidInput
+    // once they resolve.
     let dir = TempDir::new();
+    let args = [
+        "request",
+        "forward-check",
+        "--batch",
+        "/nonexistent/batch.txt",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "request",
-            "forward-check",
-            "--batch",
-            "/nonexistent/batch.txt",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -419,8 +488,8 @@ fn request_forward_check_with_pair_without_credentials_fails_with_config_error()
         .args(["request", "forward-check", "devel:Tools", "python-foo"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -430,20 +499,30 @@ fn request_forward_check_with_mine_without_credentials_fails_with_config_error()
         .args(["request", "forward-check", "--mine"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
 fn request_forward_check_with_batch_line_naming_two_packages_fails() {
-    // More than one package on a batch line names the file and
-    // line: the run never reaches credential resolution.
+    // Auth precedes validation: more than one package on a batch
+    // line fails closed (51) with no credentials configured, and
+    // as InvalidInput naming the file and line once they resolve.
     let dir = TempDir::new();
     let batch = dir.0.join("batch.txt");
     fs::write(&batch, "devel:Tools python-foo other\n").expect("write the batch file");
     let out = geectl_isolated(&dir)
         .args(["request", "forward-check", "--batch"])
         .arg(&batch)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--batch"])
+        .arg(&batch)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -457,12 +536,24 @@ fn request_forward_check_with_batch_line_naming_two_packages_fails() {
 
 #[test]
 fn request_forward_check_with_empty_batch_fails() {
+    // Auth precedes validation: an empty batch fails closed (51)
+    // with no credentials configured, and as InvalidInput once
+    // they resolve.
     let dir = TempDir::new();
     let batch = dir.0.join("batch.txt");
     fs::write(&batch, "# only a comment\n\n").expect("write the batch file");
     let out = geectl_isolated(&dir)
         .args(["request", "forward-check", "--batch"])
         .arg(&batch)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--batch"])
+        .arg(&batch)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -480,8 +571,8 @@ fn request_forward_check_with_slash_pair_batch_without_credentials_fails_with_co
         .arg(&batch)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -491,18 +582,30 @@ fn request_forward_check_with_slash_pair_without_credentials_fails_with_config_e
         .args(["request", "forward-check", "devel:Tools/python-foo"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
 fn request_forward_check_with_mine_and_batch_fails() {
+    // Auth precedes validation: --mine with --batch fails closed
+    // (51) with no credentials configured, and as InvalidInput
+    // once they resolve.
     let dir = TempDir::new();
     let batch = dir.0.join("batch.txt");
     fs::write(&batch, "devel:Tools python-foo\n").expect("write the batch file");
     let out = geectl_isolated(&dir)
         .args(["request", "forward-check", "--mine", "--batch"])
         .arg(&batch)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
+    let out = geectl_isolated(&dir)
+        .args(["request", "forward-check", "--mine", "--batch"])
+        .arg(&batch)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -532,8 +635,9 @@ fn request_forward_check_with_user_without_credentials_fails_with_missing_creden
 
 #[test]
 fn request_forward_check_with_batch_without_credentials_fails_with_config_error() {
-    // The batch parses before credential resolution, so a good
-    // batch file still reaches the credential gate.
+    // The batch parses after the client resolves, so a good
+    // batch file reaches the credential gate and fails closed
+    // 51 without credentials.
     let dir = TempDir::new();
     let batch = dir.0.join("batch.txt");
     fs::write(&batch, "devel:Tools python-foo\n").expect("write the batch file");
@@ -542,8 +646,8 @@ fn request_forward_check_with_batch_without_credentials_fails_with_config_error(
         .arg(&batch)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(9));
-    assert_eq!(error_of(&out)["error"]["code"], "config_error");
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
 }
 
 #[test]
@@ -622,6 +726,8 @@ fn request_accept_dry_run_prints_plan_and_changes_nothing() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "accept", "42", "--comment", "looks good"])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(
@@ -655,6 +761,8 @@ fn request_accept_dry_run_text_renders_the_plan() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["--format", "text", "request", "accept", "42"])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -669,6 +777,8 @@ fn request_accept_dry_run_forward_message_names_the_changes_entry() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "accept", "42", "-m", "- custom entry"])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(
@@ -701,6 +811,8 @@ fn request_accept_dry_run_text_forward_message_names_the_changes_entry() {
             "-m",
             "- custom entry",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -721,6 +833,8 @@ fn request_accept_dry_run_with_no_forward_omits_the_forward() {
             "42",
             "--no-forward",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -1596,26 +1710,36 @@ fn request_file_live_without_gitea_token_files_with_skip_recorded() {
 
 #[test]
 fn request_file_refuses_a_cve_missing_from_the_changes_entry() {
+    // Auth precedes validation: the payload validates after the
+    // client resolves, so with no credentials the run fails
+    // closed (51); with credentials the CVE check refuses as
+    // InvalidInput.
     let dir = TempDir::new();
+    let args = [
+        "request",
+        "file",
+        "--source-project",
+        "home:scarabeus_iv:branches:devel:languages:python",
+        "--source-package",
+        "foo",
+        "--target-project",
+        "devel:languages:python",
+        "--target-package",
+        "foo",
+        "--description",
+        "Submit foo",
+        "--changes-entry",
+        "- Some other fix.",
+        "--cve",
+        "CVE-2026-12345",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "request",
-            "file",
-            "--source-project",
-            "home:scarabeus_iv:branches:devel:languages:python",
-            "--source-package",
-            "foo",
-            "--target-project",
-            "devel:languages:python",
-            "--target-package",
-            "foo",
-            "--description",
-            "Submit foo",
-            "--changes-entry",
-            "- Some other fix.",
-            "--cve",
-            "CVE-2026-12345",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -1625,6 +1749,16 @@ fn request_file_refuses_a_cve_missing_from_the_changes_entry() {
 #[test]
 fn request_file_delete_dry_run_names_the_target() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+    ]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -1636,6 +1770,9 @@ fn request_file_delete_dry_run_names_the_target() {
             "--description",
             "Drop bar",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -1656,6 +1793,10 @@ fn request_file_delete_dry_run_text_names_the_target() {
     // The dry-run text names the target, like the JSON payload's
     // `target` field; the description stays JSON-only.
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "--format",
@@ -1668,6 +1809,9 @@ fn request_file_delete_dry_run_text_names_the_target() {
             "--description",
             "removing",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -1684,6 +1828,16 @@ fn request_file_delete_dry_run_text_names_the_target() {
 #[test]
 fn request_file_delete_accept_in_hours_names_the_timer() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![
+        (
+            "/search/request".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+        (
+            "/search/package".to_string(),
+            "<collection matches=\"0\"></collection>".to_string(),
+        ),
+    ]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -1697,6 +1851,9 @@ fn request_file_delete_accept_in_hours_names_the_timer() {
             "--accept-in-hours",
             "48",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -1724,6 +1881,9 @@ fn request_file_delete_accept_in_hours_names_the_timer() {
             "--accept-in-hours",
             "48",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&text.stdout);
@@ -1776,8 +1936,8 @@ fn shell_split(command: &str) -> Vec<String> {
 /// The exact change-devel argv the no-recorded-devel remediation
 /// renders: split into words, the words minus `--live` run through
 /// the real dispatch — and the dry run refuses fail-closed without
-/// credentials, because the source package's git-backed status cannot
-/// be determined from a public read that answers NotFound.
+/// credentials: client construction requires OBS credentials before
+/// any backend contact.
 #[test]
 fn rendered_change_devel_command_dry_run_refuses_without_credentials() {
     let command = "geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live";
@@ -1818,7 +1978,7 @@ fn rendered_change_devel_command_dry_run_refuses_without_credentials() {
         value["error"]["context"]
             .as_str()
             .unwrap_or("")
-            .contains("cannot be determined without credentials"),
+            .contains("no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -1827,6 +1987,10 @@ fn rendered_change_devel_command_dry_run_refuses_without_credentials() {
 #[test]
 fn request_file_change_devel_dry_run_names_the_description() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -1842,6 +2006,9 @@ fn request_file_change_devel_dry_run_names_the_description() {
             "--description",
             "Move bar to devel",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -1859,6 +2026,10 @@ fn request_file_change_devel_dry_run_names_the_description() {
 
 #[test]
 fn request_file_delete_refuses_both_targets() {
+    // Clap's `conflicts_with` refuses --package with --repository
+    // as a parse error (exit 2) before any code runs, so the
+    // refusal fires without credentials — the arm's own
+    // both-targets branch is unreachable.
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args([
@@ -1892,6 +2063,8 @@ fn request_add_review_dry_run_names_the_reviewer() {
             "--comment",
             "please review",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(
@@ -1920,6 +2093,8 @@ fn request_change_review_state_dry_run_names_the_reviewer_and_state() {
             "--comment",
             "not this way",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(
@@ -1954,6 +2129,8 @@ fn request_change_review_state_dry_run_text_renders_the_plan() {
             "--comment",
             "not this way",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(
@@ -1989,9 +2166,19 @@ fn request_change_review_state_rejects_final_states() {
 
 #[test]
 fn request_change_review_state_without_a_target_fails() {
+    // Auth precedes validation: the review target validates
+    // after the client resolves, so with no credentials the run
+    // fails closed (51); with credentials the missing target
+    // refuses as InvalidInput.
     let dir = TempDir::new();
+    let args = ["request", "change-review-state", "42", "accepted"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "change-review-state", "42", "accepted"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -2001,6 +2188,10 @@ fn request_change_review_state_without_a_target_fails() {
 #[test]
 fn request_file_maintenance_incident_dry_run_returns_a_null_id() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -2016,6 +2207,9 @@ fn request_file_maintenance_incident_dry_run_returns_a_null_id() {
             "--description",
             "Fix foo and bar",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -2042,6 +2236,8 @@ fn request_file_maintenance_incident_dry_run_returns_a_null_id() {
 #[test]
 fn request_file_maintenance_release_dry_run_returns_a_null_id() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![("/search/request".to_string(), "<collection matches=\"0\"></collection>".to_string()),
+        ("/source/openSUSE:Maintenance:1234/foo.openSUSE_Leap_15.6_Update".to_string(), "<directory name=\"foo.openSUSE_Leap_15.6_Update\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" vrev=\"1\"><entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047302\" name=\"foo.spec\" size=\"10\" /></directory>".to_string())]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -2055,6 +2251,9 @@ fn request_file_maintenance_release_dry_run_returns_a_null_id() {
             "--description",
             "Release foo",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -2083,18 +2282,27 @@ fn request_file_maintenance_release_dry_run_returns_a_null_id() {
 
 #[test]
 fn request_file_maintenance_incident_refuses_no_source_package() {
+    // Auth precedes validation: the payload builds after the
+    // client resolves, so with no credentials the run fails
+    // closed (51), and as InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = [
+        "request",
+        "file-maintenance-incident",
+        "--source-project",
+        "home:scarabeus_iv:branches:openSUSE:Maintenance",
+        "--target-project",
+        "openSUSE:Maintenance",
+        "--description",
+        "Fix nothing",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "request",
-            "file-maintenance-incident",
-            "--source-project",
-            "home:scarabeus_iv:branches:openSUSE:Maintenance",
-            "--target-project",
-            "openSUSE:Maintenance",
-            "--description",
-            "Fix nothing",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -2104,6 +2312,8 @@ fn request_file_maintenance_incident_refuses_no_source_package() {
 #[test]
 fn request_refile_maintenance_incident_dry_run_returns_a_null_id() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![("/search/request".to_string(), "<collection matches=\"0\"></collection>".to_string()),
+        ("/request/42".to_string(), "<request creator=\"alice\" id=\"42\"><action type=\"maintenance_incident\"><source project=\"home:scarabeus_iv:branches:openSUSE:Maintenance\" package=\"foo\" /><target project=\"openSUSE:Maintenance\" /></action><state name=\"new\" who=\"alice\" when=\"2026-11-29T00:00:00\" /></request>".to_string())]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -2119,6 +2329,9 @@ fn request_refile_maintenance_incident_dry_run_returns_a_null_id() {
             "--supersede",
             "42",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -2139,26 +2352,32 @@ fn request_refile_maintenance_incident_dry_run_returns_a_null_id() {
 }
 
 #[test]
-fn request_file_live_invalid_payload_fails_before_credentials() {
-    // The payload is validated before any credential or network step:
-    // a live filing with an invalid source name fails as InvalidInput
-    // even with no OBS credentials configured, instead of failing
-    // closed on the missing credentials.
+fn request_file_live_invalid_payload_fails_closed_without_credentials() {
+    // Auth precedes validation: the payload validates after the
+    // client resolves, so a live filing with an invalid source
+    // name fails closed (51) with no credentials configured, and
+    // as InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = [
+        "--live",
+        "request",
+        "file",
+        "--source-project",
+        "bad name",
+        "--source-package",
+        "foo",
+        "--description",
+        "Fix foo",
+        "--changes-entry",
+        "- Fix foo",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "--live",
-            "request",
-            "file",
-            "--source-project",
-            "bad name",
-            "--source-package",
-            "foo",
-            "--description",
-            "Fix foo",
-            "--changes-entry",
-            "- Fix foo",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -2166,26 +2385,33 @@ fn request_file_live_invalid_payload_fails_before_credentials() {
 }
 
 #[test]
-fn request_refile_maintenance_incident_live_malformed_supersede_fails_before_credentials() {
-    // A malformed --supersede is a local field: it fails as
-    // InvalidInput before any credential or network step.
+fn request_refile_maintenance_incident_live_malformed_supersede_fails_closed_without_credentials() {
+    // Auth precedes validation: a malformed --supersede fails
+    // closed (51) with no credentials configured, and as
+    // InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = [
+        "--live",
+        "request",
+        "refile-maintenance-incident",
+        "--source-project",
+        "home:scarabeus_iv:branches:openSUSE:Maintenance",
+        "--source-package",
+        "foo",
+        "--target-project",
+        "openSUSE:Maintenance",
+        "--description",
+        "Fix foo again",
+        "--supersede",
+        "abc",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "--live",
-            "request",
-            "refile-maintenance-incident",
-            "--source-project",
-            "home:scarabeus_iv:branches:openSUSE:Maintenance",
-            "--source-package",
-            "foo",
-            "--target-project",
-            "openSUSE:Maintenance",
-            "--description",
-            "Fix foo again",
-            "--supersede",
-            "abc",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -2194,13 +2420,23 @@ fn request_refile_maintenance_incident_live_malformed_supersede_fails_before_cre
 
 #[test]
 fn request_supersede_dry_run_validates_ids_before_planning() {
-    // A malformed, zero, or identical pair must fail in dry-run
-    // too: the plan would otherwise print success for a supersede
-    // the live call refuses.
+    // Auth precedes validation: a malformed, zero, or identical
+    // pair fails closed (51) with no credentials configured, and
+    // as InvalidInput once they resolve — in dry-run too, so the
+    // plan never prints success for a supersede the live call
+    // refuses.
     let dir = TempDir::new();
     for (old_id, new_id) in [("abc", "43"), ("0", "43"), ("42", "0"), ("42", "42")] {
         let out = geectl_isolated(&dir)
             .args(["request", "supersede", old_id, new_id])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(51), "ids: {old_id} {new_id}");
+        assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
+        let out = geectl_isolated(&dir)
+            .args(["request", "supersede", old_id, new_id])
+            .env("GEECTL_OBS_USERNAME", "test")
+            .env("GEECTL_OBS_PASSWORD", "test")
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "ids: {old_id} {new_id}");
@@ -3487,7 +3723,7 @@ fn request_file_live_factory_target_without_recorded_devel_names_the_command() {
         // The validator check runs on the live filing too: the
         // source package has no listing on this server, so the
         // check skips and the live text renders the skip.
-        "filed request 1400001 for devel:tools/foo to openSUSE:Factory/foo\nskipped: source-vs-base validators: no package devel:tools/foo\nremediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
+        "filed request 1400001 for devel:tools/foo to openSUSE:Factory/foo\nwarning: open-pull-request warnings unavailable: no Gitea client: missing_credentials: no credentials are configured (no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE))\nskipped: source-vs-base validators: no package devel:tools/foo\nremediation: record the devel project: geectl request file-change-devel --source-project 'devel:tools' --source-package 'foo' --target-project 'openSUSE:Factory' --target-package 'foo' --description 'Record devel:tools as the devel project of openSUSE:Factory/foo' --live"
     );
 }
 
@@ -3776,6 +4012,8 @@ fn request_accept_dry_run_text_echoes_the_comment() {
             "--comment",
             "looks good",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -3875,7 +4113,7 @@ fn request_try_change_state_dry_run_refuses_superseded_target() {
 
 #[test]
 fn request_try_change_state_dry_run_without_credentials_fails_with_missing_credentials_error() {
-    // The dry-run reads the request back first, and the read needs
+    // The credential gate runs before the read, and the read needs
     // credentials: without them the preview fails closed instead of
     // claiming a change it cannot verify.
     let dir = TempDir::new();
@@ -3992,6 +4230,8 @@ fn request_add_comment_dry_run_text_echoes_the_body() {
             "--body",
             "please rebase",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -4002,13 +4242,20 @@ fn request_add_comment_dry_run_text_echoes_the_body() {
 }
 
 #[test]
-fn request_search_with_invalid_since_fails_before_credentials() {
-    // The date is validated while the search is built, before any
-    // credential resolution, so a bad date fails as InvalidInput
-    // even with no credentials configured.
+fn request_search_with_invalid_since_fails_closed_without_credentials() {
+    // Auth precedes validation: the date validates while the
+    // search builds after the client resolves, so a bad date
+    // fails closed (51) with no credentials configured, and as
+    // InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = ["request", "search", "--since", "garbage"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "search", "--since", "garbage"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -4016,10 +4263,20 @@ fn request_search_with_invalid_since_fails_before_credentials() {
 }
 
 #[test]
-fn request_search_with_zero_limit_fails_before_credentials() {
+fn request_search_with_zero_limit_fails_closed_without_credentials() {
+    // Auth precedes validation: the limit validates while the
+    // search builds after the client resolves, so a zero limit
+    // fails closed (51) with no credentials configured, and as
+    // InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = ["request", "search", "--limit", "0"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "search", "--limit", "0"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -4040,13 +4297,20 @@ fn request_search_with_since_and_limit_without_credentials_fails_with_missing_cr
 }
 
 #[test]
-fn request_search_with_unknown_type_fails_before_credentials() {
-    // The search is built and validated before any credential
-    // resolution, so an invalid filter fails as InvalidInput even
-    // with no credentials configured.
+fn request_search_with_unknown_type_fails_closed_without_credentials() {
+    // Auth precedes validation: the search builds and validates
+    // after the client resolves, so an invalid filter fails
+    // closed (51) with no credentials configured, and as
+    // InvalidInput once they resolve.
     let dir = TempDir::new();
+    let args = ["request", "search", "--type", "bogus"];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args(["request", "search", "--type", "bogus"])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -4070,6 +4334,10 @@ fn request_search_with_quoted_reviewer_reaches_credentials() {
 #[test]
 fn request_file_change_devel_dry_run_text_names_source_and_target() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "--format",
@@ -4087,6 +4355,9 @@ fn request_file_change_devel_dry_run_text_names_source_and_target() {
             "--description",
             "Move bar to devel",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -4100,6 +4371,10 @@ fn request_file_change_devel_dry_run_text_names_source_and_target() {
 fn request_file_change_devel_dry_run_xml_names_new_devel_as_source() {
     // #565: the plan XML pins source (new devel) and target (package whose devel changes).
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -4115,6 +4390,9 @@ fn request_file_change_devel_dry_run_xml_names_new_devel_as_source() {
             "--description",
             "Move baz to devel",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -4147,6 +4425,10 @@ fn request_file_change_devel_dry_run_xml_names_new_devel_as_source() {
 #[test]
 fn request_file_add_role_dry_run_names_the_grantee() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -4162,6 +4444,9 @@ fn request_file_add_role_dry_run_names_the_grantee() {
             "--description",
             "Grant alice the maintainer role on bar",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -4196,6 +4481,10 @@ fn request_file_add_role_dry_run_names_the_grantee() {
 fn request_file_add_role_group_only_dry_run_names_the_group() {
     // Project-level grant: no package, group only.
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -4209,6 +4498,9 @@ fn request_file_add_role_group_only_dry_run_names_the_group() {
             "--description",
             "Grant the group the reviewer role on foo",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -4239,6 +4531,10 @@ fn request_file_add_role_person_and_group_dry_run_names_both() {
     // Person and group together carry the same role: the server
     // keeps one role per action.
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "request",
@@ -4258,6 +4554,9 @@ fn request_file_add_role_person_and_group_dry_run_names_both() {
             "--description",
             "Grant roles on bar",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(
@@ -4282,6 +4581,10 @@ fn request_file_add_role_person_and_group_dry_run_names_both() {
 #[test]
 fn request_file_add_role_dry_run_text_names_the_grantee_and_target() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "--format",
@@ -4299,6 +4602,9 @@ fn request_file_add_role_dry_run_text_names_the_grantee_and_target() {
             "--description",
             "Grant alice the maintainer role on bar",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -4310,29 +4616,37 @@ fn request_file_add_role_dry_run_text_names_the_grantee_and_target() {
 
 #[test]
 fn request_file_add_role_refuses_different_roles() {
-    // The payload refuses a person and a group with different
-    // roles before any credential resolution, like the invalid
-    // search filters: the server keeps one role per action.
+    // Auth precedes validation: the payload refuses a person and
+    // a group with different roles after the client resolves —
+    // the server keeps one role per action — so with no
+    // credentials the run fails closed (51), and as InvalidInput
+    // once they resolve.
     let dir = TempDir::new();
+    let args = [
+        "request",
+        "file-add-role",
+        "--target-project",
+        "foo",
+        "--target-package",
+        "bar",
+        "--person",
+        "alice",
+        "--person-role",
+        "maintainer",
+        "--group",
+        "factory-maintainers",
+        "--group-role",
+        "reviewer",
+        "--description",
+        "Grant roles on bar",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "request",
-            "file-add-role",
-            "--target-project",
-            "foo",
-            "--target-package",
-            "bar",
-            "--person",
-            "alice",
-            "--person-role",
-            "maintainer",
-            "--group",
-            "factory-maintainers",
-            "--group-role",
-            "reviewer",
-            "--description",
-            "Grant roles on bar",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -4341,16 +4655,26 @@ fn request_file_add_role_refuses_different_roles() {
 
 #[test]
 fn request_file_add_role_refuses_no_grantee() {
+    // Auth precedes validation: the payload refuses a filing
+    // with no grantee after the client resolves, so with no
+    // credentials the run fails closed (51), and as InvalidInput
+    // once they resolve.
     let dir = TempDir::new();
+    let args = [
+        "request",
+        "file-add-role",
+        "--target-project",
+        "foo",
+        "--description",
+        "Grant a role",
+    ];
+    let out = geectl_isolated(&dir).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(51));
+    assert_eq!(error_of(&out)["error"]["code"], "missing_credentials");
     let out = geectl_isolated(&dir)
-        .args([
-            "request",
-            "file-add-role",
-            "--target-project",
-            "foo",
-            "--description",
-            "Grant a role",
-        ])
+        .args(args)
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -4462,6 +4786,10 @@ fn request_file_add_role_dry_run_with_half_configured_credentials_fails_with_con
 #[test]
 fn request_file_maintenance_incident_dry_run_text_names_the_release_project() {
     let dir = TempDir::new();
+    let (addr, _seen) = serve_routes(vec![(
+        "/search/request".to_string(),
+        "<collection matches=\"0\"></collection>".to_string(),
+    )]);
     let out = geectl_isolated(&dir)
         .args([
             "--format",
@@ -4479,6 +4807,9 @@ fn request_file_maintenance_incident_dry_run_text_names_the_release_project() {
             "--description",
             "Fix bar",
         ])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
+        .env("GEECTL_OBS_URL", format!("http://{addr}"))
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -4494,6 +4825,8 @@ fn request_decline_dry_run_carries_a_plan() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "decline", "42", "--comment", "not yet"])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(
@@ -4514,6 +4847,8 @@ fn request_revoke_dry_run_carries_a_plan() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "revoke", "42"])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(
@@ -4534,6 +4869,8 @@ fn request_change_state_dry_run_carries_a_plan() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "change-state", "42", "accepted"])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(
@@ -4554,6 +4891,8 @@ fn request_add_comment_dry_run_carries_a_plan() {
     let dir = TempDir::new();
     let out = geectl_isolated(&dir)
         .args(["request", "add-comment", "42", "--body", "please rebase"])
+        .env("GEECTL_OBS_USERNAME", "test")
+        .env("GEECTL_OBS_PASSWORD", "test")
         .output()
         .unwrap();
     assert!(

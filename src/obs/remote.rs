@@ -2603,7 +2603,7 @@ fn validate_login(login: &str) -> Result<(), GeectlError> {
 /// an OBS revision, and revision 0 names nothing. The one guard
 /// for every revision-carrying leaf, so the wording changes in
 /// one place instead of once per leaf.
-fn assert_obs_revision(rev: Option<&RevisionSpec>) -> Result<(), GeectlError> {
+pub(crate) fn assert_obs_revision(rev: Option<&RevisionSpec>) -> Result<(), GeectlError> {
     if let Some(RevisionSpec::Rev(0)) = rev {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -2639,7 +2639,7 @@ impl<'a> ObsClient<'a> {
     /// Return the recorded devel project and package for `package`
     /// in project `project`, with the index that answered, or None
     /// when no devel mapping is registered. `GET
-    /// /public/source/<project>/<package>/_meta`; a public read, no
+    /// /source/<project>/<package>/_meta`, with the client's
     /// credentials. The pair comes from the package meta (`<devel
     /// project package/>`): the package half can differ from the
     /// queried package name, so only the pair carries it. A 404 is
@@ -2745,26 +2745,20 @@ impl<'a> ObsClient<'a> {
             None => return Ok(None),
         };
         let (project, devel_package) = (record.project, record.package);
-        let url = build_url(
-            &self.base,
-            &[
-                "public",
-                "source",
-                &project,
-                &devel_package,
-                &format!("{devel_package}.spec"),
-            ],
-            &[],
-        );
-        let spec = self.http.get_with(&url, &Credentials::None)?;
+        let spec = self.cat(
+            &project,
+            &devel_package,
+            &format!("{devel_package}.spec"),
+            None,
+        )?;
         Ok(extract_spec_version(&spec))
     }
 
     /// Return the `Version:` of package `package` in project
     /// `project`. The spec is named `{package}.spec` — the OBS
-    /// convention — read through the route the credentials allow,
-    /// so a hidden package reads when credentials are held and a
-    /// public one reads without them. When that name 404s, the
+    /// convention — read through the authenticated route, so a
+    /// hidden package reads when credentials are held. When that
+    /// name 404s, the
     /// expanded listing is read instead: a package whose spec kept
     /// another name after a rename still yields its one spec,
     /// while a listing that 404s is a package that is not there.
@@ -2781,7 +2775,7 @@ impl<'a> ObsClient<'a> {
     ) -> Result<SpecVersion, GeectlError> {
         validate_project_package(project, package)?;
         let spec_name = format!("{package}.spec");
-        match self.cat_routed(project, package, &spec_name) {
+        match self.cat(project, package, &spec_name, None) {
             Ok(spec) => Ok(SpecVersion::Present(extract_spec_version(&spec))),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 self.spec_version_from_listing(project, package)
@@ -2805,7 +2799,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<SpecVersion, GeectlError> {
-        let listing = match self.directory_listing_expanded_routed(project, package, None) {
+        let listing = match self.directory_listing_expanded_rev(project, package, None) {
             Ok(listing) => listing,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Ok(SpecVersion::Absent);
@@ -2821,7 +2815,7 @@ impl<'a> ObsClient<'a> {
         match specs.as_slice() {
             [] => Ok(SpecVersion::NoSpec),
             [spec_name] => {
-                let spec = self.cat_routed(project, package, spec_name)?;
+                let spec = self.cat(project, package, spec_name, None)?;
                 Ok(SpecVersion::Present(extract_spec_version(&spec)))
             }
             _ => Err(GeectlError::new(
@@ -2839,9 +2833,11 @@ impl<'a> ObsClient<'a> {
     /// matrix a CVE triage or an update decision reads before
     /// judging whether a fix has landed everywhere. The reads keep
     /// the client's credentials, so a hidden package reads when
-    /// credentials are held; without them it reads as absent, like
-    /// a product that does not carry the package or a spec that
-    /// carries no Version. Any other failure fails the whole call:
+    /// credentials are held; without them the call fails closed
+    /// with MissingCredentials before any read. A product that
+    /// does not carry the package, or a spec that carries no
+    /// Version, reads as absent. Any other failure fails the whole
+    /// call:
     /// a partial matrix must never read as a complete one. A spec
     /// that kept its old name after a rename is found by listing
     /// the package (see [`Self::renamed_spec_version`]).
@@ -2882,7 +2878,7 @@ impl<'a> ObsClient<'a> {
         product: &str,
         package: &str,
     ) -> Result<Option<String>, GeectlError> {
-        let listing = match self.directory_listing_expanded_routed(product, package, None) {
+        let listing = match self.directory_listing_expanded_rev(product, package, None) {
             Ok(listing) => listing,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 self.ensure_product_visible(product)?;
@@ -2923,36 +2919,18 @@ impl<'a> ObsClient<'a> {
     /// missing product alike: before reporting no version, check
     /// the product itself exists for this caller, so a deleted or
     /// renamed `SUPPORTED_PRODUCTS` entry fails the call instead
-    /// of reading as an absent package. The public meta read
-    /// decides for a public product; a 404 there is retried
-    /// authenticated when credentials are held, so a hidden
-    /// product reads as present instead of missing.
-    ///
-    /// The retry form is deliberate, not a missed routed read: a
-    /// public product confirms on the public route even when the
-    /// held credentials are stale, and the two 404s carry different
-    /// diagnoses - hidden from this caller without credentials,
-    /// deleted or renamed with them - which an upfront route
-    /// branch could not tell apart.
+    /// of reading as an absent package. One authenticated meta
+    /// read decides: the client always carries credentials, so
+    /// there is no anonymous route to retry on, and a 404 means
+    /// no project is visible to this caller — deleted, renamed,
+    /// or hidden from these credentials.
     fn ensure_product_visible(&self, product: &str) -> Result<(), GeectlError> {
         match self.project_meta(product) {
             Ok(_) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound && self.has_auth() => {
-                match self.project_meta_authenticated(product) {
-                    Ok(_) => Ok(()),
-                    Err(e) if e.kind() == ErrorKind::NotFound => Err(GeectlError::new(
-                        ErrorKind::ServerError,
-                        format!(
-                            "product {product} in SUPPORTED_PRODUCTS has no project on the server: deleted or renamed"
-                        ),
-                    )),
-                    Err(e) => Err(e),
-                }
-            }
             Err(e) if e.kind() == ErrorKind::NotFound => Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
-                    "product {product} in SUPPORTED_PRODUCTS has no listing visible to this caller: deleted, renamed, or hidden"
+                    "product {product} in SUPPORTED_PRODUCTS has no project visible to this caller: deleted, renamed, or hidden"
                 ),
             )),
             Err(e) => Err(e),
@@ -3105,12 +3083,33 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// Validate a project-create request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live create should run.
+    pub(crate) fn create_project_plan(
+        project: &str,
+        title: &str,
+        description: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_obs_names(&[("project", project)])?;
+        // The dry-run guard: in dry-run the creation is recorded in
+        // the plan and nothing is created. The CLI resolves
+        // credentials before calling this; the plan itself reads no
+        // server. Without this, a dry-run caller invoking create
+        // directly would mutate the server.
+        Ok(dry_run.allow(&format!(
+            "create project {project}{}",
+            create_title_description_suffix(title, description)
+        )))
+    }
+
     /// Create project `project` on OBS (`PUT /source/<project>/_meta`)
     /// with the given title and description. Requires credentials;
     /// without them the call fails loudly before any request. In
     /// dry-run the creation is recorded in the plan and nothing is
-    /// created — the guard runs before the credentials check, like
-    /// `delete_package`, so planning a creation needs no credentials.
+    /// created — the CLI resolves credentials before calling this,
+    /// and the plan itself reads no server.
     ///
     /// An agent creates a branch project before filing a submit
     /// request — a fresh project per update, so the accepted branch
@@ -3126,15 +3125,7 @@ impl<'a> ObsClient<'a> {
         description: &str,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        validate_obs_names(&[("project", project)])?;
-        // The dry-run guard: in dry-run the creation is recorded in
-        // the plan and nothing is created — not even the credentials
-        // check runs. Without this, a dry-run caller invoking create
-        // directly would mutate the server.
-        if !dry_run.allow(&format!(
-            "create project {project}{}",
-            create_title_description_suffix(title, description)
-        )) {
+        if !Self::create_project_plan(project, title, description, dry_run)? {
             return Ok(());
         }
         if !self.has_auth() {
@@ -3198,12 +3189,33 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// Validate a package-create request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live create should run.
+    pub(crate) fn create_package_plan(
+        project: &str,
+        package: &str,
+        title: &str,
+        description: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_project_package(project, package)?;
+        // The dry-run guard: in dry-run the creation is recorded in
+        // the plan and nothing is created. The CLI resolves
+        // credentials before calling this; the plan itself reads no
+        // server. Without this, a dry-run caller invoking create
+        // directly would mutate the server.
+        Ok(dry_run.allow(&format!(
+            "create package {project}/{package}{}",
+            create_title_description_suffix(title, description)
+        )))
+    }
+
     /// Create package `package` in project `project` on OBS (`PUT
     /// /source/<project>/<package>/_meta`) with the given title and
     /// description. Requires credentials; without them the call fails
     /// loudly before any request. In dry-run the creation is recorded
-    /// in the plan and nothing is created — the guard runs before the
-    /// credentials check, like `delete_package`.
+    /// in the plan and nothing is created — the guard answers before the method's internal credentials check, like `delete_package`.
     ///
     /// An agent creates the package it submits from — the branch
     /// package — so package creation belongs in the library next to
@@ -3228,15 +3240,7 @@ impl<'a> ObsClient<'a> {
         description: &str,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        validate_project_package(project, package)?;
-        // The dry-run guard: in dry-run the creation is recorded in
-        // the plan and nothing is created — not even the credentials
-        // check runs. Without this, a dry-run caller invoking create
-        // directly would mutate the server.
-        if !dry_run.allow(&format!(
-            "create package {project}/{package}{}",
-            create_title_description_suffix(title, description)
-        )) {
+        if !Self::create_package_plan(project, package, title, description, dry_run)? {
             return Ok(());
         }
         if !self.has_auth() {
@@ -3569,9 +3573,9 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        // The dry-run guard runs before the credentials check: in
-        // dry-run the call is recorded in the plan and nothing is
-        // sent — not even the credentials check runs.
+        // The dry-run guard answers before the method's internal
+        // credentials check: in dry-run the call is recorded in the
+        // plan and nothing is sent.
         if !dry_run.allow(&format!("commit file list for {project}/{package}")) {
             return Ok(None);
         }
@@ -3679,62 +3683,38 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Read the revision of package `package` in project `project`
-    /// (`GET /public/source/<project>/<package>`): the revision
-    /// number, the versioned revision, and the source md5. A public
-    /// read: no credentials. The commit gate reads this: the
-    /// checkout's base revision must equal the server's latest
-    /// revision, else the checkout is outdated.
+    /// (`GET /source/<project>/<package>`), with the client's
+    /// credentials: the public access check cannot see a private
+    /// package, so a caller that must read a target the acting user
+    /// can see reads here. Requires credentials: the read sends
+    /// the client's credentials.
     pub(crate) fn directory_rev(
         &self,
         project: &str,
         package: &str,
     ) -> Result<DirectoryRev, GeectlError> {
         validate_project_package(project, package)?;
-        let url = build_url(&self.base, &["public", "source", project, package], &[]);
-        let body = self.http.get_with(&url, &Credentials::None)?;
+        let url = build_url(&self.base, &["source", project, package], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
         parse_directory_rev(&body)
     }
 
     /// Read the revision of package `package` in project `project`
-    /// through the route the credentials allow: the authenticated
-    /// source listing (`GET /source/<project>/<package>`) when
-    /// credentials are held, the public listing otherwise. The one
-    /// place the revision route split lives: the public access
-    /// check cannot see a private package, so a caller that must
-    /// read a target the acting user can see reads here instead of
-    /// through [`ObsClient::directory_rev`], which stays the public
-    /// read the commit gate wants.
-    pub(crate) fn directory_rev_routed(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<DirectoryRev, GeectlError> {
-        if self.has_auth() {
-            validate_project_package(project, package)?;
-            let url = build_url(&self.base, &["source", project, package], &[]);
-            let body = self.http.get_with(&url, &self.credentials)?;
-            parse_directory_rev(&body)
-        } else {
-            self.directory_rev(project, package)
-        }
-    }
-
-    /// Read the revision of package `package` in project `project`
-    /// (`GET /public/source/<project>/<package>`) plus the expanded
+    /// (`GET /source/<project>/<package>`) plus the expanded
     /// md5s the listing carries: the linkinfo's `xsrcmd5` and the
     /// serviceinfo's `xsrcmd5`/`lsrcmd5`. A link pins its expanded
     /// srcmd5, a server-side _service its result's, so a pin that
     /// is one of those compares fresh in the one call instead of
-    /// falling through to the file-set comparison. A public read:
-    /// no credentials.
+    /// falling through to the file-set comparison. Requires
+    /// credentials: the read sends the client's credentials.
     pub(crate) fn directory_rev_with_expanded(
         &self,
         project: &str,
         package: &str,
     ) -> Result<(DirectoryRev, Vec<String>), GeectlError> {
         validate_project_package(project, package)?;
-        let url = build_url(&self.base, &["public", "source", project, package], &[]);
-        let body = self.http.get_with(&url, &Credentials::None)?;
+        let url = build_url(&self.base, &["source", project, package], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
         let rev = parse_directory_rev(&body)?;
         let mut expanded = Vec::new();
         if let Some(link) = parse_linkinfo(&body)? {
@@ -3754,12 +3734,14 @@ impl<'a> ObsClient<'a> {
     }
 
     /// List the files of package `package` in project `project` at
-    /// revision `rev` (`GET /public/source/<project>/<package>?rev=…`):
+    /// revision `rev` (`GET /source/<project>/<package>?rev=…`):
     /// the revision-carrying form of
     /// [`ObsClient::directory_listing`], for reading a pinned base.
     /// `None` reads the latest revision. Returns the listing plus
     /// the revision triple (`rev`, `vrev`, `srcmd5`) from the same
     /// body, so the caller pins the base without a second read.
+    /// Requires credentials; without them the read fails before
+    /// any request.
     pub(crate) fn directory_listing_rev(
         &self,
         project: &str,
@@ -3774,8 +3756,8 @@ impl<'a> ObsClient<'a> {
             rev_text = rev.to_string();
             query.push(("rev", &rev_text));
         }
-        let url = build_url(&self.base, &["public", "source", project, package], &query);
-        let body = self.http.get_with(&url, &Credentials::None)?;
+        let url = build_url(&self.base, &["source", project, package], &query);
+        let body = self.http.get_with(&url, &self.credentials)?;
         let listing = parse_directory(&body)?;
         let rev = parse_directory_rev(&body)?;
         Ok((listing, rev))
@@ -3783,11 +3765,12 @@ impl<'a> ObsClient<'a> {
 
     /// List the expanded files of package `package` in project
     /// `project` at revision `rev` (`GET
-    /// /public/source/<project>/<package>?expand=1[&rev=...]`): the
+    /// /source/<project>/<package>?expand=1[&rev=...]`): the
     /// link-expanded form of
     /// [`ObsClient::directory_listing_rev`], for comparing a pinned
     /// revision's files with the current ones. `None` reads the
-    /// latest revision. A public read: no credentials. The `rev`
+    /// latest revision. Requires credentials: the read sends the
+    /// client's credentials. The `rev`
     /// is a revision number or a srcmd5; a git SHA is refused,
     /// never sent as `?rev=`.
     pub(crate) fn directory_listing_expanded_rev(
@@ -3804,7 +3787,7 @@ impl<'a> ObsClient<'a> {
             rev_text = rev.to_string();
             query.push(("rev", &rev_text));
         }
-        self.public_directory(&[project, package], &query)
+        self.authed_directory_listing(project, package, &query)
     }
 
     /// List the files of package `package` in project `project` with
@@ -3832,44 +3815,6 @@ impl<'a> ObsClient<'a> {
         Ok((listing, rev))
     }
 
-    /// List the expanded files of package `package` in project
-    /// `project` through the route the credentials allow: the
-    /// authenticated expanded listing when credentials are held,
-    /// the public expanded listing otherwise. The one place the
-    /// expanded-listing route split lives: `spec_version_from_listing`
-    /// and `renamed_spec_version` read through it, instead of each
-    /// spelling the split out. `rev` pins the public read only; the
-    /// authenticated read has no revision form.
-    pub(crate) fn directory_listing_expanded_routed(
-        &self,
-        project: &str,
-        package: &str,
-        rev: Option<&RevisionSpec>,
-    ) -> Result<DirectoryListing, GeectlError> {
-        if self.has_auth() {
-            self.directory_listing_expanded(project, package)
-                .map(|(listing, _)| listing)
-        } else {
-            self.directory_listing_expanded_rev(project, package, rev)
-        }
-    }
-
-    /// GET a public directory listing (`/public/source/...`) and
-    /// parse it. A public read: no credentials. The path is the
-    /// segments after `/public/source` (a project, or a
-    /// project/package pair).
-    fn public_directory(
-        &self,
-        path: &[&str],
-        query: &[(&str, &str)],
-    ) -> Result<DirectoryListing, GeectlError> {
-        let mut segments: Vec<&str> = vec!["public", "source"];
-        segments.extend_from_slice(path);
-        let url = build_url(&self.base, &segments, query);
-        let body = self.http.get_with(&url, &Credentials::None)?;
-        parse_directory(&body)
-    }
-
     /// GET an authenticated directory listing (`/source/...`) and
     /// parse it, with `query` passed verbatim (`?rev=`,
     /// `?deleted=1`). The authed source endpoints resolve the
@@ -3891,15 +3836,14 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Read file `file` of package `package` in project `project`
-    /// (`GET /public/source/<project>/<package>/<file>`), optionally
+    /// (`GET /source/<project>/<package>/<file>`), optionally
     /// at revision `rev` (`?rev=N` for a number, `?rev=<srcmd5>` for
     /// the revision carrying that hash — the backend resolves the
-    /// hash). A public read: no credentials. A missing file is an
+    /// hash). Requires credentials; without them the read fails
+    /// before any request. A missing file is an
     /// error, never an empty string. A `.changes` file transcodes
     /// instead of failing on legacy bytes, a `.spec` file reads
-    /// lossy; any other file stays strict — the same bytes land
-    /// either way, so the public and authenticated routes never
-    /// disagree on what a file says.
+    /// lossy; any other file stays strict.
     pub fn cat(
         &self,
         project: &str,
@@ -3915,25 +3859,27 @@ impl<'a> ObsClient<'a> {
             ));
         }
         assert_obs_revision(rev.as_ref())?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!("reading a package file requires OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
         let mut query: Vec<(&str, &str)> = Vec::new();
         let rev_text;
         if let Some(rev) = rev {
             rev_text = rev.to_string();
             query.push(("rev", &rev_text));
         }
-        let url = build_url(
-            &self.base,
-            &["public", "source", project, package, file],
-            &query,
-        );
-        self.cat_text(&url, file, &Credentials::None)
+        let url = build_url(&self.base, &["source", project, package, file], &query);
+        self.cat_text(&url, file, &self.credentials)
     }
 
     /// Read the file at `url` with `credentials`, decoding by
     /// suffix: a `.changes` file transcodes legacy bytes, a `.spec`
-    /// file reads lossy, any other file stays strict. The public
-    /// and authenticated reads share it, so a base file reads the
-    /// same on either route.
+    /// file reads lossy, any other file stays strict. Both file
+    /// reads share it, so a base file decodes the same whichever
+    /// of them fetched it.
     fn cat_text(
         &self,
         url: &str,
@@ -3963,50 +3909,17 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<Option<String>, GeectlError> {
-        // The routed read: with credentials the poll reads
-        // authenticated — the public read of a hidden package
-        // would burn the full poll before it fails.
-        let body = self.cat_routed(project, package, "_scmsync.obsinfo")?;
+        let body = self.cat(project, package, "_scmsync.obsinfo", None)?;
         Ok(parse_obsinfo_commit(&body))
     }
 
-    /// Read a package file through the route the credentials
-    /// allow: the authenticated read when credentials are held,
-    /// the public read otherwise. The one place the obsinfo
-    /// file-read route split lives: the checkout, the pinned
-    /// update and the commit poll all read their obsinfo through
-    /// it, instead of each spelling the split out. A hidden
-    /// package's obsinfo 404s on the public
-    /// route, so a caller that must see a hidden package holds
-    /// credentials and reads authenticated.
-    fn cat_routed(&self, project: &str, package: &str, file: &str) -> Result<String, GeectlError> {
-        if self.has_auth() {
-            self.authed_cat(project, package, file)
-        } else {
-            self.cat(project, package, file, None)
-        }
-    }
-
-    /// The public-vs-authed route split, for the reads that build
-    /// their own URL instead of delegating to `cat_routed`: the
-    /// authenticated `/source` prefix with the client's credentials
-    /// when credentials are held, the public `/public/source`
-    /// prefix with no credentials otherwise. One place, so a new
-    /// read kind copies the rule instead of restating it.
-    fn source_route(&self) -> (&'static [&'static str], &Credentials) {
-        if self.has_auth() {
-            (&["source"], &self.credentials)
-        } else {
-            (&["public", "source"], &Credentials::None)
-        }
-    }
-
     /// Read file `file` of package `package` in project `project`
-    /// as raw bytes (`GET /public/source/<project>/<package>/<file>`),
+    /// as raw bytes (`GET /source/<project>/<package>/<file>`),
     /// optionally at revision `rev`. The byte twin of `cat`: same
     /// validation, same URL — but no UTF-8 check, so a legacy-encoded
     /// `.changes` file reads instead of erroring ("response body is
-    /// not valid UTF-8"). A public read: no credentials. A missing
+    /// not valid UTF-8"). Requires credentials: the read sends the
+    /// client's credentials. A missing
     /// file is an error, never empty bytes.
     pub fn cat_bytes(
         &self,
@@ -4029,20 +3942,16 @@ impl<'a> ObsClient<'a> {
             rev_text = rev.to_string();
             query.push(("rev", &rev_text));
         }
-        let url = build_url(
-            &self.base,
-            &["public", "source", project, package, file],
-            &query,
-        );
-        self.http.get_bytes(&url, &Credentials::None)
+        let url = build_url(&self.base, &["source", project, package, file], &query);
+        self.http.get_bytes(&url, &self.credentials)
     }
 
     /// Read file `file` of package `package` in project `project`
     /// as raw bytes with a `max_bytes` byte cap (`GET
-    /// /public/source/<project>/<package>/<file>` with a `Range:
+    /// /source/<project>/<package>/<file>` with a `Range:
     /// bytes=0-{max_bytes}` header), optionally at revision `rev`.
     /// The ranged counterpart of [`ObsClient::cat_bytes`]: same
-    /// validation, same public route, same URL — but the read is
+    /// validation, same route, same URL — but the read is
     /// bounded, so a file larger than the cap refuses with
     /// [`ErrorKind::ContentTooLarge`] instead of filling memory.
     /// No UTF-8 check, so the caller decides the decoding — a
@@ -4080,14 +3989,10 @@ impl<'a> ObsClient<'a> {
             rev_text = rev.to_string();
             query.push(("rev", &rev_text));
         }
-        let url = build_url(
-            &self.base,
-            &["public", "source", project, package, file],
-            &query,
-        );
+        let url = build_url(&self.base, &["source", project, package, file], &query);
         let range = format!("bytes=0-{max_bytes}");
         self.http
-            .get_bytes_with_headers(&url, &Credentials::None, &[("Range", &range)], max_bytes)
+            .get_bytes_with_headers(&url, &self.credentials, &[("Range", &range)], max_bytes)
             .map_err(|e| {
                 if e.kind() == ErrorKind::ContentTooLarge {
                     e.with_context(format!(
@@ -4127,13 +4032,13 @@ impl<'a> ObsClient<'a> {
 
     /// Read file `file` of package `package` in project `project`
     /// with the link expanded (`GET
-    /// /source/<project>/<package>/<file>?expand=1[&rev=...]`, or the
-    /// public route when the client holds no credentials): the text
+    /// /source/<project>/<package>/<file>?expand=1[&rev=...]`): the text
     /// counterpart of
     /// [`ObsClient::download_source_expanded_to_file`], for reading a
     /// file of the effective file set — a linked package's spec lives
     /// in its link target, and the plain file routes 404 on the link
-    /// path. Same validation and `?rev=` forms as [`ObsClient::cat`]:
+    /// path. Requires credentials; without them the read fails
+    /// before any request. Same validation and `?rev=` forms as [`ObsClient::cat`]:
     /// a revision number or a srcmd5 ([`RevisionSpec`]), passed
     /// verbatim; a git SHA is refused, never sent as `?rev=`. A
     /// missing file is an error, never an empty string. A `.changes`
@@ -4161,41 +4066,33 @@ impl<'a> ObsClient<'a> {
             rev_text = rev.to_string();
             query.push(("rev", &rev_text));
         }
-        // The `cat_routed` split, with the expand flag: the
-        // authenticated route when credentials are held, the public
-        // route otherwise — a hidden package's file 404s on the
-        // public route, so a caller that must see a hidden package
-        // holds credentials and reads authenticated.
-        let (prefix, credentials) = self.source_route();
-        let mut segments: Vec<&str> = prefix.to_vec();
-        segments.extend_from_slice(&[project, package, file]);
-        let url = build_url(&self.base, &segments, &query);
+        let url = build_url(&self.base, &["source", project, package, file], &query);
         if has_suffix_ci(file, ".changes") {
-            let bytes = self.http.get_bytes(&url, credentials)?;
+            let bytes = self.http.get_bytes(&url, &self.credentials)?;
             Ok(decode_legacy_text(&bytes))
         } else if has_suffix_ci(file, ".spec") {
             // The plain read lossy-decodes a `.spec` the same way:
             // the expanded read must agree with it on the same
             // bytes, or the validators and the diffs disagree about
             // what the spec says.
-            let bytes = self.http.get_bytes(&url, credentials)?;
+            let bytes = self.http.get_bytes(&url, &self.credentials)?;
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         } else {
-            self.http.get_with(&url, credentials)
+            self.http.get_with(&url, &self.credentials)
         }
     }
 
     /// Download file `file` of package `package` in project `project`
-    /// (`GET /public/source/<project>/<package>/<file>`), streaming
+    /// (`GET /source/<project>/<package>/<file>`), streaming
     /// the body to `dest` instead of buffering it: the binary
     /// counterpart of [`ObsClient::cat`], without the transport's
     /// 100 MiB body cap and without the UTF-8 check, so a source
     /// tarball downloads instead of failing. Same validation and
     /// `?rev=` forms as `cat`: a revision number or a srcmd5
-    /// ([`RevisionSpec`]), passed verbatim. A public read: no
-    /// credentials. The file is created exclusively, and a failure
-    /// mid-stream leaves a partial file for the caller to delete.
-    /// Returns the bytes written.
+    /// ([`RevisionSpec`]), passed verbatim. Requires credentials:
+    /// the download sends the client's credentials. The file
+    /// is created exclusively, and a failure mid-stream leaves a
+    /// partial file for the caller to delete. Returns the bytes written.
     pub fn download_source_to_file(
         &self,
         project: &str,
@@ -4218,12 +4115,8 @@ impl<'a> ObsClient<'a> {
             rev_text = rev.to_string();
             query.push(("rev", &rev_text));
         }
-        let url = build_url(
-            &self.base,
-            &["public", "source", project, package, file],
-            &query,
-        );
-        self.http.get_to_file(&url, &Credentials::None, dest)
+        let url = build_url(&self.base, &["source", project, package, file], &query);
+        self.http.get_to_file(&url, &self.credentials, dest)
     }
 
     /// Download file `file` of package `package` in project `project`
@@ -4265,10 +4158,8 @@ impl<'a> ObsClient<'a> {
     /// Download file `file` of package `package` in project `project`
     /// through the route the `expanded` flag selects: the
     /// authenticated expanded download for a linked package's
-    /// effective file set, the public download otherwise. The one
-    /// place the download route split lives: `download_verified`
-    /// reads through it, instead of choosing between the two
-    /// download twins itself. Same validation and `?rev=` forms as
+    /// effective file set, the plain authenticated download
+    /// otherwise. Same validation and `?rev=` forms as
     /// the twins. Returns the bytes written.
     pub(crate) fn download_source_routed_to_file(
         &self,
@@ -4292,11 +4183,9 @@ impl<'a> ObsClient<'a> {
     /// (`?deleted=1` — the listing of a deleted package, for
     /// asking whether a project ever held it), and parse it,
     /// returning the full listing: files, link target, and service
-    /// state. A public read (`/public/source/...`): no credentials
-    /// — except with `include_deleted`, which reads the
-    /// authenticated `/source/...` route with the client's
-    /// credentials, and fails fast without them instead of sending
-    /// an unauthenticated request. Shared by the listing readers
+    /// state. Requires credentials: the read sends the client's
+    /// credentials — only a deleted listing fails closed without
+    /// them. Shared by the listing readers
     /// that need more
     /// than the file entries ([`ObsClient::service_state`]).
     pub(crate) fn directory_listing(
@@ -4322,24 +4211,20 @@ impl<'a> ObsClient<'a> {
                 ));
             }
             query.push(("deleted", "1"));
-            return self.authed_directory_listing(project, package, &query);
         }
-        self.public_directory(&[project, package], &query)
+        self.authed_directory_listing(project, package, &query)
     }
 
     /// List the files of package `package` in project `project`
-    /// (`GET /public/source/<project>/<package>`, or
-    /// `/source/<project>/<package>` with `include_deleted`),
+    /// (`GET /source/<project>/<package>`),
     /// optionally at revision `rev` (`?rev=N` for a number,
     /// `?rev=<srcmd5>` for
     /// the revision carrying that hash — the backend resolves the
     /// hash), and optionally including deleted files
     /// (`include_deleted` sends `?deleted=1`: the listing of a
     /// deleted package, for asking whether a project ever held it).
-    /// A public read: no credentials — except with
-    /// `include_deleted`, which reads the authenticated
-    /// `/source/<project>/<package>?deleted=1` with the client's
-    /// credentials. The listing carries each
+    /// An authenticated read with the client's credentials. The
+    /// listing carries each
     /// file's name, size, modification time, and md5, in server
     /// order, and the listing's `srcmd5`: the expanded revision
     /// the entries belong to, the stable tree identity a caller
@@ -4355,29 +4240,12 @@ impl<'a> ObsClient<'a> {
     }
 
     /// List the packages of project `project` (`GET
-    /// /public/source/<project>`). A public read: no credentials.
+    /// /source/<project>`), with the client's credentials: the
+    /// listing sees the project's real packages, including
+    /// embargoed incidents the public access check cannot see.
     /// Multibuild flavors (`pkg:flavor1`, `pkg:flavor2`) are separate
     /// entries, exactly as the listing carries them.
     pub fn list_packages(&self, project: &str) -> Result<Vec<String>, GeectlError> {
-        validate_obs_names(&[("project", project)])?;
-        let listing = self.public_directory(&[project], &[])?;
-        Ok(listing
-            .entries
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect())
-    }
-
-    /// List the packages of `project` through the credentialed
-    /// source route (`GET /source/<project>`): the public listing
-    /// is blind on embargoed incidents — the public access check
-    /// cannot see them — so a caller that must see the project's
-    /// real packages reads here, with the client's credentials
-    /// (whatever they are — no fail-closed pre-check: a client
-    /// without credentials gets the server's 401 as an error,
-    /// like any other authenticated read). The patchinfo
-    /// pre-check reads here.
-    pub fn list_packages_authenticated(&self, project: &str) -> Result<Vec<String>, GeectlError> {
         validate_obs_names(&[("project", project)])?;
         let url = build_url(&self.base, &["source", project], &[]);
         let body = self.http.get_with(&url, &self.credentials)?;
@@ -4631,35 +4499,16 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// Read the meta of project `project` (`GET
-    /// /public/source/<project>/_meta`). A public read: no
-    /// credentials. The meta carries the title, description, url,
-    /// devel project, persons, groups, and repositories — the same
-    /// operation regardless of whether the project is a plain
-    /// project or a git-backed one. The public route omits the
-    /// `<scmsync>` element, so a git-backed project reads as plain
-    /// here; callers that need the scmsync URL use
-    /// [`ObsClient::project_meta_authenticated`].
-    pub fn project_meta(&self, project: &str) -> Result<ProjectMeta, GeectlError> {
-        validate_obs_names(&[("project", project)])?;
-        let url = build_url(&self.base, &["public", "source", project, "_meta"], &[]);
-        let body = self.http.get_with(&url, &Credentials::None)?;
-        parse_project_meta(&body)
-    }
-
     /// Read the meta of project `project` with the client's
-    /// credentials (`GET /source/<project>/_meta`). The
-    /// authenticated twin of [`ObsClient::project_meta`]: the public
+    /// credentials (`GET /source/<project>/_meta`). A 404 here
+    /// means the project really is missing for this caller: the
     /// read answers 404 for a project that exists but is hidden
-    /// (access-disabled), so a create-if-missing caller that trusted
-    /// the public read alone would PUT bare meta over it and wipe
-    /// its repositories, persons, and lock/access flags. A 404 here
-    /// means the project really is missing for this caller; any
-    /// other failure fails loudly, like the public read. The
+    /// (access-disabled) only when the caller cannot see it, so a
+    /// create-if-missing caller never PUTs bare meta over it. The
     /// response is the full meta, including the `<scmsync>`
     /// element when the project is git-backed. Requires credentials;
     /// without them the read fails before any request.
-    pub fn project_meta_authenticated(&self, project: &str) -> Result<ProjectMeta, GeectlError> {
+    pub fn project_meta(&self, project: &str) -> Result<ProjectMeta, GeectlError> {
         validate_obs_names(&[("project", project)])?;
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -4672,46 +4521,18 @@ impl<'a> ObsClient<'a> {
         parse_project_meta(&body)
     }
 
-    /// Read the meta of package `package` in project `project` (`GET
-    /// /public/source/<project>/<package>/_meta`). A public read: no
-    /// credentials. The meta carries the title, description, url,
-    /// releasename, devel project and package, persons, and groups —
-    /// the same operation regardless of whether the package is a
-    /// plain package or a git-backed one. The public route omits the
-    /// `<scmsync>` element, so a git-backed package reads as plain
-    /// here; callers that need the scmsync URL use
-    /// [`ObsClient::package_meta_authenticated`].
-    pub fn package_meta(&self, project: &str, package: &str) -> Result<PackageMeta, GeectlError> {
-        validate_project_package(project, package)?;
-        let url = build_url(
-            &self.base,
-            &["public", "source", project, package, "_meta"],
-            &[],
-        );
-        let body = self.http.get_with(&url, &Credentials::None)?;
-        parse_package_meta(&body)
-    }
-
     /// Read the meta of package `package` in project `project`
     /// with the client's credentials (`GET
-    /// /source/<project>/<package>/_meta`). The authenticated twin
-    /// of [`ObsClient::package_meta`]: the public read answers 404
-    /// for a package that exists but is hidden (access-disabled),
-    /// so a write-path caller that trusted the public read alone
-    /// would PUT a reduced view over it and wipe its title,
-    /// description, URL, scmsync, release name, devel, and persons.
-    /// The filing path would likewise skip the recorded-devel
-    /// verification, and the forward would file unchecked. A 404
-    /// here means the package really is missing for this caller; any
-    /// other failure fails loudly, like the public read. The
-    /// response is the full meta, including the `<scmsync>`
-    /// element when the package is git-backed. Requires credentials;
-    /// without them the read fails before any request.
-    pub fn package_meta_authenticated(
-        &self,
-        project: &str,
-        package: &str,
-    ) -> Result<PackageMeta, GeectlError> {
+    /// /source/<project>/<package>/_meta`). The meta carries the
+    /// title, description, url, releasename, devel project and
+    /// package, persons, and groups — the same operation regardless
+    /// of whether the package is a plain package or a git-backed
+    /// one. A 404 here means the package really is missing for this
+    /// caller. The response is the full meta, including the
+    /// `<scmsync>` element when the package is git-backed.
+    /// Requires credentials; without them the read fails before
+    /// any request.
+    pub fn package_meta(&self, project: &str, package: &str) -> Result<PackageMeta, GeectlError> {
         validate_project_package(project, package)?;
         if !self.has_auth() {
             return Err(GeectlError::new(
@@ -4729,14 +4550,13 @@ impl<'a> ObsClient<'a> {
     /// already read one, else the `_scmsync.obsinfo` `url` +
     /// `revision` — Factory packages carry no `<scmsync>` in
     /// meta, so meta-only detection misses them. The meta read
-    /// stays the caller's own (public or authenticated, as its
-    /// hidden-404 handling requires); only the obsinfo read is
-    /// added here, on the route the credentials allow — the
-    /// authenticated read when credentials are held, the public
-    /// read otherwise. Detection still needs the caller's meta
-    /// read to succeed first, so a caller that reads meta on the
-    /// public route still misses a hidden package at that read —
-    /// the obsinfo read only helps once the meta read succeeded.
+    /// stays the caller's own (its hidden-404 handling
+    /// requires the authenticated read); only the obsinfo read is
+    /// added here, through the authenticated read. Detection
+    /// still needs the caller's meta read to succeed first, so a
+    /// caller that cannot read a hidden package's meta still
+    /// misses it at that read — the obsinfo read only helps once
+    /// the meta read succeeded.
     /// A blank
     /// meta value counts as none. A missing obsinfo is `None`,
     /// not an error; a present one without a usable
@@ -4762,10 +4582,8 @@ impl<'a> ObsClient<'a> {
     /// the URL came from the meta. `None` overall when neither
     /// the meta nor the obsinfo carries a URL — a present
     /// obsinfo without a usable `url`/`revision` is a server
-    /// error, not `None`. The obsinfo read takes the route the
-    /// credentials allow, through the shared helper: the
-    /// authenticated read when credentials are held, the public
-    /// read otherwise.
+    /// error, not `None`. The obsinfo read takes the authenticated
+    /// route, through the shared helper.
     pub(crate) fn package_scmsync_with_obsinfo(
         &self,
         meta_scmsync: Option<String>,
@@ -4793,8 +4611,8 @@ impl<'a> ObsClient<'a> {
     /// present-but-unusable obsinfo reads as no scmsync, not an
     /// error: the forward loop skips a hit it cannot verify,
     /// like one whose scmsync does not parse. Any other read
-    /// error propagates. The obsinfo read takes the route the
-    /// credentials allow, like [`ObsClient::package_scmsync`].
+    /// error propagates. The obsinfo read takes the authenticated
+    /// route, like [`ObsClient::package_scmsync`].
     pub(crate) fn package_scmsync_for_forward(
         &self,
         meta_scmsync: Option<String>,
@@ -4810,8 +4628,8 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// The obsinfo read behind the scmsync fallback: the routed
-    /// read, so the caller's credentials decide the route. A
+    /// The obsinfo read behind the scmsync fallback: the
+    /// authenticated read, through `cat`. A
     /// missing file is `Absent`; a present file without a usable
     /// `url`/`revision` is `Unusable`, never an error here — the
     /// caller decides whether that fails closed. Any other read
@@ -4821,7 +4639,7 @@ impl<'a> ObsClient<'a> {
         project: &str,
         package: &str,
     ) -> Result<ObsinfoRead, GeectlError> {
-        match self.cat_routed(project, package, "_scmsync.obsinfo") {
+        match self.cat(project, package, "_scmsync.obsinfo", None) {
             Ok(body) => match parse_obsinfo_scmsync(&body) {
                 Some(url) => Ok(ObsinfoRead::Found { url, body }),
                 None => Ok(ObsinfoRead::Unusable),
@@ -5920,9 +5738,10 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The link target of package `package` in project `project`
-    /// (`GET /public/source/<project>/<package>`, reading the
+    /// (`GET /source/<project>/<package>`, reading the
     /// listing's `<linkinfo project package/>`), or None when the
-    /// package links nothing. A public read: no credentials. A
+    /// package links nothing. Requires credentials: the read sends
+    /// the client's credentials. A
     /// missing package is an error, never None — only a listing
     /// without linkinfo reads as "no link".
     pub fn link_target(
@@ -5931,7 +5750,9 @@ impl<'a> ObsClient<'a> {
         package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
         validate_project_package(project, package)?;
-        Ok(self.public_directory(&[project, package], &[])?.linkinfo)
+        Ok(self
+            .authed_directory_listing(project, package, &[])?
+            .linkinfo)
     }
 
     /// The listing and the `_link` must name the same target — a disagreement
@@ -6328,10 +6149,11 @@ impl<'a> ObsClient<'a> {
     /// the same-name case is the per-package half of
     /// [`ObsClient::project_diff`].
     ///
-    /// Two public reads (`GET /public/source/<project>/<package>`,
-    /// one per side) plus one public file read per added or deleted
-    /// file and two per changed file: a public read, no credentials.
-    /// A failed read aborts the whole diff with its error, never a
+    /// Two reads (`GET /source/<project>/<package>`,
+    /// one per side) plus one file read per added or deleted
+    /// file and two per changed file, all with the client's
+    /// credentials. A failed read aborts the whole diff with its
+    /// error, never a
     /// partial list — including a missing package on either side.
     /// The internal scmsync files are skipped (see `diff_files`).
     pub fn diff_packages(
@@ -6571,7 +6393,7 @@ impl<'a> ObsClient<'a> {
     /// /source/<project>/<package>/<filename>`). Requires credentials;
     /// without them the call fails loudly before any request. In
     /// dry-run the delete is recorded in the plan and nothing is
-    /// deleted — the guard runs before the credentials check, like
+    /// deleted — the guard answers before the method's internal credentials check, like
     /// `delete_link` — and the result is `()`: the API discards the
     /// backend's revision and reports only that the delete landed.
     ///
@@ -6635,8 +6457,7 @@ impl<'a> ObsClient<'a> {
     /// on OBS (`DELETE /source/<project>/<package>/_link`).
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the delete is recorded in the
-    /// plan and nothing is deleted — the guard runs before the
-    /// credentials check, like `create_package`.
+    /// plan and nothing is deleted — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent deletes a link to unlink a package from its source:
     /// the package keeps its files and meta, but stops tracking the
@@ -6675,11 +6496,44 @@ impl<'a> ObsClient<'a> {
         self.delete_file_unchecked(project, package, "_link")
     }
 
+    /// Validate a project-delete request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live delete should run.
+    pub(crate) fn delete_project_plan(
+        project: &str,
+        options: &DeleteProjectOptions,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_obs_names(&[("project", project)])?;
+        // Validate the comment before the dry-run guard, so a
+        // dry-run plan never promises a delete the server would
+        // refuse — the same rule as the delete-package message.
+        if let Some(comment) = &options.comment {
+            validate_delete_message(comment)?;
+        }
+        let mut plan = format!("delete project {project}");
+        if options.recursive {
+            plan.push_str(" with all its packages");
+        }
+        plan.push_str(&delete_project_option_suffix(options));
+        // The qualifier names the empty check live runs — with
+        // `recursive` live skips that check, so the plan claims no
+        // gap there.
+        if !options.recursive {
+            plan.push_str(" (unverified: dry-run does not check the project is empty)");
+        }
+        // The dry-run guard: in dry-run the delete is recorded in
+        // the plan and nothing is deleted — not even the credentials
+        // check runs, and the package list is not read. The plan
+        // names the set options, including the comment: a plan that
+        // hides it misstates the delete.
+        Ok(dry_run.allow(&plan))
+    }
+
     /// Delete project `project` on OBS (`DELETE /source/<project>`).
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the delete is recorded in the
-    /// plan and nothing is deleted — the guard runs before the
-    /// credentials check, like `create_package`.
+    /// plan and nothing is deleted — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent deletes a project to remove a scratch or superseded
     /// project and everything in it. The server deletes a non-empty
@@ -6710,30 +6564,7 @@ impl<'a> ObsClient<'a> {
         options: &DeleteProjectOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        validate_obs_names(&[("project", project)])?;
-        // Validate the comment before the dry-run guard, so a
-        // dry-run plan never promises a delete the server would
-        // refuse — the same rule as the delete-package message.
-        if let Some(comment) = &options.comment {
-            validate_delete_message(comment)?;
-        }
-        let mut plan = format!("delete project {project}");
-        if options.recursive {
-            plan.push_str(" with all its packages");
-        }
-        plan.push_str(&delete_project_option_suffix(options));
-        // The qualifier names the empty check live runs — with
-        // `recursive` live skips that check, so the plan claims no
-        // gap there.
-        if !options.recursive {
-            plan.push_str(" (unverified: dry-run does not check the project is empty)");
-        }
-        // The dry-run guard: in dry-run the delete is recorded in
-        // the plan and nothing is deleted — not even the credentials
-        // check runs, and the package list is not read. The plan
-        // names the set options, including the comment: a plan that
-        // hides it misstates the delete.
-        if !dry_run.allow(&plan) {
+        if !Self::delete_project_plan(project, options, dry_run)? {
             return Ok(());
         }
         if !self.has_auth() {
@@ -6782,8 +6613,7 @@ impl<'a> ObsClient<'a> {
     /// /source/<project>/<package>?cmd=undelete`). Requires
     /// credentials; without them the call fails loudly before any
     /// request. In dry-run the restore is recorded in the plan and
-    /// nothing is restored — the guard runs before the credentials
-    /// check, like `create_package`.
+    /// nothing is restored — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent restores a package it deleted by mistake (or that a
     /// cleanup deleted too eagerly): the server restores the package
@@ -6842,11 +6672,25 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// Validate a project-restore request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live restore should run.
+    pub(crate) fn undelete_project_plan(
+        project: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_obs_names(&[("project", project)])?;
+        // The dry-run guard: in dry-run the restore is recorded in
+        // the plan and nothing is restored — not even the credentials
+        // check runs.
+        Ok(dry_run.allow(&format!("restore deleted project {project}")))
+    }
+
     /// Restore a deleted project on OBS (`POST
     /// /source/<project>?cmd=undelete`). Requires credentials; without
     /// them the call fails loudly before any request. In dry-run the
     /// restore is recorded in the plan and nothing is restored — the
-    /// guard runs before the credentials check, like `create_package`.
+    /// guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent restores a project it deleted by mistake: the server
     /// restores the project including its packages' sources and meta
@@ -6858,11 +6702,7 @@ impl<'a> ObsClient<'a> {
     /// Success is the `<status code="ok"/>` body; any other body is a
     /// server error, never success.
     pub fn undelete_project(&self, project: &str, dry_run: &DryRun) -> Result<(), GeectlError> {
-        validate_obs_names(&[("project", project)])?;
-        // The dry-run guard: in dry-run the restore is recorded in
-        // the plan and nothing is restored — not even the credentials
-        // check runs.
-        if !dry_run.allow(&format!("restore deleted project {project}")) {
+        if !Self::undelete_project_plan(project, dry_run)? {
             return Ok(());
         }
         if !self.has_auth() {
@@ -6898,17 +6738,23 @@ impl<'a> ObsClient<'a> {
     /// opt-in devel-project write guard. Success is the revision
     /// document on the `_aggregate` PUT; any other body is a server
     /// error. Requires credentials. In dry-run the aggregate is
-    /// recorded in the plan and nothing is aggregated — the guard
-    /// runs before the credentials check, like `create_package`.
-    pub fn aggregate_package(
-        &self,
+    /// recorded in the plan and nothing is aggregated — the plan is
+    /// client-free, like `create_package`; the devel-project guard
+    /// is a live-only server read.
+    /// Validate an aggregate-package request and note its dry-run
+    /// plan: client-free: the CLI resolves credentials before
+    /// calling it. Returns whether the live aggregate should
+    /// run. The devel-project guard is a server read, so it stays
+    /// in the live method — the plan notes the aggregation from
+    /// local state only.
+    pub(crate) fn aggregate_package_plan(
         source_project: &str,
         source_package: &str,
         target_project: &str,
         target_package: &str,
         options: &AggregateOptions,
         dry_run: &DryRun,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<bool, GeectlError> {
         validate_obs_names(&[
             ("project", source_project),
             ("package", source_package),
@@ -6924,8 +6770,37 @@ impl<'a> ObsClient<'a> {
                 "cannot aggregate a package into itself",
             ));
         }
-        // The opt-in devel-project guard runs before the dry-run
-        // plan, so the plan refuses an aggregation the live path would refuse.
+        // The CLI resolves credentials before calling this; the
+        // plan itself reads no server.
+        Ok(dry_run.allow(&format!(
+            "aggregate package {source_project}/{source_package} into {target_project}/{target_package}{} (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)",
+            aggregate_option_suffix(options),
+        )))
+    }
+
+    pub fn aggregate_package(
+        &self,
+        source_project: &str,
+        source_package: &str,
+        target_project: &str,
+        target_package: &str,
+        options: &AggregateOptions,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        if !Self::aggregate_package_plan(
+            source_project,
+            source_package,
+            target_project,
+            target_package,
+            options,
+            dry_run,
+        )? {
+            return Ok(());
+        }
+        // The opt-in devel-project guard runs after the plan note:
+        // it reads the server, so it belongs to the live path — a
+        // dry-run plan notes the aggregation from local state only
+        // and never resolves credentials for the guard.
         refuse_devel_project_target(
             self,
             target_project,
@@ -6933,14 +6808,6 @@ impl<'a> ObsClient<'a> {
             "aggregate-package",
             options.force,
         )?;
-        // Dry-run plans before the credentials check, so planning
-        // needs no credentials.
-        if !dry_run.allow(&format!(
-            "aggregate package {source_project}/{source_package} into {target_project}/{target_package}{} (unverified: dry-run does not read source/target meta; live refuses an existing _aggregate or a missing source)",
-            aggregate_option_suffix(options),
-        )) {
-            return Ok(());
-        }
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -7050,8 +6917,7 @@ impl<'a> ObsClient<'a> {
     /// /source/<project>/<package>?cmd=release`). Requires
     /// credentials; without them the call fails loudly before any
     /// request. In dry-run the release is recorded in the plan and
-    /// nothing is released — the guard runs before the credentials
-    /// check, like `create_package`.
+    /// nothing is released — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent releases a package to transfer its sources and
     /// binaries to a release target without rebuilding them. The
@@ -7091,7 +6957,7 @@ impl<'a> ObsClient<'a> {
     /// /source/<project>?cmd=release`). Requires credentials; without
     /// them the call fails loudly before any request. In dry-run the
     /// release is recorded in the plan and nothing is released — the
-    /// guard runs before the credentials check, like `create_package`.
+    /// guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent releases a project to transfer all its packages'
     /// sources and binaries to a release target without rebuilding
@@ -7191,6 +7057,37 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// The lock/unlock target name: the package path when a package
+    /// is named, the project otherwise. Shared by `lock` and
+    /// `unlock` and their plan functions, so the plan and the
+    /// live error name the same target.
+    fn lock_target(project: &str, package: Option<&str>) -> String {
+        match package {
+            Some(package) => format!("package {project}/{package}"),
+            None => format!("project {project}"),
+        }
+    }
+
+    /// Validate a lock request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live lock should run.
+    pub(crate) fn lock_plan(
+        project: &str,
+        package: Option<&str>,
+        message: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_obs_names(&[("project", project)])?;
+        if let Some(package) = package {
+            validate_obs_names(&[("package", package)])?;
+        }
+        Ok(dry_run.allow(&format!(
+            "lock {}{}",
+            Self::lock_target(project, package),
+            plan_message_suffix(message)
+        )))
+    }
+
     /// Lock a project, or a package in it, on OBS. A project lock
     /// posts `POST /source/<project>?cmd=lock`, with
     /// `&comment=<message>` when a message is given: the server
@@ -7202,8 +7099,7 @@ impl<'a> ObsClient<'a> {
     /// but the server does not record it, exactly as osc does.
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the lock is recorded in the
-    /// plan and nothing is locked — the guard runs before the
-    /// credentials check, like `create_package`. The plan names a
+    /// plan and nothing is locked — the guard answers before the method's internal credentials check, like `create_package`. The plan names a
     /// truncated message, like the delete message.
     ///
     /// An agent locks a project or package to freeze it against
@@ -7217,17 +7113,10 @@ impl<'a> ObsClient<'a> {
         message: Option<&str>,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        validate_obs_names(&[("project", project)])?;
-        if let Some(package) = package {
-            validate_obs_names(&[("package", package)])?;
-        }
-        let what = match package {
-            Some(package) => format!("package {project}/{package}"),
-            None => format!("project {project}"),
-        };
-        if !dry_run.allow(&format!("lock {what}{}", plan_message_suffix(message))) {
+        if !Self::lock_plan(project, package, message, dry_run)? {
             return Ok(());
         }
+        let what = Self::lock_target(project, package);
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -7263,12 +7152,37 @@ impl<'a> ObsClient<'a> {
         self.source_command(&path, &query, "lock", &what)
     }
 
+    /// Validate an unlock request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live unlock should run.
+    pub(crate) fn unlock_plan(
+        project: &str,
+        package: Option<&str>,
+        message: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_obs_names(&[("project", project)])?;
+        if let Some(package) = package {
+            validate_obs_names(&[("package", package)])?;
+        }
+        if message.trim().is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "unlock needs a message: the server requires a comment",
+            ));
+        }
+        Ok(dry_run.allow(&format!(
+            "unlock {}{}",
+            Self::lock_target(project, package),
+            plan_message_suffix(Some(message))
+        )))
+    }
+
     /// Unlock a project, or a package in it, on OBS (`POST
     /// /source/<project>[<package>]?cmd=unlock&comment=<message>`).
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the unlock is recorded in
-    /// the plan and nothing is unlocked — the guard runs before
-    /// the credentials check, like `create_package`. The plan
+    /// the plan and nothing is unlocked — the guard answers before the method's internal credentials check, like `create_package`. The plan
     /// names a truncated message, like the delete message.
     ///
     /// An agent unlocks a project or package it locked, to let
@@ -7285,26 +7199,10 @@ impl<'a> ObsClient<'a> {
         message: &str,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        validate_obs_names(&[("project", project)])?;
-        if let Some(package) = package {
-            validate_obs_names(&[("package", package)])?;
-        }
-        if message.trim().is_empty() {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                "unlock needs a message: the server requires a comment",
-            ));
-        }
-        let what = match package {
-            Some(package) => format!("package {project}/{package}"),
-            None => format!("project {project}"),
-        };
-        if !dry_run.allow(&format!(
-            "unlock {what}{}",
-            plan_message_suffix(Some(message))
-        )) {
+        if !Self::unlock_plan(project, package, message, dry_run)? {
             return Ok(());
         }
+        let what = Self::lock_target(project, package);
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -7325,8 +7223,7 @@ impl<'a> ObsClient<'a> {
     /// `&mode=enable_all` or `&mode=skip_disabled` when set).
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the addition is recorded in
-    /// the plan and nothing is added — the guard runs before the
-    /// credentials check, like `create_package`.
+    /// the plan and nothing is added — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent adds channels to pull a linked project's channel
     /// packages into the project, with the repositories that build
@@ -7383,7 +7280,7 @@ impl<'a> ObsClient<'a> {
     /// `&extend_package_names=1` when set). Requires credentials;
     /// without them the call fails loudly before any request. In
     /// dry-run the addition is recorded in the plan and nothing is
-    /// added — the guard runs before the credentials check, like
+    /// added — the guard answers before the method's internal credentials check, like
     /// `create_package`.
     ///
     /// An agent adds containers to register every maintained
@@ -7429,30 +7326,13 @@ impl<'a> ObsClient<'a> {
         )
     }
 
-    /// Create an operation-scoped trigger token for the
-    /// authenticated user (`POST /person/<login>/token`), and return
-    /// the id and the secret it was created with. The secret is
-    /// returned once, at creation: the server never shows it again.
-    /// Requires Basic credentials: an API token carries no username,
-    /// and the token belongs to a login, so a Bearer <redacted> fails
-    /// closed before any request. In dry-run the creation is recorded
-    /// in the plan and nothing is created — the guard runs before the
-    /// credentials check, like `create_package`.
-    ///
-    /// The project and the package go together: both scope the token
-    /// to a package, neither leaves it global. A package without a
-    /// project is refused, and a project without a package is refused
-    /// too: the server would silently drop a lone project and create
-    /// a global token. The description is at most 64 characters,
-    /// like the server's validation. An SCM token only applies to
-    /// workflow tokens: any other operation is refused, since no other
-    /// token type reads the value — passing it would look like it
-    /// worked and do nothing. An empty SCM token is refused too.
-    pub fn create_token(
-        &self,
+    /// Validate a token-create request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live create should run.
+    pub(crate) fn create_token_plan(
         options: &CreateTokenOptions,
         dry_run: &DryRun,
-    ) -> Result<Option<CreatedToken>, GeectlError> {
+    ) -> Result<bool, GeectlError> {
         for (label, value) in [
             ("project", options.project.as_deref()),
             ("package", options.package.as_deref()),
@@ -7498,9 +7378,43 @@ impl<'a> ObsClient<'a> {
                 "an SCM token only applies to workflow tokens: --operation workflow".to_string(),
             ));
         }
-        if !dry_run.allow(&create_token_plan(options)) {
+        Ok(dry_run.allow(&create_token_plan(options)))
+    }
+
+    /// Create an operation-scoped trigger token for the
+    /// authenticated user (`POST /person/<login>/token`), and return
+    /// the id and the secret it was created with. The secret is
+    /// returned once, at creation: the server never shows it again.
+    /// Requires Basic credentials: an API token carries no username,
+    /// and the token belongs to a login, so a Bearer <redacted> fails
+    /// closed before any request. In dry-run the creation is recorded
+    /// in the plan and nothing is created — the CLI resolves
+    /// credentials before calling this, and the plan itself reads no
+    /// server.
+    ///
+    /// The project and the package go together: both scope the token
+    /// to a package, neither leaves it global. A package without a
+    /// project is refused, and a project without a package is refused
+    /// too: the server would silently drop a lone project and create
+    /// a global token. The description is at most 64 characters,
+    /// like the server's validation. An SCM token only applies to
+    /// workflow tokens: any other operation is refused, since no other
+    /// token type reads the value — passing it would look like it
+    /// worked and do nothing. An empty SCM token is refused too.
+    pub fn create_token(
+        &self,
+        options: &CreateTokenOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<CreatedToken>, GeectlError> {
+        if !Self::create_token_plan(options, dry_run)? {
             return Ok(None);
         }
+        let description = options.description.as_deref().filter(|d| !d.is_empty());
+        let scm_token = options
+            .scm_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -7563,15 +7477,21 @@ impl<'a> ObsClient<'a> {
         parse_token_list(&body)
     }
 
+    /// Note a token-delete dry-run plan: client-free; the CLI
+    /// resolves credentials before calling it. Returns whether the live
+    /// delete should run.
+    pub(crate) fn delete_token_plan(id: u64, dry_run: &DryRun) -> Result<bool, GeectlError> {
+        Ok(dry_run.allow(&format!("delete token {id}")))
+    }
+
     /// Delete one of the authenticated user's operation-scoped
     /// tokens (`DELETE /person/<login>/token/<id>`). Requires Basic
     /// credentials: an API token carries no username, and the token
     /// belongs to a login, so a Bearer <redacted> fails closed before
     /// any request. In dry-run the deletion is recorded in the plan
-    /// and nothing is deleted — the guard runs before the
-    /// credentials check, like `delete_package`.
+    /// and nothing is deleted — the guard answers before the method's internal credentials check, like `delete_package`.
     pub fn delete_token(&self, id: u64, dry_run: &DryRun) -> Result<(), GeectlError> {
-        if !dry_run.allow(&format!("delete token {id}")) {
+        if !Self::delete_token_plan(id, dry_run)? {
             return Ok(());
         }
         if !self.has_auth() {
@@ -7602,13 +7522,35 @@ impl<'a> ObsClient<'a> {
         }
     }
 
+    /// Validate a package-create-with-options request and note its
+    /// dry-run plan: client-free; the CLI resolves credentials
+    /// before calling it. Returns whether the live create
+    /// should run.
+    pub(crate) fn create_package_with_options_plan(
+        project: &str,
+        package: &str,
+        title: &str,
+        description: &str,
+        options: &CreatePackageOptions,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_project_package(project, package)?;
+        if let Some(scmsync) = &options.scmsync {
+            validate_scmsync(scmsync)?;
+        }
+        Ok(dry_run.allow(&format!(
+            "create package {project}/{package}{}{}",
+            create_package_option_suffix(options),
+            create_title_description_suffix(title, description),
+        )))
+    }
+
     /// Create package `package` in project `project` on OBS (`PUT
     /// /source/<project>/<package>/_meta`) with the given title and
     /// description, optionally wiring it to a git repository through
     /// `<scmsync>`. Requires credentials; without them the call fails
     /// loudly before any request. In dry-run the creation is recorded
-    /// in the plan and nothing is created — the guard runs before the
-    /// credentials check, like `create_package`.
+    /// in the plan and nothing is created — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent creates the package it submits from — the branch
     /// package — and a git-backed package is created the same way, by
@@ -7634,15 +7576,14 @@ impl<'a> ObsClient<'a> {
         options: &CreatePackageOptions,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        validate_project_package(project, package)?;
-        if let Some(scmsync) = &options.scmsync {
-            validate_scmsync(scmsync)?;
-        }
-        if !dry_run.allow(&format!(
-            "create package {project}/{package}{}{}",
-            create_package_option_suffix(options),
-            create_title_description_suffix(title, description),
-        )) {
+        if !Self::create_package_with_options_plan(
+            project,
+            package,
+            title,
+            description,
+            options,
+            dry_run,
+        )? {
             return Ok(());
         }
         if !self.has_auth() {
@@ -7756,10 +7697,10 @@ mod tests {
         // The devel package differs from the queried package: the
         // pair must carry it, not just the project.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             Some(DevelRecord {
@@ -7768,12 +7709,12 @@ mod tests {
                 source: DevelSource::ObsMeta,
             })
         );
-        // The public read carries no credentials.
+        // The read carries the client's credentials.
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                true
             )]
         );
     }
@@ -7785,14 +7726,14 @@ mod tests {
         // index is None.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "bar devel:tools\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             None
@@ -7801,8 +7742,8 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                    true
                 ),
                 (
                     crate::obs::devel_packages::DEVEL_PACKAGES_URL.to_string(),
@@ -7818,14 +7759,14 @@ mod tests {
         // package: the record answers, with the index named.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "bar devel:tools\nfoo devel:openSUSE:Factory\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             Some(DevelRecord {
@@ -7842,10 +7783,10 @@ mod tests {
         // elsewhere: the meta answers, and the file is never
         // fetched.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             Some(DevelRecord {
@@ -7857,8 +7798,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string(),
+                true
             )]
         );
     }
@@ -7869,10 +7810,10 @@ mod tests {
         // another project with no recorded devel stays None
         // without a file fetch.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/devel:languages:python/foo/_meta",
+            "https://api.opensuse.org/source/devel:languages:python/foo/_meta",
             "<package name=\"foo\" project=\"devel:languages:python\"></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .devel_project("devel:languages:python", "foo")
@@ -7882,9 +7823,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/devel:languages:python/foo/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/devel:languages:python/foo/_meta".to_string(),
+                true
             )]
         );
     }
@@ -7895,11 +7835,11 @@ mod tests {
         // recorded in the file: no record in either index is None.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
             .with_get(crate::obs::devel_packages::DEVEL_PACKAGES_URL, "foo\n");
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             None
@@ -7912,10 +7852,10 @@ mod tests {
         // mapping": the meta records none and the file cannot be
         // read, so the lookup errors instead of answering None.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_project("openSUSE:Factory", "foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
@@ -7926,10 +7866,10 @@ mod tests {
         // mapping — that is None, not a failed lookup. Any other
         // failure stays an error (see the transport-failure test).
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             None
@@ -7940,10 +7880,10 @@ mod tests {
     fn devel_project_attribute_order_does_not_matter() {
         // The package attribute first: the pair must still be found.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel package=\"foo\" project=\"devel:languages:python\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             Some(DevelRecord {
@@ -7960,7 +7900,7 @@ mod tests {
         // response exists, so reaching the HTTP client would error
         // differently (FakeHttp: "no canned response").
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .devel_project("openSUSE:Factory", "foo/bar")
             .unwrap_err();
@@ -7976,10 +7916,10 @@ mod tests {
     fn devel_project_malformed_body_is_error_not_none() {
         // A truncated 200 body must not read as "no devel mapping".
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\"",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_project("openSUSE:Factory", "foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -7992,10 +7932,10 @@ mod tests {
         // (see the invalid-package test above) is what InvalidInput
         // is for.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel/foo\" package=\"foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_project("openSUSE:Factory", "foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -8004,10 +7944,10 @@ mod tests {
     fn devel_project_invalid_package_from_xml_is_error() {
         // The package half is validated at the source too.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python/foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_project("openSUSE:Factory", "foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -8018,10 +7958,10 @@ mod tests {
         // devel package keeps this package's name: the pair carries
         // the queried package name.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_project("openSUSE:Factory", "foo").unwrap(),
             Some(DevelRecord {
@@ -8037,10 +7977,10 @@ mod tests {
         // A branch source defaults to the recorded devel project
         // and package of its package in Factory.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .default_submit_target("home:alice:branches:devel:languages:python", "foo", "foo",)
@@ -8057,10 +7997,10 @@ mod tests {
         // The source IS the recorded devel project and package: the
         // target is Factory, never the source itself.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .default_submit_target("devel:languages:python", "foo", "foo")
@@ -8076,14 +8016,14 @@ mod tests {
         // explicitly.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "bar devel:tools\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .default_submit_target("home:alice:branches:foo", "foo", "foo")
@@ -8100,10 +8040,10 @@ mod tests {
         // The recorded pair still stands; the caller overrides the
         // package with the explicit target package.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .default_submit_target(
@@ -8124,7 +8064,7 @@ mod tests {
         // A failed lookup must never read as "no devel mapping": no
         // canned response is a transport error, not None.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_project("openSUSE:Factory", "foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
@@ -8135,14 +8075,14 @@ mod tests {
         // from the queried package here.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/devel:languages:python/python-foo/python-foo.spec",
+                "https://api.opensuse.org/source/devel:languages:python/python-foo/python-foo.spec",
                 "Name: python-foo\nVersion: 2.0\nRelease: 1\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_version("foo").unwrap(),
             Some("2.0".to_string())
@@ -8153,14 +8093,14 @@ mod tests {
     fn devel_version_none_when_no_devel_project() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "qux devel:tools\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(client.devel_version("foo").unwrap(), None);
     }
 
@@ -8171,14 +8111,14 @@ mod tests {
         // spec with no Version only.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/devel:languages:python/python-foo/python-foo.spec",
+                "https://api.opensuse.org/source/devel:languages:python/python-foo/python-foo.spec",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_version("foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
@@ -8190,10 +8130,10 @@ mod tests {
         // not a caller mistake, so it errors rather than being
         // interpolated into a URL.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"weird/project\" package=\"foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_version("foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -8223,12 +8163,12 @@ mod tests {
     }
 
     #[test]
-    fn package_spec_version_reads_the_spec_public_without_credentials() {
+    fn package_spec_version_reads_the_spec() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/devel:languages:python/foo/foo.spec",
+            "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
             "Name: foo\nVersion: 2.0\nRelease: 1\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .package_spec_version("devel:languages:python", "foo")
@@ -8354,11 +8294,11 @@ mod tests {
         let mut http = FakeHttp::new();
         for (product, version) in &cases {
             http = http.with_get(
-                &format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1"),
+                &format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1"),
                 &format!("Name: foo\nVersion: {version}\nRelease: 1\n"),
             );
         }
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.package_versions("foo").unwrap(),
             cases
@@ -8378,21 +8318,20 @@ mod tests {
         // other products still read.
         let mut http = FakeHttp::new();
         for product in SUPPORTED_PRODUCTS {
-            let url =
-                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+            let url = format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
             if *product == "openSUSE:Leap:16.0" {
                 http = http.with_get_error(&url, ErrorKind::NotFound);
                 // The listing 404s too: the product does not carry
                 // the package at all, so the renamed-spec fallback
                 // reports no version.
                 http = http.with_get_error(
-                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
                     ErrorKind::NotFound,
                 );
                 // The product itself exists, so the probe answers 200
                 // and the product reports no version.
                 http = http.with_get(
-                    &format!("https://api.opensuse.org/public/source/{product}/_meta"),
+                    &format!("https://api.opensuse.org/source/{product}/_meta"),
                     PROJECT_META_FIXTURE,
                 );
             } else if *product == "SUSE:SLFO:1.3" {
@@ -8401,7 +8340,7 @@ mod tests {
                 http = http.with_get(&url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
             }
         }
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let versions = client.package_versions("foo").unwrap();
         assert_eq!(versions.len(), SUPPORTED_PRODUCTS.len());
         for entry in &versions {
@@ -8420,14 +8359,14 @@ mod tests {
         // whole call: a partial matrix must never read as complete.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1",
                 "Name: foo\nVersion: 2.0\nRelease: 1\n",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Leap:16.0/foo/foo.spec?expand=1",
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec?expand=1",
                 ErrorKind::NetworkError,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.package_versions("foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         // The Leap stub is live: the call reached it after the
@@ -8440,14 +8379,14 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1"
                         .to_string(),
-                    false
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Leap:16.0/foo/foo.spec?expand=1"
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec?expand=1"
                         .to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -8456,7 +8395,7 @@ mod tests {
     #[test]
     fn package_versions_rejects_an_invalid_package_name() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.package_versions("foo bar").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
@@ -8472,24 +8411,22 @@ mod tests {
         let mut http = FakeHttp::new();
         for product in SUPPORTED_PRODUCTS {
             let spec_url =
-                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+                format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
             if *product == "openSUSE:Leap:16.0" {
                 http = http.with_get_error(&spec_url, ErrorKind::NotFound);
                 http = http.with_get(
-                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
                     "<directory name=\"foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"openSUSE:Backports:SLE-16.0\" package=\"foo\" srcmd5=\"dddddddddddddddddddddddddddddddd\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"bar.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
                 );
                 http = http.with_get(
-                    &format!(
-                        "https://api.opensuse.org/public/source/{product}/foo/bar.spec?expand=1"
-                    ),
+                    &format!("https://api.opensuse.org/source/{product}/foo/bar.spec?expand=1"),
                     "Name: foo\nVersion: 1.5\nRelease: 1\n",
                 );
             } else {
                 http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
             }
         }
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let versions = client.package_versions("foo").unwrap();
         for entry in &versions {
             if entry.product == "openSUSE:Leap:16.0" {
@@ -8507,18 +8444,18 @@ mod tests {
         let mut http = FakeHttp::new();
         for product in SUPPORTED_PRODUCTS {
             let spec_url =
-                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+                format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
             if *product == "openSUSE:Leap:16.0" {
                 http = http.with_get_error(&spec_url, ErrorKind::NotFound);
                 http = http.with_get(
-                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
                     "<directory name=\"foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/><entry name=\"baz.spec\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>",
                 );
             } else {
                 http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
             }
         }
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.package_versions("foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert!(
@@ -8538,24 +8475,22 @@ mod tests {
         let mut http = FakeHttp::new();
         for product in SUPPORTED_PRODUCTS {
             let spec_url =
-                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
+                format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
             if *product == "openSUSE:Leap:16.0" {
                 http = http.with_get_error(&spec_url, ErrorKind::NotFound);
                 http = http.with_get(
-                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
+                    &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
                     "<directory name=\"foo\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"bar.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>",
                 );
                 http = http.with_get_error(
-                    &format!(
-                        "https://api.opensuse.org/public/source/{product}/foo/bar.spec?expand=1"
-                    ),
+                    &format!("https://api.opensuse.org/source/{product}/foo/bar.spec?expand=1"),
                     ErrorKind::NotFound,
                 );
             } else {
                 http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
             }
         }
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.package_versions("foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -8605,48 +8540,11 @@ mod tests {
         let mut http = FakeHttp::new();
         for product in SUPPORTED_PRODUCTS {
             let spec_url =
-                format!("https://api.opensuse.org/public/source/{product}/foo/foo.spec?expand=1");
-            if *product == "openSUSE:Leap:16.0" {
-                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
-                http = http.with_get_error(
-                    &format!("https://api.opensuse.org/public/source/{product}/foo?expand=1"),
-                    ErrorKind::NotFound,
-                );
-                http = http.with_get_error(
-                    &format!("https://api.opensuse.org/public/source/{product}/_meta"),
-                    ErrorKind::NotFound,
-                );
-            } else {
-                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
-            }
-        }
-        let client = ObsClient::new(&http);
-        let err = client.package_versions("foo").unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert!(
-            err.context.contains("openSUSE:Leap:16.0"),
-            "{}",
-            err.context
-        );
-    }
-
-    #[test]
-    fn package_versions_dead_product_is_an_error_with_credentials() {
-        // The same dead-product failure with credentials held: the
-        // public meta 404 is retried authenticated, and a 404 there
-        // means the product is really gone.
-        let mut http = FakeHttp::new();
-        for product in SUPPORTED_PRODUCTS {
-            let spec_url =
                 format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
             if *product == "openSUSE:Leap:16.0" {
                 http = http.with_get_error(&spec_url, ErrorKind::NotFound);
                 http = http.with_get_error(
                     &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
-                    ErrorKind::NotFound,
-                );
-                http = http.with_get_error(
-                    &format!("https://api.opensuse.org/public/source/{product}/_meta"),
                     ErrorKind::NotFound,
                 );
                 http = http.with_get_error(
@@ -8668,10 +8566,9 @@ mod tests {
     }
 
     #[test]
-    fn package_versions_hidden_product_reports_no_version_with_credentials() {
-        // A product the public route cannot see but the authenticated
-        // read can is present for this caller: the package is absent
-        // there, so the product reports no version instead of failing.
+    fn package_versions_dead_product_is_an_error_with_credentials() {
+        // The same dead-product failure with credentials held: the
+        // authenticated meta 404 means the product is really gone.
         let mut http = FakeHttp::new();
         for product in SUPPORTED_PRODUCTS {
             let spec_url =
@@ -8683,7 +8580,42 @@ mod tests {
                     ErrorKind::NotFound,
                 );
                 http = http.with_get_error(
-                    &format!("https://api.opensuse.org/public/source/{product}/_meta"),
+                    &format!("https://api.opensuse.org/source/{product}/_meta"),
+                    ErrorKind::NotFound,
+                );
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/source/{product}/_meta"),
+                    ErrorKind::NotFound,
+                );
+            } else {
+                http = http.with_get(&spec_url, "Name: foo\nVersion: 1.0\nRelease: 1\n");
+            }
+        }
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.package_versions("foo").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.context.contains("openSUSE:Leap:16.0"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+
+    fn package_versions_absent_package_reports_no_version_with_credentials() {
+        // A product whose project exists for this caller but
+        // whose package is absent reports no version instead of
+        // failing: the authenticated meta read sees the project,
+        // the spec and directory reads 404.
+        let mut http = FakeHttp::new();
+        for product in SUPPORTED_PRODUCTS {
+            let spec_url =
+                format!("https://api.opensuse.org/source/{product}/foo/foo.spec?expand=1");
+            if *product == "openSUSE:Leap:16.0" {
+                http = http.with_get_error(&spec_url, ErrorKind::NotFound);
+                http = http.with_get_error(
+                    &format!("https://api.opensuse.org/source/{product}/foo?expand=1"),
                     ErrorKind::NotFound,
                 );
                 http = http.with_get(
@@ -8709,7 +8641,7 @@ mod tests {
     fn search_url_rejects_invalid_package_name() {
         // A quote in the name would break out of the XPath string literal.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.search_url("foo' or '1'='1").is_err());
         assert!(client.search_url("").is_err());
         assert!(client.search_url("foo bar").is_err());
@@ -8726,7 +8658,7 @@ mod tests {
         // and a multi-action request cannot match by spreading the
         // hop across actions.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let url = client
             .search_url_for_target("devel:languages:python", "foo", "openSUSE:Factory", "foo")
             .unwrap();
@@ -9640,24 +9572,14 @@ mod tests {
 
     #[test]
     fn delete_project_without_credentials_fails_closed() {
-        let http = FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/test:factory",
-                "<directory name=\"test:factory\"/>",
-            )
-            .with_delete(
-                "https://api.opensuse.org/source/test:factory",
-                "<status code=\"ok\"/>",
-            );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .delete_project(
-                "test:factory",
-                &DeleteProjectOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
         assert!(http.delete_calls().is_empty());
     }
 
@@ -9781,21 +9703,14 @@ mod tests {
 
     #[test]
     fn delete_file_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_delete(
-            "https://api.opensuse.org/source/test:factory/pkg/foo.spec?comment=removed%20foo.spec",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        let err = client
-            .delete_file(
-                "test:factory",
-                "pkg",
-                "foo.spec",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .unwrap_err();
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
         assert!(http.delete_calls().is_empty());
     }
 
@@ -9955,20 +9870,15 @@ mod tests {
 
     #[test]
     fn undelete_package_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=undelete",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .undelete_package(
-                "test:factory",
-                "test-pkgA",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -10030,15 +9940,15 @@ mod tests {
 
     #[test]
     fn undelete_project_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory?cmd=undelete",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .undelete_project("test:factory", &DryRun::new(false))
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -10160,10 +10070,10 @@ mod tests {
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .aggregate_package(
                 "test:factory",
@@ -10182,14 +10092,13 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
         assert!(err.to_string().contains("aggregate-package"));
         // The guard's target lookup is the only request: the
-        // refusal runs before the dry-run plan, so nothing is
-        // read or written past it.
+        // plan note reads nothing, and the refusal runs before
+        // any write.
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.put_calls().is_empty());
@@ -10421,23 +10330,15 @@ mod tests {
 
     #[test]
     fn aggregate_package_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/srcprj/srcpkg/_meta",
-            "<package name=\"srcpkg\" project=\"srcprj\"><title>Source</title><description>Source package</description></package>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .aggregate_package(
-                "srcprj",
-                "srcpkg",
-                "dstprj",
-                "srcpkg",
-                &AggregateOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -10602,20 +10503,15 @@ mod tests {
 
     #[test]
     fn release_package_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=release",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .release_package(
-                "test:factory",
-                "test-pkgA",
-                &ReleaseOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -11014,22 +10910,15 @@ mod tests {
 
     #[test]
     fn create_token_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/person/scarabeus_iv/token?cmd=create&operation=rebuild",
-            "<status code=\"ok\"><summary>Ok</summary><data name=\"token\">s3cr3t-token</data><data name=\"id\">1</data></status>",
-        );
-        let client = ObsClient::new(&http);
-        let err = client
-            .create_token(
-                &CreateTokenOptions {
-                    operation: TokenOperation::Rebuild,
-                    ..CreateTokenOptions::default()
-                },
-                &DryRun::new(false),
-            )
-            .unwrap_err();
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -11059,22 +10948,24 @@ mod tests {
     }
 
     #[test]
-    fn create_token_dry_run_runs_before_credentials_checks() {
+    fn create_token_dry_run_with_credentials_records_plan_without_posting() {
         let options = CreateTokenOptions {
             operation: TokenOperation::Rebuild,
             ..CreateTokenOptions::default()
         };
-        // No credentials at all: the dry-run guard answers before
-        // the credentials check.
+        // The client carries credentials: the dry-run guard
+        // answers before the method's internal credentials check,
+        // with no POST.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.create_token(&options, &DryRun::new(true)).unwrap(),
             None
         );
         assert!(http.post_calls().is_empty());
-        // Bearer credentials carry no username: the dry-run guard
-        // answers before the username check too.
+        // A Bearer token carries no username, but the client
+        // carries the token: the dry-run guard answers before the
+        // username check too.
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(
             &http,
@@ -11191,10 +11082,14 @@ mod tests {
     #[test]
     fn list_tokens_without_credentials_fails_closed() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client.list_tokens().unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -11296,19 +11191,15 @@ mod tests {
 
     #[test]
     fn release_project_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory?cmd=release",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .release_project(
-                "test:factory",
-                &ReleaseOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -11507,15 +11398,15 @@ mod tests {
 
     #[test]
     fn lock_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory?cmd=lock",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .lock("test:factory", None, None, &DryRun::new(false))
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -11632,15 +11523,15 @@ mod tests {
 
     #[test]
     fn unlock_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory?cmd=unlock&comment=release%20done",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .unlock("test:factory", None, "release done", &DryRun::new(false))
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -11778,20 +11669,15 @@ mod tests {
 
     #[test]
     fn add_channels_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory?cmd=addchannels",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .add_channels(
-                "test:factory",
-                None,
-                &AddChannelsOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -11909,20 +11795,15 @@ mod tests {
 
     #[test]
     fn add_containers_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=addcontainers",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .add_containers(
-                "test:factory",
-                "test-pkgA",
-                &AddContainersOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12219,23 +12100,15 @@ mod tests {
 
     #[test]
     fn create_package_with_options_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/home:Admin/_meta",
-            "<project name=\"home:Admin\"><title>Home</title><description>Home project</description></project>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .create_package_with_options(
-                "home:Admin",
-                "test-pkgEmpty",
-                "",
-                "",
-                &CreatePackageOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12523,20 +12396,15 @@ mod tests {
 
     #[test]
     fn create_project_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_put(
-            "https://api.opensuse.org/source/home:alice/_meta",
-            "<status code=\"ok\" />",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .create_project(
-                "home:alice",
-                "Alice's branch",
-                "Live test branch",
-                &DryRun::new(false)
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12614,12 +12482,11 @@ mod tests {
     fn create_project_dry_run_records_plan_and_creates_nothing() {
         // A dry-run caller invoking create directly must not mutate
         // the server: the creation is recorded in the plan and no PUT
-        // runs (no canned response exists, so a PUT would fail). No
-        // credentials are needed either: the guard runs before the
-        // credentials check, like delete_package — so the client here
-        // deliberately has none.
+        // runs (no canned response exists, so a PUT would fail). The
+        // client carries credentials: the guard answers before the
+        // method's internal credentials check, like delete_package.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         assert!(client
             .create_project("home:alice", "Alice's branch", "Live test branch", &dry)
@@ -12747,21 +12614,15 @@ mod tests {
 
     #[test]
     fn create_package_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_put(
-            "https://api.opensuse.org/source/home:alice/foo/_meta",
-            "<status code=\"ok\" />",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .create_package(
-                "home:alice",
-                "foo",
-                "Foo",
-                "Live test package",
-                &DryRun::new(false)
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12791,10 +12652,10 @@ mod tests {
 
     #[test]
     fn create_package_dry_run_records_plan_and_creates_nothing() {
-        // As create_project: the creation is recorded in the plan, no
-        // PUT runs, and no credentials are needed.
+        // As create_project: the creation is recorded in the plan and
+        // no request runs.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         assert!(client
             .create_package("home:alice", "foo", "Foo", "Live test package", &dry)
@@ -13021,72 +12882,28 @@ mod tests {
 
     #[test]
     fn commit_filelist_without_any_credentials_reports_missing_credentials() {
-        // No credential at all: the refusal is MissingCredentials,
-        // the same kind the Bearer case used to return — the two
-        // failures differ, and the kind says which input is missing.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let options = CommitFilelistOptions::new("");
-        let err = client
-            .commit_filelist(
-                "home:alice",
-                "foo",
-                &[CommitFileEntry::new(
-                    "foo",
-                    "0d62ceea6020d75154078a20d8c9f9ba",
-                )],
-                &options,
-                &DryRun::new(false),
-            )
-            .expect_err("a credential-less commit without a user must refuse");
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.to_string().contains("GEECTL_OBS_APIKEY"), "{err}");
-        assert!(
-            err.to_string()
-                .contains("configure a username/password pair"),
-            "{err}"
-        );
-        assert!(
-            err.to_string()
-                .contains("configure a Bearer token and set the file-list user"),
-            "{err}"
-        );
-        assert!(
-            err.to_string()
-                .contains("for the selected credential scope"),
-            "{err}"
-        );
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
     fn commit_filelist_explicit_user_without_credentials_reports_missing_credentials() {
-        // An explicit file-list user names the commit, it does not
-        // authenticate it: with no usable HTTP credentials the
-        // refusal is MissingCredentials and no POST goes out.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let mut options = CommitFilelistOptions::new("");
-        options.user = Some("alice".to_string());
-        let err = client
-            .commit_filelist(
-                "home:alice",
-                "foo",
-                &[CommitFileEntry::new(
-                    "foo",
-                    "0d62ceea6020d75154078a20d8c9f9ba",
-                )],
-                &options,
-                &DryRun::new(false),
-            )
-            .expect_err("an explicit user without credentials must refuse");
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.to_string()
-                .contains("configure a Bearer token and set the file-list user"),
-            "{err}"
-        );
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13157,12 +12974,13 @@ mod tests {
     }
 
     #[test]
-    fn commit_filelist_dry_run_with_explicit_user_and_no_credentials_plans_and_posts_nothing() {
-        // The dry-run guard runs before the credentials check:
-        // an explicit file-list user with no credentials at all
-        // still plans and posts nothing in dry-run.
+    fn commit_filelist_dry_run_with_explicit_user_plans_and_posts_nothing() {
+        // The client carries credentials: the dry-run guard answers
+        // before the method's internal credentials check, so an
+        // explicit file-list user still plans and posts nothing in
+        // dry-run.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut options = CommitFilelistOptions::new("");
         options.user = Some("alice".to_string());
         assert_eq!(
@@ -13345,20 +13163,14 @@ mod tests {
     #[test]
     fn commit_filelist_without_credentials_fails_closed() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .commit_filelist(
-                "home:alice",
-                "foo",
-                &[CommitFileEntry::new(
-                    "foo",
-                    "0d62ceea6020d75154078a20d8c9f9ba",
-                )],
-                &CommitFilelistOptions::new(""),
-                &DryRun::new(false),
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13440,10 +13252,10 @@ mod tests {
     #[test]
     fn directory_rev_reads_rev_vrev_and_srcmd5() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.directory_rev("home:alice", "foo").unwrap(),
             (
@@ -13462,7 +13274,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
-            client.directory_rev_routed("home:alice", "foo").unwrap(),
+            client.directory_rev("home:alice", "foo").unwrap(),
             (
                 Some("42".to_string()),
                 Some("1".to_string()),
@@ -13472,14 +13284,14 @@ mod tests {
     }
 
     #[test]
-    fn directory_rev_routed_reads_the_public_listing_without_credentials() {
+    fn directory_rev_reads_the_authenticated_listing() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
-            client.directory_rev_routed("home:alice", "foo").unwrap(),
+            client.directory_rev("home:alice", "foo").unwrap(),
             (
                 Some("42".to_string()),
                 Some("1".to_string()),
@@ -13491,10 +13303,10 @@ mod tests {
     #[test]
     fn directory_listing_rev_reads_a_pinned_revision() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=41",
+            "https://api.opensuse.org/source/home:alice/foo?rev=41",
             "<directory name=\"foo\" rev=\"41\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (listing, rev) = client
             .directory_listing_rev("home:alice", "foo", Some(&RevisionSpec::Rev(41)))
             .unwrap();
@@ -13519,10 +13331,10 @@ mod tests {
         // The revision read carries the expanded md5s too: the
         // link's xsrcmd5 and the service's xsrcmd5/lsrcmd5.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><linkinfo project=\"devel:example\" package=\"foo\" srcmd5=\"dddddddddddddddddddddddddddddddd\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /><serviceinfo code=\"succeeded\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" /></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (rev, expanded) = client
             .directory_rev_with_expanded("home:alice", "foo")
             .unwrap();
@@ -13548,10 +13360,10 @@ mod tests {
     fn directory_rev_with_expanded_empty_without_link_or_service() {
         // A plain package carries no expanded md5s.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (rev, expanded) = client
             .directory_rev_with_expanded("home:alice", "foo")
             .unwrap();
@@ -13571,7 +13383,7 @@ mod tests {
         // The shared listing leaf guards like its siblings: a SHA
         // or a zero revision never reaches the server as `?rev=`.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .directory_listing(
                 "home:alice",
@@ -13593,7 +13405,7 @@ mod tests {
         // leaf: a SHA or a zero revision never reaches the server
         // as `?rev=`.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .directory_listing_rev(
                 "home:alice",
@@ -13653,7 +13465,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let listing = client
-            .directory_listing_expanded_routed("home:alice", "foo", None)
+            .directory_listing_expanded_rev("home:alice", "foo", None)
             .unwrap();
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(listing.entries[0].name, "foo");
@@ -13667,45 +13479,38 @@ mod tests {
     }
 
     #[test]
-    fn directory_listing_expanded_routed_reads_the_public_route_without_credentials() {
-        // Without credentials the same call takes the public route:
-        // one helper, two routes, decided by the credentials held.
+    fn directory_listing_expanded_rev_reads_the_authenticated_route() {
+        // The expanded listing reads authenticated, with the
+        // client's credentials.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo?expand=1",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1",
             "<directory name=\"foo\" rev=\"7\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"1\"><entry md5=\"0d62ceea6020d75154078a20d8c9f9ba\" mtime=\"1282047302\" name=\"foo\" size=\"23\" /></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let listing = client
-            .directory_listing_expanded_routed("openSUSE:Factory", "foo", None)
+            .directory_listing_expanded_rev("openSUSE:Factory", "foo", None)
             .unwrap();
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?expand=1".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?expand=1".to_string(),
+                true
             )]
         );
     }
 
     #[test]
     fn upload_file_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_put(
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec",
-            "<revision rev=\"1\" />",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .upload_file(
-                "home:alice",
-                "foo",
-                "foo.spec",
-                "Name: foo\n",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13781,10 +13586,10 @@ mod tests {
 
     #[test]
     fn upload_file_dry_run_records_plan_and_uploads_nothing() {
-        // As create_project: the upload is recorded in the plan, no
-        // PUT runs, and no credentials are needed.
+        // As create_project: the upload is recorded in the plan and
+        // no request runs.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         assert_eq!(
             client
@@ -14009,10 +13814,10 @@ mod tests {
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .delete_link(
                 "devel:tools",
@@ -14029,9 +13834,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.delete_calls().is_empty());
@@ -14077,15 +13881,9 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.delete_calls().is_empty());
         use crate::auth::Credentials;
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = obs
-            .delete_link(
-                "test:factory",
-                "test-pkgA",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.delete_calls().is_empty());
     }
@@ -14137,10 +13935,10 @@ mod tests {
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .delete_package(
                 "devel:tools",
@@ -14161,9 +13959,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.delete_calls().is_empty());
@@ -14193,10 +13990,10 @@ mod tests {
         // guard on and the bypass enforced, the delete is refused
         // before any of that runs.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
             "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .delete_package(
                 "devel:tools",
@@ -14220,9 +14017,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.delete_calls().is_empty());
@@ -14764,17 +14560,13 @@ mod tests {
     #[test]
     fn delete_package_without_credentials_fails_closed() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client
-            .delete_package(
-                "home:scarabeus_iv",
-                "foo",
-                &DeletePackageOptions::default(),
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
         assert!(http.delete_calls().is_empty());
     }
 
@@ -15284,12 +15076,12 @@ mod tests {
     }
 
     #[test]
-    fn cat_reads_the_file_without_credentials() {
+    fn cat_reads_the_file() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             "Name: foo\nVersion: 1.0\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat("openSUSE:Factory", "foo", "foo.spec", None)
@@ -15299,24 +15091,10 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                true
             )]
         );
-    }
-
-    #[test]
-    fn scmsync_commit_reads_the_synced_head() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
-            "mtime: 1\ncommit: abcdef0123456789abcdef0123456789abcdef01\nurl: https://example.com/foo\n",
-        );
-        let client = ObsClient::new(&http);
-        assert_eq!(
-            client.scmsync_commit("home:alice", "foo").unwrap(),
-            Some("abcdef0123456789abcdef0123456789abcdef01".to_string())
-        );
-        assert!(http.get_calls().iter().all(|(_, authed)| !*authed));
     }
 
     #[test]
@@ -15340,21 +15118,21 @@ mod tests {
     #[test]
     fn scmsync_commit_without_a_commit_line_is_none() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             "mtime: 1\nurl: https://example.com/foo\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(client.scmsync_commit("home:alice", "foo").unwrap(), None);
     }
 
     #[test]
-    fn cat_bytes_reads_raw_bytes_without_credentials() {
+    fn cat_bytes_reads_raw_bytes() {
         // A legacy-encoded `.changes` file: `cat` transcodes it, `cat_bytes` returns the bytes as-is.
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
             b"Fix the th\xe9\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat_bytes("openSUSE:Factory", "foo", "foo.changes", None)
@@ -15364,9 +15142,8 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
+                true
             )]
         );
     }
@@ -15375,10 +15152,10 @@ mod tests {
     fn cat_transcodes_a_legacy_changes_file() {
         // A `.changes` file in a legacy encoding reads as the characters it holds, like the disk read.
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
             b"Fix the th\xe9\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat("openSUSE:Factory", "foo", "foo.changes", None)
@@ -15388,9 +15165,8 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
+                true
             )]
         );
         assert!(http.get_calls().is_empty());
@@ -15400,10 +15176,10 @@ mod tests {
     fn cat_transcodes_an_uppercase_changes_suffix() {
         // A `.CHANGES` upload is the same file: the suffix match is case-insensitive.
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.CHANGES",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.CHANGES",
             b"Fix the th\xe9\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat("openSUSE:Factory", "foo", "foo.CHANGES", None)
@@ -15413,9 +15189,8 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.CHANGES"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.CHANGES".to_string(),
+                true
             )]
         );
         assert!(http.get_calls().is_empty());
@@ -15426,10 +15201,10 @@ mod tests {
         // Any other file stays on the strict read: only `.changes`
         // files transcode and only `.spec` files read lossy.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_service",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_service",
             "<services/>\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat("openSUSE:Factory", "foo", "_service", None)
@@ -15439,8 +15214,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_service".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_service".to_string(),
+                true
             )]
         );
         assert!(http.get_bytes_calls().is_empty());
@@ -15451,10 +15226,10 @@ mod tests {
         // One non-UTF8 byte in a `.spec` reads as the replacement
         // character, like the local disk read — never a refusal.
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             b"Name: foo\n# bar\xff\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat("openSUSE:Factory", "foo", "foo.spec", None)
@@ -15464,8 +15239,8 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                true
             )]
         );
         assert!(http.get_calls().is_empty());
@@ -15478,18 +15253,18 @@ mod tests {
         // the same text the plain read does.
         let bytes = b"Name: foo\n# bar\xff\n";
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             bytes,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let plain = client
             .cat("openSUSE:Factory", "foo", "foo.spec", None)
             .unwrap();
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1",
             bytes,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client
             .cat_expanded("openSUSE:Factory", "foo", "foo.spec", None)
             .unwrap();
@@ -15500,10 +15275,10 @@ mod tests {
     #[test]
     fn cat_at_revision_passes_rev() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=2",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=2",
             "Name: foo\nVersion: 1.0\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat(
@@ -15521,12 +15296,10 @@ mod tests {
     fn cat_at_srcmd5_passes_the_hash_as_rev() {
         let hash = "0123456789abcdef0123456789abcdef";
         let http = FakeHttp::new().with_get(
-            &format!(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev={hash}"
-            ),
+            &format!("https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev={hash}"),
             "Name: foo\nVersion: 1.0\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat(
@@ -15541,8 +15314,8 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                format!("https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev={hash}"),
-                false
+                format!("https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev={hash}"),
+                true
             )]
         );
     }
@@ -15550,7 +15323,7 @@ mod tests {
     #[test]
     fn cat_rejects_bad_inputs() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .cat("openSUSE:Factory", "foo/bar", "foo.spec", None)
             .is_err());
@@ -15572,13 +15345,13 @@ mod tests {
     #[test]
     fn cat_bytes_capped_reads_first_bytes_with_a_range_header() {
         // The capped read sends the Range header for the first
-        // max_bytes + 1 bytes on the public source URL, and returns
-        // the bytes as-is when the file fits the cap.
+        // max_bytes + 1 bytes on the authenticated source URL, and
+        // returns the bytes as-is when the file fits the cap.
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             b"Name: foo\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 1024)
@@ -15588,7 +15361,7 @@ mod tests {
         assert_eq!(
             http.get_bytes_with_headers_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
                 vec![("Range".to_string(), "bytes=0-1024".to_string())],
                 1024
             )]
@@ -15600,10 +15373,10 @@ mod tests {
         // A file exactly at the cap reads whole: the refusal fires
         // only past the cap, not on it.
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             b"12345",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 5)
@@ -15618,10 +15391,10 @@ mod tests {
         // naming the file — the caller falls back or escalates on
         // the kind, not on the message.
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             b"123456",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .cat_bytes_capped("openSUSE:Factory", "foo", "foo.spec", None, 5)
             .unwrap_err();
@@ -15634,7 +15407,7 @@ mod tests {
         // zero cap and a cap past the transport limit fail before
         // any request is made.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .cat_bytes_capped("openSUSE:Factory", "foo/bar", "foo.spec", None, 1024)
             .is_err());
@@ -15658,7 +15431,7 @@ mod tests {
         // The byte twin of `cat`: same validation, so the same bad
         // inputs fail before any request is made.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .cat_bytes("openSUSE:Factory", "foo/bar", "foo.changes", None)
             .is_err());
@@ -15682,10 +15455,10 @@ mod tests {
     #[test]
     fn cat_missing_file_is_an_error() {
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/nope.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/nope.spec",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .cat("openSUSE:Factory", "foo", "nope.spec", None)
             .unwrap_err();
@@ -15738,8 +15511,8 @@ mod tests {
     #[test]
     fn authed_cat_transcodes_a_legacy_changes_file() {
         // The authenticated twin of `cat` transcodes too: a Latin-1
-        // base `.changes` reads instead of refusing, where the same
-        // base without credentials already succeeded.
+        // base `.changes` reads instead of refusing, like `cat` on
+        // the same base.
         let http = FakeHttp::new().with_get_bytes(
             "https://api.opensuse.org/source/home:alice/foo/foo.changes",
             b"Fix the th\xe9\n",
@@ -15815,12 +15588,12 @@ mod tests {
     }
 
     #[test]
-    fn cat_expanded_reads_the_public_route_without_credentials() {
+    fn cat_expanded_reads_the_authenticated_route() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1",
             "Name: foo\nVersion: 2.0\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat_expanded("openSUSE:Factory", "foo", "foo.spec", None)
@@ -15829,13 +15602,13 @@ mod tests {
         );
         assert!(http.get_calls().is_empty());
         // The `.spec` read goes through `get_bytes`, not `get`:
-        // the URL and the unauthenticated flag pin the routing.
+        // the URL and the authenticated flag pin the routing.
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?expand=1"
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?expand=1"
                     .to_string(),
-                false
+                true
             )]
         );
     }
@@ -15843,10 +15616,10 @@ mod tests {
     #[test]
     fn cat_expanded_transcodes_a_legacy_changes_file() {
         let http = FakeHttp::new().with_get_bytes(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?expand=1",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?expand=1",
             b"Fix the th\xe9\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .cat_expanded("openSUSE:Factory", "foo", "foo.changes", None)
@@ -15855,13 +15628,13 @@ mod tests {
         );
         assert!(http.get_calls().is_empty());
         // The `.changes` read goes through `get_bytes`, not `get`:
-        // the URL and the unauthenticated flag pin the routing.
+        // the URL and the authenticated flag pin the routing.
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?expand=1"
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?expand=1"
                     .to_string(),
-                false
+                true
             )]
         );
     }
@@ -15900,13 +15673,13 @@ mod tests {
     #[test]
     fn download_source_to_file_streams_binary_bytes_to_disk() {
         // Bytes `cat` cannot carry (NULs, non-UTF-8) stream to disk
-        // through the public source route, with no credentials.
+        // through the authenticated source route.
         let bytes: &[u8] = &[0xED, 0xAB, 0x00, 0xEE, 0xDB, 0xFF, 0xFE];
         let http = FakeHttp::new().with_get_to_file(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
             bytes,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("binary");
         let written = client
             .download_source_to_file("openSUSE:Factory", "foo", "foo-1.0.tar.gz", None, &path)
@@ -15916,9 +15689,8 @@ mod tests {
         assert_eq!(
             http.get_to_file_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz".to_string(),
+                true
             )]
         );
         let _ = std::fs::remove_file(&path);
@@ -15930,10 +15702,10 @@ mod tests {
         // instead of failing: the point of the streamed download.
         let bytes = vec![b'a'; crate::http::MAX_BODY_BYTES + 1];
         let http = FakeHttp::new().with_get_to_file(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
             &bytes,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("over-cap");
         let written = client
             .download_source_to_file("openSUSE:Factory", "foo", "foo-1.0.tar.gz", None, &path)
@@ -16014,8 +15786,9 @@ mod tests {
     #[test]
     fn download_source_routed_to_file_routes_on_the_expanded_flag() {
         // The routed download takes the authenticated expanded route
-        // for a linked package and the public route otherwise: the
-        // one route split, decided by the flag, not by the caller.
+        // for a linked package and the plain authenticated download
+        // otherwise: the one route split, decided by the flag, not
+        // by the caller.
         let bytes: &[u8] = b"Name: bar\n";
         let http = FakeHttp::new()
             .with_get_to_file(
@@ -16023,7 +15796,7 @@ mod tests {
                 bytes,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
                 bytes,
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16054,9 +15827,9 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz"
                         .to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -16067,13 +15840,12 @@ mod tests {
     fn download_source_to_file_at_revision_passes_rev_number_and_md5() {
         // Both rev forms go into `?rev=` verbatim: a number as
         // itself, an md5 lowercase (an uppercase md5 normalizes).
-        let url_rev =
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz?rev=2";
-        let url_md5 = "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz?rev=aabbccddaabbccddaabbccddaabbccdd";
+        let url_rev = "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz?rev=2";
+        let url_md5 = "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz?rev=aabbccddaabbccddaabbccddaabbccdd";
         let http = FakeHttp::new()
             .with_get_to_file(url_rev, &[1])
             .with_get_to_file(url_md5, &[2]);
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("rev-number");
         let written = client
             .download_source_to_file(
@@ -16100,7 +15872,7 @@ mod tests {
         assert_eq!(written, 1);
         assert_eq!(
             http.get_to_file_calls(),
-            vec![(url_rev.to_string(), false), (url_md5.to_string(), false)]
+            vec![(url_rev.to_string(), true), (url_md5.to_string(), true)]
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -16108,7 +15880,7 @@ mod tests {
     #[test]
     fn download_source_to_file_rejects_bad_inputs() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("bad-inputs");
         assert!(client
             .download_source_to_file("openSUSE:Factory", "foo/bar", "foo-1.0.tar.gz", None, &path)
@@ -16136,7 +15908,7 @@ mod tests {
         // Both download paths guard like the read leaves: a SHA
         // or a zero revision never reaches the server as `?rev=`.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("refuse-sha-zero");
         let sha = RevisionSpec::Sha("a".repeat(40));
         for rev in [Some(&sha), Some(&RevisionSpec::Rev(0))] {
@@ -16173,10 +15945,10 @@ mod tests {
     #[test]
     fn download_source_to_file_missing_file_is_an_error() {
         let http = FakeHttp::new().with_get_to_file_error_sequence(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/nope.tar.gz",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/nope.tar.gz",
             &[ErrorKind::NotFound],
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("missing");
         let err = client
             .download_source_to_file("openSUSE:Factory", "foo", "nope.tar.gz", None, &path)
@@ -16190,10 +15962,10 @@ mod tests {
         // The transport creates exclusively: a destination that
         // already exists is an error, never a truncation.
         let http = FakeHttp::new().with_get_to_file(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz",
             &[1, 2, 3],
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let path = download_dest("pre-existing");
         std::fs::write(&path, [9, 9]).unwrap();
         let err = client
@@ -16205,12 +15977,12 @@ mod tests {
     }
 
     #[test]
-    fn list_files_reads_the_listing_without_credentials() {
+    fn list_files_reads_the_listing() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
             DIRECTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let listing = client
             .list_files("openSUSE:Factory", "foo", None, false)
             .unwrap();
@@ -16224,8 +15996,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                true
             )]
         );
     }
@@ -16233,10 +16005,10 @@ mod tests {
     #[test]
     fn list_files_at_revision_passes_rev() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=2",
             DIRECTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let listing = client
             .list_files(
                 "openSUSE:Factory",
@@ -16250,8 +16022,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=2".to_string(),
+                true
             )]
         );
     }
@@ -16260,10 +16032,10 @@ mod tests {
     fn list_files_at_srcmd5_passes_the_hash_as_rev() {
         let hash = "0123456789abcdef0123456789abcdef";
         let http = FakeHttp::new().with_get(
-            &format!("https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev={hash}"),
+            &format!("https://api.opensuse.org/source/openSUSE:Factory/foo?rev={hash}"),
             DIRECTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let listing = client
             .list_files(
                 "openSUSE:Factory",
@@ -16276,8 +16048,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                format!("https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev={hash}"),
-                false
+                format!("https://api.opensuse.org/source/openSUSE:Factory/foo?rev={hash}"),
+                true
             )]
         );
     }
@@ -16285,7 +16057,7 @@ mod tests {
     #[test]
     fn list_files_rejects_rev_zero() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .list_files(
                 "openSUSE:Factory",
@@ -16341,30 +16113,24 @@ mod tests {
 
     #[test]
     fn list_files_include_deleted_without_credentials_fails_closed() {
-        // No credentials: fail fast with a config error — no
-        // unauthenticated request reaches the server (which would
-        // 401 it).
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .list_files("openSUSE:Factory", "foo", None, true)
-            .expect_err("deleted listing without credentials must fail");
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.context.contains("without OBS credentials"));
-        assert!(
-            http.get_calls().is_empty(),
-            "no anonymous request is attempted: {:?}",
-            http.get_calls()
-        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
     fn list_packages_reads_entry_names() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory",
+            "https://api.opensuse.org/source/openSUSE:Factory",
             "<directory><entry name=\"foo\"/><entry name=\"multibuild-pkg:flavor1\"/><entry name=\"multibuild-pkg:flavor2\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.list_packages("openSUSE:Factory").unwrap(),
             vec![
@@ -16386,9 +16152,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
-            client
-                .list_packages_authenticated("openSUSE:Maintenance:1234")
-                .unwrap(),
+            client.list_packages("openSUSE:Maintenance:1234").unwrap(),
             vec!["patchinfo".to_string(), "foo".to_string()]
         );
         assert_eq!(
@@ -16406,7 +16170,7 @@ mod tests {
             "https://api.opensuse.org/source",
             "<directory><entry name=\"home:Bob\"/><entry name=\"openSUSE:Factory\"/><entry name=\"devel:languages:python\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.list_projects().unwrap(),
             vec![
@@ -16440,7 +16204,7 @@ mod tests {
             "https://api.opensuse.org/source",
             "<collection></collection>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.list_projects().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
     }
@@ -16448,7 +16212,7 @@ mod tests {
     #[test]
     fn list_calls_reject_bad_names() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .list_files("openSUSE:Factory", "foo/bar", None, false)
             .is_err());
@@ -16729,7 +16493,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             HISTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let entries = client
             .package_log("openSUSE:Factory", "foo", None, None)
             .unwrap();
@@ -16737,12 +16501,12 @@ mod tests {
             entries.iter().map(|entry| entry.rev).collect::<Vec<_>>(),
             vec![3, 2, 1]
         );
-        // No credentials on this client: the read is unauthenticated.
+        // The read carries the client's credentials.
         assert_eq!(
             http.get_calls(),
             vec![(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_history".to_string(),
-                false
+                true
             )]
         );
     }
@@ -16753,7 +16517,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             HISTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         // `--revision=2` returns only r2.
         let entries = client
             .package_log(
@@ -16806,7 +16570,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             HISTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         // An unknown md5 is an error, never an empty list.
         assert!(client
             .package_log(
@@ -16842,7 +16606,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_history?limit=10",
                 HISTORY_FIXTURE,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let entries = client
             .package_log("openSUSE:Factory", "foo", None, Some(1))
             .unwrap();
@@ -16873,7 +16637,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             HISTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .package_log("openSUSE:Factory", "foo", None, Some(0))
             .unwrap_err();
@@ -16891,7 +16655,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             HISTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let entries = client
             .package_log(
                 "openSUSE:Factory",
@@ -16923,11 +16687,11 @@ mod tests {
             vec![
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_history".to_string(),
-                    false
+                    true
                 ),
                 (
                     "https://api.opensuse.org/source/openSUSE:Factory/foo/_history".to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -16939,7 +16703,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"3\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision><revision rev=\"4\" vrev=\"1\"><srcmd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .resolve_md5_to_rev(
@@ -16954,7 +16718,7 @@ mod tests {
             http.get_calls(),
             vec![(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_history".to_string(),
-                false
+                true
             )]
         );
     }
@@ -16965,7 +16729,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"4\" vrev=\"1\"><srcmd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .resolve_md5_to_rev(
                 "openSUSE:Factory",
@@ -16982,7 +16746,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"3\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision><revision rev=\"4\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .resolve_md5_to_rev(
                 "openSUSE:Factory",
@@ -16999,7 +16763,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"0\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .resolve_md5_to_rev(
                 "openSUSE:Factory",
@@ -17019,7 +16783,7 @@ mod tests {
             "https://api.opensuse.org/source/openSUSE:Factory/foo/_history",
             "<revisionlist><revision rev=\"3\" vrev=\"1\"><srcmd5>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .resolve_md5_to_rev(
@@ -17063,7 +16827,7 @@ mod tests {
     #[test]
     fn resolve_md5_to_rev_refuses_an_invalid_md5_without_a_request() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .resolve_md5_to_rev("openSUSE:Factory", "foo", "not-an-md5")
             .unwrap_err();
@@ -17076,27 +16840,27 @@ mod tests {
         let rev2 = "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"new.txt\" md5=\"99999999999999999999999999999999\"/></directory>";
         FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=1",
                 rev1,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=2",
                 rev2,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=1",
                 b"Name: foo\nVersion: 1.0\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=2",
                 b"Name: foo\nVersion: 1.1\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/new.txt?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/new.txt?rev=2",
                 b"fresh\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/old.txt?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/old.txt?rev=1",
                 b"stale\n",
             )
     }
@@ -17107,18 +16871,18 @@ mod tests {
         // the package is read first, so the call still reaches the
         // server.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=1",
             "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let patch = client.revision_patch("openSUSE:Factory", "foo", 1).unwrap();
         assert_eq!(patch.rev, 1);
         assert!(patch.files.is_empty());
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=1".to_string(),
+                true
             )]
         );
     }
@@ -17126,10 +16890,10 @@ mod tests {
     #[test]
     fn revision_patch_rev1_missing_package_is_error() {
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=1",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .revision_patch("openSUSE:Factory", "foo", 1)
             .unwrap_err();
@@ -17139,7 +16903,7 @@ mod tests {
     #[test]
     fn revision_patch_classifies_added_modified_deleted() {
         let http = patch_client();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let patch = client.revision_patch("openSUSE:Factory", "foo", 2).unwrap();
         assert_eq!(patch.rev, 2);
         assert_eq!(
@@ -17171,7 +16935,7 @@ mod tests {
     #[test]
     fn revision_patch_rejects_rev_zero() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.revision_patch("openSUSE:Factory", "foo", 0).is_err());
         assert!(http.get_calls().is_empty());
     }
@@ -17200,30 +16964,30 @@ mod tests {
         let rev2 = "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"foo-1.1.tar.gz\" md5=\"22222222222222222222222222222222\" size=\"2345\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=1",
                 rev1,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=2",
                 rev2,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=1",
                 b"Name: foo\nVersion: 1.0\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=2",
                 b"Name: foo\nVersion: 1.1\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.0.tar.gz?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.0.tar.gz?rev=1",
                 &[0x00, 0xFF, 0xFE, 0x89, b'P', b'N', b'G'],
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo-1.1.tar.gz?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo-1.1.tar.gz?rev=2",
                 &[0x1F, 0x8B, 0x08, 0xFF, 0x00, 0x01],
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let patch = client.revision_patch("openSUSE:Factory", "foo", 2).unwrap();
         assert_eq!(patch.rev, 2);
         assert_eq!(
@@ -17270,30 +17034,30 @@ mod tests {
         let rev2 = "<directory><entry name=\"foo.tar.gz\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"20\"/><entry name=\"same.bin\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"4\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=1",
                 rev1,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=2",
                 rev2,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.tar.gz?rev=1",
                 &[0x00, 0xFF, 0x01],
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.tar.gz?rev=2",
                 &[0x00, 0xFF, 0x02],
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/same.bin?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/same.bin?rev=1",
                 &[0xDE, 0xAD, 0xBE, 0xEF],
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/same.bin?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/same.bin?rev=2",
                 &[0xDE, 0xAD, 0xBE, 0xEF],
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let patch = client.revision_patch("openSUSE:Factory", "foo", 2).unwrap();
         assert_eq!(patch.files.len(), 1);
         let modified = &patch.files[0];
@@ -17316,22 +17080,22 @@ mod tests {
         let rev2 = "<directory><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=1",
                 rev1,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=2",
                 rev2,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=1",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?rev=1",
                 b"first line\nth\xE9 na\xEFve r\xE9sum\xE9\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=2",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?rev=2",
                 b"first line\nth\xE9 na\xEFve r\xE9sum\xE9\nsecond\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let patch = client.revision_patch("openSUSE:Factory", "foo", 2).unwrap();
         assert_eq!(patch.files.len(), 1);
         let modified = &patch.files[0];
@@ -17517,9 +17281,7 @@ mod tests {
             "<project name=\"home:scarabeus_iv\"><title>Home</title></project>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let meta = client
-            .project_meta_authenticated("home:scarabeus_iv")
-            .unwrap();
+        let meta = client.project_meta("home:scarabeus_iv").unwrap();
         assert_eq!(meta.name, "home:scarabeus_iv");
         assert_eq!(meta.title.as_deref(), Some("Home"));
         assert_eq!(
@@ -17981,31 +17743,31 @@ mod tests {
     }
 
     #[test]
-    fn project_meta_reads_without_credentials() {
+    fn project_meta_reads_the_meta() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
             PROJECT_META_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let meta = client.project_meta("openSUSE:Factory").unwrap();
         assert_eq!(meta.name, "openSUSE:Factory");
         assert_eq!(meta.repositories.len(), 2);
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/_meta".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta".to_string(),
+                true
             )]
         );
     }
 
     #[test]
-    fn package_meta_reads_without_credentials() {
+    fn package_meta_reads_the_meta() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             PACKAGE_META_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let meta = client.package_meta("openSUSE:Factory", "foo").unwrap();
         assert_eq!(meta.name, "foo");
         assert_eq!(meta.project, "openSUSE:Factory");
@@ -18024,9 +17786,7 @@ mod tests {
             PACKAGE_META_FIXTURE,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let meta = client
-            .package_meta_authenticated("openSUSE:Factory", "foo")
-            .unwrap();
+        let meta = client.package_meta("openSUSE:Factory", "foo").unwrap();
         assert_eq!(meta.name, "foo");
         assert_eq!(meta.project, "openSUSE:Factory");
         assert_eq!(meta.persons.len(), 2);
@@ -18045,40 +17805,34 @@ mod tests {
 
     #[test]
     fn package_meta_authenticated_refuses_without_credentials() {
-        // The authenticated read fails before any request without credentials, not with the server's opaque 401.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
-            PACKAGE_META_FIXTURE,
-        );
-        let client = ObsClient::new(&http);
-        let err = client
-            .package_meta_authenticated("openSUSE:Factory", "foo")
-            .unwrap_err();
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.context.contains("GEECTL_OBS_USERNAME"));
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
     fn project_meta_authenticated_refuses_without_credentials() {
-        // The authenticated read fails before any request without credentials, not with the server's opaque 401.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
-            PROJECT_META_FIXTURE,
-        );
-        let client = ObsClient::new(&http);
-        let err = client
-            .project_meta_authenticated("openSUSE:Factory")
-            .unwrap_err();
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.context.contains("GEECTL_OBS_USERNAME"));
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
     fn meta_reads_reject_bad_names() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.project_meta("openSUSE:Factory/x").is_err());
         assert!(client.package_meta("openSUSE:Factory", "foo/bar").is_err());
         assert!(http.get_calls().is_empty());
@@ -18517,10 +18271,10 @@ mod tests {
     #[test]
     fn scmsync_from_obsinfo_absent_is_none() {
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .package_scmsync_with_obsinfo(None, "openSUSE:Factory", "libstrophe")
@@ -18540,10 +18294,10 @@ mod tests {
             "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\n",
         ] {
             let http = FakeHttp::new().with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
                 body,
             );
-            let client = ObsClient::new(&http);
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             let err = client
                 .package_scmsync_with_obsinfo(None, "openSUSE:Factory", "libstrophe")
                 .unwrap_err();
@@ -18557,16 +18311,16 @@ mod tests {
     }
 
     #[test]
-    fn package_scmsync_with_obsinfo_reads_the_route_the_credentials_allow() {
-        // The one entry point routes on credentials: without
-        // them the obsinfo read goes out public, with them it
-        // goes out authenticated.
+    fn package_scmsync_with_obsinfo_reads_authenticated() {
+        // The entry point reads through the client's credentials:
+        // with them the obsinfo read goes out authenticated;
+        // without them the call fails closed before any read.
         let body = "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/xmpp/libstrophe\nrevision: main\n";
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
+            "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
             body,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .package_scmsync_with_obsinfo(None, "openSUSE:Factory", "libstrophe")
@@ -18579,9 +18333,9 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo"
+                "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo"
                     .to_string(),
-                false
+                true
             )]
         );
         let http = FakeHttp::new().with_get(
@@ -18673,9 +18427,14 @@ mod tests {
     #[test]
     fn search_projects_by_person_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client.search_projects_by_person("scarabeus_iv").is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -18950,19 +18709,27 @@ mod tests {
     #[test]
     fn search_published_binaries_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client
-            .search_published_binaries("openSUSE:Factory", "standard", "alts")
-            .is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
     fn search_packages_by_person_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client.search_packages_by_person("scarabeus_iv").is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -19130,11 +18897,14 @@ mod tests {
     #[test]
     fn search_packages_by_devel_project_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client
-            .search_packages_by_devel_project("devel:languages:python", None)
-            .is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -19272,11 +19042,14 @@ mod tests {
     #[test]
     fn search_packages_by_devel_package_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client
-            .search_packages_by_devel_package("devel:languages:python", "foo")
-            .is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -19367,11 +19140,14 @@ mod tests {
     #[test]
     fn count_scmsync_projects_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client
-            .count_scmsync_projects("https://github.com/openSUSE/")
-            .is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -19663,11 +19439,14 @@ mod tests {
     #[test]
     fn list_scmsync_projects_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client
-            .list_scmsync_projects("https://github.com/openSUSE/", None, None)
-            .is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -19799,17 +19578,26 @@ mod tests {
     #[test]
     fn maintenance_project_for_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client.maintenance_project_for("openSUSE:Factory").is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
     #[test]
     fn search_requires_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client.search_packages("foo").is_err());
-        assert!(client.search_projects("foo").is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -20467,13 +20255,10 @@ mod tests {
     #[test]
     fn owner_and_whois_reads_require_credentials() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        assert!(client.owners("openSUSE:Factory", "foo").is_err());
-        assert!(client.owners_for_binary("python3.11").is_err());
-        assert!(client.owners_for_package("foo").is_err());
-        assert!(client.maintainers("openSUSE:Factory", "foo").is_err());
-        assert!(client.whois("Admin").is_err());
-        assert!(client.group_members("reviewers").is_err());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
@@ -20492,12 +20277,12 @@ mod tests {
     }
 
     #[test]
-    fn link_target_reads_linkinfo_without_credentials() {
+    fn link_target_reads_linkinfo() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
             DIRECTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.link_target("openSUSE:Factory", "foo").unwrap(),
             Some(("home:Admin".to_string(), "foo".to_string()))
@@ -20505,8 +20290,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                true
             )]
         );
     }
@@ -20514,20 +20299,20 @@ mod tests {
     #[test]
     fn link_target_without_linkinfo_is_none() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
             "<directory><entry name=\"foo.spec\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(client.link_target("openSUSE:Factory", "foo").unwrap(), None);
     }
 
     #[test]
     fn link_target_missing_package_is_an_error() {
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.link_target("openSUSE:Factory", "foo").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
@@ -20535,7 +20320,7 @@ mod tests {
     #[test]
     fn link_target_rejects_bad_names() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.link_target("openSUSE:Factory", "foo/bar").is_err());
         assert!(http.get_calls().is_empty());
     }
@@ -20555,22 +20340,22 @@ mod tests {
         const TARGET_AT_BASEREV: &str = "<directory name=\"foo\" rev=\"4\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo-1.0.tar.gz\" md5=\"55555555555555555555555555555555\" size=\"200\" mtime=\"1700000001\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/><entry name=\"foo.conf\" md5=\"00000000000000000000000000000000\" size=\"150\" mtime=\"1700000003\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 BRANCH_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 BRANCH_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_CURRENT,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 TARGET_AT_BASEREV,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("home:alice", "foo", None).unwrap();
         assert_eq!(
             expanded.target,
@@ -20661,21 +20446,21 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -20690,18 +20475,18 @@ mod tests {
         const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PLAIN_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_LISTING,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("home:alice", "foo", None).unwrap();
         assert_eq!(
             expanded.target,
@@ -20738,10 +20523,10 @@ mod tests {
     #[test]
     fn expand_link_on_a_plain_package_lists_its_own_files() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
             "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"567\" mtime=\"1700000001\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("openSUSE:Factory", "foo", None).unwrap();
         assert_eq!(expanded.target, None);
         assert_eq!(expanded.baserev, None);
@@ -20764,10 +20549,10 @@ mod tests {
         // to forward: the merged file leaves it absent rather than
         // guessing one.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
             "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"nosize.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("openSUSE:Factory", "foo", None).unwrap();
         assert_eq!(
             expanded
@@ -20787,14 +20572,14 @@ mod tests {
         const SELF_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_link\"/><linkinfo project=\"home:alice\" package=\"foo\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 SELF_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 SELF_LINK,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.expand_link("home:alice", "foo", None).unwrap_err();
         // One kind for depth-exceeded, like the forward-check arm: the chain comes from the server's packages, not the caller's input.
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -20814,7 +20599,7 @@ mod tests {
     #[test]
     fn expand_link_rejects_bad_names() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .expand_link("openSUSE:Factory", "foo/bar", None)
             .is_err());
@@ -20838,38 +20623,38 @@ mod tests {
         const T2_AT_B2: &str = "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"f\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 P_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 P_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 T1_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo/_link",
+                "https://api.opensuse.org/source/home:bob/foo/_link",
                 T1_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 T2_CURRENT,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 T2_AT_B2,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/home:bob/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 T1_AT_B1_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo/_link?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/home:bob/foo/_link?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 T1_LINK,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("home:alice", "foo", None).unwrap();
         assert_eq!(
             expanded.target,
@@ -20907,30 +20692,30 @@ mod tests {
         const T2_AT_B2: &str = "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"f\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"g\" md5=\"33333333333333333333333333333333\" size=\"100\" mtime=\"1700000000\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 P_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 P_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 T1_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo/_link",
+                "https://api.opensuse.org/source/home:bob/foo/_link",
                 T1_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 T2_CURRENT,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 T2_AT_B2,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("home:alice", "foo", None).unwrap();
         assert_eq!(
             expanded.target,
@@ -20962,18 +20747,18 @@ mod tests {
         const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PLAIN_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 TARGET_LISTING,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("home:alice", "foo", None).unwrap();
         assert_eq!(
             expanded.target,
@@ -21002,16 +20787,16 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                    true
                 ),
             ]
         );
@@ -21027,18 +20812,18 @@ mod tests {
         const TARGET_LISTING: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 BRANCH_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_LISTING,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("home:alice", "foo", None).unwrap();
         assert_eq!(
             expanded.target,
@@ -21061,16 +20846,16 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                    true
                 ),
             ]
         );
@@ -21085,18 +20870,18 @@ mod tests {
         const TARGET_AT_REV: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"33333333333333333333333333333333\" size=\"300\" mtime=\"1700000002\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PLAIN_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=9",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=9",
                 TARGET_AT_REV,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let expanded = client.expand_link("home:alice", "foo", None).unwrap();
         assert_eq!(
             expanded
@@ -21113,16 +20898,16 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=9".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=9".to_string(),
+                    true
                 ),
             ]
         );
@@ -21156,43 +20941,43 @@ mod tests {
     fn diff_http() -> FakeHttp {
         FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/old",
+                "https://api.opensuse.org/source/old",
                 OLD_PACKAGES_FIXTURE,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/new",
+                "https://api.opensuse.org/source/new",
                 NEW_PACKAGES_FIXTURE,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/old/common-one",
+                "https://api.opensuse.org/source/old/common-one",
                 "<directory><entry name=\"a.spec\" md5=\"11111111111111111111111111111111\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/new/common-one",
+                "https://api.opensuse.org/source/new/common-one",
                 "<directory><entry name=\"a.spec\" md5=\"11111111111111111111111111111111\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/old/common-two",
+                "https://api.opensuse.org/source/old/common-two",
                 "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/new/common-two",
+                "https://api.opensuse.org/source/new/common-two",
                 "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/old/common-three",
+                "https://api.opensuse.org/source/old/common-three",
                 "<directory><entry name=\"c.spec\" md5=\"22222222222222222222222222222222\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/new/common-three",
+                "https://api.opensuse.org/source/new/common-three",
                 "<directory><entry name=\"c.spec\" md5=\"22222222222222222222222222222222\"/></directory>",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/old/common-two/foo.spec",
+                "https://api.opensuse.org/source/old/common-two/foo.spec",
                 b"Version: 1.0\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/new/common-two/foo.spec",
+                "https://api.opensuse.org/source/new/common-two/foo.spec",
                 b"Version: 1.1\n",
             )
     }
@@ -21200,7 +20985,7 @@ mod tests {
     #[test]
     fn project_diff_classifies_packages() {
         let http = diff_http();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let diffs = client.project_diff("old", "new", &[], &[], false).unwrap();
         assert_eq!(
             diffs
@@ -21235,7 +21020,7 @@ mod tests {
     #[test]
     fn project_diff_include_and_exclude_narrow_the_diff() {
         let http = diff_http();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let diffs = client
             .project_diff("old", "new", &["common-two"], &[], false)
             .unwrap();
@@ -21244,7 +21029,7 @@ mod tests {
             vec!["common-two"]
         );
         let http = diff_http();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let diffs = client
             .project_diff("old", "new", &[], &["common-two"], false)
             .unwrap();
@@ -21253,7 +21038,7 @@ mod tests {
             vec!["common-one", "common-three", "new-only", "old-only"]
         );
         let http = diff_http();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let diffs = client
             .project_diff("old", "new", &["common-one"], &["common-one"], false)
             .unwrap();
@@ -21282,18 +21067,21 @@ mod tests {
 
     #[test]
     fn project_diff_annotation_requires_credentials() {
-        let http = diff_http();
-        let client = ObsClient::new(&http);
-        let err = client
-            .project_diff("old", "new", &[], &[], true)
-            .unwrap_err();
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
     fn project_diff_rejects_bad_names_without_requesting() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .project_diff("old", "new", &["bad/name"], &[], false)
             .is_err());
@@ -21308,26 +21096,26 @@ mod tests {
     fn diff_packages_diffs_differently_named_packages() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/old/old-pkg",
+                "https://api.opensuse.org/source/old/old-pkg",
                 "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/new/new-pkg",
+                "https://api.opensuse.org/source/new/new-pkg",
                 "<directory><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"extra.txt\" md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"/></directory>",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/old/old-pkg/foo.spec",
+                "https://api.opensuse.org/source/old/old-pkg/foo.spec",
                 b"Version: 1.0\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/new/new-pkg/foo.spec",
+                "https://api.opensuse.org/source/new/new-pkg/foo.spec",
                 b"Version: 1.1\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/new/new-pkg/extra.txt",
+                "https://api.opensuse.org/source/new/new-pkg/extra.txt",
                 b"extra\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let patches = client
             .diff_packages("old", "old-pkg", "new", "new-pkg")
             .unwrap();
@@ -21360,22 +21148,22 @@ mod tests {
     fn diff_packages_skips_scmsync_internal_files() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/old/pkg",
+                "https://api.opensuse.org/source/old/pkg",
                 "<directory><entry name=\"_scmsync.obsinfo\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/new/pkg",
+                "https://api.opensuse.org/source/new/pkg",
                 "<directory><entry name=\"_scmsync.obsinfo\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"build.specials.obscpio\" md5=\"cccccccccccccccccccccccccccccccc\"/><entry name=\"foo.spec\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/></directory>",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/old/pkg/foo.spec",
+                "https://api.opensuse.org/source/old/pkg/foo.spec",
                 b"Version: 1.0\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/new/pkg/foo.spec",
+                "https://api.opensuse.org/source/new/pkg/foo.spec",
                 b"Version: 1.1\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let patches = client.diff_packages("old", "pkg", "new", "pkg").unwrap();
         assert_eq!(
             patches
@@ -21401,14 +21189,14 @@ mod tests {
         // files.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/old/old-pkg",
+                "https://api.opensuse.org/source/old/old-pkg",
                 "<directory><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/new/new-pkg",
+                "https://api.opensuse.org/source/new/new-pkg",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .diff_packages("old", "old-pkg", "new", "new-pkg")
             .unwrap_err();
@@ -21418,7 +21206,7 @@ mod tests {
     #[test]
     fn diff_packages_rejects_bad_names_without_requesting() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.diff_packages("o/l", "a", "new", "b").is_err());
         assert!(client.diff_packages("old", "a/b", "new", "b").is_err());
         assert!(client.diff_packages("old", "a", "n/w", "b").is_err());
@@ -21917,10 +21705,10 @@ mod tests {
     #[test]
     fn resolve_link_target_returns_none_without_linkinfo() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo",
             "<directory><entry name=\"foo.spec\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .resolve_link_target("openSUSE:Factory", "foo", None)
             .unwrap()
@@ -21933,14 +21721,14 @@ mod tests {
     fn resolve_link_target_cross_checks_the_link_file() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 DIRECTORY_FIXTURE,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_link",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_link",
                 "<link project=\"home:Admin\" package=\"foo\" baserev=\"7\"/>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let link = client
             .resolve_link_target("openSUSE:Factory", "foo", None)
             .unwrap()
@@ -21955,14 +21743,14 @@ mod tests {
     fn resolve_link_target_errors_on_disagreement() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 DIRECTORY_FIXTURE,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_link",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_link",
                 "<link project=\"home:Other\" package=\"foo\"/>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .resolve_link_target("openSUSE:Factory", "foo", None)
             .unwrap_err();
@@ -21981,14 +21769,14 @@ mod tests {
         // coordinates must not fail on a pin they never read.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 DIRECTORY_FIXTURE,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_link",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_link",
                 "<link project=\"home:Admin\" package=\"foo\" rev=\"bogus\"/>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .resolve_link_target("openSUSE:Factory", "foo", None)
             .is_err());
@@ -22003,14 +21791,14 @@ mod tests {
     fn resolve_link_target_errors_when_the_link_file_is_missing() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 DIRECTORY_FIXTURE,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_link",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_link",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .resolve_link_target("openSUSE:Factory", "foo", None)
             .unwrap_err();

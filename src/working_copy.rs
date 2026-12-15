@@ -1378,7 +1378,7 @@ pub struct GiteaAuth<'a> {
 /// whatever host the scmsync URL names — a maintainer-controlled
 /// value — leaking the token there, and a bogus token would break a
 /// public clone on a host that needs none. Empty when no token is
-/// configured: a public operation carries no header at all.
+/// configured: an operation that does not need this token carries no header at all.
 pub(crate) fn token_env<'a>(
     auth: &GiteaAuth<'a>,
     header: &'a mut String,
@@ -2420,10 +2420,10 @@ pub(crate) fn check_file_names(names: &[&str]) -> Result<(), GeectlError> {
 /// both URLs: the generic exists error would hide the cause.
 /// Anything that is not a readable working copy keeps the
 /// generic refusal.
-fn refuse_existing_checkout_target(client: &ObsClient, target: &Path) -> Result<(), GeectlError> {
+fn refuse_existing_checkout_target(obs_base: &str, target: &Path) -> Result<(), GeectlError> {
     if target.exists() {
         if let Ok(existing) = open_read(target) {
-            existing.check_apiurl(&client.base)?;
+            existing.check_apiurl(obs_base)?;
         }
         return Err(existing_checkout_target_error(target));
     }
@@ -2431,8 +2431,9 @@ fn refuse_existing_checkout_target(client: &ObsClient, target: &Path) -> Result<
 }
 
 /// The refusal for a checkout target that already exists, without
-/// the apiurl check: the dry-run checkout-pr resolves no client, so
-/// it refuses on existence alone.
+/// the apiurl check: the gate resolves the client first, so the
+/// refusal runs after it and fails as InvalidInput once credentials
+/// resolve.
 pub(crate) fn refuse_existing_target(target: &Path) -> Result<(), GeectlError> {
     if target.exists() {
         return Err(existing_checkout_target_error(target));
@@ -2472,13 +2473,9 @@ pub fn checkout(
     // project would otherwise put the target (and the failure
     // cleanup below) outside `dir`.
     let target = checkout_target(dir, project, package)?;
-    refuse_existing_checkout_target(client, &target)?;
-    // The public route omits `<scmsync>`; the scmsync read takes the authenticated twin when credentials exist, meta and obsinfo alike. Factory packages carry no `<scmsync>` in meta even then, so the `_scmsync.obsinfo` fallback decides git-backed for them — and a hidden package's obsinfo 404s on the public route, so the fallback must take the authenticated route too or the package misdetects as OBS-native. The public read keeps checkout credential-free when no credentials are present.
-    let meta = if client.has_auth() {
-        client.package_meta_authenticated(project, package)?
-    } else {
-        client.package_meta(project, package)?
-    };
+    refuse_existing_checkout_target(&client.base, &target)?;
+    // The meta read takes the authenticated route: it carries `<scmsync>`, and a hidden package's obsinfo 404s on the public route, so the fallback must take the authenticated route too or the package misdetects as OBS-native. Factory packages carry no `<scmsync>` in meta even then, so the `_scmsync.obsinfo` fallback decides git-backed for them.
+    let meta = client.package_meta(project, package)?;
     // The scmsync URL plus the obsinfo body when the URL came
     // from that file: the pinned-checkout check below reuses the
     // body instead of reading the file a second time.
@@ -3228,10 +3225,9 @@ fn refuse_unlanded_pin(
 }
 
 /// The revision a pinned checkout updates to: the package's
-/// `_scmsync.obsinfo` revision, re-read from the obsinfo — the
-/// authenticated route when credentials exist, the public route
-/// when they do not (a hidden package's obsinfo 404s on the
-/// public route). The sync may have landed a newer commit since
+/// `_scmsync.obsinfo` revision, re-read from the obsinfo on the
+/// authenticated route; without credentials the call fails closed
+/// before any request. The sync may have landed a newer commit since
 /// the checkout. Refuses when the package
 /// no longer carries a usable obsinfo, or no longer pins a
 /// commit. The obsinfo URL must still name the repo the
@@ -3240,11 +3236,10 @@ fn refuse_unlanded_pin(
 /// a revision the sync has not landed, is refused instead of
 /// rebasing onto a foreign or unlanded commit.
 fn pinned_update_target(wc: &WorkingCopy, client: &ObsClient) -> Result<String, GeectlError> {
-    // A hidden package's obsinfo 404s on the public route, so the
-    // pinned update takes the authenticated read when credentials
-    // exist, like the checkout does — otherwise a hidden checkout
-    // could never update. Without credentials the public read
-    // stays, so credential-free updates are unchanged.
+    // A hidden package's obsinfo 404s on an unauthenticated
+    // read, so the pinned update takes the authenticated read,
+    // like the checkout does — otherwise a hidden checkout could
+    // never update.
     let Some((url, Some(body))) =
         client.package_scmsync_with_obsinfo(None, &wc.project, &wc.package)?
     else {
@@ -3423,13 +3418,24 @@ fn checkout_git(
 /// OBS side. An existing target is refused and a failed checkout
 /// leaves no partial target behind, like `checkout`. An OBS
 /// reference is refused: there is no Gitea pull request behind it.
+/// The OBS side contributes only its configured base: the
+/// operation contacts Gitea, and the base names the instance the
+/// record is associated with (the apiurl check on an existing
+/// target, and the recorded apiurl) — no OBS client, and no OBS
+/// credentials, are needed.
 pub fn checkout_pull_request(
-    client: &ObsClient,
+    obs_base: &str,
     gitea: &GiteaClient<'_>,
     reference: &PullRequestRef,
     dir: &Path,
     gitea_auth: Option<&GiteaAuth<'_>>,
 ) -> Result<WorkingCopy, GeectlError> {
+    // The configured base, canonicalized: a trailing slash in
+    // the configured instance URL must not persist into the
+    // record, where it would fail the exact comparison against
+    // a client-normalized base.
+    let canonical_base = ObsClient::normalize_base(obs_base)?;
+    let obs_base = canonical_base.as_str();
     let (owner, repo, number) = match reference {
         PullRequestRef::Gitea {
             owner,
@@ -3448,9 +3454,9 @@ pub fn checkout_pull_request(
     // The target refusal runs before the pull-request read: the
     // read is wasted work when the checkout cannot land.
     let target = checkout_target(dir, owner, repo)?;
-    refuse_existing_checkout_target(client, &target)?;
+    refuse_existing_checkout_target(obs_base, &target)?;
     match checkout_pull_request_inner(
-        client, gitea, reference, owner, repo, *number, &target, dir, gitea_auth,
+        obs_base, gitea, reference, owner, repo, *number, &target, dir, gitea_auth,
     ) {
         Ok(wc) => Ok(wc),
         Err(err) => {
@@ -3473,13 +3479,13 @@ pub fn checkout_pull_request(
 /// records what it actually cloned, not the head SHA the read
 /// returned. The recorded project and package are the pull
 /// request's repo (owner and name): the checkout is that repo at
-/// the head branch. The recorded apiurl is the OBS instance the
+/// the head branch. The recorded apiurl is the OBS base the
 /// caller works against, so the existing commit machinery (the
 /// apiurl check, the service gate) runs unchanged; the Gitea
 /// instance is the one the Gitea client points at.
 #[allow(clippy::too_many_arguments)]
 fn checkout_pull_request_inner(
-    client: &ObsClient,
+    obs_base: &str,
     gitea: &GiteaClient<'_>,
     reference: &PullRequestRef,
     owner: &str,
@@ -3521,7 +3527,7 @@ fn checkout_pull_request_inner(
     )?;
     let mtimes = write_record(
         target,
-        &client.base,
+        obs_base,
         owner,
         repo,
         &Base::Git {
@@ -3537,7 +3543,7 @@ fn checkout_pull_request_inner(
         root: target.to_path_buf(),
         project: owner.to_string(),
         package: repo.to_string(),
-        apiurl: client.base.clone(),
+        apiurl: obs_base.to_string(),
         backend: Backend::Git,
         base: Base::Git { head: head_sha },
         mtimes,
@@ -4193,12 +4199,15 @@ pub struct AdoptRecursiveReport {
 /// operate on. The refusal names the configured alias to pass
 /// (`--instance <alias>`) when one names the URL, else the
 /// one-time import that would configure it.
+/// The osc checkout's instance check against the configured
+/// base: the base alone, not a client — the check compares URLs,
+/// so a scan that never contacts OBS needs no credentials for it.
 fn check_osc_apiurl(
-    client: &ObsClient,
+    obs_base: &str,
     instances: &[(String, String)],
     store: &OscStore,
 ) -> Result<(), GeectlError> {
-    if same_api_url(&store.apiurl, &client.base)? {
+    if same_api_url(&store.apiurl, obs_base)? {
         return Ok(());
     }
     match alias_for_url(&store.apiurl, instances) {
@@ -4208,7 +4217,7 @@ fn check_osc_apiurl(
                 "the osc checkout at {} came from {}, not {}: pass --instance {alias} to adopt it from that instance",
                 store.dir.display(),
                 store.apiurl,
-                client.base
+                obs_base
             ),
         )),
         _ => Err(GeectlError::new(
@@ -4271,17 +4280,12 @@ pub fn adopt(
     let dir = without_verbatim_prefix(&dir);
     let dir = &dir;
     let store = read_osc_store(dir)?;
-    check_osc_apiurl(client, instances, &store)?;
+    check_osc_apiurl(&client.base, instances, &store)?;
     let classification = classify_osc_store(&store)?;
-    // The scmsync detection is checkout's: the authenticated meta
-    // when credentials exist, the public one when they do not; a
-    // Factory package carries no `<scmsync>`, so the obsinfo
+    // The scmsync detection is checkout's: the authenticated meta;
+    // a Factory package carries no `<scmsync>`, so the obsinfo
     // fallback decides git-backed for it.
-    let meta = if client.has_auth() {
-        client.package_meta_authenticated(&store.project, &store.package)?
-    } else {
-        client.package_meta(&store.project, &store.package)?
-    };
+    let meta = client.package_meta(&store.project, &store.package)?;
     let scmsync = client
         .package_scmsync_with_obsinfo(meta.scmsync, &store.project, &store.package)?
         .map(|(url, _)| url);
@@ -4691,7 +4695,8 @@ fn expected_adopt_status(
 /// git-backed checkout's base matches the sync head is decided
 /// only when it is converted.
 pub fn adopt_recursive(
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    obs_base: &str,
     instances: &[(String, String)],
     dir: &Path,
     gitea_auth: Option<&GiteaAuth<'_>>,
@@ -4705,7 +4710,9 @@ pub fn adopt_recursive(
     }
     let mut entries = Vec::new();
     if dir.join(".osc").is_dir() {
-        entries.push(scan_osc_dir(client, instances, dir, gitea_auth, dry_run));
+        entries.push(scan_osc_dir(
+            client, obs_base, instances, dir, gitea_auth, dry_run,
+        ));
     } else {
         let mut stack = vec![dir.to_path_buf()];
         while let Some(current) = stack.pop() {
@@ -4737,7 +4744,9 @@ pub fn adopt_recursive(
                     continue;
                 }
                 if path.join(".osc").is_dir() {
-                    entries.push(scan_osc_dir(client, instances, &path, gitea_auth, dry_run));
+                    entries.push(scan_osc_dir(
+                        client, obs_base, instances, &path, gitea_auth, dry_run,
+                    ));
                 } else {
                     stack.push(path);
                 }
@@ -4775,7 +4784,8 @@ pub fn adopt_recursive(
 /// clean or changed. A conversion that refuses is reported as
 /// refused with its reason.
 fn scan_osc_dir(
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    obs_base: &str,
     instances: &[(String, String)],
     dir: &Path,
     gitea_auth: Option<&GiteaAuth<'_>>,
@@ -4802,7 +4812,7 @@ fn scan_osc_dir(
         outcome: AdoptScanOutcome::Refused(reason),
         converted: None,
     };
-    if let Err(err) = check_osc_apiurl(client, instances, &store) {
+    if let Err(err) = check_osc_apiurl(obs_base, instances, &store) {
         return refused(err.to_string());
     }
     let outcome = match classify_osc_store(&store) {
@@ -4819,6 +4829,10 @@ fn scan_osc_dir(
             converted: None,
         };
     }
+    let client = match require_obs_client(client) {
+        Ok(client) => client,
+        Err(err) => return refused(err.to_string()),
+    };
     match adopt(client, instances, dir, gitea_auth, dry_run) {
         Ok(Some(report)) => AdoptScanEntry {
             dir: dir.to_path_buf(),
@@ -6213,7 +6227,11 @@ fn refuse_when_commit_inputs_moved(
 /// The service gate: run the source services and `pre_checkin.sh`
 /// in the checkout before a commit. A failure refuses the commit:
 /// the gate is hard.
-fn run_service_gate(client: &ObsClient, config: &Config, dir: &Path) -> Result<(), GeectlError> {
+fn run_service_gate(
+    client: Option<&ObsClient>,
+    config: &Config,
+    dir: &Path,
+) -> Result<(), GeectlError> {
     let vertical = LocalBuild::from_config(client, config)?;
     vertical.precommit(dir, None, PRECOMMIT_TIMEOUT_SECS, false)?;
     Ok(())
@@ -6409,7 +6427,7 @@ fn nothing_to_commit_error() -> GeectlError {
 /// pipeline around them is shared.
 fn run_commit_gates(
     wc: &WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
     config: &Config,
     skips: ServiceSkips,
     require_clean_worktree: bool,
@@ -7447,7 +7465,8 @@ impl ServiceSkips {
 #[allow(clippy::too_many_arguments)]
 pub fn commit(
     wc: &mut WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    instance_base: &str,
     config: &Config,
     message: &str,
     skips: ServiceSkips,
@@ -7470,6 +7489,10 @@ pub fn commit(
     // that reads the server: it is local state only, and the
     // plan refuses a commit the live path would refuse.
     refuse_when_worktree_not_clean(wc, require_clean_worktree)?;
+    // The instance check needs no credentials: the configured
+    // base string alone proves the checkout belongs to this
+    // instance, before any guard reads the server.
+    wc.check_apiurl(instance_base)?;
     // A maintained product is never written into directly: the
     // route is `maintenance maintenance-branch` plus a maintenance
     // incident request. The refusal runs before the dry-run plan,
@@ -7486,6 +7509,23 @@ pub fn commit(
     // commit writes through the queried server, so it keeps the
     // server-mediated fallbacks.
     if !is_pull_request_checkout(wc) {
+        // The Git push needs its origin credentials, so they are
+        // proven before the guards read the server: a commit that
+        // would fail on a missing token must not contact OBS
+        // first. An OBS-backend commit pushes through the API and
+        // needs no Git credentials.
+        if matches!(wc.backend, Backend::Git) {
+            require_gitea_auth_for_origin(
+                gitea_auth,
+                || live_origin_url(wc),
+                "commit",
+                "the push authenticates",
+            )?;
+        }
+        // The guards read the server, so the matched client is
+        // required before them; a pull-request checkout runs no
+        // guard and needs no client at all.
+        let client = require_matched_obs_client(client, instance_base)?;
         let route = if matches!(wc.backend, Backend::Git) {
             crate::obs::maintenance::GuardRoute::GitBacked
         } else {
@@ -7544,6 +7584,7 @@ pub fn commit(
         record_commit_plan(
             wc,
             client,
+            instance_base,
             sync_meta,
             require_clean_worktree,
             dry_run,
@@ -7554,7 +7595,7 @@ pub fn commit(
     match wc.backend {
         Backend::Obs => commit_obs(
             wc,
-            client,
+            require_matched_obs_client(client, instance_base)?,
             config,
             message,
             skips,
@@ -7567,6 +7608,7 @@ pub fn commit(
         Backend::Git => commit_git(
             wc,
             client,
+            instance_base,
             config,
             message,
             skips,
@@ -7669,7 +7711,8 @@ fn refuse_git_link(wc: &WorkingCopy) -> Result<(), GeectlError> {
 /// the local commits it would push.
 fn record_commit_plan(
     wc: &WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    instance_base: &str,
     sync_meta: bool,
     require_clean_worktree: bool,
     dry_run: &DryRun,
@@ -7686,6 +7729,10 @@ fn record_commit_plan(
             // The outdated check live commit_obs runs first: the
             // plan refuses a commit the live path would refuse.
             refuse_link_to_other_project(wc)?;
+            // The outdated check reads the server, so the matched
+            // client is required here — after the local refusals,
+            // before the first request.
+            let client = require_matched_obs_client(client, instance_base)?;
             refuse_when_outdated_obs(wc, client)?;
             refuse_on_conflicts(wc)?;
             let (entries, files) = build_commit_entries(wc)?;
@@ -7764,7 +7811,17 @@ fn record_commit_plan(
     // side holding the committed spec — so the plan names no step
     // for it either, instead of promising a step that will not run.
     if sync_meta && !is_pull_request_checkout(wc) {
-        client.update_package_meta_from_spec(&wc.project, &wc.package, None, dry_run, bypass)?;
+        // The meta-sync plan reads the server (it compares the
+        // live meta against the spec), so the matched client is
+        // required here; a pull-request checkout names no such
+        // step at all.
+        require_matched_obs_client(client, instance_base)?.update_package_meta_from_spec(
+            &wc.project,
+            &wc.package,
+            None,
+            dry_run,
+            bypass,
+        )?;
     }
     Ok(())
 }
@@ -7818,11 +7875,18 @@ fn commit_obs(
     // the reader keeps them instead of rebuilding them after the
     // pipeline returns.
     let mut entries = None;
-    let gates = run_commit_gates(wc, client, config, skips, require_clean_worktree, |wc| {
-        let (built, files) = build_commit_entries(wc)?;
-        entries = Some(built);
-        Ok(files)
-    })?;
+    let gates = run_commit_gates(
+        wc,
+        Some(client),
+        config,
+        skips,
+        require_clean_worktree,
+        |wc| {
+            let (built, files) = build_commit_entries(wc)?;
+            entries = Some(built);
+            Ok(files)
+        },
+    )?;
     let committed_files = gates.staged_files;
     if committed_files.is_empty() {
         return Err(nothing_to_commit_error());
@@ -8086,6 +8150,48 @@ fn refuse_pinned(wc: &WorkingCopy, verb: &str, then: &str) -> Result<(), GeectlE
     Ok(())
 }
 
+/// The OBS client a server-touching path needs, or the
+/// credentials refusal when the caller resolved none: a path
+/// that never touches OBS passes `None`, and a path that does
+/// fails closed here instead of the caller building a client
+/// for every path.
+fn require_obs_client<'a, 'b>(
+    client: Option<&'a ObsClient<'b>>,
+) -> Result<&'a ObsClient<'b>, GeectlError> {
+    client.ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::MissingCredentials,
+            "no OBS credentials configured (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+        )
+    })
+}
+
+/// The OBS client a server-touching path needs, matched to the
+/// path's instance: `None` fails closed with `MissingCredentials`,
+/// and a client built for another instance fails with a
+/// `ConfigError` naming both bases, before any request goes to
+/// the wrong server. The instance check lives here, next to
+/// `require_obs_client`, so leaves that take a base string plus
+/// an optional client prove the pair matches at the first server
+/// touch instead of trusting the caller to have built the client
+/// from that base.
+fn require_matched_obs_client<'a, 'b>(
+    client: Option<&'a ObsClient<'b>>,
+    base: &str,
+) -> Result<&'a ObsClient<'b>, GeectlError> {
+    let client = require_obs_client(client)?;
+    if client.base != base {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!(
+                "the OBS client is for {}, but this operation runs against {base}: check out from the right instance, pass --instance <alias> for that instance, or fix the configured OBS URL",
+                client.base
+            ),
+        ));
+    }
+    Ok(client)
+}
+
 /// The git-backed commit: commit staged changes, push, and — for
 /// a checkout with a scmsync URL recorded — poll the OBS side
 /// until the synced commit matches the pushed head. A checkout
@@ -8189,7 +8295,7 @@ fn poll_scmsync_head(client: &ObsClient, wc: &WorkingCopy, head: &str) -> Result
 /// OBS side to sync, so the scmsync poll — and the meta sync that
 /// depends on it — are skipped, never run against the
 /// main-synced spec.
-fn is_pull_request_checkout(wc: &WorkingCopy) -> bool {
+pub(crate) fn is_pull_request_checkout(wc: &WorkingCopy) -> bool {
     wc.pr_ref.as_deref().is_some_and(|pr| !pr.is_empty())
 }
 
@@ -8202,12 +8308,12 @@ fn is_pull_request_checkout(wc: &WorkingCopy) -> bool {
 /// skipping its poll would report success — or adopt a head —
 /// without verifying synchronization.
 fn poll_pushed_head_sync(
-    client: &ObsClient,
+    client: Option<&ObsClient>,
     wc: &WorkingCopy,
     head: &str,
 ) -> Result<bool, GeectlError> {
     if !is_pull_request_checkout(wc) {
-        poll_scmsync_head(client, wc, head)?;
+        poll_scmsync_head(require_obs_client(client)?, wc, head)?;
         Ok(true)
     } else {
         Ok(false)
@@ -8219,7 +8325,7 @@ fn poll_pushed_head_sync(
 /// the head as the checkout's base. Returns whether the OBS side
 /// was polled.
 fn finalize_pushed_head(
-    client: &ObsClient,
+    client: Option<&ObsClient>,
     wc: &mut WorkingCopy,
     head: &str,
 ) -> Result<bool, GeectlError> {
@@ -8298,10 +8404,11 @@ pub struct PushReport {
     pub synced: bool,
 }
 
-/// The push preflight: the checks a push refuses on before any
-/// credential is resolved — the checkout must be git-backed and
-/// on a branch. The CLI runs it before resolving the Gitea token,
-/// so a push that cannot run refuses without credentials.
+/// The push preflight: the checks a push refuses on after the
+/// gate resolves — the checkout must be git-backed and on a
+/// branch. The CLI runs it after resolving the clients, so
+/// without credentials the gate fails closed (51) before the
+/// preflight runs.
 pub fn push_preflight(wc: &WorkingCopy) -> Result<String, GeectlError> {
     // A push sends commits to a git remote: an OBS-native checkout
     // has none, and its changes go out through `commit` instead.
@@ -8335,32 +8442,47 @@ pub fn push_preflight(wc: &WorkingCopy) -> Result<String, GeectlError> {
 /// identity, not the scmsync URL.
 pub fn push(
     wc: &mut WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    obs_base: &str,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
 ) -> Result<Option<PushReport>, GeectlError> {
-    // The preflight refuses before anything is resolved: an
-    // OBS-native checkout or a detached HEAD needs no token, and
-    // resolving one first would fail those with a credential
-    // error. A pinned checkout has no branch to push to, so it
+    // The preflight runs after the gate resolved the clients:
+    // an OBS-native checkout or a detached HEAD refuses here.
+    // A pinned checkout has no branch to push to, so it
     // refuses here too, with the pinned diagnostic instead of
     // the generic no-upstream error.
     let branch = push_preflight(wc)?;
     refuse_pinned(wc, "push", "push there")?;
-    // The client must be the checkout's own instance before the
-    // plan reads the server or the push moves the base.
-    wc.check_apiurl(&client.base)?;
+    // The configured base must be the checkout's own instance
+    // before the plan reads the server or the push moves the base.
+    wc.check_apiurl(obs_base)?;
     // No maintained-product or devel guard here, unlike `commit`:
     // neither guard applies to this leaf as written. The
     // maintained-product guard on the git-backed route fails
-    // closed without OBS credentials, while a live push proceeds
-    // credential-less — its OBS reads are public-route reads — so
-    // wiring it would refuse every credential-less live push into
-    // a non-`home:` project. The devel guard needs a bypass flag
-    // the push leaf has no way to receive, so wiring it would
-    // leave opt-in users no way to push into devel. Either guard
-    // needs a credential-less route (or a bypass flag on push)
-    // before this leaf can adopt it.
+    // closed without OBS credentials, while a live push from a
+    // pull-request checkout proceeds without them — it skips the
+    // OBS sync poll and builds no client — so wiring the guard
+    // would refuse every such push into a non-`home:` project.
+    // The devel guard needs a bypass flag the push leaf has no
+    // way to receive, so wiring it would leave opt-in users no
+    // way to push into devel. Either guard needs a
+    // credential-less route (or a bypass flag on push) before
+    // this leaf can adopt it.
+    // A push from a non-PR checkout polls the OBS sync after the
+    // push lands: the client it polls through must exist — and
+    // match this checkout's instance — before the plan is recorded
+    // or the push moves anything, or the push lands and the poll
+    // fails with the base left stale. The two `check_apiurl` calls
+    // (the one above on the configured base, this one on the
+    // client's) both passing proves the client matches the
+    // configured base, through the recorded apiurl. A
+    // pull-request checkout has no OBS side to sync, so it skips
+    // the gate like the poll does.
+    if !is_pull_request_checkout(wc) {
+        let obs = require_obs_client(client)?;
+        wc.check_apiurl(&obs.base)?;
+    }
     if !dry_run.allow(&format!("push working copy {}/{}", wc.project, wc.package)) {
         record_push_plan(wc, dry_run)?;
         return Ok(None);
@@ -8549,7 +8671,8 @@ fn record_push_plan(wc: &WorkingCopy, dry_run: &DryRun) -> Result<(), GeectlErro
 #[allow(clippy::too_many_arguments)]
 fn commit_git(
     wc: &mut WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    instance_base: &str,
     config: &Config,
     message: &str,
     skips: ServiceSkips,
@@ -8559,9 +8682,10 @@ fn commit_git(
     dry_run: &DryRun,
     bypass: DevelGuardBypass,
 ) -> Result<CommitReport, GeectlError> {
-    // The client must be the checkout's own instance before any
-    // other check reads the server.
-    wc.check_apiurl(&client.base)?;
+    // The instance check needs no credentials: the configured
+    // base string alone proves the checkout belongs to this
+    // instance, before any other check reads the server.
+    wc.check_apiurl(instance_base)?;
     // A pinned checkout has no branch to push to: refuse before
     // any staging or commit exists, so a failed push never
     // strands a local commit on a detached HEAD.
@@ -8599,6 +8723,15 @@ fn commit_git(
     let upstream_before = git(&wc.root, "rev-parse", &["@{u}"], &[])
         .ok()
         .map(|sha| sha.trim().to_string());
+    // A live commit from a non-PR checkout polls the OBS sync
+    // after the push lands: the matched client must exist before
+    // the first network operation, or the push lands and the poll
+    // fails with the base left stale — the same gate `push`
+    // runs. A pull-request checkout has no OBS side to sync, so
+    // it skips the gate like the poll does.
+    if !is_pull_request_checkout(wc) {
+        require_matched_obs_client(client, instance_base)?;
+    }
     git_network(
         &wc.root,
         "fetch",
@@ -8753,7 +8886,11 @@ fn commit_git(
     // The open-requests report is informational: the commit landed,
     // so a failing search does not fail the commit.
     let open_requests = client
-        .open_requests_for_package(&wc.project, &wc.package)
+        .map(|client| {
+            client
+                .open_requests_for_package(&wc.project, &wc.package)
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     // The meta sync runs after the push landed and the OBS side
     // synced it: the leaf reads the spec from the server, so only
@@ -8764,8 +8901,15 @@ fn commit_git(
     // instead.
     let meta_sync = if !synced && sync_meta {
         MetaSync::Skipped("pull-request checkout: no OBS side to sync".to_string())
-    } else {
+    } else if let Some(client) = client {
         sync_meta_after_commit(client, wc, sync_meta, dry_run, bypass)
+    } else {
+        // No client means a pull-request checkout — the gate
+        // above requires a matched client for every other
+        // checkout before the push — and one with sync disabled:
+        // the pull-request sync skip above already covered the
+        // enabled case.
+        MetaSync::Skipped("disabled with --no-meta-sync".to_string())
     };
     // Measured after the push landed: the gate may have staged a
     // file the plan listed as unstaged, so only now does the
@@ -9081,27 +9225,44 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
 /// and in the struct. Returns `None` in dry-run. `pr_target`
 /// reads the target of a recorded pull request, when the checkout
 /// backs one.
+/// Whether an update of this checkout needs an OBS client: an
+/// OBS-backend checkout always reads the server, and a pinned
+/// git-backed checkout reads its obsinfo revision from the
+/// server. An unpinned git-backed checkout updates from local
+/// refs (or a Gitea pull-request read) and needs none. The
+/// decision is stable — nothing mutates the tree between the
+/// gate's decision and the library's plan — and the library
+/// requires the client again at each server touch, so a caller
+/// that skips the predicate still fails closed.
+pub(crate) fn update_needs_obs_client(wc: &WorkingCopy) -> bool {
+    matches!(wc.backend, Backend::Obs) || scmsync_pinned_sha(wc).is_some()
+}
+
 pub fn update(
     wc: &mut WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    instance_base: &str,
     rev: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
 ) -> Result<Option<UpdateReport>, GeectlError> {
-    // The client must be the checkout's own instance before the
-    // plan reads the server or the update moves the base.
-    wc.check_apiurl(&client.base)?;
+    // The instance check needs no credentials: the configured
+    // base string alone proves the checkout belongs to this
+    // instance, before any plan or server read.
+    wc.check_apiurl(instance_base)?;
     if !dry_run.allow(&format!(
         "update working copy {}/{}",
         wc.project, wc.package
     )) {
-        record_update_plan(wc, client, rev, dry_run)?;
+        record_update_plan(wc, client, instance_base, rev, dry_run)?;
         return Ok(None);
     }
     match wc.backend {
-        Backend::Obs => update_obs(wc, client, rev).map(Some),
-        Backend::Git => update_git(wc, client, rev, gitea_auth, pr_target).map(Some),
+        Backend::Obs => {
+            update_obs(wc, require_matched_obs_client(client, instance_base)?, rev).map(Some)
+        }
+        Backend::Git => update_git(wc, client, instance_base, rev, gitea_auth, pr_target).map(Some),
     }
 }
 
@@ -9172,7 +9333,8 @@ fn note_listing_changes(
 /// upstream it would fetch and rebase onto.
 fn record_update_plan(
     wc: &WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    instance_base: &str,
     rev: Option<&str>,
     dry_run: &DryRun,
 ) -> Result<(), GeectlError> {
@@ -9184,6 +9346,10 @@ fn record_update_plan(
                 Some(rev) => Some(RevisionSpec::parse(rev)?),
                 None => None,
             };
+            // The plan reads the server listing, so the matched
+            // client is required here — after the local refusals,
+            // before the first request.
+            let client = require_matched_obs_client(client, instance_base)?;
             let (listing, (rev_text, _, srcmd5)) =
                 client.directory_listing_rev(&wc.project, &wc.package, spec.as_ref())?;
             let rev_text = rev_text.ok_or_else(|| {
@@ -9265,11 +9431,17 @@ fn record_update_plan(
                         // obsinfo. The ancestor check stays
                         // live-only: it needs the fetched objects,
                         // and the plan fetches nothing.
-                        let _revision = pinned_update_target(wc, client)?;
+                        let _revision = pinned_update_target(
+                            wc,
+                            require_matched_obs_client(client, instance_base)?,
+                        )?;
                         dry_run.note(&format!("would fetch origin and rebase onto {sha}"));
                     }
                     None => {
-                        let revision = pinned_update_target(wc, client)?;
+                        let revision = pinned_update_target(
+                            wc,
+                            require_matched_obs_client(client, instance_base)?,
+                        )?;
                         dry_run.note(&format!(
                             "would fetch origin and rebase onto the obsinfo revision {revision}"
                         ));
@@ -9408,18 +9580,9 @@ fn explicit_origin_error(err: GeectlError) -> GeectlError {
 /// `InvalidInput`: the remedy is a `--repo`/`--base` the target
 /// actually names — except when the target was explicit: `--repo`
 /// was already passed, so the remedy there names the parent rule
-/// instead, and a parentless origin names branching first.
-/// The token error for a submit-target verification read that
-/// 404s without a token: an anonymous read 404s for a private
-/// repository too, so the 404 cannot say the origin is not a fork
-/// or the base does not exist — only that the check needs a token.
-pub(crate) fn unverifiable_without_token() -> GeectlError {
-    GeectlError::new(
-        ErrorKind::MissingCredentials,
-        "cannot verify the submit target without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private repository too",
-    )
-}
-
+/// instead, and a parentless origin names branching first. A 404
+/// is definitive: every client is authenticated, so the read sees
+/// private repos too.
 fn verify_git_submit_target(
     wc: &WorkingCopy,
     target: &GitTargetVerification,
@@ -9441,13 +9604,7 @@ fn verify_git_submit_target(
     {
         verify_git_submit_fork(wc, target, &expected)?;
     } else {
-        let origin = match target.client.repo_get(&origin_owner, &origin_repo) {
-            Ok(origin) => origin,
-            Err(err) if err.kind() == ErrorKind::NotFound && !target.client.has_auth() => {
-                return Err(unverifiable_without_token());
-            }
-            Err(err) => return Err(err),
-        };
+        let origin = target.client.repo_get(&origin_owner, &origin_repo)?;
         let parent = origin.parent.as_ref().ok_or_else(|| {
             if target.repo_explicit {
                 GeectlError::new(
@@ -9479,9 +9636,6 @@ fn verify_git_submit_target(
         .branch_get(target.owner, target.repo, target.base)
     {
         Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound && !target.client.has_auth() => {
-            Err(unverifiable_without_token())
-        }
         Err(err) if err.kind() == ErrorKind::NotFound => Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -9506,13 +9660,7 @@ fn verify_git_submit_fork(
     expected: &str,
 ) -> Result<(), GeectlError> {
     let (fork_owner, fork_repo) = fork_repo(wc, target.instance_url)?;
-    let fork = match target.client.repo_get(&fork_owner, &fork_repo) {
-        Ok(fork) => fork,
-        Err(err) if err.kind() == ErrorKind::NotFound && !target.client.has_auth() => {
-            return Err(unverifiable_without_token());
-        }
-        Err(err) => return Err(err),
-    };
+    let fork = target.client.repo_get(&fork_owner, &fork_repo)?;
     let parent = fork.parent.as_ref().ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
@@ -9972,7 +10120,8 @@ enum GitUpdateTarget {
 /// falls through to the pin or the upstream.
 fn resolve_git_update_target(
     wc: &WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    instance_base: &str,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
 ) -> Result<GitUpdateTarget, GeectlError> {
     if let Some(reference) = submitted_pull_request(&wc.root)? {
@@ -10025,7 +10174,7 @@ fn resolve_git_update_target(
     }
     if scmsync_pinned_sha(wc).is_some() {
         return Ok(GitUpdateTarget::Pin {
-            sha: pinned_update_target(wc, client)?,
+            sha: pinned_update_target(wc, require_matched_obs_client(client, instance_base)?)?,
         });
     }
     Ok(GitUpdateTarget::Upstream)
@@ -10047,7 +10196,8 @@ fn verify_commit_present(wc: &WorkingCopy, sha: &str, what: &str) -> Result<(), 
 
 fn update_git(
     wc: &mut WorkingCopy,
-    client: &ObsClient,
+    client: Option<&ObsClient>,
+    instance_base: &str,
     rev: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
@@ -10071,6 +10221,13 @@ fn update_git(
     // target once the files are resolved. Refuse before clearing,
     // so the parked target survives.
     refuse_unmerged(wc, "resolve them before updating")?;
+    // A pinned checkout reads its pinned revision from the server,
+    // so the matched client is proven before the pending state is
+    // cleared or origin is fetched: a missing or mismatched client
+    // leaves the refs and the pending state intact.
+    if scmsync_pinned_sha(wc).is_some() {
+        require_matched_obs_client(client, instance_base)?;
+    }
     // A pending base or pin with no rebase in progress and no
     // unresolved conflicts is stale: the rebase it waited out was
     // finished or abandoned outside geectl, and a fresh update
@@ -10102,7 +10259,9 @@ fn update_git(
             // A pinned checkout has no upstream branch: the OBS
             // sync's revision is the target instead.
             let upstream = match scmsync_pinned_sha(wc) {
-                Some(_) => pinned_update_target(wc, client)?,
+                Some(_) => {
+                    pinned_update_target(wc, require_matched_obs_client(client, instance_base)?)?
+                }
                 None => match git(&wc.root, "rev-parse", &["@{u}"], &[]) {
                     Ok(sha) => sha.trim().to_string(),
                     Err(_) => {
@@ -10117,7 +10276,7 @@ fn update_git(
             (sha.clone(), None)
         }
         None => {
-            let resolution = resolve_git_update_target(wc, client, pr_target)?;
+            let resolution = resolve_git_update_target(wc, client, instance_base, pr_target)?;
             git_network(&wc.root, "fetch", &["origin"], &env, ssh_key)?;
             match resolution {
                 GitUpdateTarget::PrBase { sha, repo, branch } => {
@@ -10375,8 +10534,10 @@ pub fn pull(
     client: &ObsClient,
     dry_run: &DryRun,
 ) -> Result<Option<PullReport>, GeectlError> {
-    // The client must be the checkout's own instance before any
-    // other refusal runs.
+    // The instance check runs against the actual client this pull
+    // reads through — not the caller's base string, which a client
+    // for another instance passes. A checkout and a string for A
+    // with a client for B must refuse before any read goes to B.
     wc.check_apiurl(&client.base)?;
     // The refusals run before the dry-run guard, so a dry-run pull
     // on a git-backed checkout or an unlinked package refuses
@@ -11859,40 +12020,43 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &listing_rev1(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
     }
 
-    /// The credential-free twin of [`checkout_http`]: the meta read is the public one, so a checkout without OBS credentials still detects an OBS-native package.
-    fn checkout_http_public() -> FakeHttp {
+    /// The twin of [`checkout_http`] without the plain spec stub:
+    /// the meta read still goes out on the authenticated route,
+    /// with credentials, so a checkout still detects an
+    /// OBS-native package.
+    fn checkout_http_meta_route() -> FakeHttp {
         FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_meta",
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &listing_rev1(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
     }
@@ -11939,7 +12103,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -11947,35 +12111,35 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &listing("1", SRCMD5_1, "b256e7fa23f105539085c7c895557c41"),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/g.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/g.txt?rev=1",
                 b"one\ntwo\nthree\nfour\nfive\nsix\n",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing("2", SRCMD5_2, "779daf71cbd68fa63f678839b4f16b5e"),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/g.txt?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/g.txt?rev=2",
                 b"uno\ntwo\nthree\nfour\nfive\nsix\n",
             )
     }
@@ -11999,7 +12163,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -12007,35 +12171,35 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &listing("1", SRCMD5_1, "deed54b823522e0525693b090363f9df"),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/g.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/g.txt?rev=1",
                 b"one\ntwo\nthree\n",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing("2", SRCMD5_2, "61ff98d33c7c7c175d294d25cb949b7b"),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/g.txt?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/g.txt?rev=2",
                 b"uno\ntwo\nthree\n",
             )
     }
@@ -12068,7 +12232,7 @@ mod tests {
     fn project_http_with(project_listing: &str) -> FakeHttp {
         FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice",
+                "https://api.opensuse.org/source/home:alice",
                 project_listing,
             )
             .with_get(
@@ -12076,7 +12240,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -12084,15 +12248,15 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &listing_rev1(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
             .with_get(
@@ -12100,7 +12264,7 @@ mod tests {
                 "<package name=\"bar\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/bar/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/bar/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -12108,15 +12272,15 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 &listing_bar(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/bar/bar.spec?rev=1",
                 b"Name: bar\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/bar.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/bar/bar.tar.gz?rev=1",
                 b"",
             )
     }
@@ -12559,34 +12723,34 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &foo_rev1,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 link_xml(LINK_OLD_BASEREV).as_bytes(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/notes.txt?rev=1",
                 b"link notes\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=1",
                 b"Name: bar-link\n",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar?rev=dddddddddddddddddddddddddddddddd",
+                "https://api.opensuse.org/source/home:alice/bar?rev=dddddddddddddddddddddddddddddddd",
                 &bar_at_baserev,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=dddddddddddddddddddddddddddddddd",
+                "https://api.opensuse.org/source/home:alice/bar/bar.spec?rev=dddddddddddddddddddddddddddddddd",
                 b"Name: bar\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/shared.txt?rev=dddddddddddddddddddddddddddddddd",
+                "https://api.opensuse.org/source/home:alice/bar/shared.txt?rev=dddddddddddddddddddddddddddddddd",
                 b"shared\n",
             )
     }
@@ -12605,18 +12769,18 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &foo_rev1,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 link_xml(LINK_OLD_BASEREV).as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar?rev=dddddddddddddddddddddddddddddddd",
+                "https://api.opensuse.org/source/home:alice/bar?rev=dddddddddddddddddddddddddddddddd",
                 &bar_at_baserev,
             )
     }
@@ -12638,26 +12802,26 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &foo_rev1,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"bar\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/notes.txt?rev=1",
                 b"link notes\n",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 &bar_latest,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc",
+                "https://api.opensuse.org/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc",
                 b"Name: bar\n",
             )
     }
@@ -12680,31 +12844,28 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &foo_rev1,
-            )
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &foo_rev1)
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"bar\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/notes.txt?rev=1",
                 b"link notes\n",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar?rev=9",
+                "https://api.opensuse.org/source/home:alice/bar?rev=9",
                 &bar_at_rev9,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=9",
+                "https://api.opensuse.org/source/home:alice/bar/bar.spec?rev=9",
                 b"Name: bar\n",
             )
     }
@@ -12727,27 +12888,24 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &foo_rev1,
-            )
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &foo_rev1)
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"bar\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/notes.txt?rev=1",
                 b"link notes\n",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 bar_no_srcmd5,
             )
     }
@@ -12765,27 +12923,24 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &foo_rev1,
-            )
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &foo_rev1)
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"bar\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/notes.txt?rev=1",
                 b"link notes\n",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 ErrorKind::NotFound,
             )
     }
@@ -12809,34 +12964,34 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &foo_rev1,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 b"<link project=\"home:alice\" baserev=\"dddddddddddddddddddddddddddddddd\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/notes.txt?rev=1",
                 b"link notes\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=1",
                 b"Name: bar-link\n",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=dddddddddddddddddddddddddddddddd",
+                "https://api.opensuse.org/source/home:alice/foo?rev=dddddddddddddddddddddddddddddddd",
                 &foo_at_baserev,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=dddddddddddddddddddddddddddddddd",
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=dddddddddddddddddddddddddddddddd",
                 b"Name: bar\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/shared.txt?rev=dddddddddddddddddddddddddddddddd",
+                "https://api.opensuse.org/source/home:alice/foo/shared.txt?rev=dddddddddddddddddddddddddddddddd",
                 b"shared\n",
             )
     }
@@ -12853,19 +13008,16 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &foo_rev1,
-            )
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &foo_rev1)
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 link,
             )
     }
@@ -12957,7 +13109,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -12965,31 +13117,31 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &foo_latest,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo?rev=1",
                 &foo_latest,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 "<link project=\"home:alice\" package=\"bar\"/>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 &bar_latest,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"bar\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/notes.txt?rev=1",
                 b"link notes\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc",
+                "https://api.opensuse.org/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc",
                 b"Name: bar\n",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13017,7 +13169,7 @@ mod tests {
         assert!(http
             .get_calls()
             .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/bar"));
+            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/bar"));
         let _ = dir;
     }
 
@@ -13062,7 +13214,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -13070,43 +13222,43 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &foo_latest,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo?rev=1",
                 &foo_latest,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 branch_link,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 &bar_latest,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar?expand=1&rev=7",
+                "https://api.opensuse.org/source/home:alice/bar?expand=1&rev=7",
                 &bar_base,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 branch_link.as_bytes(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/notes.txt?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/notes.txt?rev=1",
                 b"link notes\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=1",
                 b"Name: bar\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc",
+                "https://api.opensuse.org/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc",
                 b"Name: bar\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar/extra.txt?rev=cccccccccccccccccccccccccccccccc",
+                "https://api.opensuse.org/source/home:alice/bar/extra.txt?rev=cccccccccccccccccccccccccccccccc",
                 b"extra\n",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13139,13 +13291,12 @@ mod tests {
         let calls = http.get_to_file_calls();
         let downloads: Vec<&str> = calls.iter().map(|(url, _)| url.as_str()).collect();
         assert!(
-            downloads
-                .contains(&"https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=1"),
+            downloads.contains(&"https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=1"),
             "bar.spec is served at the branch level: {downloads:?}"
         );
         assert!(
             !downloads.contains(
-                &"https://api.opensuse.org/public/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc"
+                &"https://api.opensuse.org/source/home:alice/bar/bar.spec?rev=cccccccccccccccccccccccccccccccc"
             ),
             "bar.spec must not come from the target: {downloads:?}"
         );
@@ -13175,7 +13326,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -13183,15 +13334,15 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &foo_latest,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo?rev=1",
                 &foo_at_rev1,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 "<link project=\"home:alice\" package=\"baz\"/>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -13230,17 +13381,14 @@ mod tests {
             </directory>";
         let http = baserev_less_link_diff_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo?rev=1",
                 foo_rev1,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 "<link project=\"home:alice\" package=\"bar\"/>",
             )
-            .with_get_sequence(
-                "https://api.opensuse.org/public/source/home:alice/bar",
-                &[bad_bar],
-            );
+            .with_get_sequence("https://api.opensuse.org/source/home:alice/bar", &[bad_bar]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dir = TempDirGuard::new("link-diff-bad-srcmd5");
         let err = checkout(
@@ -13268,10 +13416,8 @@ mod tests {
         let bad_bar = "<directory name=\"bar\" rev=\"7\" srcmd5=\"not-a-revision\" vrev=\"7\">\
             <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047303\" name=\"bar.spec\" size=\"10\" />\
             </directory>";
-        let http = baserev_less_link_diff_http().with_get_sequence(
-            "https://api.opensuse.org/public/source/home:alice/bar",
-            &[bad_bar],
-        );
+        let http = baserev_less_link_diff_http()
+            .with_get_sequence("https://api.opensuse.org/source/home:alice/bar", &[bad_bar]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (_dir, wc) = link_diff_checkout(&http);
         // Checkout pins the `_link` baserev, which takes the pinned arm; a baserev-less `_link` takes the arm that re-reads the listing.
@@ -13775,11 +13921,11 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_meta",
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -13787,7 +13933,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_1}"),
+                &format!("https://api.opensuse.org/source/home:alice/foo?rev={SRCMD5_1}"),
                 &listing,
             )
             .with_get(
@@ -13795,11 +13941,11 @@ mod tests {
                 &format!("<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>{SRCMD5_1}</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>"),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             );
         let dir = TempDirGuard::new("checkout");
@@ -13851,15 +13997,15 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_meta",
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_1}"),
+                &format!("https://api.opensuse.org/source/home:alice/foo?rev={SRCMD5_1}"),
                 &listing,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -13871,15 +14017,15 @@ mod tests {
                 &format!("<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>{SRCMD5_1}</srcmd5><version>1.0</version><time>1282047302</time><user>alice</user><comment></comment><requestid>1</requestid></revision></revisionlist>"),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
             .with_get_sequence(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &[&listing_rev1(), &listing_rev2(), &listing_rev1_srcmd5_2],
             );
         let dir = TempDirGuard::new("checkout");
@@ -14052,7 +14198,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -14080,7 +14227,8 @@ mod tests {
         let calls_before = http.post_calls().len() + http.get_calls().len();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -14111,7 +14259,8 @@ mod tests {
         let dry = DryRun::new(true);
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -14140,10 +14289,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link?rev=1",
                 &format!(
                     "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
                     <linkinfo project=\"home:alice\" package=\"foo\" baserev=\"7\" xsrcmd5=\"cccccccccccccccccccccccccccccccc\" />\
@@ -14153,25 +14302,25 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 "<link project=\"home:alice\" package=\"foo\" baserev=\"7\"/>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=7",
+                "https://api.opensuse.org/source/home:alice/foo?rev=7",
                 "<directory name=\"foo\" rev=\"7\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"7\">\
                 <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047302\" name=\"bar.spec\" size=\"10\" />\
                 </directory>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"foo\" baserev=\"7\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/local.patch?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/local.patch?rev=1",
                 b"--- patch\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=7",
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=7",
                 b"Name: bar\n",
             )
     }
@@ -14185,10 +14334,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link?rev=1",
                 &format!(
                     "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
                     <linkinfo project=\"home:alice\" package=\"bar-link\" baserev=\"3\" xsrcmd5=\"cccccccccccccccccccccccccccccccc\" />\
@@ -14198,11 +14347,11 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 "<link project=\"home:alice\" package=\"bar-link\" baserev=\"3\"/>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar-link?rev=3",
+                "https://api.opensuse.org/source/home:alice/bar-link?rev=3",
                 "<directory name=\"bar-link\" rev=\"3\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"3\">\
                 <linkinfo project=\"home:alice\" package=\"baz\" baserev=\"5\" xsrcmd5=\"cccccccccccccccccccccccccccccccc\" />\
                 <entry md5=\"810ec5390ba17964ae481b157bd57b1e\" mtime=\"1282047302\" name=\"_link\" size=\"54\" />\
@@ -14210,29 +14359,29 @@ mod tests {
                 </directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar-link/_link?rev=3",
+                "https://api.opensuse.org/source/home:alice/bar-link/_link?rev=3",
                 "<link project=\"home:alice\" package=\"baz\" baserev=\"5\"/>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/baz?rev=5",
+                "https://api.opensuse.org/source/home:alice/baz?rev=5",
                 "<directory name=\"baz\" rev=\"5\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"5\">\
                 <entry md5=\"98524327364f070f58eb12ab152fb033\" mtime=\"1282047302\" name=\"qux.spec\" size=\"10\" />\
                 </directory>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"bar-link\" baserev=\"3\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/foo-local.patch?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/foo-local.patch?rev=1",
                 b"--- foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/bar-link/bar-local.patch?rev=3",
+                "https://api.opensuse.org/source/home:alice/bar-link/bar-local.patch?rev=3",
                 b"--- bar\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/baz/qux.spec?rev=5",
+                "https://api.opensuse.org/source/home:alice/baz/qux.spec?rev=5",
                 b"Name: baz\n",
             )
     }
@@ -14246,10 +14395,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link?rev=1",
                 &format!(
                     "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
                     <linkinfo project=\"home:alice\" package=\"foo\" />\
@@ -14259,25 +14408,25 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 "<link project=\"home:alice\" package=\"foo\"/>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"9\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"9\">\
                 <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047302\" name=\"bar.spec\" size=\"10\" />\
                 </directory>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"foo\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/local.patch?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/local.patch?rev=1",
                 b"--- patch\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=cccccccccccccccccccccccccccccccc",
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=cccccccccccccccccccccccccccccccc",
                 b"Name: bar\n",
             )
     }
@@ -14291,10 +14440,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link?rev=1",
                 &format!(
                     "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
                     <linkinfo project=\"home:alice\" package=\"foo\" />\
@@ -14304,25 +14453,25 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 "<link project=\"home:alice\" package=\"foo\" rev=\"9\"/>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=9",
+                "https://api.opensuse.org/source/home:alice/foo?rev=9",
                 "<directory name=\"foo\" rev=\"9\" srcmd5=\"dddddddddddddddddddddddddddddddd\" vrev=\"9\">\
                 <entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" mtime=\"1282047302\" name=\"bar.spec\" size=\"10\" />\
                 </directory>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 b"<link project=\"home:alice\" package=\"foo\" rev=\"9\"/>",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/local.patch?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/local.patch?rev=1",
                 b"--- patch\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec?rev=9",
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=9",
                 b"Name: bar\n",
             )
     }
@@ -14335,10 +14484,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo-link/_meta",
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link?rev=1",
                 &format!(
                     "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
                     <linkinfo project=\"home:alice\" package=\"foo-link\" baserev=\"1\" xsrcmd5=\"cccccccccccccccccccccccccccccccc\" />\
@@ -14347,7 +14496,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 "<link project=\"home:alice\" package=\"foo-link\" baserev=\"1\"/>",
             )
     }
@@ -14397,7 +14546,7 @@ mod tests {
         assert!(http
             .get_calls()
             .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/foo?rev=7"));
+            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo?rev=7"));
         let _ = dir;
     }
 
@@ -14412,7 +14561,7 @@ mod tests {
                 "<package name=\"foo-link\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo-link/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -14420,7 +14569,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link?rev=1",
                 &format!(
                     "<directory name=\"foo-link\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\">\
                     <linkinfo project=\"home:alice\" package=\"foo\" baserev=\"7\" xsrcmd5=\"cccccccccccccccccccccccccccccccc\" />\
@@ -14430,11 +14579,11 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 &format!("<link project=\"home:alice\" package=\"foo\" baserev=\"{sha}\"/>"),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo-link/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo-link/_link?rev=1",
                 format!("<link project=\"home:alice\" package=\"foo\" baserev=\"{sha}\"/>").as_bytes(),
             );
         let dir = TempDirGuard::new("checkout-link-sha-baserev");
@@ -14485,7 +14634,7 @@ mod tests {
         assert!(http
             .get_calls()
             .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/foo"));
+            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo"));
         let _ = dir;
     }
 
@@ -14500,11 +14649,11 @@ mod tests {
         assert!(http
             .get_calls()
             .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/foo?rev=9"));
+            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo?rev=9"));
         assert!(!http
             .get_calls()
             .iter()
-            .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/foo"));
+            .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo"));
         let _ = dir;
     }
 
@@ -14611,17 +14760,14 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &listing,
-            );
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &listing);
         let dir = TempDirGuard::new("checkout-traversal");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = checkout(
@@ -14657,17 +14803,14 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &listing,
-            );
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &listing);
         let dir = TempDirGuard::new("checkout-backslash");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = checkout(
@@ -14704,17 +14847,14 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &listing,
-            );
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &listing);
         let dir = TempDirGuard::new("checkout-case-collision");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = checkout(
@@ -14767,10 +14907,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &format!("<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\"></directory>"),
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -14842,7 +14982,8 @@ mod tests {
         .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -14939,7 +15080,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -14973,10 +15115,15 @@ mod tests {
         // commit already landed, so the commit still succeeds and
         // reports the failure instead of erroring.
         let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let listing = listing_rev1();
         let http = checkout_http()
-            .with_get_error(
+            .with_get_result_sequence(
                 "https://api.opensuse.org/source/home:alice/foo",
-                ErrorKind::NetworkError,
+                &[
+                    Ok(listing.as_str()),
+                    Ok(listing.as_str()),
+                    Err(ErrorKind::NetworkError),
+                ],
             )
             .with_post(
                 validate_url,
@@ -14990,7 +15137,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -15022,7 +15170,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -15038,15 +15187,16 @@ mod tests {
             report.meta_sync,
             MetaSync::Skipped("disabled with --no-meta-sync".to_string())
         );
-        // No sync read went out: the authenticated listing is the
-        // sync's first read (the checkout itself reads the public
-        // one).
-        assert!(
-            !http
-                .get_calls()
+        // No sync read went out: the listing is read exactly twice,
+        // both by the checkout — the sync would read it a third time.
+        assert_eq!(
+            http.get_calls()
                 .iter()
-                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo"),
-            "no meta-sync read without the sync"
+                .filter(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo")
+                .count(),
+            2,
+            "no meta-sync read without the sync: {:?}",
+            http.get_calls()
         );
         let _ = dir;
     }
@@ -15063,7 +15213,8 @@ mod tests {
         let dry = DryRun::new(true);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -15092,7 +15243,8 @@ mod tests {
         let dry = DryRun::new(true);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -15123,7 +15275,8 @@ mod tests {
         let dry = DryRun::new(true);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -15154,7 +15307,8 @@ mod tests {
         let dry = DryRun::new(true);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "subject\n\nbody line",
             ServiceSkips::all(),
@@ -15189,8 +15343,14 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
-        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap();
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
         let mut wc = open(&wc.root).unwrap();
         write_file(&wc.root, "foo.spec", "Name: local\n");
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
@@ -15199,7 +15359,8 @@ mod tests {
         let dry = DryRun::new(true);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -15231,7 +15392,13 @@ mod tests {
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo",
-                "<directory name=\"foo\"><entry name=\"foo.changes\"/></directory>",
+                &format!(
+                    "<directory name=\"foo\" rev=\"1\" srcmd5=\"{SRCMD5_1}\" vrev=\"1\"><entry name=\"foo.changes\"/></directory>"
+                ),
+            )
+            .with_get_to_file(
+                "https://api.opensuse.org/source/home:alice/foo/foo.changes?rev=1",
+                b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
@@ -15241,7 +15408,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -15275,7 +15443,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -15553,7 +15722,8 @@ mod tests {
         std::fs::write(wc.root.join(".git").join("config.lock"), "").unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -15596,7 +15766,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -15655,7 +15826,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -15722,7 +15894,8 @@ mod tests {
         .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -15783,18 +15956,18 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &listing_failed,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
             .with_post(validate_url, "<directory name=\"foo\" />")
@@ -15826,7 +15999,8 @@ mod tests {
             .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -15866,18 +16040,18 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_sequence(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &[&listing, &listing, &listing],
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
             .with_post(validate_url, "<directory name=\"foo\" />")
@@ -15906,7 +16080,8 @@ mod tests {
             .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -15950,18 +16125,18 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &listing_running,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
             .with_post(validate_url, "<directory name=\"foo\" />")
@@ -15990,7 +16165,8 @@ mod tests {
             .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -16024,7 +16200,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -16032,15 +16208,15 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get_sequence(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &[&listing_rev1(), &listing_rev2()],
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16051,7 +16227,8 @@ mod tests {
             .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -16073,7 +16250,8 @@ mod tests {
         let (dir, mut wc) = do_checkout(&http);
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -16092,15 +16270,15 @@ mod tests {
     fn update_obs_rebases_local_commits_onto_the_new_base() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16114,7 +16292,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local bar"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16167,7 +16346,8 @@ mod tests {
         assert!(!rebase_in_progress(&wc).unwrap());
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16205,7 +16385,8 @@ mod tests {
         assert!(!rebase_in_progress(&wc).unwrap());
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(true),
@@ -16233,7 +16414,7 @@ mod tests {
         );
         let http = checkout_http()
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_2}"),
+                &format!("https://api.opensuse.org/source/home:alice/foo?rev={SRCMD5_2}"),
                 &listing,
             )
             .with_get(
@@ -16241,18 +16422,19 @@ mod tests {
                 &format!("<revisionlist><revision rev=\"2\" vrev=\"1\"><srcmd5>{SRCMD5_2}</srcmd5><version>1.1</version><time>1282047303</time><user>alice</user><comment></comment><requestid>2</requestid></revision></revisionlist>"),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(SRCMD5_2),
             None,
             &DryRun::new(false),
@@ -16274,7 +16456,8 @@ mod tests {
         // The same md5 again: the base already is that revision.
         let again = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(SRCMD5_2),
             None,
             &DryRun::new(false),
@@ -16302,11 +16485,11 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_meta",
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -16314,7 +16497,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_1}"),
+                &format!("https://api.opensuse.org/source/home:alice/foo?rev={SRCMD5_1}"),
                 &listing,
             )
             .with_get(
@@ -16358,11 +16541,11 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_meta",
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -16370,7 +16553,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_1}"),
+                &format!("https://api.opensuse.org/source/home:alice/foo?rev={SRCMD5_1}"),
                 &listing,
             )
             .with_get(
@@ -16428,7 +16611,7 @@ mod tests {
         );
         let http = checkout_http()
             .with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/foo?rev={SRCMD5_2}"),
+                &format!("https://api.opensuse.org/source/home:alice/foo?rev={SRCMD5_2}"),
                 &listing,
             )
             .with_get(
@@ -16440,7 +16623,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(SRCMD5_2),
             None,
             &dry_run,
@@ -16468,14 +16652,15 @@ mod tests {
             </directory>"
         );
         let http = checkout_http().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+            "https://api.opensuse.org/source/home:alice/foo?rev=2",
             &listing,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16499,7 +16684,8 @@ mod tests {
         let downloads_before = http.get_to_file_calls().len();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(&"a".repeat(40)),
             None,
             &DryRun::new(false),
@@ -16517,15 +16703,15 @@ mod tests {
     fn resolve_finishes_a_conflicted_rebase() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16539,7 +16725,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16574,15 +16761,15 @@ mod tests {
     fn resolve_dry_run_plans_the_staging_and_the_continue() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16594,7 +16781,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16650,15 +16838,15 @@ mod tests {
     fn resolve_continues_a_rebase_with_already_staged_resolutions() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16670,7 +16858,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16739,7 +16928,8 @@ mod tests {
         // first commit.
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16786,7 +16976,8 @@ mod tests {
         // first commit.
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16898,7 +17089,8 @@ mod tests {
         // first commit.
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -16995,15 +17187,15 @@ mod tests {
     fn status_reports_conflicts() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -17015,7 +17207,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -17041,15 +17234,15 @@ mod tests {
     fn commit_refuses_with_conflicts() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -17061,7 +17254,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -17071,7 +17265,8 @@ mod tests {
         .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17094,15 +17289,15 @@ mod tests {
         // error is the refusal, not the not-clean one.
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -17114,7 +17309,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -17124,7 +17320,8 @@ mod tests {
         .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17181,7 +17378,8 @@ mod tests {
         .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -17236,7 +17434,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17300,7 +17499,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17352,7 +17552,8 @@ mod tests {
             .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17409,7 +17610,8 @@ mod tests {
         .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips {
@@ -17457,7 +17659,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips {
@@ -17501,7 +17704,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -17549,7 +17753,8 @@ mod tests {
             .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17590,7 +17795,8 @@ mod tests {
             .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17629,7 +17835,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17680,7 +17887,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17708,7 +17916,8 @@ mod tests {
             .unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17763,7 +17972,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17806,7 +18016,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17855,8 +18066,14 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
-        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap();
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
         // The consumer reopens the checkout before committing, so
         // the report proves the fields for a reopened record.
         let mut wc = open(&wc.root).unwrap();
@@ -17878,7 +18095,8 @@ mod tests {
         git_ok(&wc.root, &["update-index", "--assume-unchanged", "qux.txt"]);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -17949,7 +18167,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -18008,7 +18227,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -18063,7 +18283,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -18119,7 +18340,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -18175,7 +18397,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = record_commit_plan(
             &wc,
-            &client,
+            Some(&client),
+            &client.base,
             true,
             true,
             &DryRun::new(true),
@@ -18197,7 +18420,8 @@ mod tests {
         git_ok(&wc.root, &["checkout", "--", "foo.spec", "bar.txt"]);
         record_commit_plan(
             &wc,
-            &client,
+            Some(&client),
+            &client.base,
             true,
             true,
             &DryRun::new(true),
@@ -18254,7 +18478,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -18378,7 +18603,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = run_commit_gates(
             &wc,
-            &client,
+            Some(&client),
             &Config::default(),
             ServiceSkips::all(),
             true,
@@ -18430,7 +18655,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = run_commit_gates(
             &wc,
-            &client,
+            Some(&client),
             &Config::default(),
             ServiceSkips::all(),
             true,
@@ -18617,7 +18842,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -18625,11 +18850,11 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &listing_rev1(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             );
         // foo.tar.gz has no download mapping: the checkout fails
@@ -20247,11 +20472,10 @@ mod tests {
     }
 
     #[test]
-    fn checkout_git_reads_a_hidden_packages_obsinfo_on_the_authed_route() {
-        // A hidden package carries no `<scmsync>` in meta and its
-        // obsinfo 404s on the public route: with credentials the
-        // checkout must read the authenticated obsinfo, or the
-        // package misdetects as OBS-native.
+    fn checkout_git_reads_a_packages_obsinfo_on_the_authed_route() {
+        // A package carrying no `<scmsync>` in meta but an obsinfo
+        // naming the repo: the checkout must read the authenticated
+        // obsinfo, or the package misdetects as OBS-native.
         let dir = TempDirGuard::new("git-checkout-obsinfo-hidden");
         let origin = git_origin(&dir.path);
         let main_head = origin.head.clone();
@@ -20259,10 +20483,6 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
-            )
-            .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
-                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
@@ -20359,7 +20579,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -20412,7 +20632,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {new_head}\n",
                     origin.url
@@ -20461,7 +20681,7 @@ mod tests {
                 ),
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -20564,7 +20784,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -20626,7 +20846,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -20689,7 +20909,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {sha256_pin}\nurl: {}\nrevision: {sha256_pin}\n",
                     origin.url
@@ -20760,7 +20980,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -20816,7 +21036,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -20864,7 +21084,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -20912,7 +21132,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -21153,8 +21373,14 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
-        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap();
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
         assert_eq!(wc.project, "alice");
         assert_eq!(wc.package, "foo");
         assert_eq!(wc.backend, Backend::Git);
@@ -21203,7 +21429,7 @@ mod tests {
             ssh_key: None,
         };
         let (payload, text) = crate::cli_working_copy::checkout_pr_with(
-            &client,
+            &client.base,
             &gitea,
             &pr_reference(),
             &dir.path,
@@ -21251,8 +21477,14 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
-        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap();
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
         // The consumer reopens the checkout before committing, so
         // the push proves the poll skip for a reopened record.
         let mut wc = open(&wc.root).unwrap();
@@ -21267,7 +21499,8 @@ mod tests {
             .to_string();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -21342,8 +21575,14 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
-        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap();
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
         let mut wc = open(&wc.root).unwrap();
         write_file(&wc.root, "foo.spec", "Name: local\n");
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
@@ -21356,7 +21595,8 @@ mod tests {
             .to_string();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -21384,8 +21624,14 @@ mod tests {
             ssh_key: None,
         };
         let reader = test_pr_target(&http, Some(&auth));
-        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap();
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
         // The head branch moves: a new commit lands on `feature`
         // in the origin.
         let work = dir.path.join("work");
@@ -21402,7 +21648,8 @@ mod tests {
         let mut wc = open(&wc.root).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             Some(&auth),
             &DryRun::new(false),
@@ -21464,7 +21711,7 @@ mod tests {
         let obsinfo = format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n");
         let http = http
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &obsinfo,
             )
             .with_get(
@@ -21475,7 +21722,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -21502,9 +21750,14 @@ mod tests {
         let dir = TempDirGuard::new("pr-checkout-obs");
         let http = FakeHttp::new();
         let (client, gitea) = pr_clients(&http, "https://src.opensuse.org");
-        let err =
-            checkout_pull_request(&client, &gitea, &PullRequestRef::Obs(123), &dir.path, None)
-                .unwrap_err();
+        let err = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &PullRequestRef::Obs(123),
+            &dir.path,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnsupportedFlagForBackend);
         assert!(
             err.to_string().contains("is an OBS submit request"),
@@ -21522,8 +21775,8 @@ mod tests {
             json,
         );
         let (client, gitea) = pr_clients(&http, "https://src.opensuse.org");
-        let err =
-            checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, None).unwrap_err();
+        let err = checkout_pull_request(&client.base, &gitea, &pr_reference(), &dir.path, None)
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(
             err.to_string().contains("has no head repo"),
@@ -21541,8 +21794,8 @@ mod tests {
             json,
         );
         let (client, gitea) = pr_clients(&http, "https://src.opensuse.org");
-        let err =
-            checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, None).unwrap_err();
+        let err = checkout_pull_request(&client.base, &gitea, &pr_reference(), &dir.path, None)
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("invalid git branch name"),
@@ -21567,8 +21820,14 @@ mod tests {
         // a bare clone would otherwise adopt.
         let target = dir.path.join("alice").join("foo");
         std::fs::create_dir_all(&target).unwrap();
-        let err = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap_err();
+        let err = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
             err.to_string().contains("checkout target already exists"),
@@ -21597,8 +21856,14 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
-        let err = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap_err();
+        let err = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InternalError);
         let target = dir.path.join("alice").join("foo");
         assert!(!target.exists());
@@ -21631,11 +21896,45 @@ mod tests {
             url: origin.base.as_str(),
             ssh_key: None,
         };
-        let wc = checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-            .unwrap();
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
         assert_eq!(wc.base.as_git(), Some(head.as_str()));
         assert_eq!(wc.pr_head_branch.as_deref(), Some("fix#1"));
         assert_eq!(read_file(&wc.root, "fix.txt"), "fix\n");
+        let _ = dir;
+    }
+
+    #[test]
+    fn checkout_pull_request_canonicalizes_a_trailing_slash_base() {
+        // The configured base may carry a trailing slash; the
+        // record stores the canonical base, so the exact
+        // comparison against a client-normalized base passes.
+        let dir = TempDirGuard::new("pr-checkout-trailing-slash");
+        let origin = git_pr_origin(&dir.path);
+        let pr_url = format!("{}/api/v1/repos/alice/foo/pulls/7", origin.base);
+        let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
+        let (_, gitea) = pr_clients(&http, &origin.base);
+        let auth = GiteaAuth {
+            token: Some("SECRET"),
+            url: origin.base.as_str(),
+            ssh_key: None,
+        };
+        let wc = checkout_pull_request(
+            "https://api.opensuse.org/",
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
+        assert_eq!(wc.apiurl, "https://api.opensuse.org");
+        assert!(wc.check_apiurl("https://api.opensuse.org").is_ok());
         let _ = dir;
     }
 
@@ -21652,9 +21951,14 @@ mod tests {
             ssh_key: None,
         };
         let reader = test_pr_target(&http, Some(&auth));
-        let mut wc =
-            checkout_pull_request(&client, &gitea, &pr_reference(), &dir.path, Some(&auth))
-                .unwrap();
+        let mut wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
         // The head branch moves on the same line the local commit
         // changed, and adds bar.txt on its own: the rebase stops
         // with the conflict.
@@ -21675,7 +21979,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             Some(&auth),
             &DryRun::new(false),
@@ -21768,7 +22073,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -21789,12 +22095,12 @@ mod tests {
     }
 
     #[test]
-    fn checkout_reads_the_public_route_without_obs_credentials() {
-        // Without OBS credentials checkout reads the meta and the obsinfo fallback on the public route, in live and dry-run mode alike: the credential-free checkout still detects an OBS-native package.
+    fn checkout_reads_the_meta_on_the_authenticated_route() {
+        // Checkout reads the meta and the obsinfo fallback on the authenticated route, in live and dry-run mode alike: the checkout still detects an OBS-native package.
         for dry_run in [false, true] {
             let dir = TempDirGuard::new("checkout-no-credentials");
-            let http = checkout_http_public();
-            let client = ObsClient::new(&http);
+            let http = checkout_http_meta_route();
+            let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
             let checked_out = checkout(
                 &client,
                 "home:alice",
@@ -21811,19 +22117,11 @@ mod tests {
                 let wc = checked_out.unwrap();
                 assert_eq!(wc.backend, Backend::Obs);
             }
-            // The meta came from the public route, with no auth — never from the authenticated endpoint.
+            // The meta came from the authenticated route, with credentials.
             assert!(http.get_calls().contains(&(
-                "https://api.opensuse.org/public/source/home:alice/foo/_meta".to_string(),
-                false
+                "https://api.opensuse.org/source/home:alice/foo/_meta".to_string(),
+                true
             )));
-            assert!(
-                !http
-                    .get_calls()
-                    .iter()
-                    .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo/_meta"),
-                "the credential-free checkout must not use the authenticated route: {:?}",
-                http.get_calls()
-            );
         }
     }
 
@@ -21845,7 +22143,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -21895,7 +22194,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -21989,7 +22289,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -22055,7 +22356,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -22083,14 +22385,12 @@ mod tests {
     }
 
     #[test]
-    fn commit_git_polls_the_sync_on_the_authed_route_for_a_hidden_package() {
-        // A hidden package's obsinfo 404s on the public route: the
-        // poll must read the authenticated route, or the commit
-        // would burn the full timeout even though the push landed.
-        // The checkout fixture mirrors the hidden-checkout one
-        // (public obsinfo 404, authed obsinfo carrying the repo);
-        // the poll stub then overwrites the authed body with the
-        // pushed head.
+    fn commit_git_polls_the_sync_on_the_authed_route() {
+        // The poll must read the authenticated obsinfo, or the
+        // commit would burn the full timeout even though the push
+        // landed. The checkout fixture mirrors the obsinfo one
+        // (obsinfo carrying the repo); the poll stub then
+        // overwrites the body with the pushed head.
         let dir = TempDirGuard::new("git-commit-hidden");
         let origin = git_origin(&dir.path);
         let main_head = origin.head.clone();
@@ -22098,10 +22398,6 @@ mod tests {
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
-            )
-            .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
-                ErrorKind::NotFound,
             )
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
@@ -22121,8 +22417,7 @@ mod tests {
             .trim()
             .to_string();
         // The OBS side already synced the pushed head: the poll
-        // finds it on the first read — on the authenticated route,
-        // since the public one 404s.
+        // finds it on the first read, on the authenticated route.
         let http = http.with_get(
             "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
@@ -22131,7 +22426,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -22151,15 +22447,7 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(origin_head, head);
-        // The poll read the obsinfo on the authenticated route:
-        // the public route 404s for a hidden package, so a poll
-        // there would burn the timeout instead of finding the head.
-        assert!(
-            !http.get_calls().iter().any(|(url, _)| url
-                == "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo"),
-            "poll reads: {:?}",
-            http.get_calls()
-        );
+        // The poll read the obsinfo on the authenticated route.
         assert!(
             http.get_calls().contains(&(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo".to_string(),
@@ -22203,7 +22491,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -22254,7 +22543,8 @@ mod tests {
         std::fs::write(wc.root.join(".git").join("config.lock"), "").unwrap();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -22336,7 +22626,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -22396,7 +22687,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -22416,15 +22707,17 @@ mod tests {
             .unwrap()
             .unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
             true,
             false,
-            None,
+            Some(&auth),
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
         )
@@ -22474,7 +22767,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -22512,7 +22806,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -22564,7 +22859,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -22628,7 +22924,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -22687,7 +22984,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -22732,7 +23030,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -22775,7 +23074,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -22852,7 +23152,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -22919,7 +23220,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {new_head}\nurl: {}\nrevision: {new_head}\n",
                     origin.url
@@ -22938,7 +23239,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -22996,7 +23298,8 @@ mod tests {
         let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23045,7 +23348,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23090,7 +23394,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23134,7 +23439,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23179,7 +23485,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23217,7 +23524,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23262,7 +23570,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23356,7 +23665,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23408,7 +23718,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23450,7 +23761,8 @@ mod tests {
         for rev in ["2", srcmd5.as_str()] {
             let err = update(
                 &mut wc,
-                &client,
+                Some(&client),
+                &client.base,
                 Some(rev),
                 None,
                 &DryRun::new(false),
@@ -23468,7 +23780,16 @@ mod tests {
         // The dry-run plan refuses the same way, before any plan
         // line beyond the action itself.
         let dry_run = DryRun::new(true);
-        let err = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap_err();
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("2"),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         let message = err.to_string();
         assert!(
@@ -23497,7 +23818,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23510,7 +23832,8 @@ mod tests {
         assert!(rebase_in_progress(&wc).unwrap());
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -23543,7 +23866,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -23561,7 +23885,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local file"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(first.as_str()),
             None,
             &DryRun::new(false),
@@ -23599,7 +23924,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(other.as_str()),
             None,
             &DryRun::new(false),
@@ -23621,7 +23947,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(&"f".repeat(40)),
             None,
             &DryRun::new(false),
@@ -23648,7 +23975,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(first.as_str()),
             None,
             &dry_run,
@@ -23690,7 +24018,8 @@ mod tests {
         let pin_dry_run = DryRun::new(true);
         let pin_report = update(
             &mut pin_wc,
-            &pin_client,
+            Some(&pin_client),
+            &pin_client.base,
             None,
             None,
             &pin_dry_run,
@@ -23718,7 +24047,16 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let report = update(&mut wc, &client, None, None, &dry_run, &no_pr_target).unwrap();
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(report.is_none());
         assert!(
             dry_run
@@ -23735,15 +24073,15 @@ mod tests {
     fn update_refuses_during_a_rebase() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -23755,7 +24093,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -23766,7 +24105,8 @@ mod tests {
         assert!(rebase_in_progress(&wc).unwrap());
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -23781,15 +24121,15 @@ mod tests {
     fn resolve_stages_only_the_conflicted_files() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -23806,7 +24146,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -23876,18 +24217,18 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
-            .with_get_error("https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
+            .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get_error("https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo", ErrorKind::NotFound)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 &foo_rev1,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 link_xml(LINK_OLD_BASEREV).as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 &format!(
                     "<directory name=\"bar\" rev=\"5\" srcmd5=\"{TARGET_SRCMD5}\"></directory>"
                 ),
@@ -24044,7 +24385,8 @@ mod tests {
             .unwrap();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -24187,7 +24529,7 @@ mod tests {
             file_downloads
                 .iter()
                 .filter(|url| url.as_str()
-                    == "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1")
+                    == "https://api.opensuse.org/source/home:alice/foo/_link?rev=1")
                 .count(),
             2,
             "_link download was not pinned to the own revision: {file_downloads:?}"
@@ -24209,7 +24551,7 @@ mod tests {
         );
         let foo_no_rev = format!("<directory name=\"foo\" srcmd5=\"{SRCMD5_1}\"></directory>");
         let http = pull_http().with_get_sequence(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             &[&foo_rev1, &foo_no_rev],
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -24235,7 +24577,7 @@ mod tests {
         let own_reads = http
             .get_calls()
             .into_iter()
-            .filter(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/foo")
+            .filter(|(url, _)| url == "https://api.opensuse.org/source/home:alice/foo")
             .count();
         assert_eq!(own_reads, 3);
         let _ = dir;
@@ -24309,15 +24651,15 @@ mod tests {
     fn pull_refuses_during_a_rebase() {
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -24337,7 +24679,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -24403,7 +24746,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let out = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -24439,7 +24783,7 @@ mod tests {
         // commit would, instead of planning a commit that would be
         // refused as outdated.
         let http = checkout_http().with_get_sequence(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             &[&listing_rev1(), &listing_rev2()],
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -24451,7 +24795,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -24486,16 +24831,18 @@ mod tests {
         git_ok(&work, &["push", "--quiet", "origin", "main"]);
         git_ok(&wc.root, &["fetch", "origin"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
         let dry_run = DryRun::new(true);
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
             true,
             false,
-            None,
+            Some(&auth),
             &dry_run,
             DevelGuardBypass::Enforce,
         )
@@ -24544,7 +24891,16 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, None, None, &dry_run, &no_pr_target).unwrap();
+        let out = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -24601,7 +24957,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(main_head.as_str()),
             None,
             &dry_run,
@@ -24668,7 +25025,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(main_head.as_str()),
             None,
             &dry_run,
@@ -24727,7 +25085,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let out = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some(main_head.as_str()),
             None,
             &dry_run,
@@ -24756,13 +25115,22 @@ mod tests {
     #[test]
     fn update_dry_run_lists_the_files_it_would_change() {
         let http = checkout_http().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+            "https://api.opensuse.org/source/home:alice/foo?rev=2",
             &listing_rev2(),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap();
+        let out = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("2"),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -24786,7 +25154,7 @@ mod tests {
     #[test]
     fn update_dry_run_with_a_local_commit_keeps_it() {
         let http = checkout_http().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+            "https://api.opensuse.org/source/home:alice/foo?rev=2",
             &listing_rev2(),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -24800,7 +25168,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local file"]);
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap();
+        let out = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("2"),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -24824,7 +25201,7 @@ mod tests {
         // not in the base, and the live update would rebase
         // against the server's addition, not change it.
         let http = checkout_http().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+            "https://api.opensuse.org/source/home:alice/foo?rev=2",
             &format!(
                 "<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\">\
                 <entry md5=\"d41d8cd98f00b204e9800998ecf8427e\" mtime=\"1282047303\" name=\"foo.spec\" size=\"12\" />\
@@ -24841,7 +25218,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local file"]);
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap();
+        let out = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("2"),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -24867,7 +25253,7 @@ mod tests {
         // (its md5 is the md5 of "Name: foo\n"): the server never
         // touched it.
         let http = checkout_http().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+            "https://api.opensuse.org/source/home:alice/foo?rev=2",
             &format!(
                 "<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\">\
                 <entry md5=\"9444ad22a238286bca9bf649b2aef01d\" mtime=\"1282047303\" name=\"foo.spec\" size=\"10\" />\
@@ -24886,7 +25272,16 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let dry_run = DryRun::new(true);
-        let out = update(&mut wc, &client, Some("2"), None, &dry_run, &no_pr_target).unwrap();
+        let out = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("2"),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
         assert!(out.is_none());
         let plan = dry_run.plan();
         assert!(
@@ -24936,7 +25331,8 @@ mod tests {
         git_ok(&wc.root, &["mv", "foo.spec", "bar.spec"]);
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::none(),
@@ -24971,15 +25367,15 @@ mod tests {
         // and the update is not reported as done.
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -24987,7 +25383,8 @@ mod tests {
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -25076,27 +25473,24 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &listing,
-            )
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &listing)
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=1",
                 b"Name: foo\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=1",
                 b"",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/fix.patch?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/fix.patch?rev=1",
                 b"patch\n",
             );
         let (dir, wc) = do_checkout(&http);
@@ -25276,15 +25670,15 @@ mod tests {
         // the next commit.
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -25296,7 +25690,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -25322,15 +25717,15 @@ mod tests {
         // separator, a test fixture) still resolves.
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -25342,7 +25737,8 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -25414,18 +25810,19 @@ mod tests {
         );
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/new.txt?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/new.txt?rev=2",
                 b"new\n",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -25448,8 +25845,10 @@ mod tests {
             "downloads: {downloads:?}"
         );
         assert!(
-            downloads.iter().any(|(url, _)| url
-                == "https://api.opensuse.org/public/source/home:alice/foo/new.txt?rev=2"),
+            downloads
+                .iter()
+                .any(|(url, _)| url
+                    == "https://api.opensuse.org/source/home:alice/foo/new.txt?rev=2"),
             "downloads: {downloads:?}"
         );
         assert_eq!(read_file(&wc.root, "new.txt"), "new\n");
@@ -25533,7 +25932,8 @@ mod tests {
         for message in ["", "   "] {
             let err = commit(
                 &mut wc,
-                &client,
+                Some(&client),
+                &client.base,
                 &Config::default(),
                 message,
                 ServiceSkips::none(),
@@ -25569,19 +25969,16 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
                 "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                &listing,
-            )
+            .with_get("https://api.opensuse.org/source/home:alice/foo", &listing)
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link?rev=1",
+                "https://api.opensuse.org/source/home:alice/foo/_link?rev=1",
                 link.as_bytes(),
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -25589,7 +25986,8 @@ mod tests {
         for dry in [false, true] {
             let err = commit(
                 &mut wc,
-                &client,
+                Some(&client),
+                &client.base,
                 &Config::default(),
                 "test",
                 ServiceSkips::none(),
@@ -25787,7 +26185,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -25832,7 +26231,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -25881,7 +26281,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -25946,7 +26347,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26006,7 +26408,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26077,7 +26480,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26157,7 +26561,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26220,7 +26625,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26287,7 +26693,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26343,7 +26750,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26422,7 +26830,8 @@ mod tests {
         let auth = test_auth();
         let report = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26495,7 +26904,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -26557,7 +26967,8 @@ mod tests {
         let auth = test_auth();
         let err = commit(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             &Config::default(),
             "test",
             ServiceSkips::all(),
@@ -27647,15 +28058,15 @@ mod tests {
         // both before building the new base tree.
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2(),
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -27667,7 +28078,8 @@ mod tests {
         std::fs::write(git_dir.join("geectl-tmp-index"), "stale\n").unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -27753,19 +28165,19 @@ mod tests {
         );
         let http = checkout_http()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo?rev=2",
                 &listing_rev2,
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=2",
                 b"Name: server\n",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.tar.gz?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/foo.tar.gz?rev=2",
                 b"",
             )
             .with_get_to_file(
-                "https://api.opensuse.org/public/source/home:alice/foo/new.txt?rev=2",
+                "https://api.opensuse.org/source/home:alice/foo/new.txt?rev=2",
                 b"new\n",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -27774,7 +28186,8 @@ mod tests {
         write_file(&wc.root, "new.txt", "mine\n");
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             Some("2"),
             None,
             &DryRun::new(false),
@@ -27812,7 +28225,7 @@ mod tests {
     fn refuse_not_submittable_obs_passes_when_current_and_clean() {
         let (dir, wc) = obs_checkout_current();
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             &listing_rev1(),
         );
         let client = obs_client_for_rev(&http);
@@ -27824,7 +28237,7 @@ mod tests {
     fn refuse_not_submittable_obs_refuses_an_outdated_base() {
         let (dir, wc) = obs_checkout_current();
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             &listing_rev2(),
         );
         let client = obs_client_for_rev(&http);
@@ -27839,7 +28252,7 @@ mod tests {
         let (dir, wc) = obs_checkout_current();
         write_file(&wc.root, "foo.spec", "Name: edited\n");
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             &listing_rev1(),
         );
         let client = obs_client_for_rev(&http);
@@ -27864,7 +28277,7 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "main"]);
         let _ = git(&wc.root, "merge", &["side"], &[]);
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             &listing_rev1(),
         );
         let client = obs_client_for_rev(&http);
@@ -27899,7 +28312,7 @@ mod tests {
                 "<package name=\"foo\" project=\"home:alice\"></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
                 &format!(
                     "mtime: 1774534342\ncommit: {main_head}\nurl: {}\nrevision: {main_head}\n",
                     origin.url
@@ -28214,18 +28627,17 @@ mod tests {
     }
 
     #[test]
-    fn refuse_not_submittable_git_without_a_token_fails_closed_on_a_private_origin() {
-        // A planning client reads anonymously: a 404 on the origin
-        // cannot say the origin is not a fork — the origin may be
-        // private — so the verification fails closed naming the
-        // missing token instead of reporting the fork away.
+    fn refuse_not_submittable_git_fails_on_a_missing_origin() {
+        // Every client is authenticated, so a 404 on the origin
+        // means the origin does not exist: the verification fails
+        // with the 404 instead of naming a missing token.
         let dir = TempDirGuard::new("submit-git-private-origin");
         let wc = git_submit_checkout(&dir);
         let http = FakeHttp::new().with_get_error(
             "https://src.opensuse.org/api/v1/repos/scarabeus_iv/foo",
             ErrorKind::NotFound,
         );
-        let gitea = GiteaClient::with_base_planning(&http, "https://src.opensuse.org").unwrap();
+        let gitea = gitea_client(&http);
         let target = GitTargetVerification {
             client: &gitea,
             instance_url: "https://src.opensuse.org",
@@ -28236,8 +28648,7 @@ mod tests {
         };
         let err =
             refuse_not_submittable_git(&wc, None, Some(&target), &DryRun::new(true)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.to_string().contains("Gitea token"), "err: {err}");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
     }
 
     #[test]
@@ -29211,9 +29622,15 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         assert_eq!(report.head, head);
         assert_eq!(report.branch, "main");
@@ -29227,6 +29644,60 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(origin_head, head);
+    }
+
+    #[test]
+    fn push_from_a_pull_request_checkout_needs_no_obs_client() {
+        // A live push from a pull-request checkout skips the OBS
+        // sync poll: it has no OBS side to sync, so it resolves
+        // no OBS credentials.
+        let dir = TempDirGuard::new("pr-push-no-client");
+        let origin = git_pr_origin(&dir.path);
+        let pr_url = format!("{}/api/v1/repos/alice/foo/pulls/7", origin.base);
+        let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
+        let (client, gitea) = pr_clients(&http, &origin.base);
+        let auth = GiteaAuth {
+            token: Some("SECRET"),
+            url: origin.base.as_str(),
+            ssh_key: None,
+        };
+        let mut wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let head = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let report = push(
+            &mut wc,
+            None,
+            "https://api.opensuse.org",
+            Some(&test_auth()),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.pushed);
+        assert_eq!(report.head, head);
+        assert!(!report.synced);
+        assert_eq!(open(&wc.root).unwrap().base.as_git().unwrap(), head);
+        // The push landed in the origin.
+        let origin_head = git(&origin.path, "rev-parse", &["feature"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_head, head);
+        let _ = dir;
     }
 
     #[test]
@@ -29254,9 +29725,15 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         // Rewrite the pushed commit: same content, new message,
         // new SHA. The remote still has the old SHA, so a plain
@@ -29283,9 +29760,15 @@ mod tests {
             &format!("mtime: 1\ncommit: {head}\nurl: https://example.com/foo\n"),
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         assert_eq!(report.head, head);
         let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
@@ -29326,9 +29809,15 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         assert_eq!(report.branch, "feat");
         assert_eq!(report.upstream_branch, "main");
@@ -29350,12 +29839,26 @@ mod tests {
         git(&wc.root, "checkout", &["--detach", "HEAD"], &[]).unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let err = push(&mut wc, &client, Some(&auth), &DryRun::new(false)).unwrap_err();
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("detached HEAD"));
         assert!(!err.to_string().contains("--head"));
         // The dry-run plan refuses the same way.
-        let err = push(&mut wc, &client, Some(&auth), &DryRun::new(true)).unwrap_err();
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(true),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("detached HEAD"));
     }
@@ -29366,7 +29869,14 @@ mod tests {
         let http = FakeHttp::new();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let err = push(&mut wc, &client, Some(&auth), &DryRun::new(false)).unwrap_err();
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("git-backed"));
         let _ = dir;
@@ -29405,7 +29915,14 @@ mod tests {
         .unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let err = push(&mut wc, &client, Some(&auth), &DryRun::new(false)).unwrap_err();
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains(
             "the working copy's upstream refs/remotes/upstream/main is not a branch on origin"
@@ -29438,9 +29955,15 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         // Rewind the checkout to the commit it was synced at:
         // HEAD is now strictly behind its upstream.
@@ -29448,7 +29971,14 @@ mod tests {
             &wc.root,
             &["reset", "--hard", "--quiet", origin.head.as_str()],
         );
-        let err = push(&mut wc, &client, Some(&auth), &DryRun::new(false)).unwrap_err();
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
         assert!(err.to_string().contains("behind its upstream"));
         // The origin still has the pushed commit.
@@ -29458,7 +29988,14 @@ mod tests {
             .to_string();
         assert_eq!(origin_head, head);
         // The dry-run plan refuses the same way.
-        let err = push(&mut wc, &client, Some(&auth), &DryRun::new(true)).unwrap_err();
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(true),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
         assert!(err.to_string().contains("behind its upstream"));
     }
@@ -29482,7 +30019,14 @@ mod tests {
         git_ok(&work, &["push", "--quiet", "origin", "main"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let err = push(&mut wc, &client, Some(&auth), &DryRun::new(false)).unwrap_err();
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyOutdated);
     }
 
@@ -29494,9 +30038,15 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.pushed);
         assert_eq!(report.head, origin.head);
         assert_eq!(report.branch, "main");
@@ -29531,9 +30081,15 @@ mod tests {
             .to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         assert_eq!(report.head, head);
         assert!(!report.synced);
@@ -29577,9 +30133,15 @@ mod tests {
             .to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         assert_eq!(report.head, head);
         assert!(!report.synced);
@@ -29618,9 +30180,15 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         // Rewind the base record to the old head: the state a
         // timed-out poll leaves behind.
@@ -29628,9 +30196,15 @@ mod tests {
         wc.base = Base::Git {
             head: origin.head.clone(),
         };
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.pushed);
         assert_eq!(report.head, head);
         assert!(report.synced);
@@ -29672,9 +30246,15 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(report.pushed);
         assert!(report.synced);
         // Rewind the base record to the old head: the state a
@@ -29683,9 +30263,15 @@ mod tests {
         wc.base = Base::Git {
             head: origin.head.clone(),
         };
-        let report = push(&mut wc, &client, Some(&auth), &DryRun::new(false))
-            .unwrap()
-            .unwrap();
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap()
+        .unwrap();
         assert!(!report.pushed);
         assert_eq!(report.head, head);
         assert!(report.synced);
@@ -29729,7 +30315,14 @@ mod tests {
         wc.base = Base::Git {
             head: origin.head.clone(),
         };
-        let err = push(&mut wc, &client, Some(&auth), &DryRun::new(false)).unwrap_err();
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Timeout);
         assert_eq!(open(&wc.root).unwrap().base.as_git().unwrap(), origin.head);
         set_poll_timeout_for_test(None);
@@ -29749,7 +30342,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let dry_run = DryRun::new(true);
-        let report = push(&mut wc, &client, Some(&auth), &dry_run).unwrap();
+        let report = push(&mut wc, Some(&client), &client.base, Some(&auth), &dry_run).unwrap();
         assert!(report.is_none());
         assert!(dry_run
             .plan()
@@ -29761,6 +30354,387 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(origin_head, origin.head);
+    }
+
+    #[test]
+    fn push_dry_run_without_obs_client_refuses() {
+        // The dry-run plan is recorded only after the client is
+        // proven: a non-PR push without OBS credentials refuses
+        // with MissingCredentials instead of planning.
+        let dir = TempDirGuard::new("git-push-dry-run-no-client");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let auth = test_auth();
+        let dry_run = DryRun::new(true);
+        let err = push(
+            &mut wc,
+            None,
+            "https://api.opensuse.org",
+            Some(&auth),
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        // The origin still has the checkout head.
+        let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_head, origin.head);
+        let _ = dir;
+    }
+
+    #[test]
+    fn push_live_without_obs_client_leaves_the_remote_unchanged() {
+        // A live push from a non-PR checkout polls the OBS sync
+        // after the push lands: the client it polls through must
+        // exist before the push moves anything, so a missing
+        // client refuses before the first network operation and
+        // the remote keeps the checkout head.
+        let dir = TempDirGuard::new("git-push-live-no-client");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let auth = test_auth();
+        let err = push(
+            &mut wc,
+            None,
+            "https://api.opensuse.org",
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        // The origin still has the checkout head.
+        let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_head, origin.head);
+        let _ = dir;
+    }
+
+    #[test]
+    fn push_live_with_a_mismatched_obs_client_leaves_the_remote_unchanged() {
+        // A client for another instance must not poll the sync:
+        // the gate compares the client's base against the
+        // checkout's recorded instance before the push moves
+        // anything, so the remote keeps the checkout head.
+        let dir = TempDirGuard::new("git-push-live-mismatched-client");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let foreign = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.com",
+            basic_credentials(),
+        )
+        .unwrap();
+        let auth = test_auth();
+        let err = push(
+            &mut wc,
+            Some(&foreign),
+            "https://api.opensuse.org",
+            Some(&auth),
+            &DryRun::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("https://api.example.com"),
+            "mismatch names the client base: {err}"
+        );
+        // The origin still has the checkout head.
+        let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_head, origin.head);
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_live_without_obs_client_leaves_the_remote_unchanged() {
+        // The maintained-product and devel guards read the server,
+        // so a live commit from a non-PR checkout requires the
+        // matched client before them: with no client the commit
+        // refuses before the first network operation, and neither
+        // the local HEAD nor the remote moves.
+        let dir = TempDirGuard::new("git-commit-live-no-client");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let head_before = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let auth = test_auth();
+        let err = commit(
+            &mut wc,
+            None,
+            "https://api.opensuse.org",
+            &Config::default(),
+            "local change",
+            ServiceSkips::none(),
+            true,
+            false,
+            Some(&auth),
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        // No local commit was created and the remote is untouched.
+        let head_after = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before);
+        let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_head, origin.head);
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_live_with_a_mismatched_obs_client_leaves_the_remote_unchanged() {
+        // A client for another instance must not reach the guards:
+        // the gate compares the client's base against the
+        // checkout's recorded instance before the commit moves
+        // anything, so neither the local HEAD nor the remote moves.
+        let dir = TempDirGuard::new("git-commit-live-mismatched-client");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let head_before = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let foreign = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.com",
+            basic_credentials(),
+        )
+        .unwrap();
+        let auth = test_auth();
+        let err = commit(
+            &mut wc,
+            Some(&foreign),
+            "https://api.opensuse.org",
+            &Config::default(),
+            "local change",
+            ServiceSkips::none(),
+            true,
+            false,
+            Some(&auth),
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("https://api.example.com"),
+            "mismatch names the client base: {err}"
+        );
+        // No local commit was created and the remote is untouched.
+        let head_after = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before);
+        let origin_head = git(&origin.path, "rev-parse", &["main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(origin_head, origin.head);
+        let _ = dir;
+    }
+
+    #[test]
+    fn pull_with_a_mismatched_obs_client_refuses_before_any_read() {
+        // The instance check runs against the actual client the
+        // pull reads through: a checkout for A with a client for
+        // B refuses as a config error naming both bases, before
+        // any read goes to B.
+        let dir = TempDirGuard::new("git-pull-mismatched-client");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let foreign = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.com",
+            basic_credentials(),
+        )
+        .unwrap();
+        let calls_before = http.get_calls().len();
+        let err = pull(&mut wc, &foreign, &DryRun::new(false)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("https://api.example.com"),
+            "mismatch names the client base: {err}"
+        );
+        assert_eq!(
+            http.get_calls().len(),
+            calls_before,
+            "no request reached the foreign instance"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_without_a_matched_obs_client_keeps_pending_state() {
+        // A pinned checkout reads its pinned revision from the
+        // server, so the matched client is proven before the
+        // pending state is cleared or origin is fetched: with no
+        // client, and with a client for another instance, the
+        // update refuses and the pending state and the refs stay
+        // exactly as they were.
+        let dir = TempDirGuard::new("git-update-pin-no-matched-client");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &obsinfo_body(&origin.url, &first_head),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        // The remote moves after the checkout, so a fetch would
+        // move the tracking ref.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let tracking_before = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_before, first_head);
+        let head_before = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let err = update(
+            &mut wc,
+            None,
+            "https://api.opensuse.org",
+            Some(first_head.as_str()),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let foreign = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.com",
+            basic_credentials(),
+        )
+        .unwrap();
+        let err = update(
+            &mut wc,
+            Some(&foreign),
+            "https://api.opensuse.org",
+            Some(first_head.as_str()),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("https://api.example.com"),
+            "mismatch names the client base: {err}"
+        );
+        // Neither refusal cleared the pending state, fetched
+        // origin, or moved the local HEAD.
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap().as_deref(),
+            Some(parked_base)
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap().as_deref(),
+            Some(parked_url)
+        );
+        let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_after, first_head, "origin was never fetched");
+        let head_after = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before);
+        let _ = origin;
+    }
+
+    #[test]
+    fn commit_without_git_credentials_refuses_before_the_maintenance_lookup() {
+        // The Git push needs its origin credentials, so they are
+        // proven before the guards read the server: with no Git
+        // credential the commit refuses with MissingCredentials
+        // and the OBS maintenance lookup never runs.
+        let dir = TempDirGuard::new("git-commit-no-git-credentials");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let calls_before = http.get_calls().len();
+        let err = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "local change",
+            ServiceSkips::none(),
+            true,
+            false,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert_eq!(
+            http.get_calls().len(),
+            calls_before,
+            "the maintenance lookup never ran"
+        );
+        let _ = origin;
     }
 
     #[test]
@@ -29832,7 +30806,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -29960,7 +30935,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -29999,7 +30975,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30050,7 +31027,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30104,7 +31082,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30258,7 +31237,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30334,7 +31314,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30440,7 +31421,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30460,7 +31442,8 @@ mod tests {
         // instead, and the parked target survives for `resolve`.
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30513,7 +31496,8 @@ mod tests {
         let reader = test_pr_target(&http, Some(&auth));
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             Some(&auth),
             &DryRun::new(false),
@@ -30553,7 +31537,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(true),
@@ -30584,7 +31569,8 @@ mod tests {
         let dry_run = DryRun::new(true);
         let out = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             Some(&test_auth()),
             &dry_run,
@@ -30609,7 +31595,16 @@ mod tests {
         git_config_set(&wc.root, "submitted-pull-request", "obs:123").unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let err = update(&mut wc, &client, None, None, &dry_run, &no_pr_target).unwrap_err();
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
         let _ = origin;
     }
@@ -30636,7 +31631,8 @@ mod tests {
         let reader = test_pr_target(&http, Some(&auth));
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             Some(&auth),
             &DryRun::new(false),
@@ -30673,7 +31669,8 @@ mod tests {
         let reader = test_pr_target(&http, Some(&auth));
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             Some(&auth),
             &DryRun::new(false),
@@ -30706,7 +31703,8 @@ mod tests {
         let reader = test_pr_target(&http, Some(&auth));
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             Some(&auth),
             &DryRun::new(false),
@@ -30742,7 +31740,8 @@ mod tests {
         let reader = test_pr_target(&http, Some(&auth));
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             Some(&auth),
             &DryRun::new(false),
@@ -30765,7 +31764,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30796,7 +31796,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30845,7 +31846,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30934,7 +31936,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -30979,7 +31982,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -31013,7 +32017,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -31064,7 +32069,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -31126,7 +32132,8 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let report = update(
             &mut wc,
-            &client,
+            Some(&client),
+            &client.base,
             None,
             None,
             &DryRun::new(false),
@@ -31767,7 +32774,15 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         osc_checkout(&nested, &[("foo.spec", "Name: foo\n")]);
         let client = adopt_client(&http);
-        let report = adopt_recursive(&client, &[], &tree.path, None, &DryRun::new(true)).unwrap();
+        let report = adopt_recursive(
+            Some(&client),
+            &client.base,
+            &[],
+            &tree.path,
+            None,
+            &DryRun::new(true),
+        )
+        .unwrap();
         assert_eq!(report.clean, 2);
         assert_eq!(report.changed, 1);
         assert_eq!(report.refused, 1);
@@ -31811,6 +32826,48 @@ mod tests {
     }
 
     #[test]
+    fn adopt_recursive_dry_run_needs_no_obs_client() {
+        // The dry-run scan classifies from the osc store alone:
+        // it reads no server, so it resolves no OBS credentials.
+        let tree = TempDirGuard::new("adopt-tree-no-client");
+        let clean = tree.path.join("clean-pkg");
+        std::fs::create_dir_all(&clean).unwrap();
+        osc_checkout(&clean, &[("foo.spec", "Name: foo\n")]);
+        let changed = tree.path.join("changed-pkg");
+        std::fs::create_dir_all(&changed).unwrap();
+        osc_checkout(&changed, &[("foo.spec", "Name: foo\n")]);
+        write_file(&changed, "foo.spec", "Name: foo\n# local\n");
+        let broken = tree.path.join("broken-pkg");
+        std::fs::create_dir_all(&broken).unwrap();
+        osc_checkout(&broken, &[("foo.spec", "Name: foo\n")]);
+        std::fs::write(broken.join(".osc").join("_in_conflict"), "foo.spec\n").unwrap();
+        let plain = tree.path.join("not-a-pkg");
+        std::fs::create_dir_all(&plain).unwrap();
+        write_file(&plain, "foo.spec", "Name: foo\n");
+        let nested = tree.path.join("proj").join("nested-pkg");
+        std::fs::create_dir_all(&nested).unwrap();
+        osc_checkout(&nested, &[("foo.spec", "Name: foo\n")]);
+        let report = adopt_recursive(
+            None,
+            "https://api.opensuse.org",
+            &[],
+            &tree.path,
+            None,
+            &DryRun::new(true),
+        )
+        .unwrap();
+        assert_eq!(report.clean, 2);
+        assert_eq!(report.changed, 1);
+        assert_eq!(report.refused, 1);
+        assert_eq!(report.converted, 0);
+        assert_eq!(report.entries.len(), 4);
+        // Dry-run converts nothing.
+        assert!(clean.join(".osc").exists());
+        assert!(!clean.join(".git").exists());
+        let _ = tree;
+    }
+
+    #[test]
     fn adopt_recursive_live_converts_the_convertible_checkouts() {
         let http = checkout_http();
         let tree = TempDirGuard::new("adopt-tree-live");
@@ -31826,7 +32883,15 @@ mod tests {
         osc_checkout(&broken, &[("foo.spec", "Name: foo\n")]);
         std::fs::write(broken.join(".osc").join("_in_conflict"), "foo.spec\n").unwrap();
         let client = adopt_client(&http);
-        let report = adopt_recursive(&client, &[], &tree.path, None, &DryRun::new(false)).unwrap();
+        let report = adopt_recursive(
+            Some(&client),
+            &client.base,
+            &[],
+            &tree.path,
+            None,
+            &DryRun::new(false),
+        )
+        .unwrap();
         assert_eq!(report.clean, 1);
         assert_eq!(report.changed, 1);
         assert_eq!(report.refused, 1);

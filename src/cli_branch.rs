@@ -474,20 +474,18 @@ pub fn run_branch(
 /// An `ObsClient` for the call's OBS base (`--instance` when
 /// flagged, else config file / env / default) with the environment
 /// OBS credentials for that URL, reporting on the debug channel.
-/// Credentials resolve through the shared absent-vs-misconfigured
-/// gate (`cli_arms::resolve_obs_for_plan`): a dry run with nothing
-/// configured for any scope at all resolves to `None`, and a live
-/// call always resolves strictly — a half-configured pair fails
-/// fast here, even in dry-run, and with `--instance`, a missing
-/// credential for the flagged instance fails fast here too. The
-/// operations fail closed themselves when they need credentials.
+/// Credentials resolve strictly (`cli_arms::resolve_obs`): a
+/// missing credential fails closed with `MissingCredentials`
+/// before any backend is contacted, in dry-run as in live, and a
+/// half-configured pair fails fast here, even in dry-run; with
+/// `--instance`, a missing credential for the flagged instance
+/// fails fast here too.
 fn obs_client<'a>(
     http: &'a dyn HttpClient,
     debug: &Debug,
-    live: bool,
     instance: Option<&str>,
 ) -> Result<ObsClient<'a>, GeectlError> {
-    let (obs_url, credentials) = crate::cli_arms::resolve_obs_for_plan(!live, instance)?;
+    let (obs_url, credentials) = crate::cli_arms::resolve_obs(instance)?;
 
     ObsClient::with_base_and_credentials(http, &obs_url, credentials)
         .map(|client| client.with_debug(debug.clone()))
@@ -650,8 +648,8 @@ fn branch(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let obs = obs_client(&http, debug, live, instance)?;
-    let gitea = gitea_client(&http, debug, instance, live)?;
+    let obs = obs_client(&http, debug, instance)?;
+    let gitea = gitea_client(&http, debug, instance)?;
     match gitea.branch(&obs, &args.project, &args.package, &options, &dry_run)? {
         // Dry-run: the guard returned None and recorded the plan.
         // The target is the requested one when the flags named it,
@@ -782,7 +780,7 @@ fn branch_package(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
     match client.branch_package(
         &args.project,
         &args.package,
@@ -894,7 +892,15 @@ fn copy_package(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    // The source client resolves first; the target client is
+    // built after it when --to-api-url is set, so its URL
+    // validation (a malformed or same-instance URL fails as
+    // InvalidInput) runs once source credentials resolve.
+    let client = obs_client(&http, debug, instance)?;
+    let target = match &args.to_apiurl {
+        Some(api_url) => Some(target_client(&http, debug, api_url, instance)?),
+        None => None,
+    };
     let target_package = &args.target_package;
     let payload = json!({
         "source_project": args.source_project,
@@ -937,7 +943,7 @@ fn copy_package(
             }
         },
         Some(api_url) => {
-            let target = target_client(&http, debug, api_url, instance)?;
+            let target = target.expect("target client is built above when --to-api-url is set");
             let result = client.copy_package_to_instance(
                 &target,
                 &args.source_project,
@@ -992,7 +998,7 @@ fn copy_project(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
     client.copy_project(
         &args.source_project,
         &args.target_project,
@@ -1026,7 +1032,7 @@ fn set_devel_project(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
     client.set_devel_project(
         &args.project,
         &args.package,
@@ -1074,7 +1080,7 @@ fn link_package(
     };
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
     let target_package = &args.target_package;
     client.link_package(
         &args.source_project,
@@ -1114,7 +1120,7 @@ fn repair_link(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
     client.repair_link(
         &args.project,
         &args.package,
@@ -1146,10 +1152,12 @@ fn set_link_rev(
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    let revision = parse_link_revision(&args.revision)?;
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
+    // The revision parses after the gate: a bad --revision fails
+    // as InvalidInput once credentials resolve.
+    let revision = parse_link_revision(&args.revision)?;
     let set = client.set_link_rev(
         &args.project,
         &args.package,
@@ -1187,10 +1195,12 @@ fn set_link_rev_project(
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    let revision = parse_link_revision(&args.revision)?;
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
+    // The revision parses after the gate: a bad --revision fails
+    // as InvalidInput once credentials resolve.
+    let revision = parse_link_revision(&args.revision)?;
     let set = client.set_link_rev_project(
         &args.project,
         &revision,
@@ -1253,7 +1263,7 @@ fn link_to_branch(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
     client.link_to_branch(
         &args.project,
         &args.package,
@@ -1287,7 +1297,7 @@ fn detach_branch(
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = dry_run_for(live, debug);
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = obs_client(&http, debug, live, instance)?;
+    let client = obs_client(&http, debug, instance)?;
     let detached = client.detach_branch(
         &args.project,
         &args.package,

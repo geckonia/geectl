@@ -47,7 +47,7 @@
 //! performs them, and the text opens with the coordinate header, then
 //! `dry_run:`, then the result line and the plan.
 
-use crate::auth::{alias_for_url, same_api_url, Credentials, EnvObsAuth};
+use crate::auth::{alias_for_url, same_api_url, EnvObsAuth};
 use crate::config;
 use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::download::{contained_dest, is_safe_download_name};
@@ -651,20 +651,37 @@ fn build_log_header(project: &str, package: &str, repository: &str, arch: &str) 
     format!("project: {project} package: {package} repository: {repository} arch: {arch}")
 }
 
+/// Refuse an existing single-file download destination: the
+/// bytes would be refused by write_downloaded anyway, and the
+/// download is wasted work. The exclusive create in
+/// write_downloaded is still the enforcement.
+fn refuse_existing_download_output(output: &Path) -> Result<(), GeectlError> {
+    if output.exists() {
+        return Err(GeectlError::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "cannot create download file {}: already exists",
+                output.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Run one `build` subcommand: build the OBS client from the
 /// effective config and credentials, call the library operation, and
 /// return the `(payload, text)` pair. Every build command except
-/// `list-repositories` and `check-sonames` requires OBS credentials
-/// and fails loudly without them (the library's
-/// `require_build_credentials`), except that the three control
-/// mutations resolve no credentials in dry-run, like the `remote`
-/// mutations.
+/// `check-sonames` requires OBS credentials and fails loudly without
+/// them (the library's `require_build_credentials`); a dry-run
+/// control preview fails closed without them, like a live run.
 /// Credentials resolve once, the same in dry-run and live (see
 /// `auth::resolve_for_call`); the command decides only whether
-/// the resolved credentials are used. `list-repositories` is a
-/// public read and never touches them (a half-set credential env
-/// must not break it); every other command fails fast on a
-/// half-set pair up front, unless it is a dry-run control preview.
+/// the resolved credentials are used. `list-repositories` is an
+/// authenticated read of the project meta, not a public one; every
+/// credential-requiring command except `results --all-instances`
+/// fails fast on a half-set pair up front — `results
+/// --all-instances` reports a half-set pair per instance inside
+/// the merged read.
 /// How the other groups handle a half-configured pair is stated
 /// in `docs/cli.md`.
 pub fn run_build(
@@ -686,10 +703,55 @@ pub fn run_build(
     } else {
         obs_endpoint(instance)?
     };
-    // The build-log coordinates resolve before credentials: a pasted
+    // The coordinate header (design rule 1) is computed from the
+    // command: `check-sonames` and `results --all-instances` run
+    // before any client is built and use this header. The
+    // `build-log` header comes from the resolved coordinates
+    // instead, so a pasted URL never echoes as a project — those
+    // resolve after the client below, and the header is rebuilt
+    // there. Every arm prepends it — except the `BuildLog` and
+    // `Buildconfig` content itself, whose text is the content
+    // verbatim (rule 4); the `BuildLog` synthetic `no log` line
+    // still carries the header.
+    let header = coordinates_header(&command);
+    // `check-sonames` is a local read and `results --all-instances`
+    // resolves per instance inside the merged read, so both run
+    // before any client is built: the local read needs no
+    // credentials at all, and a half-set pair for one instance
+    // surfaces as that instance's error instead of failing the run
+    // before the other instances are read.
+    if let BuildCommand::CheckSonames {
+        rpms,
+        build_root,
+        against,
+    } = &command
+    {
+        return check_sonames(rpms.clone(), build_root.clone(), against.clone(), &header);
+    }
+    if let BuildCommand::Results {
+        project,
+        query,
+        oldstate,
+        all_instances: true,
+    } = &command
+    {
+        let query = query.clone().into_query(oldstate.clone());
+        return results_all_instances(
+            &http, debug, &base, &instances, project, &query, &header, instance,
+        );
+    }
+    // Credentials resolve once, before the command runs (see
+    // `auth::resolve_for_call`): a half-configured, conflicting, or
+    // malformed set fails fast here, and a missing credential fails
+    // closed before any backend is contacted — in dry-run as in
+    // live runs.
+    let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
+    let client =
+        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
+    // The build-log coordinates resolve after the client: a pasted
     // URL or a half-given coordinate set fails with its own typed
-    // error instead of a credentials error, and the header below
-    // echoes resolved coordinates, never a pasted URL.
+    // error once credentials resolve, and the header below echoes
+    // resolved coordinates, never a pasted URL.
     let resolved_log = match &command {
         BuildCommand::BuildLog {
             project,
@@ -708,93 +770,166 @@ pub fn run_build(
         )?),
         _ => None,
     };
-    // Credentials resolve once, before the command runs (see
-    // `auth::resolve_for_call`): a half-configured, conflicting, or
-    // malformed set fails fast here — except for `list-repositories`
-    // (a public read, resolved never), `check-sonames` (a local read,
-    // resolved never), and `results --all-instances`,
-    // which resolves per instance inside the merged read, so a
-    // half-set pair for one instance surfaces as that instance's
-    // error instead of failing the run before the other instances
-    // are read. A dry run with nothing configured for any scope at
-    // all resolves nothing either: absent is not misconfigured,
-    // and the plan proceeds with none instead of failing the call
-    // on a credential it would throw away (the dry-run control
-    // mutations) or on one the read itself refuses without
-    // (the library's `require_build_credentials`).
-    let dry_run_unconfigured =
-        !local_only && !live && !EnvObsAuth::obs_has_any_credential(&instances)?;
-    let resolved = match &command {
-        BuildCommand::ListRepositories { .. }
-        | BuildCommand::CheckSonames { .. }
-        | BuildCommand::Results {
-            all_instances: true,
-            ..
-        } => Credentials::None,
-        _ if dry_run_unconfigured => Credentials::None,
-        _ => EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
-    };
-    let credentials = match &command {
-        BuildCommand::ListRepositories { .. } | BuildCommand::CheckSonames { .. } => {
-            Credentials::None
-        }
-        // `results --all-instances` resolves credentials per
-        // instance inside the merged read: a half-set pair for one
-        // instance surfaces as that instance's error instead of
-        // failing the run before the other instances are read.
-        BuildCommand::Results {
-            all_instances: true,
-            ..
-        } => Credentials::None,
-        BuildCommand::RebuildPackage { .. }
-        | BuildCommand::RestartBuild { .. }
-        | BuildCommand::AbortBuild { .. }
-        | BuildCommand::WipeBinaries { .. }
-            if !live =>
-        {
-            Credentials::None
-        }
-        _ => resolved,
-    };
-    // The local-only read never calls OBS; the client exists only
-    // because the dispatch below shares one binding.
-    let client = if local_only {
-        ObsClient::new(&http).with_debug(debug.clone())
-    } else {
-        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone())
-    };
-    // The coordinate header (design rule 1) is computed from the
-    // command before the match moves it — except `build-log`, whose
-    // header comes from the resolved coordinates above, so a pasted
-    // URL never echoes as a project. Every arm prepends it — except
-    // the `BuildLog` and `Buildconfig` content itself, whose text is
-    // the content verbatim (rule 4); the `BuildLog` synthetic
-    // `no log` line still carries the header.
     let header = match &resolved_log {
         Some((project, package, repository, arch)) => {
             build_log_header(project, package, repository, arch)
         }
-        None => coordinates_header(&command),
+        None => header,
     };
+    // A single-file download refuses an existing destination
+    // after the client resolves: the destination is local, and
+    // the download would be refused by write_downloaded anyway.
+    // The --all branch keeps its own handling: files already in
+    // the output directory are skipped, never refused.
+    if let BuildCommand::DownloadBinary { output, all, .. } = &command {
+        if !all {
+            refuse_existing_download_output(output)?;
+        }
+    }
+    // The verdict scope validates after the client resolves:
+    // a bad --repos/--arches regex or --target fails as InvalidInput
+    // once credentials resolve. The arm reuses the scope.
+    let verdict_scope_hoisted = if let BuildCommand::Verdict {
+        repo,
+        arch,
+        repos,
+        arches,
+        all,
+        target,
+        package,
+        ..
+    } = &command
+    {
+        Some(verdict_scope(
+            repo.clone(),
+            arch.clone(),
+            repos.clone(),
+            arches.clone(),
+            *all,
+            target.clone(),
+            package.as_str(),
+        )?)
+    } else {
+        None
+    };
+    // The build-control plans validate and note the plan after
+    // the client resolves: a dry-run plan requires credentials,
+    // and a live run reports bad coordinates as InvalidInput. The
+    // plan functions validate and note the plan; the live arms
+    // below only run the command.
+    if let BuildCommand::RebuildPackage {
+        project,
+        package,
+        repository,
+        arch,
+    } = &command
+    {
+        let dry_run = DryRun::new(!live).with_debug(debug.clone());
+        ObsClient::rebuild_package_plan(project, repository, arch, package, &dry_run)?;
+        if !live {
+            return Ok(build_control_result(
+                BuildControlAction::Rebuild,
+                project,
+                package,
+                repository,
+                arch,
+                dry_run.enabled(),
+                Some(dry_run.plan()),
+            ));
+        }
+    }
+    if let BuildCommand::RestartBuild {
+        project,
+        package,
+        repository,
+        arch,
+    } = &command
+    {
+        let dry_run = DryRun::new(!live).with_debug(debug.clone());
+        ObsClient::restart_build_plan(project, repository, arch, package, &dry_run)?;
+        if !live {
+            return Ok(build_control_result(
+                BuildControlAction::Restart,
+                project,
+                package,
+                repository,
+                arch,
+                dry_run.enabled(),
+                Some(dry_run.plan()),
+            ));
+        }
+    }
+    if let BuildCommand::AbortBuild {
+        project,
+        package,
+        repository,
+        arch,
+    } = &command
+    {
+        let dry_run = DryRun::new(!live).with_debug(debug.clone());
+        ObsClient::abort_build_plan(project, repository, arch, package, &dry_run)?;
+        if !live {
+            return Ok(build_control_result(
+                BuildControlAction::Abort,
+                project,
+                package,
+                repository,
+                arch,
+                dry_run.enabled(),
+                Some(dry_run.plan()),
+            ));
+        }
+    }
+    if let BuildCommand::WipeBinaries {
+        project,
+        package,
+        arch,
+        repository,
+        all,
+        build_disabled,
+        build_failed,
+        broken,
+        unresolvable,
+    } = &command
+    {
+        let options = wipe_binaries_options(
+            package.clone(),
+            arch.clone(),
+            repository.clone(),
+            *all,
+            *build_disabled,
+            *build_failed,
+            *broken,
+            *unresolvable,
+        );
+        let dry_run = DryRun::new(!live).with_debug(debug.clone());
+        ObsClient::wipe_binaries_plan(project, &options, &dry_run)?;
+        if !live {
+            return Ok(wipe_binaries_result(
+                project,
+                &options,
+                dry_run.enabled(),
+                Some(dry_run.plan()),
+            ));
+        }
+    }
     match command {
+        // Unreachable: check-sonames returns before dispatch.
+        BuildCommand::CheckSonames { .. } => {
+            unreachable!("check-sonames returns before dispatch")
+        }
         BuildCommand::Results {
             project,
             query,
             oldstate,
-            all_instances,
+            ..
         } => {
             let query = query.into_query(oldstate);
-            if all_instances {
-                results_all_instances(
-                    &http, debug, &base, &instances, &project, &query, &header, instance,
-                )
-            } else {
-                let results = client.results(&project, &query)?;
-                Ok((
-                    results_payload(&results),
-                    with_header(&header, render_results_text(&results)),
-                ))
-            }
+            let results = client.results(&project, &query)?;
+            Ok((
+                results_payload(&results),
+                with_header(&header, render_results_text(&results)),
+            ))
         }
         BuildCommand::WaitForResults {
             project,
@@ -817,17 +952,12 @@ pub fn run_build(
         BuildCommand::Verdict {
             project,
             package,
-            repo,
-            arch,
-            repos,
-            arches,
-            all,
             require_all,
-            target,
             deadline_secs,
             event_bus,
+            ..
         } => {
-            let mut scope = verdict_scope(repo, arch, repos, arches, all, target, &package)?;
+            let mut scope = verdict_scope_hoisted.expect("verdict scope validates before dispatch");
             scope.require_all = require_all;
             let outcome =
                 client.build_verdict(&project, &package, &scope, deadline_secs, event_bus)?;
@@ -1016,26 +1146,16 @@ pub fn run_build(
             broken,
             unresolvable,
         } => {
-            let mut codes = Vec::new();
-            if build_disabled {
-                codes.push(WipeCode::Disabled);
-            }
-            if build_failed {
-                codes.push(WipeCode::Failed);
-            }
-            if broken {
-                codes.push(WipeCode::Broken);
-            }
-            if unresolvable {
-                codes.push(WipeCode::Unresolvable);
-            }
-            let options = WipeBinariesOptions {
+            let options = wipe_binaries_options(
                 package,
                 arch,
                 repository,
                 all,
-                codes,
-            };
+                build_disabled,
+                build_failed,
+                broken,
+                unresolvable,
+            );
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             client.wipe_binaries(&project, &options, &dry_run)?;
             let plan = if dry_run.enabled() {
@@ -1268,19 +1388,7 @@ pub fn run_build(
                         ));
                     }
                 };
-                // Refuse an existing destination before downloading: the
-                // bytes would be refused by write_downloaded anyway, and
-                // the download is wasted work. The exclusive create in
-                // write_downloaded is still the enforcement.
-                if output.exists() {
-                    return Err(GeectlError::new(
-                        ErrorKind::AlreadyExists,
-                        format!(
-                            "cannot create download file {}: already exists",
-                            output.display()
-                        ),
-                    ));
-                }
+                refuse_existing_download_output(&output)?;
                 let bytes =
                     client.download_binary(&project, &package, &repository, &arch, &filename)?;
                 write_downloaded(&output, &bytes)?;
@@ -1381,88 +1489,93 @@ pub fn run_build(
                 with_header(&header, render_repositories_text(&repositories)),
             ))
         }
-        BuildCommand::CheckSonames {
-            rpms,
-            build_root,
-            against,
-        } => {
-            let (candidate_paths, source) = resolve_soname_inputs(&rpms, build_root.as_deref())?;
-            let against_paths = resolve_soname_against(&against);
-            if !against.is_empty() && against_paths.is_empty() {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "nothing to compare against (no RPMs under --against)",
-                ));
-            }
-            let against_display = if against.is_empty() {
-                None
-            } else {
-                Some(
-                    against
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                )
-            };
-            let audit = rpm::audit_rpm_sets(&candidate_paths, &against_paths);
-            if audit.checked() == 0 {
-                // An empty resolved set is not unreadable input: the
-                // root held no RPMs at all, as the script says.
-                let mut message = if candidate_paths.is_empty() {
-                    format!("no RPMs to check under {source}")
-                } else {
-                    "nothing could be checked (unreadable or non-RPM inputs)".to_string()
-                };
-                let detail = skipped_reasons(&audit.skipped, &candidate_paths);
-                if !detail.is_empty() {
-                    message.push_str(":\n");
-                    message.push_str(&detail);
-                }
-                return Err(GeectlError::new(ErrorKind::InvalidInput, message));
-            }
-            if !against.is_empty() && audit.against.is_empty() {
-                let mut message =
-                    "nothing could be compared against (unreadable or non-RPM --against inputs)"
-                        .to_string();
-                let detail = skipped_reasons(&audit.skipped, &against_paths);
-                if !detail.is_empty() {
-                    message.push_str(":\n");
-                    message.push_str(&detail);
-                }
-                return Err(GeectlError::new(ErrorKind::InvalidInput, message));
-            }
-            if audit.has_findings() {
-                let lines: Vec<String> = audit
-                    .findings
-                    .iter()
-                    .map(|finding| finding.line())
-                    .collect();
-                let mut message = format!("{} finding(s):\n{}", lines.len(), lines.join("\n"));
-                // Skipped inputs are part of the failure, not just
-                // the success output: a skipped RPM may have held
-                // further findings, and a skipped --against input
-                // leaves the comparison partial.
-                let detail = skipped_reasons(&audit.skipped, &candidate_paths);
-                let against_detail = skipped_reasons(&audit.skipped, &against_paths);
-                if !detail.is_empty() || !against_detail.is_empty() {
-                    message.push_str("\nskipped inputs:\n");
-                    let mut parts = Vec::new();
-                    if !detail.is_empty() {
-                        parts.push(detail);
-                    }
-                    if !against_detail.is_empty() {
-                        parts.push(against_detail);
-                    }
-                    message.push_str(&parts.join("\n"));
-                }
-                return Err(GeectlError::new(ErrorKind::ValidationFailed, message));
-            }
-            let payload = check_sonames_payload(&audit, &source, against_display.as_deref());
-            let text = check_sonames_text(&audit, &source);
-            Ok((payload, with_header(&header, text)))
-        }
     }
+}
+
+/// Audit built RPMs for the cross-version soname trap, without
+/// talking to OBS: the `check-sonames` leaf, extracted so
+/// `run_build` can run it before any client is built.
+fn check_sonames(
+    rpms: Vec<PathBuf>,
+    build_root: Option<PathBuf>,
+    against: Vec<PathBuf>,
+    header: &str,
+) -> Result<(Value, String), GeectlError> {
+    let (candidate_paths, source) = resolve_soname_inputs(&rpms, build_root.as_deref())?;
+    let against_paths = resolve_soname_against(&against);
+    if !against.is_empty() && against_paths.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "nothing to compare against (no RPMs under --against)",
+        ));
+    }
+    let against_display = if against.is_empty() {
+        None
+    } else {
+        Some(
+            against
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    };
+    let audit = rpm::audit_rpm_sets(&candidate_paths, &against_paths);
+    if audit.checked() == 0 {
+        // An empty resolved set is not unreadable input: the
+        // root held no RPMs at all, as the script says.
+        let mut message = if candidate_paths.is_empty() {
+            format!("no RPMs to check under {source}")
+        } else {
+            "nothing could be checked (unreadable or non-RPM inputs)".to_string()
+        };
+        let detail = skipped_reasons(&audit.skipped, &candidate_paths);
+        if !detail.is_empty() {
+            message.push_str(":\n");
+            message.push_str(&detail);
+        }
+        return Err(GeectlError::new(ErrorKind::InvalidInput, message));
+    }
+    if !against.is_empty() && audit.against.is_empty() {
+        let mut message =
+            "nothing could be compared against (unreadable or non-RPM --against inputs)"
+                .to_string();
+        let detail = skipped_reasons(&audit.skipped, &against_paths);
+        if !detail.is_empty() {
+            message.push_str(":\n");
+            message.push_str(&detail);
+        }
+        return Err(GeectlError::new(ErrorKind::InvalidInput, message));
+    }
+    if audit.has_findings() {
+        let lines: Vec<String> = audit
+            .findings
+            .iter()
+            .map(|finding| finding.line())
+            .collect();
+        let mut message = format!("{} finding(s):\n{}", lines.len(), lines.join("\n"));
+        // Skipped inputs are part of the failure, not just
+        // the success output: a skipped RPM may have held
+        // further findings, and a skipped --against input
+        // leaves the comparison partial.
+        let detail = skipped_reasons(&audit.skipped, &candidate_paths);
+        let against_detail = skipped_reasons(&audit.skipped, &against_paths);
+        if !detail.is_empty() || !against_detail.is_empty() {
+            message.push_str("\nskipped inputs:\n");
+            let mut parts = Vec::new();
+            if !detail.is_empty() {
+                parts.push(detail);
+            }
+            if !against_detail.is_empty() {
+                parts.push(against_detail);
+            }
+            message.push_str(&parts.join("\n"));
+        }
+        return Err(GeectlError::new(ErrorKind::ValidationFailed, message));
+    }
+    let payload = check_sonames_payload(&audit, &source, against_display.as_deref());
+    let text = check_sonames_text(&audit, &source);
+    Ok((payload, with_header(header, text)))
 }
 
 /// Resolve the candidate RPM set for `check-sonames`: explicit
@@ -1849,6 +1962,44 @@ enum BuildControlAction {
 /// The `rebuild-package` / `restart-build` / `abort-build` result:
 /// the payload carries the coordinates; the text states the performed
 /// action, or the dry-run plan.
+/// The wipe-binaries options for a command: the scope selectors
+/// plus the wipe codes the flags name. Shared by the client-free
+/// dry-run plan and the live arm, so both wipe the same set.
+// Eight arguments: the command's own fields, passed through — a
+// struct would only rename the command.
+#[allow(clippy::too_many_arguments)]
+fn wipe_binaries_options(
+    package: Option<String>,
+    arch: Option<String>,
+    repository: Option<String>,
+    all: bool,
+    build_disabled: bool,
+    build_failed: bool,
+    broken: bool,
+    unresolvable: bool,
+) -> WipeBinariesOptions {
+    let mut codes = Vec::new();
+    if build_disabled {
+        codes.push(WipeCode::Disabled);
+    }
+    if build_failed {
+        codes.push(WipeCode::Failed);
+    }
+    if broken {
+        codes.push(WipeCode::Broken);
+    }
+    if unresolvable {
+        codes.push(WipeCode::Unresolvable);
+    }
+    WipeBinariesOptions {
+        package,
+        arch,
+        repository,
+        all,
+        codes,
+    }
+}
+
 fn build_control_result(
     action: BuildControlAction,
     project: &str,

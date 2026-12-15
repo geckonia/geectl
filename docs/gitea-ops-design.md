@@ -469,7 +469,7 @@ live from the checkout's git config, not from the scmsync URL recorded
 at checkout, so a re-pointed remote is judged as it stands. HTTPS remotes ignore
 the command, and a checkout with no configured key uses the agent
 and the default keys as before.
-`GiteaClient` construction plans dry-run acts without a token (the planning client); reads are always live and need one, and a half-configured or malformed credential fails in dry-run too.
+`GiteaClient` construction needs a token: a missing token fails closed before any backend is contacted, in dry-run as in live. Reads are always live and need one, and a half-configured or malformed credential fails in dry-run too.
 
 Typed package and project meta carry `scmsync: Option<String>`
 (`url#branch`); `validate_scmsync` requires the `#fragment`;

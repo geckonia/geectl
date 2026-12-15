@@ -1264,7 +1264,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if self.obs.has_auth() {
-                    match self.obs.package_meta_authenticated(project, package) {
+                    match self.obs.package_meta(project, package) {
                         Ok(_) => {
                             return Err(GeectlError::new(
                                 ErrorKind::ServerError,
@@ -1956,19 +1956,19 @@ mod tests {
     }
 
     fn directory_url(project: &str, package: &str) -> String {
-        format!("{BASE}/public/source/{project}/{package}")
+        format!("{BASE}/source/{project}/{package}")
     }
 
     fn directory_rev_url(project: &str, package: &str, rev: &str) -> String {
-        format!("{BASE}/public/source/{project}/{package}?rev={rev}")
+        format!("{BASE}/source/{project}/{package}?rev={rev}")
     }
 
     fn link_rev_url(project: &str, package: &str, rev: &str) -> String {
-        format!("{BASE}/public/source/{project}/{package}/_link?rev={rev}")
+        format!("{BASE}/source/{project}/{package}/_link?rev={rev}")
     }
 
     fn package_meta_url(project: &str, package: &str) -> String {
-        format!("{BASE}/public/source/{project}/{package}/_meta")
+        format!("{BASE}/source/{project}/{package}/_meta")
     }
 
     fn authed_package_meta_url(project: &str, package: &str) -> String {
@@ -1976,7 +1976,7 @@ mod tests {
     }
 
     fn project_meta_url(project: &str) -> String {
-        format!("{BASE}/public/source/{project}/_meta")
+        format!("{BASE}/source/{project}/_meta")
     }
 
     fn history_url(project: &str, package: &str, limit: Option<u32>) -> String {
@@ -2157,7 +2157,7 @@ mod tests {
             ErrorKind::NotFound,
         )
         .with_get(
-            &format!("{BASE}/public/source/{FACTORY_PROJECT}"),
+            &format!("{BASE}/source/{FACTORY_PROJECT}"),
             &directory_xml(OTHER_MD5, &[("python-bar", SPEC_MD5)]),
         )
     }
@@ -2620,12 +2620,12 @@ mod tests {
     }
 
     #[test]
-    fn carries_without_credentials_missing_historical_revision_is_not_carried() {
-        // The same missing revision without credentials, at the
-        // `carries` level: no meta read runs, and the revision
-        // did not carry — the base behavior forward-check keeps.
-        // (The public forward-check cannot run without
-        // credentials at all: the request search refuses first.)
+
+    fn carries_missing_historical_revision_is_not_carried() {
+        // A missing historical revision, at the `carries` level:
+        // the listing 404s and the authenticated meta read 404s
+        // with it, so the revision did not carry — the base
+        // behavior forward-check keeps.
         let http = FakeHttp::new()
             .with_get(
                 &directory_url(PROJECT, PACKAGE),
@@ -2634,8 +2634,9 @@ mod tests {
             .with_get_error(
                 &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
                 ErrorKind::NotFound,
-            );
-        let client = ObsClient::new(&http);
+            )
+            .with_get_error(&package_meta_url(PROJECT, PACKAGE), ErrorKind::NotFound);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut checker = Checker {
             obs: &client,
             reader: None,
@@ -2823,17 +2824,28 @@ mod tests {
     fn forward_check_wrong_devel_when_a_link_points_back_is_not_wrong() {
         // Factory's devel project links back to this package: the
         // forward is still this project's to file.
-        let http = factory_deleted_absent(factory_tree_absent(base_http())).with_get(
-            &package_meta_url(FACTORY_PROJECT, PACKAGE),
-            &package_meta_xml(
-                FACTORY_PROJECT,
-                PACKAGE,
-                Some(("devel:other", PACKAGE)),
-                &[],
-                &[],
-                None,
-            ),
+        // The Factory meta answers success for the early devel
+        // check, NotFound for the expanded-tree fallback (so the
+        // Factory tree reads as absent, not hidden), and success
+        // again for the held read — one URL now, so a mixed
+        // result sequence.
+        let factory_meta = package_meta_xml(
+            FACTORY_PROJECT,
+            PACKAGE,
+            Some(("devel:other", PACKAGE)),
+            &[],
+            &[],
+            None,
         );
+        let http = factory_deleted_absent(factory_tree_absent(base_http()))
+            .with_get_result_sequence(
+                &package_meta_url(FACTORY_PROJECT, PACKAGE),
+                &[
+                    Ok(factory_meta.as_str()),
+                    Err(ErrorKind::NotFound),
+                    Ok(factory_meta.as_str()),
+                ],
+            );
         let http = http
             .with_get(
                 &directory_url("devel:other", PACKAGE),
@@ -2842,7 +2854,7 @@ mod tests {
                 ),
             )
             .with_get(
-                &format!("{BASE}/public/source/devel:other/{PACKAGE}/_link"),
+                &format!("{BASE}/source/devel:other/{PACKAGE}/_link"),
                 &format!("<link project=\"{PROJECT}\" package=\"{PACKAGE}\"/>"),
             );
         let result = check(&http);
@@ -2852,19 +2864,20 @@ mod tests {
     #[test]
     fn forward_check_reads_the_factory_devel_record_once() {
         // The Factory devel record is evaluated once per check:
-        // the Factory meta is read by the early check and once
-        // more by the held read, and the Factory listing once —
-        // never twice each by a second evaluation in the role step.
+        // the Factory meta is read by the early check, by the
+        // expanded-tree fallback, and once more by the held read,
+        // and the Factory listing once — never twice each by a
+        // second evaluation in the role step.
         let http = factory_deleted_absent(factory_tree_absent(factory_meta_absent(base_http())));
         let result = check(&http);
         assert_eq!(result.verdict, ForwardCheckVerdict::NewInFactory);
         assert_eq!(result.detail, "ask before submitting a new package");
         let calls = http.get_calls();
         let meta = package_meta_url(FACTORY_PROJECT, PACKAGE);
-        let listing = format!("{BASE}/public/source/{FACTORY_PROJECT}");
+        let listing = format!("{BASE}/source/{FACTORY_PROJECT}");
         assert_eq!(
             calls.iter().filter(|(url, _)| url == &meta).count(),
-            2,
+            3,
             "Factory meta reads: {calls:?}"
         );
         assert_eq!(
@@ -2917,7 +2930,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                &format!("{BASE}/public/source/{FACTORY_PROJECT}"),
+                &format!("{BASE}/source/{FACTORY_PROJECT}"),
                 &directory_xml(OTHER_MD5, &entries),
             );
         let client = obs_client(&http);
@@ -2981,7 +2994,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                &format!("{BASE}/public/source/{FACTORY_PROJECT}"),
+                &format!("{BASE}/source/{FACTORY_PROJECT}"),
                 &directory_xml(OTHER_MD5, &[("python_Authlib_Long_Name", SPEC_MD5)]),
             );
         let client = obs_client(&http);
@@ -3024,7 +3037,7 @@ mod tests {
                 ErrorKind::NotFound,
             )
             .with_get(
-                &format!("{BASE}/public/source/{FACTORY_PROJECT}"),
+                &format!("{BASE}/source/{FACTORY_PROJECT}"),
                 &directory_xml(OTHER_MD5, &[("python-Authlib", SPEC_MD5)]),
             );
         let client = obs_client(&http);
@@ -3304,7 +3317,7 @@ mod tests {
                 &link_listing,
             )
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
                 ),
@@ -3346,7 +3359,7 @@ mod tests {
                 &link_listing,
             )
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
                 ),
@@ -3483,7 +3496,7 @@ mod tests {
                 &directory_rev_url(PROJECT, PACKAGE, OTHER_MD5),
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .source_revision_carries_current(PROJECT, PACKAGE, Some(OTHER_MD5))
             .expect_err("a missing historical revision fails closed");
@@ -3529,7 +3542,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 "<link/>",
             );
         let client = obs_client(&http);
@@ -3571,7 +3584,7 @@ mod tests {
                 &link_listing,
             )
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!("<link package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"),
             )
             .with_get(
@@ -3603,7 +3616,7 @@ mod tests {
                 &link_listing,
             )
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!("<link project=\"devel:languages:python:base\" rev=\"{OTHER_MD5}\"/>"),
             )
             .with_get(
@@ -3636,7 +3649,7 @@ mod tests {
                 &link_listing,
             )
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
                 ),
@@ -3684,7 +3697,7 @@ mod tests {
                 &link_listing,
             )
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
                 ),
@@ -3704,7 +3717,7 @@ mod tests {
                 "<link package=\"python-foo-root\"/>",
             )
             .with_get(
-                &format!("{BASE}/public/source/devel:languages:python/python-foo-base/_link"),
+                &format!("{BASE}/source/devel:languages:python/python-foo-base/_link"),
                 "<link project=\"devel:languages:python\" package=\"python-foo-WRONG\"/>",
             )
             .with_get(
@@ -3750,7 +3763,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"1\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
                 ),
@@ -3795,7 +3808,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"1\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
                 ),
@@ -3829,7 +3842,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"abc\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
                 ),
@@ -3856,7 +3869,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"abc\"/>",
             );
         let client = obs_client(&http);
@@ -3879,7 +3892,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!("<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{sha}\"/>"),
             );
         let client = obs_client(&http);
@@ -3899,7 +3912,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!("<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"),
             )
             .with_get_error(
@@ -3927,7 +3940,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"1\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
                 ),
@@ -3959,7 +3972,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!("<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"),
             )
             .with_get_error(
@@ -3991,7 +4004,7 @@ mod tests {
                 ]),
             )
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!("<link project=\"devel:languages:python\" package=\"python-foo-base\" baserev=\"1\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"),
             )
             .with_get(
@@ -4063,7 +4076,7 @@ mod tests {
                 ]),
             )
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 "<link project=\"devel:languages:python\" package=\"python-foo-base\"/>",
             )
             .with_get(
@@ -4074,7 +4087,7 @@ mod tests {
                 ]),
             )
             .with_get(
-                &format!("{BASE}/public/source/devel:languages:python/python-foo-base/_link"),
+                &format!("{BASE}/source/devel:languages:python/python-foo-base/_link"),
                 &format!("<link package=\"python-foo-root\" baserev=\"1\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"),
             )
             .with_get(
@@ -4128,7 +4141,7 @@ mod tests {
             let name = format!("python-foo-{n}");
             http = http
                 .with_get(
-                    &format!("{BASE}/public/source/{PROJECT}/{prev}/_link"),
+                    &format!("{BASE}/source/{PROJECT}/{prev}/_link"),
                     &format!("<link package=\"{name}\"/>"),
                 )
                 .with_get(
@@ -4139,7 +4152,7 @@ mod tests {
         }
         http = http
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{prev}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{prev}/_link"),
                 "<link package=\"python-foo-5\"/>",
             )
             .with_get(
@@ -4180,7 +4193,7 @@ mod tests {
             let name = format!("python-foo-{n}");
             http = http
                 .with_get(
-                    &format!("{BASE}/public/source/{PROJECT}/{prev}/_link"),
+                    &format!("{BASE}/source/{PROJECT}/{prev}/_link"),
                     &format!("<link package=\"{name}\"/>"),
                 )
                 .with_get(
@@ -4192,7 +4205,7 @@ mod tests {
         // The sixth link exists; the expansion must stop before
         // following it.
         http = http.with_get(
-            &format!("{BASE}/public/source/{PROJECT}/python-foo-5/_link"),
+            &format!("{BASE}/source/{PROJECT}/python-foo-5/_link"),
             "<link package=\"python-foo-6\"/>",
         );
         let client = obs_client(&http);
@@ -4229,7 +4242,7 @@ mod tests {
         let http = FakeHttp::new()
             .with_get(&directory_url(PROJECT, PACKAGE), &link_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"/>"
                 ),
@@ -4275,7 +4288,7 @@ mod tests {
         let http = factory_meta_absent(base_http())
             .with_get(&directory_url(PROJECT, PACKAGE), &branch_listing)
             .with_get(
-                &format!("{BASE}/public/source/{PROJECT}/{PACKAGE}/_link"),
+                &format!("{BASE}/source/{PROJECT}/{PACKAGE}/_link"),
                 &format!(
                     "<link project=\"devel:languages:python\" package=\"python-foo-base\" rev=\"{OTHER_MD5}\"><patches><branch/></patches></link>"
                 ),

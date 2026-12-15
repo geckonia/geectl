@@ -155,9 +155,10 @@ pub struct MembershipsByPerson {
 }
 
 impl MembershipsByPerson {
-    /// Check the query before any read runs: an empty login fails
-    /// as invalid input whether or not credentials are configured,
-    /// and so does an empty role. A quote in the login is not
+    /// Check the query after the gate, before any read runs: an
+    /// empty login fails as invalid input once credentials
+    /// resolve, and so does an empty role. A quote in the login
+    /// is not
     /// refused here — the OBS search refuses it (its XPath literal
     /// cannot hold one) — so the error names the arm that refused
     /// it.
@@ -338,7 +339,7 @@ impl<'a> MembershipClient<'a> {
         rows: &mut Vec<Membership>,
         skipped: &mut Vec<SkippedMembership>,
     ) -> Result<(), GeectlError> {
-        match obs.project_meta_authenticated(&match_.name) {
+        match obs.project_meta(&match_.name) {
             Ok(meta) => {
                 rows.push(Membership {
                     kind: MembershipKind::Project,
@@ -374,7 +375,7 @@ impl<'a> MembershipClient<'a> {
         rows: &mut Vec<Membership>,
         skipped: &mut Vec<SkippedMembership>,
     ) -> Result<(), GeectlError> {
-        match obs.package_meta_authenticated(&match_.project, &match_.name) {
+        match obs.package_meta(&match_.project, &match_.name) {
             Ok(meta) => {
                 rows.push(Membership {
                     kind: MembershipKind::Package,

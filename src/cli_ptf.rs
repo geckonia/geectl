@@ -109,11 +109,20 @@ pub fn run_ptf(
                 seq,
             ),
         };
-    ptf::validate_bug(&bug)?;
-    let spec = ptf::find_single_spec(&dir)?;
+    // The flag combination decides whether the gate resolves
+    // a client: base-build detection needs OBS, a given
+    // --base-build needs none and never touches OBS, so the bug
+    // validates with no gate on that path. In the detection path
+    // the bug validates after the gate, before the checkout
+    // opens and the server is read, so a bad --bug fails fast
+    // without detection; the spec lookup runs after the match.
     let base_build = match (base_build, repository, arch) {
-        (Some(counter), _, _) => counter,
-        (None, Some(repository), Some(arch)) => cli_arms::with_obs(debug, true, instance, |client| {
+        (Some(counter), _, _) => {
+            ptf::validate_bug(&bug)?;
+            counter
+        }
+        (None, Some(repository), Some(arch)) => cli_arms::with_obs(debug, instance, |client| {
+            ptf::validate_bug(&bug)?;
             let checkout = working_copy::open_read_for(client, &dir)?;
             let pinned = working_copy::obs_base_manifest(&checkout)?;
             let released = ptf::ReleasedBuild {
@@ -129,6 +138,7 @@ pub fn run_ptf(
             "pass --repository and --arch to detect the original build counter, or pass --base-build",
         )),
     };
+    let spec = ptf::find_single_spec(&dir)?;
     let mode = plan::dry_run_for(live, debug);
     let change = ptf::set_release(&spec, &bug, &base_build, seq, &mode)?;
     let name = spec.file_name().unwrap_or_default().to_string_lossy();
@@ -164,11 +174,14 @@ fn run_create(
     live: bool,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    let revision = crate::obs::RevisionSpec::parse(&args.revision)?;
     let file_config = config::load_config_at(&config::config_path()?)?;
     let effective = config::effective_config(&file_config)?;
     let mode = plan::dry_run_for(live, debug);
-    let created = cli_arms::with_obs(debug, true, instance, |client| {
+    let created = cli_arms::with_obs(debug, instance, |client| {
+        // The revision parses after the gate: a malformed
+        // revision fails as InvalidInput once credentials
+        // resolve.
+        let revision = crate::obs::RevisionSpec::parse(&args.revision)?;
         ptf::create(
             client,
             &ptf::CreatePtf {

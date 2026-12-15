@@ -136,6 +136,7 @@ pub(crate) struct FakeHttp {
     get_error_statuses: Mutex<HashMap<String, (ErrorKind, u16)>>,
     get_error_sequences: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     get_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
+    get_result_sequences: Mutex<HashMap<String, VecDeque<Result<String, ErrorKind>>>>,
     /// The canned event-stream body for `get_event_stream`.
     event_stream: Mutex<Option<String>>,
     /// Bodies for successive `get_event_stream` opens, in order.
@@ -202,6 +203,7 @@ impl FakeHttp {
             get_error_statuses: Mutex::new(HashMap::new()),
             get_error_sequences: Mutex::new(HashMap::new()),
             get_error_texts: Mutex::new(HashMap::new()),
+            get_result_sequences: Mutex::new(HashMap::new()),
             event_stream: Mutex::new(None),
             event_stream_sequence: Mutex::new(VecDeque::new()),
             event_stream_delay: std::time::Duration::ZERO,
@@ -394,6 +396,27 @@ impl FakeHttp {
             .lock()
             .unwrap()
             .insert(url.to_string(), kinds.iter().copied().collect());
+        self
+    }
+
+    /// Answer the next GETs of `url` with these results, in order —
+    /// a body or an error per read; once the queue is empty the
+    /// plain canned response (if any) answers. Lets a test model
+    /// one URL answering differently at different points in a
+    /// check, where the public and authenticated routes used to
+    /// be separate URLs and now share one.
+    pub(crate) fn with_get_result_sequence(
+        self,
+        url: &str,
+        results: &[Result<&str, ErrorKind>],
+    ) -> Self {
+        self.get_result_sequences.lock().unwrap().insert(
+            url.to_string(),
+            results
+                .iter()
+                .map(|r| r.map(|body| body.to_string()))
+                .collect(),
+        );
         self
     }
 
@@ -833,6 +856,21 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push((url.to_string(), bearer));
+        if let Some(result) = self
+            .get_result_sequences
+            .lock()
+            .unwrap()
+            .get_mut(url)
+            .and_then(|queue| queue.pop_front())
+        {
+            return match result {
+                Ok(body) => Ok(body),
+                Err(kind) => Err(GeectlError::new(
+                    kind,
+                    format!("canned GET error for {url}"),
+                )),
+            };
+        }
         if let Some(kind) = self
             .get_error_sequences
             .lock()

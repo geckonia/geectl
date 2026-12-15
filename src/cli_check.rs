@@ -48,7 +48,7 @@
 //! the build and never committed, so the entry's stem is matched
 //! against the archive's stem instead of a committed file.
 
-use crate::auth::{Credentials, EnvObsAuth};
+use crate::auth::EnvObsAuth;
 use crate::changelog::files::needs_no_source_line;
 use crate::changelog::spec::{parse_spec, resolves_via_obscpio, source_value_matches_expanded};
 use crate::cli_remote::obs_endpoint;
@@ -151,6 +151,9 @@ pub fn run_check(
             let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
             let client = ObsClient::with_base_and_credentials(&http, &base, credentials)?
                 .with_debug(debug.clone());
+            // The same-package refusal runs after the gate: it
+            // fails as InvalidInput once credentials resolve.
+            reject_same_package(&package, &other_package)?;
             install_conflicts(
                 &client,
                 &project,
@@ -171,17 +174,15 @@ pub fn run_check(
                 let credentials = EnvObsAuth::credentials_for_call(&base, instance, &instances)?;
                 let client = ObsClient::with_base_and_credentials(&http, &base, credentials)?
                     .with_debug(debug.clone());
-                let vertical = local_build_for_check(debug, &client)?;
+                let vertical = local_build_for_check(debug, Some(&client))?;
                 source_urls_remote(&client, &vertical, &target, &package)
             }
             None => {
                 // No server call: the directory check reads local
-                // files and downloads in the container, so it needs
-                // no credentials — only a client to build the
-                // vertical from, as the service leaves do.
-                let client = ObsClient::with_base_and_credentials(&http, &base, Credentials::None)?
-                    .with_debug(debug.clone());
-                let vertical = local_build_for_check(debug, &client)?;
+                // files and downloads in the container, so it
+                // builds no client at all — the vertical runs
+                // client-less, as the service leaves do.
+                let vertical = local_build_for_check(debug, None)?;
                 source_urls_dir(&vertical, Path::new(&target))
             }
         },
@@ -254,6 +255,20 @@ fn conflict_message(package: &str, other_package: &str, conflicts: &[InstallConf
     text
 }
 
+/// The same package on both sides always conflicts by design,
+/// so it is rejected before any download — after the gate, so it
+/// fails as InvalidInput once credentials resolve (and as
+/// MissingCredentials without them).
+fn reject_same_package(package: &str, other_package: &str) -> Result<(), GeectlError> {
+    if package == other_package {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("package and other-package are the same package ({package})"),
+        ));
+    }
+    Ok(())
+}
+
 /// Compare the built file lists of two packages: download each
 /// side's RPMs, parse their file lists, and join them.
 fn install_conflicts(
@@ -264,14 +279,7 @@ fn install_conflicts(
     repository: &str,
     arch: &str,
 ) -> Result<(Value, String), GeectlError> {
-    // The same package on both sides always conflicts by design,
-    // so it is rejected before any download.
-    if package == other_package {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!("package and other-package are the same package ({package})"),
-        ));
-    }
+    reject_same_package(package, other_package)?;
     let header = check_header(project, package, other_package, repository, arch);
     let temp = tempfile::tempdir().map_err(|e| {
         GeectlError::new(
@@ -2600,20 +2608,19 @@ mod tests {
         assert_eq!(http.get_calls().len(), 1);
     }
 
-    /// Without credentials the spec reads on the public route: a
-    /// public package stays checkable with no login.
+    /// The spec reads on the authenticated route.
     #[test]
-    fn source_files_without_credentials_reads_the_spec_publicly() {
+    fn source_files_reads_the_spec_on_the_authenticated_route() {
         let http = FakeHttp::new()
             .with_get(
                 "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 &directory_xml(&["foo.spec", "foo-2.0.tar.gz"]),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
                 "Name: foo\nVersion: 2.0\nSource0: https://example.com/foo-2.0.tar.gz\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (payload, _) = source_files(&client, "home:alice", "foo").unwrap();
         assert_eq!(payload["verdict"], "pass");
         // The listing reads as text, the spec through the byte route.
@@ -2621,15 +2628,15 @@ mod tests {
             http.get_calls(),
             vec![(
                 "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
-                false
+                true
             ),]
         );
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec?expand=1&rev=7"
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7"
                     .to_string(),
-                false
+                true
             ),]
         );
     }

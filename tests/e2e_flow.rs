@@ -2477,7 +2477,8 @@ fn e2e_flow_git_checkout_submit_to_factory() {
         .expect("stage the changes file");
     working_copy::commit(
         &mut wc,
-        &client,
+        Some(&client),
+        &base,
         &Config::default(),
         "Update to version 2",
         ServiceSkips::none(),
@@ -2861,7 +2862,7 @@ fn e2e_flow_pool_create_from_template() {
     // And the OBS package's meta carries the scmsync URL the leaf
     // reported — the package is git-backed from creation.
     let meta = obs
-        .package_meta_authenticated(&project, &package)
+        .package_meta(&project, &package)
         .expect("read the created package meta");
     assert_eq!(
         meta.scmsync.as_deref(),
@@ -2979,7 +2980,7 @@ fn e2e_flow_pool_create_wires_backend_fetchable_scmsync_and_syncs() {
     // The OBS package's meta carries the scmsync URL the leaf
     // reported — the package is git-backed from creation.
     let meta = obs
-        .package_meta_authenticated(&project, &package)
+        .package_meta(&project, &package)
         .expect("read the created package meta");
     assert_eq!(
         meta.scmsync.as_deref(),

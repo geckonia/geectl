@@ -12,7 +12,7 @@
 //! server calls, so no credentials resolve there: a half-set
 //! credential env never breaks a local run. The build leaf fetches buildinfo/buildconfig
 //! on a live run, so it resolves the endpoint's credentials; its
-//! dry run touches nothing and resolves none.
+//! dry run resolves them too, and touches nothing.
 //!
 //! Mutations are gated on the global `--live`: without it, each
 //! command prints the plan only (the library dry run) and touches
@@ -38,7 +38,7 @@
 //! coordinates, log path, verdict, exit code, and truncation flag
 //! ride in the JSON payload only (a DOCUMENTED omission).
 
-use crate::auth::{Credentials, EnvObsAuth};
+use crate::auth::EnvObsAuth;
 use crate::config;
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -54,7 +54,7 @@ use crate::table::with_header;
 use crate::validators::ValidatorRegistry;
 use clap::Subcommand;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The `local-build` subcommands. Names are the library operation
 /// names in kebab-case, grouped under the top-level noun.
@@ -348,23 +348,48 @@ fn service_run_precommit_warning(mode: ServiceRunMode) -> Option<&'static str> {
     }
 }
 
-/// Credentials for a call that reads from the server: none when
-/// no credential is configured anywhere, else the call's
-/// credentials — a half-set or malformed set fails fast instead
-/// of resolving to none. The build dry-run arm and the precommit
-/// arm share it: both make server reads (precommit reads the base
-/// revision) but must not gate a credential-less run, which takes
-/// the public route.
-fn credentials_unless_none_configured(
-    obs_url: &str,
-    instance: Option<&str>,
-    instances: &[(String, String)],
-) -> Result<Credentials, GeectlError> {
-    if !EnvObsAuth::obs_has_any_credential(instances)? {
-        Ok(Credentials::None)
-    } else {
-        EnvObsAuth::credentials_for_call(obs_url, instance, instances)
-    }
+/// The `Build` request from the arm's fields, validated after
+/// the client resolves: a bad coordinate (project, repo, arch,
+/// timeout) fails as `InvalidInput` once credentials resolve, and
+/// as `MissingCredentials` without them. The arm reuses it.
+#[allow(clippy::too_many_arguments)]
+fn validated_build_request(
+    directory: &Path,
+    project: &str,
+    repo: &str,
+    arch: &str,
+    flavor: Option<&str>,
+    clean: bool,
+    release: Option<&str>,
+    trust_all_projects: bool,
+    refresh_image: bool,
+    alternative_project: Option<&str>,
+    root: Option<&PathBuf>,
+    noinit: bool,
+    preinstall_image: bool,
+    privileged: bool,
+    keep_rpms: Option<&PathBuf>,
+    prefer_packages: Option<&PathBuf>,
+    timeout_secs: u64,
+    live: bool,
+) -> Result<BuildRequest, GeectlError> {
+    let mut req = BuildRequest::new(directory.to_path_buf(), project, repo, arch);
+    req.flavor = flavor.map(str::to_string);
+    req.clean = clean;
+    req.release = release.map(str::to_string);
+    req.trust_all_projects = trust_all_projects;
+    req.refresh_image = refresh_image;
+    req.alternative_project = alternative_project.map(str::to_string);
+    req.root = root.cloned();
+    req.noinit = noinit;
+    req.preinstall_image = preinstall_image;
+    req.privileged = privileged;
+    req.keep_rpms = keep_rpms.cloned();
+    req.prefer_packages = prefer_packages.cloned();
+    req.timeout_secs = timeout_secs;
+    req.dry_run = !live;
+    validate_build_request(&req)?;
+    Ok(req)
 }
 
 /// Run a `local-build` command, returning the JSON payload and its
@@ -379,47 +404,88 @@ pub fn run_local_build(
     let file_config = config::load_config_at(&path)?;
     let effective = config::effective_config(&file_config)?;
     let obs_url = config::obs_base_url(instance, &file_config)?;
-    // Credentials resolve for the build leaf and the precommit
-    // gate (see `auth::resolve_for_call`): a half-configured,
-    // conflicting, or malformed set fails fast here, in dry-run
-    // too. Only a live build uses them for its own reads (it
-    // fetches buildinfo/buildconfig then); its dry run touches
-    // nothing, so a dry-run build with no credentials for the
-    // alias resolves to none instead of failing the call. The
-    // precommit gate reads the base revision in either mode, so
-    // it resolves them in both — a hidden package takes the
-    // authed route instead of 404ing on the public one. The
-    // service leaves make no server calls and resolve nothing.
-    // With `--instance` the credentials resolve strictly from
-    // the alias's own variables.
-    let resolved = match &command {
-        LocalBuildCommand::Build { .. } if live => {
-            EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?
-        }
-        LocalBuildCommand::Build { .. } => {
-            // A dry-run build fetches nothing: missing credentials
-            // must not gate it. Half-set or malformed still fails
-            // fast — only no credential configured anywhere
-            // resolves to none.
-            credentials_unless_none_configured(&obs_url, instance, &file_config.instances)?
-        }
-        LocalBuildCommand::Precommit { .. } => {
-            credentials_unless_none_configured(&obs_url, instance, &file_config.instances)?
-        }
-        _ => Credentials::None,
-    };
-    let credentials = match &command {
-        LocalBuildCommand::Build { .. } if live => resolved,
-        LocalBuildCommand::Precommit { .. } => resolved,
-        _ => Credentials::None,
-    };
+    // Credentials resolve strictly and eagerly for the leaves
+    // that read from the server (see `auth::resolve_for_call`):
+    // a half-configured, conflicting, or malformed set fails fast
+    // here, in dry-run too, and a missing credential fails closed
+    // before any backend is contacted. A live build uses them for
+    // its own reads (it fetches buildinfo/buildconfig then). The
+    // precommit gate reads the base in either mode, but only for
+    // a recognized checkout whose source carries a spec — and
+    // only once the services have run, since a service can
+    // generate the first spec: the gate's client is resolved
+    // here, before the precommit runs, so a standalone precommit
+    // with no checkout or no spec still resolves credentials.
+    // The service leaves make no server calls, so they never
+    // build a client. With `--instance` the credentials resolve
+    // strictly from the alias's own variables.
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let client = ObsClient::with_base_and_credentials(&http, &obs_url, credentials)?
-        .with_debug(debug.clone());
+    let client = if matches!(
+        &command,
+        LocalBuildCommand::Precommit { .. } | LocalBuildCommand::Build { .. }
+    ) {
+        Some(
+            ObsClient::with_base_and_credentials(
+                &http,
+                &obs_url,
+                EnvObsAuth::credentials_for_call(&obs_url, instance, &file_config.instances)?,
+            )?
+            .with_debug(debug.clone()),
+        )
+    } else {
+        None
+    };
+    // A build's request is built and validated after the client
+    // resolves: a bad coordinate fails as InvalidInput once
+    // credentials resolve. The arm reuses the validated request
+    // below.
+    let build_req = if let LocalBuildCommand::Build {
+        directory,
+        project,
+        repo,
+        arch,
+        flavor,
+        clean,
+        release,
+        trust_all_projects,
+        refresh_image,
+        alternative_project,
+        root,
+        noinit,
+        preinstall_image,
+        privileged,
+        keep_rpms,
+        prefer_packages,
+        timeout_secs,
+    } = &command
+    {
+        Some(validated_build_request(
+            directory,
+            project,
+            repo,
+            arch,
+            flavor.as_deref(),
+            *clean,
+            release.as_deref(),
+            *trust_all_projects,
+            *refresh_image,
+            alternative_project.as_deref(),
+            root.as_ref(),
+            *noinit,
+            *preinstall_image,
+            *privileged,
+            keep_rpms.as_ref(),
+            prefer_packages.as_ref(),
+            *timeout_secs,
+            live,
+        )?)
+    } else {
+        None
+    };
     // The source-vs-base validator registry: the built-ins run
     // on every local-build precommit gate.
     let validators = ValidatorRegistry::new();
-    let vertical = LocalBuild::from_config(&client, &effective.config)?
+    let vertical = LocalBuild::from_config(client.as_ref(), &effective.config)?
         .with_debug(debug.clone())
         .with_validators(Some(&validators));
     match command {
@@ -514,18 +580,15 @@ pub fn run_local_build(
             repo,
             arch,
             flavor,
-            clean,
-            release,
-            trust_all_projects,
-            refresh_image,
             alternative_project,
-            root,
             noinit,
-            preinstall_image,
             privileged,
             keep_rpms,
             prefer_packages,
             timeout_secs,
+            // The rest (clean, release, trust, refresh, root,
+            // preinstall) lives in the pre-validated request above.
+            ..
         } => {
             // One invocation does the whole loop: the run-mode
             // service run fetches the sources, the precommit gate
@@ -549,22 +612,10 @@ pub fn run_local_build(
             // before any service runs or script executes — the
             // pre-steps take no project or arch, so they cannot
             // reject one themselves.
-            let mut build_req = BuildRequest::new(directory.clone(), &project, &repo, &arch);
-            build_req.flavor = flavor.clone();
-            build_req.clean = clean;
-            build_req.release = release.clone();
-            build_req.trust_all_projects = trust_all_projects;
-            build_req.refresh_image = refresh_image;
-            build_req.alternative_project = alternative_project.clone();
-            build_req.root = root.clone();
-            build_req.noinit = noinit;
-            build_req.preinstall_image = preinstall_image;
-            build_req.privileged = privileged;
-            build_req.keep_rpms = keep_rpms.clone();
-            build_req.prefer_packages = prefer_packages.clone();
-            build_req.timeout_secs = timeout_secs;
-            build_req.dry_run = !live;
-            validate_build_request(&build_req)?;
+            // Built and validated after the client resolves, so
+            // a bad coordinate fails as InvalidInput once
+            // credentials resolve.
+            let build_req = build_req.expect("Build arm builds its request above");
             // First live build installs the daily cleanup schedule,
             // so nobody has to remember `periodic-install`. Best
             // effort only: a missing scheduler never fails the
@@ -1342,6 +1393,7 @@ fn render_build_log(log: &BuildLog) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Credentials;
     use crate::cli::{Cli, Command};
     use crate::local_build::{
         BuildLog, BuildRecord, CacheStats, CheckSummary, EnginePlan, EvictedItem, EvictionReport,
@@ -2332,13 +2384,15 @@ mod tests {
     }
 
     #[test]
-    fn precommit_credentials_resolve_when_configured_and_none_when_absent() {
+    fn precommit_credentials_resolve_when_configured_and_refuse_at_construction_when_absent() {
         // The precommit gate reads the base revision, so it needs
         // the call's credentials when any are configured — a hidden
         // package takes the authed route, not the public one — and
-        // resolves to none when nothing is configured anywhere, so
-        // a credential-less precommit still takes the public route.
-        use crate::obs::test_support::{RestoreVar, OBS_ENV_LOCK};
+        // when nothing is configured anywhere the resolution
+        // returns no credentials, which the client construction
+        // refuses with MissingCredentials before any backend is
+        // contacted.
+        use crate::obs::test_support::{FakeHttp, RestoreVar, OBS_ENV_LOCK};
         let _lock = OBS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _plain_user = RestoreVar::remove("GEECTL_OBS_USERNAME");
         let _plain_pass = RestoreVar::remove("GEECTL_OBS_PASSWORD");
@@ -2346,14 +2400,18 @@ mod tests {
         let _plain_key = RestoreVar::remove("GEECTL_OBS_APIKEY");
         let _plain_key_file = RestoreVar::remove("GEECTL_OBS_APIKEY_FILE");
         let instances: Vec<(String, String)> = vec![];
-        assert!(matches!(
-            credentials_unless_none_configured("https://api.opensuse.org", None, &instances)
-                .unwrap(),
-            Credentials::None
-        ));
+        let creds =
+            EnvObsAuth::credentials_for_call("https://api.opensuse.org", None, &instances).unwrap();
+        assert!(matches!(creds, Credentials::None));
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, creds)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         let _plain_user = RestoreVar::set("GEECTL_OBS_USERNAME", "alice");
         let _plain_pass = RestoreVar::set("GEECTL_OBS_PASSWORD", "secret");
-        match credentials_unless_none_configured("https://api.opensuse.org", None, &instances)
+        match EnvObsAuth::credentials_for_call("https://api.opensuse.org", None, &instances)
             .unwrap()
         {
             Credentials::Basic { .. } => {}

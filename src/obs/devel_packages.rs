@@ -148,13 +148,11 @@ impl<'a> ObsClient<'a> {
     }
 
     /// Whether `project`/`package` is git-backed, or None when
-    /// the status cannot be determined: without credentials the
-    /// meta read is public, and a package the caller cannot see
-    /// answers NotFound — which proves nothing, since the package
-    /// may be git-backed behind the hidden meta. With credentials
-    /// the authenticated read answers for this caller, so a
-    /// NotFound there reads as not git-backed. Any other failed
-    /// read is an error, never None. Callers that refuse on
+    /// the status cannot be determined: the meta read is
+    /// authenticated and fails closed without credentials, so a
+    /// NotFound here means the authenticated caller cannot see
+    /// the package — which reads as not git-backed. Any other
+    /// failed read is an error, never None. Callers that refuse on
     /// git-backed must treat None as unknown and fail closed.
     pub fn package_git_backed_or_unknown(
         &self,
@@ -169,14 +167,11 @@ impl<'a> ObsClient<'a> {
                 ));
             }
         }
-        let authed = self.has_auth();
-        let meta = match if authed {
-            self.package_meta_authenticated(project, package)
-        } else {
-            self.package_meta(project, package)
-        } {
+        // The meta read is authenticated and fails closed without
+        // credentials, so a NotFound here always means the
+        // authenticated caller cannot see the package.
+        let meta = match self.package_meta(project, package) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound && !authed => return Ok(None),
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Some(false)),
             Err(err) => return Err(err),
         };
@@ -255,7 +250,7 @@ mod tests {
             DEVEL_PACKAGES_URL,
             "hwdata devel:openSUSE:Factory\ncppi devel:openSUSE:Factory\n",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client.devel_packages_lookup("hwdata").unwrap(),
             Some(("devel:openSUSE:Factory".to_string(), "hwdata".to_string()))
@@ -265,21 +260,21 @@ mod tests {
     #[test]
     fn devel_packages_lookup_miss_is_none() {
         let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(client.devel_packages_lookup("missing").unwrap(), None);
     }
 
     #[test]
     fn devel_packages_lookup_one_field_line_is_none() {
         let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "foo\n");
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(client.devel_packages_lookup("foo").unwrap(), None);
     }
 
     #[test]
     fn devel_packages_lookup_rejects_an_invalid_name_without_http() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.devel_packages_lookup("foo/bar").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
@@ -314,14 +309,14 @@ mod tests {
         // usable url and revision.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/devel:openSUSE:Factory/hwdata/_meta",
+                "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
                 "<package name=\"hwdata\" project=\"devel:openSUSE:Factory\"></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/devel:openSUSE:Factory/hwdata/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_scmsync.obsinfo",
                 "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/openSUSE/hwdata\nrevision: main\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .package_git_backed_or_unknown("devel:openSUSE:Factory", "hwdata")
@@ -336,14 +331,14 @@ mod tests {
         // git-backed.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/devel:openSUSE:Factory/hwdata/_meta",
+                "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
                 "<package name=\"hwdata\" project=\"devel:openSUSE:Factory\"></package>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/devel:openSUSE:Factory/hwdata/_scmsync.obsinfo",
+                "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_scmsync.obsinfo",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .package_git_backed_or_unknown("devel:openSUSE:Factory", "hwdata")
@@ -351,26 +346,6 @@ mod tests {
             Some(false)
         );
     }
-
-    #[test]
-    fn package_git_backed_or_unknown_is_none_without_credentials_on_not_found() {
-        // Without credentials the meta read is public: a package
-        // the caller cannot see answers NotFound, which proves
-        // nothing — the package may be git-backed behind the
-        // hidden meta.
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/devel:openSUSE:Factory/hwdata/_meta",
-            ErrorKind::NotFound,
-        );
-        let client = ObsClient::new(&http);
-        assert_eq!(
-            client
-                .package_git_backed_or_unknown("devel:openSUSE:Factory", "hwdata")
-                .unwrap(),
-            None
-        );
-    }
-
     #[test]
     fn package_git_backed_or_unknown_is_false_with_credentials_on_not_found() {
         // With credentials the authenticated read answers for
@@ -391,7 +366,7 @@ mod tests {
     #[test]
     fn package_git_backed_or_unknown_rejects_an_invalid_name_without_http() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .package_git_backed_or_unknown("devel:openSUSE:Factory", "foo/bar")
             .unwrap_err();
@@ -405,7 +380,12 @@ mod tests {
         // instance reads an empty index and performs no fetch —
         // the file would answer with another system's mappings.
         let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
-        let client = ObsClient::with_base(&http, "https://api.example.com").unwrap();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.com",
+            basic_credentials(),
+        )
+        .unwrap();
         assert!(client.devel_packages_index().unwrap().is_empty());
         assert!(http.get_calls().is_empty());
         assert_eq!(client.devel_packages_lookup("hwdata").unwrap(), None);
@@ -417,7 +397,12 @@ mod tests {
         // A trailing slash is stripped at construction, so the
         // real base still reads the index.
         let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
-        let client = ObsClient::with_base(&http, "https://api.opensuse.org/").unwrap();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org/",
+            basic_credentials(),
+        )
+        .unwrap();
         let index = client.devel_packages_index().unwrap();
         assert_eq!(index.len(), 1);
         assert_eq!(
@@ -432,7 +417,12 @@ mod tests {
         // The default https port does not change which instance the
         // base names, so the real base still reads the index.
         let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
-        let client = ObsClient::with_base(&http, "https://api.opensuse.org:443").unwrap();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org:443",
+            basic_credentials(),
+        )
+        .unwrap();
         let index = client.devel_packages_index().unwrap();
         assert_eq!(index.len(), 1);
         assert_eq!(http.get_calls().len(), 1);
@@ -443,7 +433,12 @@ mod tests {
         // Host case does not change which instance the base names,
         // so the real base still reads the index.
         let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
-        let client = ObsClient::with_base(&http, "https://API.OPENSUSE.ORG").unwrap();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://API.OPENSUSE.ORG",
+            basic_credentials(),
+        )
+        .unwrap();
         let index = client.devel_packages_index().unwrap();
         assert_eq!(index.len(), 1);
         assert_eq!(http.get_calls().len(), 1);
@@ -454,7 +449,12 @@ mod tests {
         // A foreign host stays foreign with the default port on it:
         // the port strip must not promote another instance.
         let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
-        let client = ObsClient::with_base(&http, "https://api.example.com:443").unwrap();
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.com:443",
+            basic_credentials(),
+        )
+        .unwrap();
         assert!(client.devel_packages_index().unwrap().is_empty());
         assert!(http.get_calls().is_empty());
     }
@@ -464,7 +464,7 @@ mod tests {
         // One client shares one fetch across its consultations:
         // a second index read and a lookup reuse the memo.
         let http = FakeHttp::new().with_get(DEVEL_PACKAGES_URL, "hwdata devel:openSUSE:Factory\n");
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let first = client.devel_packages_index().unwrap();
         let second = client.devel_packages_index().unwrap();
         // One fetch, one parsed index: both reads share the

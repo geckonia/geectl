@@ -432,7 +432,12 @@ const ALIAS_TOKEN: &str = "alias-token-foo";
 /// parse from the invocation's stdout. Returns the checkout path,
 /// the server, and the number of auth records the setup itself
 /// made, so the caller skips them with `skip(seen)`.
-fn checkout_pr_as_alias(dir: &TempDir, plain_token: bool) -> (PathBuf, PrOriginServer, usize) {
+fn checkout_pr_as_alias(
+    dir: &TempDir,
+    plain_token: bool,
+    obs_url: &str,
+    obs_creds: bool,
+) -> (PathBuf, PrOriginServer, usize) {
     let home = dir.0.join("home");
     let work = dir.0.join("work");
     fs::create_dir_all(home.join("geectl")).expect("create config dir");
@@ -442,7 +447,7 @@ fn checkout_pr_as_alias(dir: &TempDir, plain_token: bool) -> (PathBuf, PrOriginS
     // associated with.
     fs::write(
         home.join("geectl").join("config.toml"),
-        "[instances]\nfoo = \"https://api.example.org\"\n",
+        format!("[instances]\nfoo = \"{obs_url}\"\n"),
     )
     .expect("write config");
     let origin = git_pr_origin(&dir.0);
@@ -458,8 +463,12 @@ fn checkout_pr_as_alias(dir: &TempDir, plain_token: bool) -> (PathBuf, PrOriginS
     if plain_token {
         cmd.env("GEECTL_GITEA_TOKEN", "plain-token");
     }
+    cmd.env("GEECTL_GITEA_TOKEN_FOO", ALIAS_TOKEN);
+    if obs_creds {
+        cmd.env("GEECTL_OBS_USERNAME_FOO", "alice")
+            .env("GEECTL_OBS_PASSWORD_FOO", "secret");
+    }
     let out = cmd
-        .env("GEECTL_GITEA_TOKEN_FOO", ALIAS_TOKEN)
         .current_dir(&work)
         .args([
             "--live",
@@ -492,7 +501,7 @@ fn checkout_pr_as_alias(dir: &TempDir, plain_token: bool) -> (PathBuf, PrOriginS
 #[test]
 fn checkout_pr_with_instance_authenticates_the_clone_as_the_alias() {
     let dir = TempDir::new();
-    let (checkout, server, _) = checkout_pr_as_alias(&dir, false);
+    let (checkout, server, _) = checkout_pr_as_alias(&dir, false, "https://api.example.org", true);
     // The head branch, not the shared `main` tip: `feature.txt`
     // exists only on it.
     assert_eq!(
@@ -605,9 +614,60 @@ fn checkout_with_instance_proceeds_without_the_alias_token() {
 /// flagged alias, and the plain token set alongside it is never
 /// borrowed — a fetch with the plain token — or with none — would be 401d by the server.
 #[test]
+fn checkout_pr_with_trailing_slash_instance_url_records_the_canonical_base() {
+    // A Gitea-only setup: no OBS credentials, and the instance URL
+    // carries a trailing slash. The checkout records the canonical
+    // base, so a later operation on the checkout does not refuse
+    // on the apiurl.
+    let dir = TempDir::new();
+    let (checkout, server, _) =
+        checkout_pr_as_alias(&dir, false, "https://api.example.org/", false);
+    let apiurl = Command::new("git")
+        .args(["config", "--get", "geectl.apiurl"])
+        .current_dir(&checkout)
+        .output()
+        .expect("read geectl.apiurl");
+    assert!(
+        apiurl.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apiurl.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&apiurl.stdout).trim(),
+        "https://api.example.org"
+    );
+    // A push dry-run in the checkout passes the instance check
+    // against the recorded base: a record carrying the slash
+    // would refuse here.
+    let home = dir.0.join("home");
+    let out = geectl_isolated(&home)
+        .env(
+            "GEECTL_GITEA_URL",
+            format!("http://127.0.0.1:{}", server.port),
+        )
+        .env("GEECTL_GITEA_TOKEN_FOO", ALIAS_TOKEN)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "push"])
+        .output()
+        .expect("run geectl");
+    assert!(
+        out.status.success(),
+        "push dry-run failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("would push"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
 fn update_with_instance_authenticates_the_fetch_as_the_alias() {
     let dir = TempDir::new();
-    let (checkout, server, seen) = checkout_pr_as_alias(&dir, true);
+    let (checkout, server, seen) =
+        checkout_pr_as_alias(&dir, true, "https://api.example.org", true);
     let home = dir.0.join("home");
     let base = format!("http://127.0.0.1:{}", server.port);
 
@@ -627,6 +687,8 @@ fn update_with_instance_authenticates_the_fetch_as_the_alias() {
         .env("GEECTL_GITEA_URL", &base)
         .env("GEECTL_GITEA_TOKEN", "plain-token")
         .env("GEECTL_GITEA_TOKEN_FOO", ALIAS_TOKEN)
+        .env("GEECTL_OBS_USERNAME_FOO", "alice")
+        .env("GEECTL_OBS_PASSWORD_FOO", "secret")
         .current_dir(&checkout)
         .args(["--live", "--instance", "foo", "update"])
         .output()
@@ -671,7 +733,8 @@ fn update_with_instance_authenticates_the_fetch_as_the_alias() {
 #[test]
 fn commit_with_instance_authenticates_the_push_as_the_alias() {
     let dir = TempDir::new();
-    let (checkout, server, seen) = checkout_pr_as_alias(&dir, true);
+    let (checkout, server, seen) =
+        checkout_pr_as_alias(&dir, true, "https://api.example.org", true);
     let home = dir.0.join("home");
     let base = format!("http://127.0.0.1:{}", server.port);
 
