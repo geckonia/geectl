@@ -4149,8 +4149,8 @@ impl<'a> SrFiling<'a> {
         // refuse, so the Gitea merge preflight - which runs the
         // forward in dry-run - catches the refusal before the
         // irreversible merge. The live call below runs before the
-        // filing POST, after the earlier refusals, so a live filing
-        // refused elsewhere never pays for the spec reads. A dry-run
+        // filing POST, after the earlier refusals, so the dependency
+        // check is skipped when an earlier check refuses. A dry-run
         // without credentials never reaches this call for a
         // Factory target: the target check above already fails
         // closed without them, live and dry-run alike - and a
@@ -4342,9 +4342,9 @@ impl<'a> SrFiling<'a> {
         // not in Factory yet: refuse the filing until the dep lands
         // (or the filer names it allowed), so the submit never
         // commits to an update Factory cannot install. It runs
-        // before the filing POST, after the earlier refusals:
-        // a filing refused elsewhere never pays for the spec reads.
-        // Factory targets only — a filing elsewhere is never
+        // before the filing POST, after the earlier refusals, so
+        // the dependency check is skipped when an earlier check
+        // refuses. Factory targets only — a filing elsewhere is never
         // refused for a dep correctly absent from Factory. The
         // dry-run path runs the same check before the dry-run
         // branch, so a dry-run plan refuses instead of printing
