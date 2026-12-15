@@ -1,5 +1,9 @@
 # Architecture
 
+The [functional requirements](functional-requirements.md) map agent outcomes to
+operations and tests. The [design matrices](axiomatic-design.md) map those
+requirements to implementation decisions and identify coupled parameters.
+
 ## Crate shape: lib + bins
 
 geectl is one crate with a library and two binaries:
