@@ -4832,17 +4832,19 @@ mod tests {
                 .expect("shutdown write");
         }
         let mut read = Vec::new();
-        {
+        // Defer checking the read: an I/O failure must not
+        // panic before teardown, or the server runs until
+        // its idle timer fires.
+        let read_result = {
             use std::io::Read;
-            client
-                .read_to_end(&mut read)
-                .expect("read until the server closes");
-        }
+            client.read_to_end(&mut read)
+        };
         // Stop and join before asserting: a failing assertion
         // must not leave the server running until its idle
         // timer fires.
         shutdown.store(true, Ordering::SeqCst);
         server.join().expect("server thread");
+        read_result.expect("read until the server closes");
         // The server closed without answering: no scripted
         // response bytes arrived.
         assert!(read.is_empty(), "a partial request gets no response");
