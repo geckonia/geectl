@@ -6256,11 +6256,7 @@ mod tests {
     /// body) or stopped early on timeout, EOF or a read error.
     /// Only the retry fixture (`serve_attempt_responses`, via
     /// `is_complete_get`) requires `Complete`: a partial read
-    /// is not a request to probe or answer there. The other
-    /// fixtures answer on whatever bytes arrived — `serve_once`
-    /// responds after `into_bytes()` even for a partial read —
-    /// and record the bytes verbatim, so a partial read fails
-    /// the test on the recorded value instead of passing it.
+    /// is not a request to probe or answer there.
     enum RequestRead {
         /// Headers plus any declared body, all read.
         Complete(Vec<u8>),
