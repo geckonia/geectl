@@ -3166,34 +3166,36 @@ impl<'a> ObsClient<'a> {
     /// only when the full 500 ms delay still fits inside the
     /// budget, and the deadline is re-checked on wake, so no PUT
     /// starts past the deadline. Either way the original
-    /// not-found is returned.
+    /// not-found is returned. The decision is the shared
+    /// [`crate::obs::client::admit_retry_delay`], read on the
+    /// client's retry clock, so the wake path is deterministic in
+    /// tests.
     fn put_with_registration_retry(
         &self,
         url: &str,
         body: &str,
         budget: std::time::Duration,
     ) -> Result<String, GeectlError> {
-        let deadline = std::time::Instant::now() + budget;
+        let deadline = self.retry_clock.now() + budget;
         let delay = std::time::Duration::from_millis(500);
         let mut probe = 0;
         loop {
             match self.http.put(url, body, &self.credentials) {
                 Ok(body) => return Ok(body),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
-                    // Retry admission: only sleep when the full
-                    // delay still fits inside the budget, so the
-                    // next PUT cannot start past the deadline, and
-                    // re-check the deadline on wake, so a delayed
-                    // wake cannot start one past it either. Either
-                    // refusal returns the original not-found.
-                    let fits = deadline
-                        .checked_duration_since(std::time::Instant::now())
-                        .is_some_and(|remaining| remaining > delay);
-                    if !fits {
-                        return Err(err);
-                    }
-                    std::thread::sleep(delay);
-                    if std::time::Instant::now() >= deadline {
+                    // Retry admission is the shared
+                    // [`crate::obs::client::admit_retry_delay`]
+                    // decision: only sleep when the full delay still
+                    // fits inside the budget, so the next PUT cannot
+                    // start past the deadline, and re-check the
+                    // deadline on wake, so a delayed wake cannot
+                    // start one past it either. Either refusal
+                    // returns the original not-found.
+                    if !crate::obs::client::admit_retry_delay(
+                        self.retry_clock.as_ref(),
+                        deadline,
+                        delay,
+                    ) {
                         return Err(err);
                     }
                     probe += 1;
@@ -7706,7 +7708,8 @@ mod tests {
     use crate::debug::Debug;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{
-        basic_credentials, run_test_in_subprocess, search_without_states, FakeHttp,
+        basic_credentials, run_test_in_subprocess, search_without_states, ControllableRetryClock,
+        FakeHttp,
     };
     use crate::obs::TokenOperation;
 
@@ -12631,6 +12634,84 @@ mod tests {
         assert_eq!(http.put_calls().len(), 2);
     }
 
+    #[test]
+    fn create_package_registration_retry_waking_past_deadline_returns_original_error_without_reissue(
+    ) {
+        // An admitted 500 ms delay that wakes at or past the deadline
+        // must keep the original not-found, send no second PUT, and
+        // emit no probe line: the probe is emitted only after the
+        // wake check passes. The controllable clock sleeps 500 ms
+        // plus a 1 ms overshoot, so the admitted delay wakes exactly
+        // at the 501 ms deadline — the shape the real clock reaches
+        // only via OS sleep overshoot. No real time passes.
+        let (debug, lines) = Debug::captured(true, false);
+        let http = FakeHttp::new().with_put_error_sequence(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &[
+                ErrorKind::NotFound,
+                ErrorKind::NotFound,
+                ErrorKind::NotFound,
+            ],
+        );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(
+            std::time::Duration::from_millis(1),
+        ));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_debug(debug)
+            .with_retry_clock(clock.clone());
+        let err = client
+            .put_with_registration_retry(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\" />",
+                std::time::Duration::from_millis(501),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(http.put_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_millis(500));
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_package_registration_retry_waking_before_deadline_reissues_then_refuses() {
+        // The same admitted 500 ms delay with a clock that sleeps
+        // exactly 500 ms wakes strictly inside the 501 ms budget, so
+        // the retry emits the probe and re-issues — and the second
+        // not-found then refuses, because only 1 ms of budget is
+        // left. The pair pins both wake outcomes: past the deadline
+        // the original error returns with no second PUT, before it
+        // the retry re-issues once.
+        let (debug, lines) = Debug::captured(true, false);
+        let http = FakeHttp::new().with_put_error_sequence(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            &[
+                ErrorKind::NotFound,
+                ErrorKind::NotFound,
+                ErrorKind::NotFound,
+            ],
+        );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_debug(debug)
+            .with_retry_clock(clock.clone());
+        let err = client
+            .put_with_registration_retry(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\" />",
+                std::time::Duration::from_millis(501),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(http.put_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_millis(500));
+        let got: Vec<String> = lines.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            ["retry: create_package registration probe 1/501ms: still not found".to_string()]
+        );
+    }
     #[test]
     fn create_package_does_not_retry_other_errors() {
         // Only a not-found retries: a server error fails fast on

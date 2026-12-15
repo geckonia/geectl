@@ -5095,7 +5095,8 @@ impl<'a> ObsClient<'a> {
     /// read-back can lead to another POST only if the budget
     /// check passes. The 500 ms delay must fit strictly inside the
     /// remaining budget, and the deadline is checked again on wake.
-    /// The delay reads and sleeps on the client's retry clock
+    /// The delay is admitted by the shared [`super::client::admit_retry_delay`]
+    /// decision, which reads and sleeps on the client's retry clock
     /// ([`super::client::RetryClock`]): production uses the system clock, and a
     /// test injects a controllable one so the wake check is
     /// deterministic instead of depending on OS sleep overshoot.
@@ -5219,11 +5220,11 @@ impl<'a> ObsClient<'a> {
                         }
                     };
                     let delay = std::time::Duration::from_millis(500);
-                    if deadline.saturating_duration_since(self.retry_clock.now()) <= delay {
-                        return Err(err);
-                    }
-                    self.retry_clock.sleep(delay);
-                    if self.retry_clock.now() >= deadline {
+                    if !crate::obs::client::admit_retry_delay(
+                        self.retry_clock.as_ref(),
+                        deadline,
+                        delay,
+                    ) {
                         return Err(err);
                     }
                     self.debug.emit(&decision);

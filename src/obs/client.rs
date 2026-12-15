@@ -71,6 +71,29 @@ impl RetryClock for SystemRetryClock {
         std::thread::sleep(duration)
     }
 }
+/// The shared deadline-bounded retry decision, used by every retry
+/// that admits a fixed delay against a budget: admit the delay only
+/// when it fits strictly inside the remaining budget, sleep on the
+/// clock, then re-check the deadline on wake. True means the caller
+/// may re-issue; false means the retry is refused — before the sleep
+/// or on a wake at or past the deadline — and the caller returns the
+/// original error. One decision, tested once, so no loop can drift
+/// from it.
+pub(crate) fn admit_retry_delay(
+    clock: &dyn RetryClock,
+    deadline: std::time::Instant,
+    delay: std::time::Duration,
+) -> bool {
+    if deadline
+        .checked_duration_since(clock.now())
+        .is_some_and(|remaining| remaining > delay)
+    {
+        clock.sleep(delay);
+        clock.now() < deadline
+    } else {
+        false
+    }
+}
 
 impl<'a> ObsClient<'a> {
     /// A client with OBS credentials. Accepts `Credentials::Basic`
