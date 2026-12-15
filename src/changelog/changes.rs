@@ -305,18 +305,43 @@ pub struct ChangesFile {
 /// Parse a `.changes` file. A file with no separators has no entries;
 /// the whole content is then a preamble validation flags.
 pub fn parse_changes(text: &str) -> ChangesFile {
-    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let entries = parse_entries(&lines);
+    ChangesFile {
+        starts_with_separator: entries.first().is_some_and(|e| e.separator_line == 1),
+        lines,
+        entries,
+    }
+}
+
+// Validation retains the snapshot, so its line index can borrow the text.
+#[derive(Default)]
+pub(crate) struct ParsedChanges<'a> {
+    pub(crate) lines: Vec<&'a str>,
+    pub(crate) entries: Vec<Entry>,
+}
+
+pub(crate) fn parse_borrowed(text: &str) -> ParsedChanges<'_> {
+    let lines: Vec<_> = text.lines().collect();
+    let entries = parse_entries(&lines);
+    ParsedChanges { lines, entries }
+}
+
+fn parse_entries(lines: &[impl AsRef<str>]) -> Vec<Entry> {
     let seps: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter(|(_, line)| is_separator(line))
+        .filter(|(_, line)| is_separator(line.as_ref()))
         .map(|(i, _)| i)
         .collect();
-    let starts_with_separator = seps.first() == Some(&0);
     let mut entries = Vec::new();
     for (k, &sep) in seps.iter().enumerate() {
         let header_idx = sep + 1;
-        let header_raw = lines.get(header_idx).cloned().unwrap_or_default();
+        let header_raw = lines
+            .get(header_idx)
+            .map(AsRef::as_ref)
+            .unwrap_or_default()
+            .to_owned();
         let header = parse_header(&header_raw);
         let body_start = header_idx + 1;
         let body_end = seps.get(k + 1).copied().unwrap_or(lines.len());
@@ -326,7 +351,7 @@ pub fn parse_changes(text: &str) -> ChangesFile {
             .unwrap_or_default()
             .iter()
             .enumerate()
-            .map(|(off, line)| (body_start + off + 1, line.clone()))
+            .map(|(off, line)| (body_start + off + 1, line.as_ref().to_owned()))
             .collect();
         let end_line = body_end;
         entries.push(Entry {
@@ -338,27 +363,23 @@ pub fn parse_changes(text: &str) -> ChangesFile {
             end_line,
         });
     }
-    ChangesFile {
-        lines,
-        entries,
-        starts_with_separator,
-    }
+    entries
 }
 
 pub(crate) fn same_entry(
-    local: &ChangesFile,
+    local: &ParsedChanges<'_>,
     entry: &Entry,
-    target: &ChangesFile,
+    target: &ParsedChanges<'_>,
     other: &Entry,
     last: bool,
 ) -> bool {
-    if local.lines[entry.separator_line - 1..entry.end_line]
-        == target.lines[other.separator_line - 1..other.end_line]
-    {
+    let a = &local.lines[entry.separator_line - 1..entry.end_line];
+    let b = &target.lines[other.separator_line - 1..other.end_line];
+    if a == b {
         return true;
     }
-    let a = normalize_changes_content(entry.raw(&local.lines).as_bytes());
-    let b = normalize_changes_content(other.raw(&target.lines).as_bytes());
+    let a = normalize_changes_content(a.join("\n").as_bytes());
+    let b = normalize_changes_content(b.join("\n").as_bytes());
     // Only the final entry carries the blank lines dropped by generate --write.
     if last {
         a.trim_end_matches('\n') == b.trim_end_matches('\n')
@@ -376,12 +397,15 @@ pub(crate) fn same_entry(
 /// is `(separator_line, end_line)`, inclusive, covering the entry's
 /// separator, header, and body.
 pub(crate) fn added_entry_spans(new_text: &str, old_text: Option<&str>) -> Vec<(usize, usize)> {
-    let staged = parse_changes(new_text);
-    let base = old_text.map(parse_changes).unwrap_or_default();
+    let staged = parse_borrowed(new_text);
+    let base = old_text.map(parse_borrowed).unwrap_or_default();
     added_parsed_spans(&staged, &base)
 }
 
-pub(crate) fn added_parsed_spans(staged: &ChangesFile, base: &ChangesFile) -> Vec<(usize, usize)> {
+pub(crate) fn added_parsed_spans(
+    staged: &ParsedChanges<'_>,
+    base: &ParsedChanges<'_>,
+) -> Vec<(usize, usize)> {
     let mut matched = 0;
     while matched < staged.entries.len() && matched < base.entries.len() {
         let staged_entry = &staged.entries[staged.entries.len() - 1 - matched];
@@ -600,6 +624,14 @@ mod tests {
         ] {
             assert_eq!(weekday_abbr(weekday), name);
         }
+    }
+
+    #[test]
+    fn added_spans_match_a_crlf_suffix_with_adjacent_separators() {
+        let sep = "-".repeat(67);
+        let old = format!("{sep}\n{sep}\nheader\n\n- café\n{sep}\n");
+        let staged = format!("{sep}\nnew\n\n- added\n{old}").replace('\n', "\r\n");
+        assert_eq!(added_entry_spans(&staged, Some(&old)), vec![(1, 4)]);
     }
 
     #[test]
