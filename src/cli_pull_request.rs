@@ -5600,6 +5600,62 @@ mod tests {
         );
     }
 
+    /// Find the `git` binary on PATH, before any shim is installed:
+    /// `command -v` is a shell builtin and `sh` is not available on
+    /// Windows, so scan PATH directly. The first `git` (or `git.exe`)
+    /// found wins.
+    fn find_real_git() -> std::path::PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            for name in ["git", "git.exe"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!("git must be on PATH");
+    }
+
+    /// Install a logging `git` shim on PATH: every invocation appends
+    /// its argv to `log` and then delegates to the real git. The real
+    /// git reaches the shim through the `REAL_GIT` environment
+    /// variable (quoted in the shim, never interpolated into it), and
+    /// the log through `GIT_CALL_LOG`. A shell script on unix, a batch
+    /// file on Windows — a `git` script is not executable there, and
+    /// `Command::new("git")` resolves `git.bat` via PATHEXT.
+    fn install_git_call_shim(shim_dir: &std::path::Path, log: &std::path::Path) {
+        let real_git = find_real_git();
+        std::env::set_var("GIT_CALL_LOG", log);
+        std::env::set_var("REAL_GIT", &real_git);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let shim = shim_dir.join("git");
+            std::fs::write(
+                &shim,
+                "#!/bin/sh\necho \"$@\" >> \"$GIT_CALL_LOG\"\nexec \"$REAL_GIT\" \"$@\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let shim = shim_dir.join("git.bat");
+            std::fs::write(
+                &shim,
+                "@echo off\r\necho %* >> \"%GIT_CALL_LOG%\"\r\n\"%REAL_GIT%\" %*\r\n",
+            )
+            .unwrap();
+        }
+        #[cfg(not(any(unix, windows)))]
+        panic!("git call shim is not supported on this platform");
+        let mut paths: Vec<std::path::PathBuf> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        paths.insert(0, shim_dir.to_path_buf());
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+    }
+
     #[test]
     fn cleanup_with_gitea_refuses_a_handle_without_provenance_under_git_trace() {
         run_test_in_subprocess(
@@ -5618,7 +5674,6 @@ mod tests {
         if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
             return;
         }
-        use std::os::unix::fs::PermissionsExt as _;
         let (_dir, wc) = git_parts_checkout(None);
         let reference = cleanup_gitea_reference();
         let root = wc.root.clone();
@@ -5657,28 +5712,7 @@ mod tests {
         let shim_dir = tempfile::tempdir().unwrap();
         let log = shim_dir.path().join("git-calls.log");
         std::fs::write(&log, "").unwrap();
-        let real_git = String::from_utf8(
-            std::process::Command::new("sh")
-                .args(["-c", "command -v git"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap();
-        let real_git = real_git.trim().to_string();
-        let shim = shim_dir.path().join("git");
-        std::fs::write(
-            &shim,
-            format!("#!/bin/sh\necho \"$@\" >> \"$GIT_CALL_LOG\"\nexec {real_git} \"$@\"\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::env::set_var("GIT_CALL_LOG", &log);
-        let old_path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var(
-            "PATH",
-            format!("{}:{old_path}", shim_dir.path().to_string_lossy()),
-        );
+        install_git_call_shim(shim_dir.path(), &log);
         let provenance = working_copy::submitted_pull_request_provenance(&root)
             .unwrap()
             .unwrap();

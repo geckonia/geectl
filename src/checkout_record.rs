@@ -429,7 +429,10 @@ pub(crate) fn root_message(dir: &Path, root: &str) -> Result<String, GeectlError
 /// as `git_config_get`. `--get-regexp` succeeds when any key
 /// matches, so a missing key is simply absent from the map,
 /// never a Git error — even when the invocation writes trace
-/// output to stderr.
+/// output to stderr. That holds only when at least one key
+/// matches: with no `geectl.*` key at all, `--get-regexp` exits 1,
+/// and under trace output the reader returns a Git error for the
+/// empty repo, the same rule as `git_config_get`.
 fn git_config_read_all(
     dir: &Path,
 ) -> Result<std::collections::HashMap<String, String>, GeectlError> {
