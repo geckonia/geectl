@@ -22,9 +22,11 @@
 //! Git runs through the `git` binary, argv-only, never through a
 //! shell. The binary is the reference rebase implementation; a
 //! native git binding would add a C build to geectl and to every
-//! consumer that pins it as a library. Synthesized commits use the
-//! repo-local identity `geectl` / `geectl@localhost`, never a real
-//! person's identity.
+//! consumer that pins it as a library. Synthesized commits carry
+//! the identity `geectl` / `geectl@localhost` per-invocation
+//! (`-c user.name=... -c user.email=...`), never a real person's
+//! identity — and never written into the checkout's config, so a
+//! later real commit in the checkout cannot inherit it.
 
 use crate::auth::{alias_for_url, same_api_url};
 use crate::branch_marker::validate_git_branch_name_for_clone;
@@ -1396,9 +1398,13 @@ pub(crate) fn token_env<'a>(
     ]
 }
 
-/// The synthesized repo-local identity (see [`write_record`]):
-/// never a real person's identity, so a local value equal to it
-/// reads as unset.
+/// The synthesized identity for geectl's machine-generated
+/// commits: never a real person's identity, so a local value
+/// equal to it reads as unset. It is passed per-invocation
+/// (`-c user.name=... -c user.email=...`, see [`git_synth`]),
+/// never written into a repo config — a checkout created before
+/// this may still carry it locally, and [`git_identity`] treats
+/// that pair as unset.
 const SYNTH_NAME: &str = "geectl";
 const SYNTH_EMAIL: &str = "geectl@localhost";
 
@@ -1441,22 +1447,91 @@ pub(crate) fn git_identity(dir: &Path) -> Result<Option<Identity>, GeectlError> 
 }
 
 /// The effective commit identity for `dir`: the resolved git
-/// identity when one is configured, else the synthesized pair
-/// written into the repo-local config — the same pair the
-/// working copy uses for synthesized commits, so a fresh repo
-/// with no identity anywhere still commits. Only the fallback
-/// writes config, and only repo-locally: a configured identity
-/// is never overwritten.
-pub(crate) fn ensure_commit_identity(dir: &Path) -> Result<Identity, GeectlError> {
-    if let Some(identity) = git_identity(dir)? {
-        return Ok(identity);
-    }
-    git(dir, "config", &["user.name", SYNTH_NAME], &[])?;
-    git(dir, "config", &["user.email", SYNTH_EMAIL], &[])?;
-    Ok(Identity {
+/// identity when one is configured, else the synthesized pair —
+/// the same pair the working copy uses for synthesized commits,
+/// so a fresh repo with no identity anywhere still commits.
+/// Resolved, never written: the caller passes the identity
+/// per-invocation (see [`git_with_identity`]), so no repo is
+/// left carrying it.
+pub(crate) fn commit_identity(dir: &Path) -> Result<Identity, GeectlError> {
+    Ok(git_identity(dir)?.unwrap_or(Identity {
         name: SYNTH_NAME.to_string(),
         email: SYNTH_EMAIL.to_string(),
-    })
+    }))
+}
+
+/// Run `git` with `identity` as `-c user.name=...` and
+/// `-c user.email=...` for exactly this invocation: the commit
+/// it creates carries the identity, and nothing is written into
+/// the repo config, so a later real commit in the checkout never
+/// inherits it.
+pub(crate) fn git_with_identity(
+    dir: &Path,
+    identity: &Identity,
+    subcommand: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<String, GeectlError> {
+    let name = format!("user.name={}", identity.name);
+    let email = format!("user.email={}", identity.email);
+    let globals = ["-c", name.as_str(), "-c", email.as_str()];
+    let output = run_git_inner(dir, &globals, subcommand, args, extra_env, GIT_TIMEOUT)?;
+    if output.success {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(git_error(subcommand, &output.stderr))
+    }
+}
+
+/// The `(success, stdout, stderr)` form of [`git_with_identity`],
+/// for operations that report failure in their own error.
+pub(crate) fn git_with_identity_status(
+    dir: &Path,
+    identity: &Identity,
+    subcommand: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<(bool, String, String), GeectlError> {
+    let name = format!("user.name={}", identity.name);
+    let email = format!("user.email={}", identity.email);
+    let globals = ["-c", name.as_str(), "-c", email.as_str()];
+    let output = run_git_inner(dir, &globals, subcommand, args, extra_env, GIT_TIMEOUT)?;
+    Ok((
+        output.success,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+/// The synthesized identity for geectl's machine-generated
+/// commits.
+fn synth_identity() -> Identity {
+    Identity {
+        name: SYNTH_NAME.to_string(),
+        email: SYNTH_EMAIL.to_string(),
+    }
+}
+
+/// Run `git` with the synthesized identity for exactly this
+/// invocation (see [`git_with_identity`]): the commit keeps its
+/// synthetic author without persisting the identity anywhere.
+fn git_synth(
+    dir: &Path,
+    subcommand: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<String, GeectlError> {
+    git_with_identity(dir, &synth_identity(), subcommand, args, extra_env)
+}
+
+/// The `(success, stdout, stderr)` form of [`git_synth`].
+fn git_synth_status(
+    dir: &Path,
+    subcommand: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<(bool, String, String), GeectlError> {
+    git_with_identity_status(dir, &synth_identity(), subcommand, args, extra_env)
 }
 
 /// Read one `user.*` git config value from one scope, without
@@ -2961,7 +3036,7 @@ fn checkout_obs(
     git(&target, "add", &["-f", "-A"], &[])?;
     // An empty package has nothing to add: the root commit is
     // created over the empty tree, so the checkout still opens.
-    git(
+    git_synth(
         &target,
         "commit",
         &[
@@ -4359,11 +4434,11 @@ fn adopt_obs_inner(
     classification: &OscClassification,
     dir: &Path,
 ) -> Result<AdoptReport, GeectlError> {
-    // The record first: the synthesized commit needs the
-    // repo-local identity, and the record is what makes the
-    // directory a working copy. The mtimes it snapshots still
-    // name `.osc/`; those entries are pruned before `.osc/` goes,
-    // in the finish below.
+    // The record first: it is what makes the directory a working
+    // copy. The synthesized commit below carries its identity
+    // per-invocation. The mtimes it snapshots still name `.osc/`;
+    // those entries are pruned before `.osc/` goes, in the finish
+    // below.
     write_record(
         dir,
         &store.apiurl,
@@ -4377,7 +4452,7 @@ fn adopt_obs_inner(
         None,
     )?;
     let tree = build_adopt_tree(dir, &classification.sources)?;
-    let root = git(
+    let root = git_synth(
         dir,
         "commit-tree",
         &[
@@ -5285,12 +5360,14 @@ fn verify_adopted_wc_git(
         .collect())
 }
 
-/// Write the checkout record: the repo-local identity for
-/// synthesized commits, then the `geectl.*` keys — including the
+/// Write the checkout record: the `geectl.*` keys — including the
 /// scmsync URL and branch for a git-backed checkout, so the
 /// checkout remembers which branch it tracks. The backend is
 /// derived from the base, so a record never pairs them across
-/// kinds.
+/// kinds. No identity is written here: synthesized commits carry
+/// it per-invocation (see [`git_synth`]), so the checkout's
+/// config never names an author a later real commit would
+/// inherit.
 fn write_record(
     dir: &Path,
     apiurl: &str,
@@ -5300,13 +5377,6 @@ fn write_record(
     scmsync_url: Option<&str>,
     scmsync_branch: Option<&str>,
 ) -> Result<Vec<FileMtime>, GeectlError> {
-    git(dir, "config", &["--local", "user.name", "geectl"], &[])?;
-    git(
-        dir,
-        "config",
-        &["--local", "user.email", "geectl@localhost"],
-        &[],
-    )?;
     git_config_set(dir, "apiurl", apiurl)?;
     git_config_set(dir, "project", project)?;
     git_config_set(dir, "package", package)?;
@@ -7378,7 +7448,7 @@ fn build_commit_entries(
 fn refresh_base(wc: &mut WorkingCopy, rev: &str, srcmd5: &str) -> Result<(), GeectlError> {
     let tree = git(&wc.root, "write-tree", &[], &[])?.trim().to_string();
     let message = format!("geectl base {rev} {srcmd5}");
-    let commit = git(&wc.root, "commit-tree", &[&tree, "-m", &message], &[])?;
+    let commit = git_synth(&wc.root, "commit-tree", &[&tree, "-m", &message], &[])?;
     git(&wc.root, "reset", &["--soft", commit.trim()], &[])?;
     git_config_set(&wc.root, "base-rev", rev)?;
     git_config_set(&wc.root, "base-srcmd5", srcmd5)?;
@@ -8749,7 +8819,7 @@ fn commit_git(
         // before the commit exists.
         refuse_when_commit_inputs_moved(wc, &snapshot)?;
         if !staged.is_empty() {
-            git(
+            git_synth(
                 &wc.root,
                 "commit",
                 &["--quiet", "--no-verify", "-m", message],
@@ -9068,7 +9138,7 @@ fn push_named_stash(wc: &WorkingCopy, keep_index: bool) -> Result<(), GeectlErro
         args.push("--keep-index");
     }
     args.extend(["-m", "geectl autostash"]);
-    git(&wc.root, "stash", &args, &[])?;
+    git_synth(&wc.root, "stash", &args, &[])?;
     Ok(())
 }
 
@@ -9121,7 +9191,7 @@ fn rebase_onto(wc: &WorkingCopy, new_root: &str) -> Result<RebaseOutcome, Geectl
     if stashed {
         push_named_stash(wc, false)?;
     }
-    let (success, _, stderr) = git_status(
+    let (success, _, stderr) = git_synth_status(
         &wc.root,
         "rebase",
         &["--no-verify", "--onto", new_root, &old_root],
@@ -10010,7 +10080,7 @@ fn update_obs(
         None,
         false,
     )?;
-    let new_root = git(
+    let new_root = git_synth(
         &wc.root,
         "commit-tree",
         &[&tree, "-m", &format!("geectl base {rev_number} {srcmd5}")],
@@ -10627,7 +10697,7 @@ pub fn pull(
         Some(&new_baserev),
         true,
     )?;
-    let new_root = git(
+    let new_root = git_synth(
         &wc.root,
         "commit-tree",
         &[&tree, "-m", &format!("geectl base {own_rev} {own_srcmd5}")],
@@ -11079,7 +11149,7 @@ pub fn resolve(wc: &mut WorkingCopy, dry_run: &DryRun) -> Result<Option<Vec<Stri
             // `git rebase --continue` rejects `--no-verify`
             // alongside the action flag; the fixed `-c
             // core.hooksPath=/dev/null` already keeps hooks out.
-            git_status(&wc.root, "rebase", &["--continue"], &[])?;
+            git_synth_status(&wc.root, "rebase", &["--continue"], &[])?;
         if !success {
             // Restore the agent's worktree state before reporting
             // the failure. A pop that fails strands the edits in
@@ -11457,6 +11527,117 @@ mod tests {
         let (_lock, _home, _guard) = empty_home_guard();
         assert_eq!(
             git_identity(Path::new("/definitely/not/a/real/dir")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn write_record_writes_no_identity_into_the_checkout() {
+        // A checkout's record must not persist the synthesized
+        // identity: a repo-local `geectl <geectl@localhost>` is
+        // inherited by every later commit in the checkout, so real
+        // work committed there comes out authored as geectl - the
+        // #1214 shape. Synthesized commits carry the identity
+        // per-invocation instead (see `git_synth`).
+        let (_lock, _home, _guard) = empty_home_guard();
+        let dir = TempDirGuard::new("write-record-no-identity");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        write_record(
+            &dir.path,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            &Base::Obs {
+                rev: "1".to_string(),
+                srcmd5: SRCMD5_1.to_string(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        // The record keys are there; the identity is not.
+        assert_eq!(
+            git_scope_value(&dir.path, "--local", "user.name").unwrap(),
+            None
+        );
+        assert_eq!(
+            git_scope_value(&dir.path, "--local", "user.email").unwrap(),
+            None
+        );
+        assert_eq!(
+            git_config_get(&dir.path, "project").unwrap(),
+            Some("home:alice".to_string())
+        );
+        // And a plain commit in the checkout has no identity to
+        // inherit: git fails loudly instead of authoring the
+        // commit as geectl.
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        assert!(git(&dir.path, "commit", &["-m", "plain user commit"], &[]).is_err());
+        // The synthesized commit still carries the synthetic
+        // author — per-invocation, not from config.
+        git_synth(
+            &dir.path,
+            "commit",
+            &["--quiet", "--allow-empty", "-m", "geectl base 1 aaaa"],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            git(&dir.path, "log", &["-1", "--format=%an <%ae>"], &[])
+                .unwrap()
+                .trim(),
+            "geectl <geectl@localhost>"
+        );
+    }
+
+    #[test]
+    fn commit_identity_falls_back_to_the_synthesized_pair_without_writing() {
+        // The convert flow's identity with nothing configured
+        // anywhere: the synthesized pair, resolved, never written
+        // into the repo.
+        let (_lock, _home, _guard) = empty_home_guard();
+        let dir = TempDirGuard::new("commit-identity-synth");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        assert_eq!(
+            commit_identity(&dir.path).unwrap(),
+            Identity {
+                name: "geectl".to_string(),
+                email: "geectl@localhost".to_string(),
+            }
+        );
+        assert_eq!(
+            git_scope_value(&dir.path, "--local", "user.name").unwrap(),
+            None
+        );
+        assert_eq!(
+            git_scope_value(&dir.path, "--local", "user.email").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn commit_identity_uses_the_configured_identity_without_writing() {
+        // With a global identity configured, that is the one
+        // resolved — still without writing anything locally.
+        let (_lock, _home, _guard) = populated_home_guard("commit-identity-global", |home| {
+            set_global_identity(home, "Jane Packager", "jane@example.com");
+        });
+        let dir = TempDirGuard::new("commit-identity-global");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        assert_eq!(
+            commit_identity(&dir.path).unwrap(),
+            Identity {
+                name: "Jane Packager".to_string(),
+                email: "jane@example.com".to_string(),
+            }
+        );
+        assert_eq!(
+            git_scope_value(&dir.path, "--local", "user.name").unwrap(),
+            None
+        );
+        assert_eq!(
+            git_scope_value(&dir.path, "--local", "user.email").unwrap(),
             None
         );
     }
@@ -12064,6 +12245,13 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        // The fixture's own identity, local to this temp
+        // checkout: the production checkout no longer writes one,
+        // and the tests below commit local work as the user would.
+        // Without it the raw commits below depend on the ambient
+        // HOME, which a parallel test may have redirected at an
+        // empty fake home.
+        set_local_identity(&wc.root, "geectl", "geectl@localhost");
         (dir, wc)
     }
 
@@ -19512,7 +19700,7 @@ mod tests {
 
     fn do_git_checkout(http: &FakeHttp, dir: &TempDirGuard) -> WorkingCopy {
         let client = ObsClient::with_credentials(http, basic_credentials()).unwrap();
-        checkout(
+        let wc = checkout(
             &client,
             "home:alice",
             "foo",
@@ -19522,7 +19710,12 @@ mod tests {
             &DryRun::new(false),
         )
         .unwrap()
-        .unwrap()
+        .unwrap();
+        // The fixture's own identity, local to this temp
+        // checkout: the production checkout no longer writes one,
+        // and the tests below commit local work as the user would.
+        set_local_identity(&wc.root, "geectl", "geectl@localhost");
+        wc
     }
 
     #[test]
