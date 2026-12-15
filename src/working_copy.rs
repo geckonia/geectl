@@ -1897,6 +1897,16 @@ fn index_content(wc: &WorkingCopy, path: &str) -> Result<Vec<u8>, GeectlError> {
     )
 }
 
+/// The content of the blob `sha`, read by its captured SHA: the
+/// object store is content-addressed, so the bytes can never be
+/// another version's -- unlike `index_content`, which resolves the
+/// live `:path` in the current index. Validation against a
+/// captured index state reads its blobs here, never through
+/// `index_content`.
+fn index_blob(wc: &WorkingCopy, sha: &str) -> Result<Vec<u8>, GeectlError> {
+    git_bytes(&wc.root, "cat-file", &["blob", sha], &[])
+}
+
 /// The base tree's `(name, mode, kind, blob SHA)` entries, for
 /// the base `base` (resolved once by the caller): one `ls-tree`
 /// for the whole tree, so a per-file md5 never re-resolves the
@@ -1965,41 +1975,136 @@ pub(crate) fn obs_base_manifest(
         .collect()
 }
 
+/// The intent-to-add bit in an index entry's `ce_flags`, as
+/// `git ls-files --debug` prints it: `CE_INTENT_TO_ADD` in git's
+/// `cache.h`, `(1u << 29)`. An entry carrying it is a placeholder
+/// `git add -N` records for a worktree file git has not staged:
+/// `git diff --cached` and `git write-tree` both exclude it, and
+/// the candidate must too -- the entry's mode and blob are the
+/// empty file's, so nothing else in the `ls-files` line tells it
+/// apart from a genuinely staged empty file.
+const INDEX_FLAG_INTENT_TO_ADD: u32 = 1 << 29;
+
+/// One `git ls-files -s` entry, with the stage and the
+/// intent-to-add flag the map form drops.
+struct RawIndexEntry {
+    name: String,
+    mode: String,
+    sha: String,
+    stage: String,
+    intent_to_add: bool,
+}
+
+/// Parse one `git ls-files -s -z --debug` output: a sequence of
+/// records `<mode> <sha> <stage>\t<name>\0`, each followed by the
+/// entry's debug lines -- `\n`-terminated, each starting with a
+/// space, the `size` line carrying `flags: <hex>` -- up to the next
+/// record. The debug format is git's, not a stable API, so any
+/// unexpected shape fails hard instead of guessing: a future git
+/// that changes the layout breaks the gate loudly rather than
+/// silently staging a placeholder as a file.
+fn parse_ls_files_debug_output(out: &str) -> Result<Vec<RawIndexEntry>, GeectlError> {
+    let malformed = || {
+        GeectlError::new(
+            ErrorKind::WorkingCopyInconsistent,
+            "git ls-files output is malformed",
+        )
+    };
+    let mut entries = Vec::new();
+    let mut rest = out;
+    while !rest.is_empty() {
+        let Some((record, after_nul)) = rest.split_once('\0') else {
+            return Err(malformed());
+        };
+        let Some((meta, name)) = record.split_once('\t') else {
+            return Err(malformed());
+        };
+        let mut parts = meta.split_whitespace();
+        let Some(mode) = parts.next() else {
+            return Err(malformed());
+        };
+        let Some(sha) = parts.next() else {
+            return Err(malformed());
+        };
+        let Some(stage) = parts.next() else {
+            return Err(malformed());
+        };
+        // The debug lines after the record, up to the next record:
+        // a line that does not start with a space is the next
+        // record, NUL-terminated, so leave it for the outer loop.
+        let mut flags: Option<u32> = None;
+        let mut debug = after_nul;
+        loop {
+            let Some((line, next)) = debug.split_once('\n') else {
+                if debug.is_empty() {
+                    break;
+                }
+                // The output ends without a trailing newline: the
+                // last line is still a debug line.
+                if !debug.starts_with(' ') {
+                    return Err(malformed());
+                }
+                if let Some(hex) = debug.split("flags: ").nth(1) {
+                    flags = Some(u32::from_str_radix(hex.trim(), 16).map_err(|_| malformed())?);
+                }
+                debug = "";
+                break;
+            };
+            if !line.starts_with(' ') {
+                break;
+            }
+            if let Some(hex) = line.split("flags: ").nth(1) {
+                flags = Some(u32::from_str_radix(hex.trim(), 16).map_err(|_| malformed())?);
+            }
+            debug = next;
+        }
+        let Some(flags) = flags else {
+            return Err(malformed());
+        };
+        entries.push(RawIndexEntry {
+            name: name.to_string(),
+            mode: mode.to_string(),
+            sha: sha.to_string(),
+            stage: stage.to_string(),
+            intent_to_add: (flags & INDEX_FLAG_INTENT_TO_ADD) != 0,
+        });
+        rest = debug;
+    }
+    Ok(entries)
+}
+
+/// The index's raw `ls-files -s` entries: one `ls-files` for the
+/// whole index, so a per-file md5 never re-resolves the base. The
+/// `--debug` flag is what carries the intent-to-add bit -- the
+/// plain `-s` line cannot tell a placeholder from a genuinely
+/// staged empty file.
+fn ls_files_raw_entries(wc: &WorkingCopy) -> Result<Vec<RawIndexEntry>, GeectlError> {
+    let out = git(&wc.root, "ls-files", &["-s", "-z", "--debug"], &[])?;
+    parse_ls_files_debug_output(&out)
+}
+
 /// The index's `name -> (mode, blob SHA)` entries: one `ls-files`
 /// for the whole index, so a per-file md5 never re-resolves the
 /// base. The mode travels with the SHA: a mode-only change is a
 /// change, and the changed set is derived from this one read, never
 /// from a second live diff — a file restaged between two reads keeps
 /// its blob in the map but drops out of a separately read diff, and
-/// the candidate then sends the base version of it. The parse
-/// is the one `ls_files_entries` mirrors: a conflicted name keeps
-/// its last stage, so the two maps can never disagree about a name.
+/// the candidate then sends the base version of it. A conflicted
+/// name keeps its last stage, so the two maps can never disagree
+/// about a name. An intent-to-add entry is not in the map at all:
+/// it is a placeholder git never stages — `git diff --cached` and
+/// `git write-tree` both exclude it — so the candidate built from
+/// this map cannot send it as a staged empty file. A genuinely
+/// staged empty file keeps its entry: same mode and blob, no flag.
 fn ls_files_index(
     wc: &WorkingCopy,
 ) -> Result<std::collections::HashMap<String, (String, String)>, GeectlError> {
-    let out = git(&wc.root, "ls-files", &["-s", "-z"], &[])?;
     let mut entries = std::collections::HashMap::new();
-    for field in split_nul(&out) {
-        let Some((meta, name)) = field.split_once('\t') else {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyInconsistent,
-                "git ls-files output is malformed: an entry has no name",
-            ));
-        };
-        let mut parts = meta.split_whitespace();
-        let Some(mode) = parts.next() else {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyInconsistent,
-                "git ls-files output is malformed: an entry has no mode",
-            ));
-        };
-        let Some(sha) = parts.next() else {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyInconsistent,
-                "git ls-files output is malformed: an entry has no blob SHA",
-            ));
-        };
-        entries.insert(name.to_string(), (mode.to_string(), sha.to_string()));
+    for entry in ls_files_raw_entries(wc)? {
+        if entry.intent_to_add {
+            continue;
+        }
+        entries.insert(entry.name, (entry.mode, entry.sha));
     }
     Ok(entries)
 }
@@ -2048,42 +2153,15 @@ fn index_diff_names(
 /// `ls-files` for the whole index. Conflicted paths carry stages
 /// 1-3 instead of a stage 0, so they are absent here: a caller
 /// that overlays the index on a tree falls back to the tree's
-/// version for them instead of failing on the conflict.
+/// version for them instead of failing on the conflict. An
+/// intent-to-add entry is absent too: git never stages it, so the
+/// overlay falls back to the tree's version for it as well.
 fn ls_files_stage0_entries(wc: &WorkingCopy) -> Result<Vec<(String, String, String)>, GeectlError> {
-    let out = git(&wc.root, "ls-files", &["-s", "-z"], &[])?;
-    let mut entries = Vec::new();
-    for field in split_nul(&out) {
-        let Some((meta, name)) = field.split_once('\t') else {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyInconsistent,
-                "git ls-files output is malformed: an entry has no name",
-            ));
-        };
-        let mut parts = meta.split_whitespace();
-        let Some(mode) = parts.next() else {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyInconsistent,
-                "git ls-files output is malformed: an entry has no mode",
-            ));
-        };
-        let Some(sha) = parts.next() else {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyInconsistent,
-                "git ls-files output is malformed: an entry has no blob SHA",
-            ));
-        };
-        let Some(stage) = parts.next() else {
-            return Err(GeectlError::new(
-                ErrorKind::WorkingCopyInconsistent,
-                "git ls-files output is malformed: an entry has no stage",
-            ));
-        };
-        if stage != "0" {
-            continue;
-        }
-        entries.push((name.to_string(), mode.to_string(), sha.to_string()));
-    }
-    Ok(entries)
+    Ok(ls_files_raw_entries(wc)?
+        .into_iter()
+        .filter(|entry| entry.stage == "0" && !entry.intent_to_add)
+        .map(|entry| (entry.name, entry.mode, entry.sha))
+        .collect())
 }
 
 /// Whether `path` is in the index.
@@ -6358,17 +6436,17 @@ fn refuse_when_commit_inputs_moved(
 /// it compares the current index against the snapshot, and the
 /// snapshot is already the drifted one.
 fn refuse_when_candidate_index_drifted(
-    candidate_index: &std::collections::HashMap<String, String>,
+    candidate_index: &std::collections::HashMap<String, (String, String)>,
     snapshot: &CommitSnapshot,
 ) -> Result<(), GeectlError> {
-    if candidate_index == &snapshot.index {
-        return Ok(());
-    }
+    // The comparison is on blob SHAs only: the snapshot's index
+    // map carries no modes, so a mode-only drift is #1226's to
+    // compare (PR #1231), not this check's.
     // Name what changed: files in the candidate's index whose blob
     // moved or vanished, plus files staged since.
     let mut moved: Vec<String> = Vec::new();
-    for name in candidate_index.keys() {
-        if snapshot.index.get(name) != candidate_index.get(name) {
+    for (name, (_, sha)) in candidate_index {
+        if snapshot.index.get(name).map(String::as_str) != Some(sha.as_str()) {
             moved.push(name.clone());
         }
     }
@@ -6376,6 +6454,9 @@ fn refuse_when_candidate_index_drifted(
         if !candidate_index.contains_key(name) {
             moved.push(name.clone());
         }
+    }
+    if moved.is_empty() {
+        return Ok(());
     }
     moved.sort();
     let named = if moved.len() > 10 {
@@ -6430,24 +6511,25 @@ fn run_service_gate(
 /// entries, and the file-ending check belongs to the file as a
 /// whole. A deletion carries
 /// no content to validate. The gate runs after the service gate,
-/// on the final index state, on both commit paths; a violation
+/// on the candidate's captured index state, on both commit paths; a violation
 /// fails the commit with the findings, naming the entries. The
 /// sent set is the index state against the base, so on the
 /// git-backed path a violating `.changes` in a local commit ahead
 /// of the base refuses the commit too, not only a staged file.
-fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
-    // One index read: the changed set is derived from the same
-    // state the validated content comes from, so a `.changes`
-    // file restaged between two reads can neither be missed by
-    // the gate nor validated from a stale list. (#1225)
-    let index = ls_files_index(wc)?;
+fn run_changelog_gate(
+    wc: &WorkingCopy,
+    index: &std::collections::HashMap<String, (String, String)>,
+) -> Result<(), GeectlError> {
+    // The validation set and the validated content both come from
+    // the candidate's captured index, never from a fresh read: a
+    // `.changes` file restaged between candidate construction and
+    // this gate can neither be missed by the gate nor validated
+    // from a stale list, and the content is read by the captured
+    // blob SHA, never by a live `:path` — the gate sees exactly
+    // what the candidate sends. (#1225, #1225 fix round 2)
     let base = wc.base_commit()?;
     let base_entries = ls_tree_entries(&wc.root, &base)?;
-    let changed = index_diff_names(&index, &base_entries);
-    let index_entries: std::collections::HashMap<String, String> = index
-        .iter()
-        .map(|(name, (_, sha))| (name.clone(), sha.clone()))
-        .collect();
+    let changed = index_diff_names(index, &base_entries);
     let mut staged_changes: Vec<String> = Vec::new();
     for name in changed {
         if has_suffix_ci(&name, ".changes") && !name.contains('/') && index.contains_key(&name) {
@@ -6458,14 +6540,14 @@ fn run_changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
         return Ok(());
     }
     let mut files = std::collections::BTreeMap::new();
-    for name in index_entries.keys() {
+    for (name, (_, sha)) in index {
         if name.contains('/') {
             continue;
         }
         let content = if has_suffix_ci(name, ".changes") {
-            normalize_changes_content(&index_content(wc, name)?)
+            normalize_changes_content(&index_blob(wc, sha)?)
         } else if has_suffix_ci(name, ".spec") {
-            String::from_utf8_lossy(&index_content(wc, name)?).into_owned()
+            String::from_utf8_lossy(&index_blob(wc, sha)?).into_owned()
         } else {
             String::new()
         };
@@ -6608,7 +6690,11 @@ fn run_commit_gates<T>(
     read_staged: impl FnOnce(
         &WorkingCopy,
     ) -> Result<
-        (T, Vec<String>, std::collections::HashMap<String, String>),
+        (
+            T,
+            Vec<String>,
+            std::collections::HashMap<String, (String, String)>,
+        ),
         GeectlError,
     >,
 ) -> Result<GateOutputs<T>, GeectlError> {
@@ -6643,10 +6729,10 @@ fn run_commit_gates<T>(
     if let Some(pre_gate) = &pre_gate_state {
         refuse_when_worktree_not_clean_after_gate(wc, pre_gate, &staged_files)?;
     }
-    // The changelog gate runs on the final staged state — after
-    // the service gate staged its outputs — and before anything
-    // is filed.
-    run_changelog_gate(wc)?;
+    // The changelog gate runs on the candidate's captured index
+    // state — after the service gate staged its outputs — and
+    // before anything is filed.
+    run_changelog_gate(wc, &candidate_index)?;
     // The commit's inputs are snapshotted after staging, on the
     // final staged state: any edit past this point — worktree, or
     // re-staged — refuses before the next send instead of landing
@@ -7559,7 +7645,7 @@ fn build_commit_entries(
     (
         Vec<CommitFileEntry>,
         Vec<String>,
-        std::collections::HashMap<String, String>,
+        std::collections::HashMap<String, (String, String)>,
     ),
     GeectlError,
 > {
@@ -7570,15 +7656,14 @@ fn build_commit_entries(
     // base version of it without refusing. The returned map is
     // the index state the candidate was built from, so the commit
     // gates can refuse when the index drifts before the snapshot
-    // instead of sending a stale candidate. (#1218, #1225)
+    // instead of sending a stale candidate. (#1218, #1225) An
+    // intent-to-add entry never reaches the changed set:
+    // `ls_files_index` excludes the placeholder, so the candidate
+    // cannot send it as a staged empty file.
     let index = ls_files_index(wc)?;
     let base = wc.base_commit()?;
     let base_entries = ls_tree_entries(&wc.root, &base)?;
     let changed = index_diff_names(&index, &base_entries);
-    let index_entries: std::collections::HashMap<String, String> = index
-        .iter()
-        .map(|(name, (_, sha))| (name.clone(), sha.clone()))
-        .collect();
     let changed_names: std::collections::HashSet<&str> =
         changed.iter().map(String::as_str).collect();
     // One `ls-tree` and one `cat-file --batch` for the whole
@@ -7600,12 +7685,12 @@ fn build_commit_entries(
             continue;
         }
         files.push(name.clone());
-        if let Some((_, sha)) = index_entries.get(&name) {
+        if let Some((_, sha)) = index.get(&name) {
             let md5 = batch.md5(sha)?;
             entries.push(CommitFileEntry::new(&name, &md5));
         }
     }
-    Ok((entries, files, index_entries))
+    Ok((entries, files, index))
 }
 
 /// Move the base to the committed revision: a new root commit from
@@ -8980,11 +9065,7 @@ fn commit_git(
         let index = ls_files_index(wc)?;
         let head_entries = ls_tree_entries(&wc.root, "HEAD")?;
         let staged = index_diff_names(&index, &head_entries);
-        let index_entries: std::collections::HashMap<String, String> = index
-            .iter()
-            .map(|(name, (_, sha))| (name.clone(), sha.clone()))
-            .collect();
-        Ok(((), staged, index_entries))
+        Ok(((), staged, index))
     })?;
     let staged = gates.staged_files;
     let snapshot = gates.commit_snapshot;
@@ -12192,6 +12273,15 @@ mod tests {
         open(&dir.path).unwrap()
     }
 
+    /// The changelog gate on the index the test reads fresh: the
+    /// production gate validates the candidate's captured index,
+    /// and the unit tests' repos are quiescent, so the fresh read
+    /// is the candidate. Tests that pin captured-versus-live pass
+    /// the index explicitly instead.
+    fn changelog_gate(wc: &WorkingCopy) -> Result<(), GeectlError> {
+        run_changelog_gate(wc, &ls_files_index(wc).unwrap())
+    }
+
     #[test]
     fn changelog_gate_passes_old_cet_headers_under_a_new_entry() {
         // Issue #834 (pure-ftpd): CET/CEST old headers under a
@@ -12210,7 +12300,7 @@ mod tests {
             (CEST_2009, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        run_changelog_gate(&wc).unwrap();
+        changelog_gate(&wc).unwrap();
     }
 
     #[test]
@@ -12230,7 +12320,40 @@ mod tests {
             (CEST_2006_B, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        run_changelog_gate(&wc).unwrap();
+        changelog_gate(&wc).unwrap();
+    }
+
+    #[test]
+    fn changelog_gate_validates_the_captured_index_not_the_live_one() {
+        // Plusky's sequence at the gate: stage a violating
+        // `.changes`, restore the base version in the index, and
+        // the gate must still refuse on the captured content --
+        // the live index it would read now sees no change at all.
+        let dir = TempDirGuard::new("changelog-gate-captured-index");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
+        let staged = changes_file_entries(&[
+            (
+                "Wed May 27 16:31:48 CET 2026 - Jane Packager <jane@example.com>",
+                NEW_BODY,
+            ),
+            (UTC_2025, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        let captured = ls_files_index(&wc).unwrap();
+        // Restore the base version in the index, as the gate
+        // would find it live.
+        git_ok(&dir.path, &["reset", "-q", "--", "foo.changes"]);
+        let err = run_changelog_gate(&wc, &captured).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(
+            message.contains("foo.changes:2: entry-sequence"),
+            "message: {message}"
+        );
+        // The control: the same gate on the live index passes --
+        // the restored index carries no change to validate.
+        run_changelog_gate(&wc, &ls_files_index(&wc).unwrap()).unwrap();
+        let _ = dir;
     }
 
     #[test]
@@ -12247,7 +12370,7 @@ mod tests {
             (UTC_2025, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        let err = run_changelog_gate(&wc).unwrap_err();
+        let err = changelog_gate(&wc).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
@@ -12264,7 +12387,7 @@ mod tests {
         let dir = TempDirGuard::new("changelog-gate-new-file");
         let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (CET_2012, OLD_BODY)]);
         let wc = gate_checkout(&dir, None, &staged);
-        let err = run_changelog_gate(&wc).unwrap_err();
+        let err = changelog_gate(&wc).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(
@@ -12303,7 +12426,7 @@ mod tests {
         write_file(&dir.path, "FOO.CHANGES", &staged);
         git_ok(&dir.path, &["add", "FOO.CHANGES"]);
         let wc = open(&dir.path).unwrap();
-        let err = run_changelog_gate(&wc).unwrap_err();
+        let err = changelog_gate(&wc).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
@@ -12321,7 +12444,7 @@ mod tests {
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (CET_2012, OLD_BODY)]);
         let staged = changes_file_entries(&[(CET_2012, OLD_BODY)]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        run_changelog_gate(&wc).unwrap();
+        changelog_gate(&wc).unwrap();
     }
 
     #[test]
@@ -12341,7 +12464,7 @@ mod tests {
             (UTC_2025, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        let err = run_changelog_gate(&wc).unwrap_err();
+        let err = changelog_gate(&wc).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
@@ -12370,7 +12493,7 @@ mod tests {
             (MEEGO_2007, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        run_changelog_gate(&wc).unwrap();
+        changelog_gate(&wc).unwrap();
     }
 
     #[test]
@@ -12389,7 +12512,7 @@ mod tests {
             (GARBAGE_2012, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        run_changelog_gate(&wc).unwrap();
+        changelog_gate(&wc).unwrap();
     }
 
     #[test]
@@ -12412,7 +12535,7 @@ mod tests {
             (EST_2012, OLD_BODY),
         ]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        run_changelog_gate(&wc).unwrap();
+        changelog_gate(&wc).unwrap();
     }
 
     #[test]
@@ -12425,7 +12548,7 @@ mod tests {
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
         let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (UTC_2025, OLD_BODY)]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        run_changelog_gate(&wc).unwrap();
+        changelog_gate(&wc).unwrap();
     }
 
     #[test]
@@ -12442,7 +12565,7 @@ mod tests {
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (UTC_2020, OLD_BODY)]);
         let staged = changes_file_entries(&[(MISDATED_2019, NEW_BODY), (UTC_2020, OLD_BODY)]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        let err = run_changelog_gate(&wc).unwrap_err();
+        let err = changelog_gate(&wc).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ValidationFailed);
         let message = err.to_string();
         assert!(message.contains("commit refused"), "message: {message}");
@@ -12465,7 +12588,7 @@ mod tests {
         let base = changes_file_entries(&[(UTC_2025, OLD_BODY), (UTC_2020, OLD_BODY)]);
         let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (UTC_2020, OLD_BODY)]);
         let wc = gate_checkout(&dir, Some(&base), &staged);
-        run_changelog_gate(&wc).unwrap();
+        changelog_gate(&wc).unwrap();
     }
 
     #[test]
@@ -19213,7 +19336,7 @@ mod tests {
             &Config::default(),
             ServiceSkips::all(),
             true,
-            |wc| Ok(((), sent_files(wc), ls_files_entries(wc)?)),
+            |wc| Ok(((), sent_files(wc), ls_files_index(wc)?)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -19268,11 +19391,58 @@ mod tests {
             |wc| {
                 write_file(&dir.path, "foo.spec", "Name: foo\n");
                 git(&dir.path, "add", &["foo.spec"], &[]).unwrap();
-                Ok(((), sent_files(wc), ls_files_entries(wc)?))
+                Ok(((), sent_files(wc), ls_files_index(wc)?))
             },
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NothingToCommit);
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_gates_validate_the_candidates_captured_changes_not_the_live_index() {
+        // #1225 fix round 2, plusky's sequence: stage a violating
+        // `.changes`, restore the base version in the index for the
+        // gate, then restage the original change before snapshot
+        // capture. The gate must refuse on the candidate's captured
+        // content -- the live index it would read sees no change,
+        // and the drift check alone would only report the edit as
+        // moved, never the violation.
+        let dir = TempDirGuard::new("gate-captured-changes");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
+        let staged = changes_file_entries(&[
+            (
+                "Wed May 27 16:31:48 CET 2026 - Jane Packager <jane@example.com>",
+                NEW_BODY,
+            ),
+            (UTC_2025, OLD_BODY),
+        ]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = run_commit_gates(
+            &wc,
+            Some(&client),
+            &Config::default(),
+            ServiceSkips::all(),
+            false,
+            |wc| {
+                let index = ls_files_index(wc)?;
+                let staged = sent_files(wc);
+                // A concurrent edit lands after the candidate is
+                // built: the base version is restored in the index
+                // for the gate, exactly as plusky reproduced it.
+                git(&dir.path, "reset", &["-q", "--", "foo.changes"], &[]).unwrap();
+                Ok(((), staged, index))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValidationFailed);
+        let message = err.to_string();
+        assert!(
+            message.contains("commit refused") && message.contains("foo.changes:2: entry-sequence"),
+            "message: {message}"
+        );
         let _ = dir;
     }
 
@@ -19304,7 +19474,7 @@ mod tests {
             ServiceSkips::all(),
             false,
             |wc| {
-                let index = ls_files_entries(wc)?;
+                let index = ls_files_index(wc)?;
                 let staged = sent_files(wc);
                 // A concurrent edit lands after the candidate is
                 // built: stage a new file.
@@ -19410,6 +19580,133 @@ mod tests {
     }
 
     #[test]
+    fn parse_ls_files_debug_output_reads_the_intent_to_add_flag() {
+        // The `--debug` layout, pinned: a record, then its debug
+        // lines, the `flags` line carrying the intent-to-add bit.
+        // The placeholder and the genuinely staged empty file
+        // share mode and blob -- only the flag tells them apart.
+        let out = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tdraft\0  ctime: 0:0\n  mtime: 0:0\n  dev: 0\tino: 0\n  uid: 0\tgid: 0\n  size: 0\tflags: 20004000\n100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tempty\0  ctime: 1:2\n  mtime: 3:4\n  dev: 5\tino: 6\n  uid: 7\tgid: 8\n  size: 0\tflags: 0\n";
+        let entries = parse_ls_files_debug_output(out).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "draft");
+        assert!(entries[0].intent_to_add);
+        assert_eq!(entries[1].name, "empty");
+        assert!(!entries[1].intent_to_add);
+        assert_eq!(entries[1].sha, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        // A missing flags line fails hard instead of guessing.
+        let broken = "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tdraft\0  ctime: 0:0\n";
+        assert!(parse_ls_files_debug_output(broken).is_err());
+    }
+
+    #[test]
+    fn ls_files_index_excludes_intent_to_add_but_keeps_a_staged_empty_file() {
+        // Plusky's intent-to-add repro: one real staged edit and
+        // `git add -N draft` -- the cached diff and the written
+        // tree both exclude draft, and so must the index map the
+        // candidate is built from. A genuinely staged empty file
+        // keeps its entry: same mode and blob, no flag.
+        let dir = TempDirGuard::new("index-intent-to-add");
+        init_repo(&dir.path);
+        write_file(&dir.path, "a.spec", "Name: a v1\n");
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "a.spec", "Name: a v2\n");
+        git_ok(&dir.path, &["add", "a.spec"]);
+        write_file(&dir.path, "draft", "draft content\n");
+        git_ok(&dir.path, &["add", "-N", "draft"]);
+        write_file(&dir.path, "empty", "");
+        git_ok(&dir.path, &["add", "empty"]);
+        // Sanity: git itself still lists the placeholder.
+        let raw = git(&wc.root, "ls-files", &["-s"], &[]).unwrap();
+        assert!(raw.contains("draft"), "test setup: {raw}");
+        let index = ls_files_index(&wc).unwrap();
+        assert!(
+            !index.contains_key("draft"),
+            "intent-to-add draft must not be in the index map: {index:?}"
+        );
+        assert_eq!(
+            index.get("empty").map(|(_, sha)| sha.as_str()),
+            Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+            "a genuinely staged empty file keeps its entry: {index:?}"
+        );
+        let base = wc.base_commit().unwrap();
+        let tree = ls_tree_entries(&wc.root, &base).unwrap();
+        assert_eq!(
+            index_diff_names(&index, &tree),
+            vec!["a.spec".to_string(), "empty".to_string()]
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_candidate_excludes_intent_to_add_but_keeps_a_staged_empty_file() {
+        // Plusky's repro at the candidate: the OBS file list must
+        // carry the real edit and the genuinely staged empty file,
+        // and no entry at all for the intent-to-add placeholder --
+        // filenames and payload (md5s) both.
+        let dir = TempDirGuard::new("candidate-intent-to-add");
+        init_repo(&dir.path);
+        write_file(&dir.path, "a.spec", "Name: a v1\n");
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "a.spec", "Name: a v2\n");
+        git_ok(&dir.path, &["add", "a.spec"]);
+        write_file(&dir.path, "draft", "draft content\n");
+        git_ok(&dir.path, &["add", "-N", "draft"]);
+        write_file(&dir.path, "empty", "");
+        git_ok(&dir.path, &["add", "empty"]);
+        let (entries, files, _) = build_commit_entries(&wc).unwrap();
+        assert_eq!(files, vec!["a.spec".to_string(), "empty".to_string()]);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["foo.spec", "a.spec", "empty"]);
+        for entry in &entries {
+            let expected = md5_of_file(&dir.path.join(&entry.name)).unwrap();
+            assert_eq!(entry.md5, expected, "payload mismatch for {}", entry.name);
+        }
+        assert!(!names.contains(&"draft"));
+        let _ = dir;
+    }
+
+    #[test]
+    fn git_path_staged_set_excludes_intent_to_add() {
+        // The git path's staged set is the same comparison against
+        // HEAD: the placeholder must not reach the synthesized
+        // commit's staged list either.
+        let dir = TempDirGuard::new("gate-git-path-intent-to-add");
+        init_repo(&dir.path);
+        write_file(&dir.path, "a.spec", "Name: a v1\n");
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "a.spec", "Name: a v2\n");
+        git_ok(&dir.path, &["add", "a.spec"]);
+        write_file(&dir.path, "draft", "draft content\n");
+        git_ok(&dir.path, &["add", "-N", "draft"]);
+        write_file(&dir.path, "empty", "");
+        git_ok(&dir.path, &["add", "empty"]);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let gates = run_commit_gates(
+            &wc,
+            Some(&client),
+            &Config::default(),
+            ServiceSkips::all(),
+            false,
+            |wc| {
+                let index = ls_files_index(wc)?;
+                let head_entries = ls_tree_entries(&wc.root, "HEAD")?;
+                let staged = index_diff_names(&index, &head_entries);
+                Ok(((), staged, index))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            gates.staged_files,
+            vec!["a.spec".to_string(), "empty".to_string()]
+        );
+        let _ = dir;
+    }
+
+    #[test]
     fn commit_candidate_never_disagrees_with_its_index_state() {
         // #1225: the changed set is derived from the same index
         // read as the blobs, so no interleaving of plusky's
@@ -19454,7 +19751,7 @@ mod tests {
             let (_, files, index) = build_commit_entries(&wc).unwrap();
             let mut expected: Vec<String> = index
                 .iter()
-                .filter(|(name, sha)| base_shas.get(name.as_str()) != Some(&sha.as_str()))
+                .filter(|(name, (_, sha))| base_shas.get(name.as_str()) != Some(&sha.as_str()))
                 .map(|(name, _)| name.clone())
                 .chain(
                     base_entries
@@ -19500,7 +19797,7 @@ mod tests {
             &Config::default(),
             ServiceSkips::all(),
             false,
-            |wc| Ok(((), sent_files(wc), ls_files_entries(wc)?)),
+            |wc| Ok(((), sent_files(wc), ls_files_index(wc)?)),
         )
         .unwrap();
         assert_eq!(gates.staged_files, vec!["foo.spec".to_string()]);
