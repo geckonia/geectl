@@ -2451,6 +2451,16 @@ fn existing_checkout_target_error(target: &Path) -> GeectlError {
     )
 }
 
+fn discover_scmsync(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+) -> Result<Option<(String, Option<String>)>, GeectlError> {
+    // Factory packages can lack scmsync metadata even when synced from Git.
+    let meta = client.package_meta(project, package)?;
+    client.package_scmsync_with_obsinfo(meta.scmsync, project, package)
+}
+
 /// Check out package `package` in project `project` into
 /// `<dir>/<project>/<package>/`. A git-backed package (its `_meta`
 /// carries a scmsync URL) is cloned; an OBS-native package is
@@ -2474,34 +2484,23 @@ pub fn checkout(
     // cleanup below) outside `dir`.
     let target = checkout_target(dir, project, package)?;
     refuse_existing_checkout_target(&client.base, &target)?;
-    // The meta read takes the authenticated route: it carries `<scmsync>`, and a hidden package's obsinfo 404s on the public route, so the fallback must take the authenticated route too or the package misdetects as OBS-native. Factory packages carry no `<scmsync>` in meta even then, so the `_scmsync.obsinfo` fallback decides git-backed for them.
-    let meta = client.package_meta(project, package)?;
-    // The scmsync URL plus the obsinfo body when the URL came
-    // from that file: the pinned-checkout check below reuses the
-    // body instead of reading the file a second time.
-    // `package_scmsync` is this same call with the body dropped.
-    let (scmsync, obsinfo_body) =
-        match client.package_scmsync_with_obsinfo(meta.scmsync, project, package)? {
-            Some((url, body)) => (Some(url), body),
-            None => (None, None),
-        };
-    if let Some(spec) = rev {
-        match (spec, &scmsync) {
-            (RevisionSpec::Sha(_), None) => {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "checkout --rev with a git SHA is not supported for an OBS-native package: pin an OBS revision number or srcmd5",
-                ));
-            }
-            (RevisionSpec::Rev(_) | RevisionSpec::Md5(_), Some(_)) => {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "checkout --rev is not supported for a git-backed package: pin a git SHA",
-                ));
-            }
-            _ => {}
+    let scmsync = discover_scmsync(client, project, package)?;
+    let pin = match (rev, &scmsync) {
+        (Some(RevisionSpec::Sha(_)), None) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "checkout --rev with a git SHA is not supported for an OBS-native package: pin an OBS revision number or srcmd5",
+            ));
         }
-    }
+        (Some(RevisionSpec::Rev(_) | RevisionSpec::Md5(_)), Some(_)) => {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "checkout --rev is not supported for a git-backed package: pin a git SHA",
+            ));
+        }
+        (Some(RevisionSpec::Sha(sha)), Some(_)) => Some(sha.as_str()),
+        _ => None,
+    };
     let revision = rev
         .map(|rev| format!(" (revision {rev})"))
         .unwrap_or_default();
@@ -2514,12 +2513,12 @@ pub fn checkout(
         // would clone. The --rev refusal above fires before any
         // plan line, the same as in live mode.
         match &scmsync {
-            Some(url) => {
+            Some((url, _)) => {
                 // A SHA pin names the commit the fresh clone
                 // resets to; the plan clones nothing, so the pin
                 // is named, never verified.
                 let mut line = format!("would clone {url} into {}", target.display());
-                if let Some(RevisionSpec::Sha(sha)) = rev {
+                if let Some(sha) = pin {
                     line.push_str(&format!(" and reset to {sha}"));
                 }
                 dry_run.note(&line);
@@ -2537,35 +2536,20 @@ pub fn checkout(
         }
         return Ok(None);
     }
-    // A failed checkout leaves no partial target behind: the
-    // target did not exist on entry (refused above), so anything
-    // there on failure is this call's, and the next attempt must
-    // not trip over it.
-    // A pinned checkout clones a commit the sync may not have
-    // landed yet: the obsinfo `revision:` must agree with its
-    // `commit:` line, like the pinned update demands — otherwise
-    // the fresh checkout clones a commit the next update
-    // immediately refuses, and "check out again" just recreates
-    // the stuck checkout. Live only: the dry-run plan names the
-    // pin, never verified.
-    if let Some(url) = &scmsync {
-        if let (_, Some(fragment)) = split_scmsync_url(url) {
-            if looks_like_commit_sha(fragment) {
-                refuse_unlanded_pin(client, project, package, url, obsinfo_body.as_deref())?;
-            }
-        }
-    }
-    let pin = match rev {
-        Some(RevisionSpec::Sha(sha)) => Some(sha.as_str()),
-        _ => None,
-    };
     let checked_out = match scmsync {
-        Some(url) => checkout_git(client, project, package, &url, dir, gitea_auth, pin),
+        Some((url, obsinfo_body)) => {
+            // Only live clones need proof the pin landed; reuse the discovery read.
+            if split_scmsync_url(&url).1.is_some_and(looks_like_commit_sha) {
+                refuse_unlanded_pin(client, project, package, &url, obsinfo_body.as_deref())?;
+            }
+            checkout_git(client, project, package, &url, dir, gitea_auth, pin)
+        }
         None => checkout_obs(client, project, package, rev, dir),
     };
     match checked_out {
         Ok(wc) => Ok(Some(wc)),
         Err(err) => {
+            // The target did not exist on entry; remove a partial checkout before retry.
             let _ = std::fs::remove_dir_all(&target);
             Err(err)
         }
@@ -4282,13 +4266,7 @@ pub fn adopt(
     let store = read_osc_store(dir)?;
     check_osc_apiurl(&client.base, instances, &store)?;
     let classification = classify_osc_store(&store)?;
-    // The scmsync detection is checkout's: the authenticated meta;
-    // a Factory package carries no `<scmsync>`, so the obsinfo
-    // fallback decides git-backed for it.
-    let meta = client.package_meta(&store.project, &store.package)?;
-    let scmsync = client
-        .package_scmsync_with_obsinfo(meta.scmsync, &store.project, &store.package)?
-        .map(|(url, _)| url);
+    let scmsync = discover_scmsync(client, &store.project, &store.package)?.map(|(url, _)| url);
     if !dry_run.allow(&format!(
         "adopt {} ({}/{})",
         dir.display(),
