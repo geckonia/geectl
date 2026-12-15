@@ -11356,6 +11356,22 @@ mod tests {
         .unwrap();
     }
 
+    /// Identity for a fixture repo a test commits in directly: a
+    /// checkout a production path built (for example a pull-request
+    /// checkout) carries no persisted identity, so a raw `git
+    /// commit` there needs the fixture pair in the repo config —
+    /// the same pair the other fixture builders write.
+    fn fixture_identity(dir: &Path) {
+        git(dir, "config", &["--local", "user.name", "geectl"], &[]).unwrap();
+        git(
+            dir,
+            "config",
+            &["--local", "user.email", "geectl@localhost"],
+            &[],
+        )
+        .unwrap();
+    }
+
     /// The tests pinning `git_identity` hold the HOME lock and
     /// redirect HOME at an empty temp home, so they never read the
     /// developer's real `~/.gitconfig`. Only for homes that stay
@@ -21687,6 +21703,7 @@ mod tests {
             Some(&auth),
         )
         .unwrap();
+        fixture_identity(&wc.root);
         // The consumer reopens the checkout before committing, so
         // the push proves the poll skip for a reopened record.
         let mut wc = open(&wc.root).unwrap();
@@ -21785,6 +21802,7 @@ mod tests {
             Some(&auth),
         )
         .unwrap();
+        fixture_identity(&wc.root);
         let mut wc = open(&wc.root).unwrap();
         write_file(&wc.root, "foo.spec", "Name: local\n");
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
@@ -22161,6 +22179,7 @@ mod tests {
             Some(&auth),
         )
         .unwrap();
+        fixture_identity(&wc.root);
         // The head branch moves on the same line the local commit
         // changed, and adds bar.txt on its own: the rebase stops
         // with the conflict.
@@ -29871,6 +29890,7 @@ mod tests {
             Some(&auth),
         )
         .unwrap();
+        fixture_identity(&wc.root);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
             .unwrap()
