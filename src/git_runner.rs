@@ -315,6 +315,7 @@ mod tests {
         assert_eq!(poll_delay(Duration::ZERO, short), short);
         assert_eq!(poll_delay(ms(12), ms(12)), Duration::ZERO);
         assert_eq!(poll_delay(ms(13), ms(12)), Duration::ZERO);
+        assert_eq!(poll_delay(Duration::ZERO, Duration::ZERO), Duration::ZERO);
     }
 
     use super::*;
