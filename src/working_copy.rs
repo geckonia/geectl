@@ -1965,11 +1965,15 @@ pub(crate) fn obs_base_manifest(
         .collect()
 }
 
-/// The index's `name -> blob SHA` map: one `ls-files` for the
-/// whole index, so a per-file md5 never re-resolves the base.
+/// The index's `name -> (mode, blob SHA)` map: one `ls-files`
+/// for the whole index, so a per-file md5 never re-resolves the
+/// base. The mode is part of the value: a mode-only edit
+/// (`git update-index --chmod=+x`) changes the staged tree
+/// without changing the blob, so a SHA-only map misses it —
+/// every index-state comparison reads this map. (#1226)
 fn ls_files_entries(
     wc: &WorkingCopy,
-) -> Result<std::collections::HashMap<String, String>, GeectlError> {
+) -> Result<std::collections::HashMap<String, (String, String)>, GeectlError> {
     let out = git(&wc.root, "ls-files", &["-s", "-z"], &[])?;
     let mut entries = std::collections::HashMap::new();
     for field in split_nul(&out) {
@@ -1980,14 +1984,19 @@ fn ls_files_entries(
             ));
         };
         let mut parts = meta.split_whitespace();
-        let _mode = parts.next();
+        let Some(mode) = parts.next() else {
+            return Err(GeectlError::new(
+                ErrorKind::WorkingCopyInconsistent,
+                "git ls-files output is malformed: an entry has no mode",
+            ));
+        };
         let Some(sha) = parts.next() else {
             return Err(GeectlError::new(
                 ErrorKind::WorkingCopyInconsistent,
                 "git ls-files output is malformed: an entry has no blob SHA",
             ));
         };
-        entries.insert(name.to_string(), sha.to_string());
+        entries.insert(name.to_string(), (mode.to_string(), sha.to_string()));
     }
     Ok(entries)
 }
@@ -6241,15 +6250,15 @@ fn stage_gate_changes(wc: &WorkingCopy, before: &GateSnapshot) -> Result<Vec<Str
 }
 
 /// A snapshot of the commit's inputs after staging: the full
-/// index (blob SHA per staged file) plus the worktree content
-/// hash of each file the commit sends. The commit sends index
+/// index (mode + blob SHA per staged file) plus the worktree
+/// content hash of each file the commit sends. The commit sends index
 /// content, but an edit in another tab — worktree, or re-staged
 /// — must not slip into the sends unnoticed: the snapshot is
 /// re-verified before each send, and a file whose hash moved
 /// refuses loudly instead of landing stale.
 #[derive(Debug)]
 struct CommitSnapshot {
-    index: std::collections::HashMap<String, String>,
+    index: std::collections::HashMap<String, (String, String)>,
     worktree: Vec<(String, Option<String>)>,
 }
 
@@ -6265,6 +6274,34 @@ fn snapshot_commit_inputs(
     Ok(CommitSnapshot { index, worktree })
 }
 
+/// The paths whose index state differs between two index maps:
+/// files whose mode or blob moved or vanished, plus files staged
+/// since. Sorted. The shared path-difference diagnostic for the
+/// drift checks: the pre-send check below and the candidate
+/// comparison (#1225) both name the same diff, so both read it
+/// here instead of each looping the maps. A mode-only edit is a
+/// difference: the map carries (mode, blob SHA), and the staged
+/// tree changes with the mode even when the blob does not.
+/// (#1226)
+fn index_moved_paths(
+    before: &std::collections::HashMap<String, (String, String)>,
+    now: &std::collections::HashMap<String, (String, String)>,
+) -> Vec<String> {
+    let mut moved: Vec<String> = Vec::new();
+    for name in before.keys() {
+        if now.get(name) != before.get(name) {
+            moved.push(name.clone());
+        }
+    }
+    for name in now.keys() {
+        if !before.contains_key(name) {
+            moved.push(name.clone());
+        }
+    }
+    moved.sort();
+    moved
+}
+
 /// Refuse when the commit's inputs moved since the snapshot: an
 /// index change (staged, unstaged, or added), or a worktree edit
 /// to a file the commit sends. The refusal names the files (at
@@ -6275,22 +6312,8 @@ fn refuse_when_commit_inputs_moved(
     wc: &WorkingCopy,
     before: &CommitSnapshot,
 ) -> Result<(), GeectlError> {
-    let mut moved: Vec<String> = Vec::new();
     let now_index = ls_files_entries(wc)?;
-    if now_index != before.index {
-        // Name what changed: files in the snapshot whose blob
-        // moved or vanished, plus files staged since.
-        for name in before.index.keys() {
-            if now_index.get(name) != before.index.get(name) {
-                moved.push(name.clone());
-            }
-        }
-        for name in now_index.keys() {
-            if !before.index.contains_key(name) {
-                moved.push(name.clone());
-            }
-        }
-    }
+    let mut moved = index_moved_paths(&before.index, &now_index);
     for (path, hash) in &before.worktree {
         if hash_worktree_file(&wc.root, path).as_deref() != hash.as_deref() && !moved.contains(path)
         {
@@ -6301,14 +6324,12 @@ fn refuse_when_commit_inputs_moved(
         return Ok(());
     }
     moved.sort();
-    let named = if moved.len() > 10 {
-        format!("{} and {} more", moved[..10].join(", "), moved.len() - 10)
-    } else {
-        moved.join(", ")
-    };
     Err(GeectlError::new(
         ErrorKind::CommitInputsChanged,
-        format!("files were modified during the commit: {named}; run the commit again"),
+        format!(
+            "files were modified during the commit: {}; run the commit again",
+            named_files(&moved)
+        ),
     ))
 }
 
@@ -7473,7 +7494,7 @@ fn build_commit_entries(
             continue;
         }
         files.push(name.clone());
-        if let Some(sha) = index_entries.get(&name) {
+        if let Some((_, sha)) = index_entries.get(&name) {
             let md5 = batch.md5(sha)?;
             entries.push(CommitFileEntry::new(&name, &md5));
         }
@@ -15893,6 +15914,63 @@ mod tests {
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
             .unwrap()
             .unwrap();
+        let err = refuse_when_commit_inputs_moved(&wc, &snapshot).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
+        let message = err.to_string();
+        assert!(message.contains("foo.spec"), "{message}");
+        let _ = dir;
+    }
+
+    #[test]
+    fn index_moved_paths_names_a_mode_only_edit() {
+        // #1226: the shared diagnostic treats a mode change as a
+        // move even when the blob is identical, and reports added
+        // and removed paths alongside it.
+        let before: std::collections::HashMap<String, (String, String)> = [
+            (
+                "a.spec".to_string(),
+                ("100644".to_string(), "sha-a".to_string()),
+            ),
+            (
+                "gone.spec".to_string(),
+                ("100644".to_string(), "sha-g".to_string()),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let now: std::collections::HashMap<String, (String, String)> = [
+            (
+                "a.spec".to_string(),
+                ("100755".to_string(), "sha-a".to_string()),
+            ),
+            (
+                "new.spec".to_string(),
+                ("100644".to_string(), "sha-n".to_string()),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            index_moved_paths(&before, &now),
+            vec![
+                "a.spec".to_string(),
+                "gone.spec".to_string(),
+                "new.spec".to_string()
+            ]
+        );
+        assert!(index_moved_paths(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn commit_snapshot_detects_a_mode_only_edit() {
+        // #1226: `git update-index --chmod=+x` changes the staged
+        // tree without changing the blob, so a SHA-only index map
+        // misses it. The snapshot carries the mode too, and the
+        // refusal names the file.
+        let http = checkout_http();
+        let (dir, wc, committed_files) = staged_spec_checkout(&http);
+        let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
+        git_ok(&wc.root, &["update-index", "--chmod=+x", "foo.spec"]);
         let err = refuse_when_commit_inputs_moved(&wc, &snapshot).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
         let message = err.to_string();
