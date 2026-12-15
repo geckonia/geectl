@@ -4776,6 +4776,11 @@ mod tests {
             5,
             Arc::clone(&slot),
         );
+        // Stop and join the fixture before asserting anything:
+        // a failing assertion must not leave the server running
+        // until its idle timer fires.
+        shutdown.store(true, Ordering::SeqCst);
+        server.join().expect("server thread");
         assert_eq!(outcome.unwrap(), body);
         // The server's observation, taken after the second
         // request was read and before the second head was
@@ -4796,9 +4801,56 @@ mod tests {
             Some(true),
             "the second attempt's identity records after the reset"
         );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn retry_fixture_ignores_a_partial_request() {
+        // A request that never completes is not a request: the
+        // fixture neither probes nor answers it. The client
+        // sends half a GET head and goes away; the server
+        // closes without writing, so the client reads EOF
+        // instead of the scripted response, and the probe
+        // never runs — it would record a slot state for a
+        // request that never arrived.
+        let response = raw_response("200 OK", &[("Content-Length", "5")], b"hello");
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let probe_observations = Arc::clone(&observations);
+        let probe: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |n: usize| {
+            probe_observations.lock().unwrap().push(n);
+        });
+        let (port, count, shutdown, server) = serve_attempt_responses(vec![response], Some(probe));
+        let mut client = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .expect("connect loopback server");
+        {
+            use std::io::Write;
+            client
+                .write_all(b"GET /pkg.spec HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .expect("write partial request");
+            client
+                .shutdown(std::net::Shutdown::Write)
+                .expect("shutdown write");
+        }
+        let mut read = Vec::new();
+        {
+            use std::io::Read;
+            client
+                .read_to_end(&mut read)
+                .expect("read until the server closes");
+        }
+        // Stop and join before asserting: a failing assertion
+        // must not leave the server running until its idle
+        // timer fires.
         shutdown.store(true, Ordering::SeqCst);
         server.join().expect("server thread");
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // The server closed without answering: no scripted
+        // response bytes arrived.
+        assert!(read.is_empty(), "a partial request gets no response");
+        assert!(
+            observations.lock().unwrap().is_empty(),
+            "the probe never runs on a partial request"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -6176,18 +6228,58 @@ mod tests {
         haystack.windows(needle.len()).position(|w| w == needle)
     }
 
+    /// The outcome of reading one request from a loopback
+    /// connection: the bytes read, and whether the read ran to
+    /// completion (the header/body boundary plus any declared
+    /// body) or stopped early on timeout, EOF or a read error.
+    /// A fixture that observes or answers on the request must
+    /// only act on `Complete`: a partial read has no request
+    /// to answer.
+    enum RequestRead {
+        /// Headers plus any declared body, all read.
+        Complete(Vec<u8>),
+        /// Bytes read before the read stopped early.
+        Partial(Vec<u8>),
+    }
+
+    impl RequestRead {
+        /// The bytes read, whether the read completed or stopped
+        /// early. Fixtures that record the request verbatim use
+        /// this: the recorded value is asserted, so a partial
+        /// read fails the test instead of passing it.
+        fn into_bytes(self) -> Vec<u8> {
+            match self {
+                RequestRead::Complete(buf) | RequestRead::Partial(buf) => buf,
+            }
+        }
+
+        /// Whether the read completed and the request is a GET:
+        /// the probe gate for `serve_attempt_responses`. A
+        /// partial read never satisfies this.
+        fn is_complete_get(&self) -> bool {
+            match self {
+                RequestRead::Complete(buf) => {
+                    buf.starts_with(b"GET ") && find_subslice(buf, b"\r\n\r\n").is_some()
+                }
+                RequestRead::Partial(_) => false,
+            }
+        }
+    }
+
     /// Read one request (headers + body) from a loopback connection:
     /// the body length comes from Content-Length (a request without
     /// one has no body). Reading headers only would leave a POST body
     /// unread and the recorded request incomplete. Shared by the
-    /// one-shot and counting servers.
-    fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    /// one-shot and counting servers. The outcome says whether the
+    /// read completed or stopped early on timeout, EOF or a read
+    /// error — callers that act on the request must check it.
+    fn read_request(stream: &mut std::net::TcpStream) -> RequestRead {
         use std::io::Read;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
             match stream.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break RequestRead::Partial(buf),
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
                     // Search the raw bytes for the header/body
@@ -6210,14 +6302,13 @@ mod tests {
                             })
                             .unwrap_or(0);
                         if buf.len() >= header_end + content_length {
-                            break;
+                            break RequestRead::Complete(buf);
                         }
                     }
                 }
-                Err(_) => break,
+                Err(_) => break RequestRead::Partial(buf),
             }
         }
-        buf
     }
 
     /// A one-shot loopback HTTP server for auth tests: accepts a single
@@ -6264,7 +6355,7 @@ mod tests {
                 // server answers a request it never read.
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                let buf = read_request(&mut stream);
+                let buf = read_request(&mut stream).into_bytes();
                 let request = String::from_utf8_lossy(&buf).into_owned();
                 let _ = stream.write_all(&response);
                 Some(request)
@@ -7592,7 +7683,7 @@ mod tests {
                         // read_request loops until the header/body
                         // boundary, plus any Content-Length body; a
                         // GET has no body, so this is exactly the head.
-                        let buf = read_request(&mut stream);
+                        let buf = read_request(&mut stream).into_bytes();
                         let head = String::from_utf8_lossy(&buf).into_owned();
                         *captured_clone.lock().expect("capture lock") = Some(head);
                         let mut response = format!(
@@ -8060,11 +8151,15 @@ mod tests {
     /// next response in `responses`, in order, and counts the
     /// connections: for retry-path tests, where the first attempt
     /// must fail one way and the next attempt succeed another.
-    /// After reading each request, the server calls `probe` with
-    /// the connection index, before writing the response head —
-    /// a test that needs to observe shared client state at that
-    /// moment passes a probe that captures it there, synchronised
-    /// with the server instead of polling for it. The server
+    /// After reading a complete GET request, the server calls
+    /// `probe` with the connection index, before writing the
+    /// response head — a test that needs to observe shared client
+    /// state at that moment passes a probe that captures it there,
+    /// synchronised with the server instead of polling for it. A
+    /// read that stops early (timeout, EOF, read error) is not a
+    /// request: the server neither probes nor answers it, so the
+    /// probe never records a state for a request that never
+    /// arrived. The server
     /// stops once the caller sets the returned shutdown flag —
     /// signal it when the client call returns, instead of joining
     /// out the idle timer. The server stays up past the longest
@@ -8089,7 +8184,16 @@ mod tests {
                 .get(n as usize)
                 .cloned()
                 .unwrap_or_else(|| responses.last().cloned().unwrap_or_default());
-            let _ = read_request(&mut stream);
+            // Only a complete GET is a request: a
+            // read that stopped early (timeout, EOF,
+            // read error) is neither probed nor
+            // answered — the probe would record a
+            // slot state for a request that never
+            // arrived, and the client is already
+            // failing without its response.
+            if !read_request(&mut stream).is_complete_get() {
+                return;
+            }
             if let Some(probe) = &probe {
                 probe(n as usize);
             }
@@ -9219,11 +9323,11 @@ mod tests {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                 use std::io::Write;
-                let connect = read_request(&mut stream);
+                let connect = read_request(&mut stream).into_bytes();
                 let connect = String::from_utf8_lossy(&connect).into_owned();
                 let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
                 let _ = stream.flush();
-                let tunneled = read_request(&mut stream);
+                let tunneled = read_request(&mut stream).into_bytes();
                 let tunneled = String::from_utf8_lossy(&tunneled).into_owned();
                 let _ = stream.write_all(&response);
                 Some((connect, tunneled))
@@ -9536,7 +9640,7 @@ mod tests {
                     .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .ok()?;
                 let _ = stream.flush();
-                let tunneled = read_request(&mut stream);
+                let tunneled = read_request(&mut stream).into_bytes();
                 let tunneled = String::from_utf8_lossy(&tunneled).into_owned();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
@@ -9637,7 +9741,7 @@ mod tests {
                     ])
                     .ok()?;
                 let _ = stream.flush();
-                let tunneled = read_request(&mut stream);
+                let tunneled = read_request(&mut stream).into_bytes();
                 let tunneled = String::from_utf8_lossy(&tunneled).into_owned();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{}",
