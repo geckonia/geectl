@@ -26771,9 +26771,9 @@ mod tests {
                 .join("hooks")
         );
         let _ = dir;
-        // The populated home was kept when it was created, so it
-        // outlives the test; the empty home holds no config, so
-        // it drops like the other empty homes.
+        // The empty home is kept too: `guard_home` retains every
+        // home it publishes, empty or populated, so dropping the
+        // guard leaves the directory in place.
         let _ = empty_home;
     }
 
@@ -26948,12 +26948,12 @@ mod tests {
     /// config location) at a fake home for the rest of the test,
     /// restoring both on drop.
     ///
-    /// The home is retained, empty or not: any git child may
-    /// have inherited the path through process `HOME`, and git
-    /// fails its config read if the directory disappears, even
-    /// when it holds no file. A populated home goes through
-    /// `populated_home_guard`, which populates the home before
-    /// publishing it here; this helper is for empty homes.
+    /// The home is retained before `HOME` is set, empty or not:
+    /// any git child may have inherited the path through process
+    /// `HOME`, and git fails its config read if the directory
+    /// disappears, even when it holds no file. A populated home
+    /// goes through `populated_home_guard`, which prepares the
+    /// directory before publishing it here.
     fn guard_home(home: &TempDirGuard) -> (RestoreVar, RestoreVar) {
         home.keep();
         let xdg = home.path.join("xdg");
