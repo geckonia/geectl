@@ -12612,7 +12612,10 @@ mod tests {
         // A retry admitted inside the budget still runs: with a
         // 1000 ms budget the first not-found leaves room for the
         // full 500 ms delay, so the helper sleeps and the second
-        // PUT succeeds once registration has caught up.
+        // PUT succeeds once registration has caught up. The clock
+        // sleeps exactly 500 ms, so the retry wakes strictly inside
+        // the budget with no real time passing — a delayed runner
+        // cannot miss the deadline the way the real clock could.
         let http = FakeHttp::new()
             .with_put_error_sequence(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
@@ -12622,7 +12625,10 @@ mod tests {
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
                 "<status code=\"ok\" />",
             );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let client = ObsClient::with_credentials(&http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
         let body = client
             .put_with_registration_retry(
                 "https://api.opensuse.org/source/home:alice/foo/_meta",
@@ -12632,6 +12638,7 @@ mod tests {
             .expect("the admitted retry succeeds");
         assert_eq!(body, "<status code=\"ok\" />");
         assert_eq!(http.put_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_millis(500));
     }
 
     #[test]
