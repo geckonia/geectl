@@ -24,8 +24,8 @@
 //! native git binding would add a C build to geectl and to every
 //! consumer that pins it as a library. Synthesized commits carry
 //! the identity `geectl` / `geectl@localhost` per-invocation
-//! (`-c user.name=... -c user.email=...`), never a real person's
-//! identity — and never written into the checkout's config, so a
+//! (`-c user.*`, `-c author.*` and `-c committer.*`), never a real
+//! person's identity — and never written into the checkout's config, so a
 //! later real commit in the checkout cannot inherit it.
 
 use crate::auth::{alias_for_url, same_api_url};
@@ -1401,10 +1401,10 @@ pub(crate) fn token_env<'a>(
 /// The synthesized identity for geectl's machine-generated
 /// commits: never a real person's identity, so a local value
 /// equal to it reads as unset. It is passed per-invocation
-/// (`-c user.name=... -c user.email=...`, see [`git_synth`]),
-/// never written into a repo config — a checkout created before
-/// this may still carry it locally, and [`git_identity`] treats
-/// that pair as unset.
+/// (`-c user.*`, `-c author.*` and `-c committer.*`, see
+/// [`git_with_identity`]), never written into a repo config — a
+/// checkout created before this may still carry it locally, and
+/// [`git_identity`] treats that pair as unset.
 const SYNTH_NAME: &str = "geectl";
 const SYNTH_EMAIL: &str = "geectl@localhost";
 
@@ -1460,8 +1460,32 @@ pub(crate) fn commit_identity(dir: &Path) -> Result<Identity, GeectlError> {
     }))
 }
 
+/// The `-c` flags pinning `identity` for exactly one invocation
+/// (see [`git_with_identity`]): the `user.*` pair plus the author
+/// and committer keys. Git resolves an author from `author.name`
+/// before `user.name` (and a committer from `committer.name`
+/// before `user.name`), so `user.*` alone would let a configured
+/// `author.*` or `committer.*` re-author the commit (#1219).
+fn identity_globals(identity: &Identity) -> Vec<String> {
+    vec![
+        "-c".to_string(),
+        format!("user.name={}", identity.name),
+        "-c".to_string(),
+        format!("user.email={}", identity.email),
+        "-c".to_string(),
+        format!("author.name={}", identity.name),
+        "-c".to_string(),
+        format!("author.email={}", identity.email),
+        "-c".to_string(),
+        format!("committer.name={}", identity.name),
+        "-c".to_string(),
+        format!("committer.email={}", identity.email),
+    ]
+}
+
 /// Run `git` with `identity` as `-c user.name=...` and
-/// `-c user.email=...` for exactly this invocation: the commit
+/// `-c user.email=...` — plus the matching `-c author.*` and
+/// `-c committer.*` — for exactly this invocation: the commit
 /// it creates carries the identity, and nothing is written into
 /// the repo config, so a later real commit in the checkout never
 /// inherits it.
@@ -1472,9 +1496,8 @@ pub(crate) fn git_with_identity(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Result<String, GeectlError> {
-    let name = format!("user.name={}", identity.name);
-    let email = format!("user.email={}", identity.email);
-    let globals = ["-c", name.as_str(), "-c", email.as_str()];
+    let owned = identity_globals(identity);
+    let globals: Vec<&str> = owned.iter().map(String::as_str).collect();
     let output = run_git_inner(dir, &globals, subcommand, args, extra_env, GIT_TIMEOUT)?;
     if output.success {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -1492,9 +1515,8 @@ pub(crate) fn git_with_identity_status(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Result<(bool, String, String), GeectlError> {
-    let name = format!("user.name={}", identity.name);
-    let email = format!("user.email={}", identity.email);
-    let globals = ["-c", name.as_str(), "-c", email.as_str()];
+    let owned = identity_globals(identity);
+    let globals: Vec<&str> = owned.iter().map(String::as_str).collect();
     let output = run_git_inner(dir, &globals, subcommand, args, extra_env, GIT_TIMEOUT)?;
     Ok((
         output.success,
@@ -11349,16 +11371,21 @@ mod tests {
     /// checkout a production path built (for example a pull-request
     /// checkout) carries no persisted identity, so a raw `git
     /// commit` there needs the fixture pair in the repo config —
-    /// the same pair the other fixture builders write.
+    /// the same pair the other fixture builders write. The author
+    /// and committer keys are pinned too: like the per-invocation
+    /// identity, a `user.*`-only pair would let a configured
+    /// global `author.*` re-author the fixture commit (#1219).
     fn fixture_identity(dir: &Path) {
-        git(dir, "config", &["--local", "user.name", "geectl"], &[]).unwrap();
-        git(
-            dir,
-            "config",
-            &["--local", "user.email", "geectl@localhost"],
-            &[],
-        )
-        .unwrap();
+        for (key, value) in [
+            ("user.name", "geectl"),
+            ("user.email", "geectl@localhost"),
+            ("author.name", "geectl"),
+            ("author.email", "geectl@localhost"),
+            ("committer.name", "geectl"),
+            ("committer.email", "geectl@localhost"),
+        ] {
+            git(dir, "config", &["--local", key, value], &[]).unwrap();
+        }
     }
 
     /// The tests pinning `git_identity` hold the HOME lock and
@@ -11410,6 +11437,28 @@ mod tests {
         std::fs::write(
             home.join(".gitconfig"),
             format!("[user]\n\tname = {name}\n\temail = {email}\n"),
+        )
+        .unwrap();
+    }
+
+    /// A fake home whose global config carries a `user.*` identity
+    /// plus a different `author.*`/`committer.*` pair: git resolves
+    /// an author from `author.name` before `user.name` (and a
+    /// committer from `committer.name` before `user.name`), so the
+    /// pair is what a plain commit there would use — and what the
+    /// per-invocation identity must beat (#1219).
+    fn set_global_identity_with_author(
+        home: &Path,
+        name: &str,
+        email: &str,
+        author_name: &str,
+        author_email: &str,
+    ) {
+        std::fs::write(
+            home.join(".gitconfig"),
+            format!(
+                "[user]\n\tname = {name}\n\temail = {email}\n[author]\n\tname = {author_name}\n\temail = {author_email}\n[committer]\n\tname = {author_name}\n\temail = {author_email}\n"
+            ),
         )
         .unwrap();
     }
@@ -11664,6 +11713,105 @@ mod tests {
         assert_eq!(
             git_scope_value(&dir.path, "--local", "user.email").unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn git_with_identity_beats_configured_author_and_committer() {
+        // Git resolves an author from `author.name` before
+        // `user.name` (and a committer from `committer.name`
+        // before `user.name`): a synthesized commit carrying
+        // only `-c user.*` comes out authored by the configured
+        // author. The per-invocation identity pins the author
+        // and committer keys too, so the synthesized commit is
+        // geectl whatever the config holds (#1219).
+        let (_lock, _home, _guard) = populated_home_guard("git-identity-precedence", |home| {
+            set_global_identity_with_author(
+                home,
+                "Global User",
+                "global@example.org",
+                "Sample",
+                "sample@example.org",
+            );
+        });
+        let dir = TempDirGuard::new("git-identity-precedence");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        // The issue's probe, through the helper: the ident git
+        // reports for the invocation is the synthesized one.
+        for var in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+            let ident =
+                git_with_identity(&dir.path, &synth_identity(), "var", &[var], &[]).unwrap();
+            assert!(
+                ident.trim_start().starts_with("geectl <geectl@localhost>"),
+                "{var} is {ident}"
+            );
+        }
+        git_synth(
+            &dir.path,
+            "commit",
+            &["--quiet", "--allow-empty", "-m", "synthesized"],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            git(
+                &dir.path,
+                "log",
+                &["-1", "--format=%an <%ae> / %cn <%ce>"],
+                &[]
+            )
+            .unwrap()
+            .trim(),
+            "geectl <geectl@localhost> / geectl <geectl@localhost>"
+        );
+    }
+
+    #[test]
+    fn git_with_identity_carries_the_resolved_identity_over_configured_author() {
+        // The convert commit carries the resolved identity the
+        // same way: with a global `user.*` configured and a
+        // different global `author.*` configured, the resolved
+        // identity is the `user.*` pair, and the commit is
+        // authored with it — not with the `author.*` pair git
+        // would otherwise prefer (#1219).
+        let (_lock, _home, _guard) =
+            populated_home_guard("git-identity-resolved-precedence", |home| {
+                set_global_identity_with_author(
+                    home,
+                    "Jane Packager",
+                    "jane@example.com",
+                    "Sample",
+                    "sample@example.org",
+                );
+            });
+        let dir = TempDirGuard::new("git-identity-resolved-precedence");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        let identity = commit_identity(&dir.path).unwrap();
+        assert_eq!(
+            identity,
+            Identity {
+                name: "Jane Packager".to_string(),
+                email: "jane@example.com".to_string(),
+            }
+        );
+        git_with_identity(
+            &dir.path,
+            &identity,
+            "commit",
+            &["--quiet", "--allow-empty", "-m", "converted"],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            git(
+                &dir.path,
+                "log",
+                &["-1", "--format=%an <%ae> / %cn <%ce>"],
+                &[]
+            )
+            .unwrap()
+            .trim(),
+            "Jane Packager <jane@example.com> / Jane Packager <jane@example.com>"
         );
     }
 
