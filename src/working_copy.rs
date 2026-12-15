@@ -6333,6 +6333,48 @@ fn refuse_when_commit_inputs_moved(
     ))
 }
 
+/// Refuse when the index moved between candidate construction and
+/// snapshot capture: the candidate was built from one index state
+/// and the snapshot describes another, so the candidate is stale.
+/// The refusal names the files (at most ten, then a count) and the
+/// commit is run again — the same shape as
+/// `refuse_when_commit_inputs_moved`, which cannot see this drift:
+/// it compares the current index against the snapshot, and the
+/// snapshot is already the drifted one.
+fn refuse_when_candidate_index_drifted(
+    candidate_index: &std::collections::HashMap<String, String>,
+    snapshot: &CommitSnapshot,
+) -> Result<(), GeectlError> {
+    if candidate_index == &snapshot.index {
+        return Ok(());
+    }
+    // Name what changed: files in the candidate's index whose blob
+    // moved or vanished, plus files staged since.
+    let mut moved: Vec<String> = Vec::new();
+    for name in candidate_index.keys() {
+        if snapshot.index.get(name) != candidate_index.get(name) {
+            moved.push(name.clone());
+        }
+    }
+    for name in snapshot.index.keys() {
+        if !candidate_index.contains_key(name) {
+            moved.push(name.clone());
+        }
+    }
+    moved.sort();
+    let named = if moved.len() > 10 {
+        format!("{} and {} more", moved[..10].join(", "), moved.len() - 10)
+    } else {
+        moved.join(", ")
+    };
+    Err(GeectlError::new(
+        ErrorKind::CommitInputsChanged,
+        format!(
+            "the index changed between candidate construction and snapshot capture: {named}; run the commit again"
+        ),
+    ))
+}
+
 /// The service gate: run the source services and `pre_checkin.sh`
 /// in the checkout before a commit. A failure refuses the commit:
 /// the gate is hard.
@@ -6529,14 +6571,22 @@ fn nothing_to_commit_error() -> GeectlError {
 /// base, service-generated files skipped), the git path reads
 /// `git diff --cached` against HEAD — the two reads answer
 /// different questions, so they stay per-backend and only the
-/// pipeline around them is shared.
+/// pipeline around them is shared. The candidate's index state is
+/// compared against the snapshot, so a concurrent index edit
+/// between candidate construction and snapshot capture refuses
+/// instead of sending a stale candidate.
 fn run_commit_gates<T>(
     wc: &WorkingCopy,
     client: Option<&ObsClient>,
     config: &Config,
     skips: ServiceSkips,
     require_clean_worktree: bool,
-    read_staged: impl FnOnce(&WorkingCopy) -> Result<(T, Vec<String>), GeectlError>,
+    read_staged: impl FnOnce(
+        &WorkingCopy,
+    ) -> Result<
+        (T, Vec<String>, std::collections::HashMap<String, String>),
+        GeectlError,
+    >,
 ) -> Result<GateOutputs<T>, GeectlError> {
     // The worktree state before the service gate runs, when the
     // opt-in flag is set: the post-gate check compares the staged
@@ -6552,7 +6602,7 @@ fn run_commit_gates<T>(
         run_service_gate(client, config, &wc.root)?;
     }
     stage_gate_changes(wc, &snapshot)?;
-    let (candidate, staged_files) = read_staged(wc)?;
+    let (candidate, staged_files, candidate_index) = read_staged(wc)?;
     // The service gate may have emptied the commit set - a gate
     // that rewrites the only staged file back to base content
     // leaves nothing to commit, and that is reported before the
@@ -6578,6 +6628,14 @@ fn run_commit_gates<T>(
     // re-staged — refuses before the next send instead of landing
     // stale.
     let commit_snapshot = snapshot_commit_inputs(wc, &staged_files)?;
+    // The candidate was built before the changelog gate and the
+    // snapshot: a concurrent index edit in that interval leaves
+    // the snapshot describing a different index from the
+    // candidate, and the pre-send re-verification cannot see it
+    // — it compares the current index against the snapshot,
+    // which is already the drifted one. Refuse here instead of
+    // sending the stale candidate.
+    refuse_when_candidate_index_drifted(&candidate_index, &commit_snapshot)?;
     Ok(GateOutputs {
         candidate,
         staged_files,
@@ -7465,20 +7523,36 @@ fn object_is_commit(dir: &Path, sha: &str) -> Result<bool, GeectlError> {
 /// omitted). The server builds the new revision from exactly the
 /// list it receives. Service-generated files are never sent. The
 /// second value is every changed file the commit sends, deletions
-/// included.
+/// included. The third value is the index state the list was built
+/// from, for the commit gates' drift check.
+// The three-tuple return trips type_complexity; a struct would
+// churn every caller for no behavior gain, as the existing
+// allows in osc_shim and pull_request do.
+#[allow(clippy::type_complexity)]
 fn build_commit_entries(
     wc: &WorkingCopy,
-) -> Result<(Vec<CommitFileEntry>, Vec<String>), GeectlError> {
+) -> Result<
+    (
+        Vec<CommitFileEntry>,
+        Vec<String>,
+        std::collections::HashMap<String, String>,
+    ),
+    GeectlError,
+> {
+    // The index read first: the returned map is the index state
+    // the candidate was built from, so the commit gates can
+    // refuse when the index drifts before the snapshot instead
+    // of sending a stale candidate. (#1218)
+    let index_entries = ls_files_entries(wc)?;
     let base = wc.base_commit()?;
     let changed = index_file_list(wc)?;
     let changed_names: std::collections::HashSet<&str> =
         changed.iter().map(String::as_str).collect();
-    // One `ls-tree`, one `ls-files`, one `cat-file --batch` for
-    // the whole file list: the md5s stream through the batch
-    // process instead of one `git show` spawn (and one
-    // base-commit re-resolution) per file, buffering each blob.
+    // One `ls-tree` and one `cat-file --batch` for the whole
+    // file list: the md5s stream through the batch process
+    // instead of one `git show` spawn (and one base-commit
+    // re-resolution) per file, buffering each blob.
     let base_entries = ls_tree_entries(&wc.root, &base)?;
-    let index_entries = ls_files_entries(wc)?;
     let mut batch = BlobBatch::new(&wc.root)?;
     let mut entries = Vec::new();
     let mut files = Vec::new();
@@ -7499,7 +7573,7 @@ fn build_commit_entries(
             entries.push(CommitFileEntry::new(&name, &md5));
         }
     }
-    Ok((entries, files))
+    Ok((entries, files, index_entries))
 }
 
 /// Move the base to the committed revision: a new root commit from
@@ -7817,7 +7891,10 @@ fn obs_commit_inputs(
 ) -> Result<(Vec<CommitFileEntry>, Vec<String>), GeectlError> {
     refuse_when_outdated_obs(wc, client)?;
     refuse_on_conflicts(wc)?;
-    build_commit_entries(wc)
+    // The pre-gate candidate is a point-in-time read only: the
+    // gates rebuild it, and its index state is dropped here.
+    let (entries, files, _) = build_commit_entries(wc)?;
+    Ok((entries, files))
 }
 
 /// The dry-run plan for a commit: the files it would send, and the
@@ -8863,7 +8940,11 @@ fn commit_git(
     // the commit sends the index state plus the local commits,
     // never the worktree.
     let gates = run_commit_gates(wc, client, config, skips, require_clean_worktree, |wc| {
-        Ok(((), staged_files(wc)?))
+        // The index first, as in build_commit_entries: the staged
+        // list and the candidate index state come from the same
+        // instant.
+        let index = ls_files_entries(wc)?;
+        Ok(((), staged_files(wc)?, index))
     })?;
     let staged = gates.staged_files;
     let snapshot = gates.commit_snapshot;
@@ -15888,7 +15969,7 @@ mod tests {
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
             .unwrap()
             .unwrap();
-        let (_, committed_files) = build_commit_entries(&wc).unwrap();
+        let (_, committed_files, _) = build_commit_entries(&wc).unwrap();
         (dir, wc, committed_files)
     }
 
@@ -16040,7 +16121,7 @@ mod tests {
         add(&wc, &["link.spec".to_string()], &DryRun::new(false))
             .unwrap()
             .unwrap();
-        let (_, committed_files) = build_commit_entries(&wc).unwrap();
+        let (_, committed_files, _) = build_commit_entries(&wc).unwrap();
         assert!(committed_files.contains(&"link.spec".to_string()));
         let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
         std::fs::remove_file(wc.root.join("link.spec")).unwrap();
@@ -19081,7 +19162,7 @@ mod tests {
             &Config::default(),
             ServiceSkips::all(),
             true,
-            |wc| Ok(((), index_file_list(wc)?)),
+            |wc| Ok(((), index_file_list(wc)?, ls_files_entries(wc)?)),
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -19136,11 +19217,88 @@ mod tests {
             |wc| {
                 write_file(&dir.path, "foo.spec", "Name: foo\n");
                 git(&dir.path, "add", &["foo.spec"], &[]).unwrap();
-                Ok(((), index_file_list(wc)?))
+                Ok(((), index_file_list(wc)?, ls_files_entries(wc)?))
             },
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NothingToCommit);
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_gates_refuse_index_drift_between_candidate_and_snapshot() {
+        // #1218: a concurrent index edit between candidate
+        // construction and snapshot capture leaves the snapshot
+        // describing a different index from the candidate, and
+        // the pre-send re-verification cannot see it — it
+        // compares the current index against the snapshot, which
+        // is already the drifted one. The reader simulates the
+        // edit: it builds the candidate, then stages a new file,
+        // so the snapshot's index differs from the candidate's.
+        let dir = TempDirGuard::new("gate-index-drift");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        // The base already holds foo.spec with "Name: foo": the
+        // staged change must differ from the base, or the staged
+        // set is empty.
+        write_file(&dir.path, "foo.spec", "Name: foo changed\n");
+        git_ok(&dir.path, &["add", "foo.spec"]);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = run_commit_gates(
+            &wc,
+            Some(&client),
+            &Config::default(),
+            ServiceSkips::all(),
+            false,
+            |wc| {
+                let index = ls_files_entries(wc)?;
+                let staged = index_file_list(wc)?;
+                // A concurrent edit lands after the candidate is
+                // built: stage a new file.
+                write_file(&dir.path, "bar.spec", "Name: bar\n");
+                git(&dir.path, "add", &["bar.spec"], &[]).unwrap();
+                Ok(((), staged, index))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
+        let message = err.to_string();
+        assert!(
+            message.contains("bar.spec")
+                && message.contains("candidate construction and snapshot capture"),
+            "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_gates_pass_when_the_candidate_index_matches_the_snapshot() {
+        // The control for the drift refusal: with no index edit
+        // between candidate construction and snapshot capture,
+        // the pipeline returns the gates.
+        let dir = TempDirGuard::new("gate-index-drift-pass");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        // The base already holds foo.spec with "Name: foo": the
+        // staged change must differ from the base, or the staged
+        // set is empty.
+        write_file(&dir.path, "foo.spec", "Name: foo changed\n");
+        git_ok(&dir.path, &["add", "foo.spec"]);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let gates = run_commit_gates(
+            &wc,
+            Some(&client),
+            &Config::default(),
+            ServiceSkips::all(),
+            false,
+            |wc| Ok(((), index_file_list(wc)?, ls_files_entries(wc)?)),
+        )
+        .unwrap();
+        assert_eq!(gates.staged_files, vec!["foo.spec".to_string()]);
         let _ = dir;
     }
 
