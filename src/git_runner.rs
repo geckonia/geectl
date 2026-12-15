@@ -134,6 +134,16 @@ pub(crate) fn run_git(
     run_git_inner(dir, &[], subcommand, args, extra_env, GIT_TIMEOUT)
 }
 
+fn poll_delay(elapsed: Duration, timeout: Duration) -> Duration {
+    // Short local reads often finish inside the first 5 ms.
+    let interval = if elapsed < Duration::from_millis(10) {
+        1
+    } else {
+        5
+    };
+    Duration::from_millis(interval).min(timeout.saturating_sub(elapsed))
+}
+
 /// Run `git` with `globals` before the subcommand, `extra_env`
 /// after the scrub, and the given timeout.
 pub(crate) fn run_git_inner(
@@ -184,7 +194,7 @@ pub(crate) fn run_git_inner(
             buf
         })
     });
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -201,7 +211,8 @@ pub(crate) fn run_git_inner(
                 });
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let delay = poll_delay(started.elapsed(), timeout);
+                if delay.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(GeectlError::new(
@@ -212,7 +223,7 @@ pub(crate) fn run_git_inner(
                         ),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(delay);
             }
             Err(e) => {
                 return Err(GeectlError::new(
@@ -293,6 +304,19 @@ pub(crate) fn git_error(subcommand: &str, stderr: &[u8]) -> GeectlError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn polling_backs_off_without_oversleeping_the_budget() {
+        use super::{poll_delay, Duration};
+        let ms = Duration::from_millis;
+        assert_eq!(poll_delay(ms(9), ms(50)), ms(1));
+        assert_eq!(poll_delay(ms(10), ms(50)), ms(5));
+        assert_eq!(poll_delay(ms(10), ms(12)), ms(2));
+        let short = Duration::from_micros(100);
+        assert_eq!(poll_delay(Duration::ZERO, short), short);
+        assert_eq!(poll_delay(ms(12), ms(12)), Duration::ZERO);
+        assert_eq!(poll_delay(ms(13), ms(12)), Duration::ZERO);
+    }
+
     use super::*;
 
     #[test]
