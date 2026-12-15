@@ -424,9 +424,10 @@ pub(crate) fn root_message(dir: &Path, root: &str) -> Result<String, GeectlError
 /// the NUL-delimited `--get-regexp` output as a map. Like
 /// `--get`, the last value wins when a key is set more than
 /// once, and only NUL separates records, so a value carrying
-/// newlines cannot inject a key. A stderr on failure means the
-/// config itself is broken, and that is an error — the same rule
-/// as `git_config_get`. `--get-regexp` succeeds when any key
+/// newlines cannot inject a key. A stderr on failure is an error —
+/// the same rule as `git_config_get`. Usually that means the config
+/// itself is broken, but under trace output an empty repo fails the
+/// same way. `--get-regexp` succeeds when any key
 /// matches, so a missing key is simply absent from the map,
 /// never a Git error — even when the invocation writes trace
 /// output to stderr. That holds only when at least one key
@@ -457,7 +458,9 @@ fn git_config_read_all(
 
 /// Read one `geectl.*` config key. `Ok(None)` when the key is not
 /// set (a missing key is silent on stderr); a stderr on failure
-/// means the config itself is broken, and that is an error.
+/// means the config itself is broken, and that is an error. Trace
+/// output counts as stderr here: under `GIT_TRACE=1` a missing key
+/// writes trace output, so the read returns a Git error instead.
 pub(crate) fn git_config_get(dir: &Path, key: &str) -> Result<Option<String>, GeectlError> {
     let (success, stdout, stderr) = record_git_status(
         dir,
@@ -597,7 +600,9 @@ fn record_git(dir: &Path, subcommand: &str, args: &[&str]) -> Result<String, Gee
 /// Run `git` and return whether it succeeded with its stdout and
 /// stderr as text. A spawn failure is an error; a non-zero exit is
 /// reported through the success flag, so the caller can tell a
-/// missing key from a broken config.
+/// missing key from a broken config — as long as no trace output is
+/// written: under `GIT_TRACE=1` a missing key also carries stderr,
+/// so the two cases are indistinguishable.
 fn record_git_status(
     dir: &Path,
     subcommand: &str,
