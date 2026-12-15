@@ -25,7 +25,7 @@
 use super::files::needs_no_source_line;
 use super::version::{is_version_token, normalize_version_token, same_version, VersionKey};
 use crate::changelog::changes::{
-    added_entry_spans, normalize_changes_content, parse_changes, ChangesFile, Entry,
+    added_parsed_spans, normalize_changes_content, parse_changes, same_entry, ChangesFile, Entry,
     ARCHIVE_SUFFIXES, SEPARATOR_LEN,
 };
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
@@ -852,6 +852,30 @@ fn newest_timestamp(file: &ChangesFile) -> Option<i64> {
     newest_entry(file).and_then(|e| e.header.as_ref().map(|h| h.timestamp))
 }
 
+pub(crate) struct PreparedValidation<'a> {
+    local: &'a PackageSnapshot,
+    target: Option<&'a PackageSnapshot>,
+    parsed: Parsed,
+    target_parsed: Option<Parsed>,
+}
+
+impl<'a> PreparedValidation<'a> {
+    pub(crate) fn new(local: &'a PackageSnapshot, target: Option<&'a PackageSnapshot>) -> Self {
+        Self {
+            local,
+            target,
+            parsed: parse_snapshot(local),
+            target_parsed: target.map(parse_snapshot),
+        }
+    }
+
+    pub(crate) fn has_version_delta(&self) -> bool {
+        self.target_parsed
+            .as_ref()
+            .is_some_and(|target| needs_releases(&self.parsed, target))
+    }
+}
+
 /// Validate a local package snapshot, optionally against the target
 /// snapshot (the target project's current files). `None` as the
 /// target means local-only mode: the target-relative rules are
@@ -861,9 +885,21 @@ pub fn validate(
     target: Option<&PackageSnapshot>,
     options: &ValidateOptions,
 ) -> ValidationReport {
+    validate_prepared(PreparedValidation::new(local, target), options, false)
+}
+
+pub(crate) fn validate_prepared(
+    prepared: PreparedValidation<'_>,
+    options: &ValidateOptions,
+    submission: bool,
+) -> ValidationReport {
+    let PreparedValidation {
+        local,
+        target,
+        parsed,
+        target_parsed,
+    } = prepared;
     let mut report = ValidationReport::default();
-    let parsed = parse_snapshot(local);
-    let target_parsed = target.map(parse_snapshot);
     let entries = options.entries.max(1);
 
     // The package names: spec `Name:` tags plus subpackages.
@@ -1106,7 +1142,11 @@ pub fn validate(
         }
     }
 
-    report
+    if submission {
+        scope_parsed(report, local, target, &parsed, target_parsed.as_ref())
+    } else {
+        report
+    }
 }
 
 /// entry-sequence: headers parse as `Day Mon DD HH:MM:SS UTC YYYY` and are
@@ -1275,10 +1315,12 @@ struct SubmissionScope {
 /// Old entries change only through the whole-file normalization,
 /// which already ran on the snapshots, so a unicode-converted old
 /// entry matches its target twin and is not added.
-pub(crate) fn scope_to_submission(
+fn scope_parsed(
     mut report: ValidationReport,
     local: &PackageSnapshot,
     target: Option<&PackageSnapshot>,
+    parsed: &Parsed,
+    target_parsed: Option<&Parsed>,
 ) -> ValidationReport {
     // The scope per local `.changes` file, against the target's
     // copy of the file. A file identical to the target has no
@@ -1291,12 +1333,12 @@ pub(crate) fn scope_to_submission(
         if !new_file && Some(local_text.as_str()) == target_text {
             continue;
         }
-        let spans = if new_file {
-            vec![(0, usize::MAX)]
-        } else {
-            added_entry_spans(local_text, target_text)
+        let file = &parsed.changes[name];
+        let spans = match target_parsed.and_then(|t| t.changes.get(name)) {
+            None => vec![(0, usize::MAX)],
+            Some(base) => added_parsed_spans(file, base),
         };
-        let no_entries = parse_changes(local_text).entries.is_empty();
+        let no_entries = file.entries.is_empty();
         scopes.insert(name, SubmissionScope { spans, no_entries });
     }
     // A `.changes` file the target has and local lacks was
@@ -2378,26 +2420,13 @@ fn check_target_rules(
         }
         for (i, old_entry) in file.entries.iter().skip(new_entries).enumerate() {
             let target_entry = &target_file.entries[i];
-            // Older entries are compared after the whole-file
-            // normalization: a difference in trailing whitespace,
-            // CRLF→LF, or a legacy encoding is the sanctioned
-            // rewrite, not an altered entry. (The
-            // snapshots already arrive normalized at load; this
-            // stays so the comparison does not depend on that.)
-            let local = normalize_changes_content(old_entry.raw(&file.lines).as_bytes());
-            let target = normalize_changes_content(target_entry.raw(&target_file.lines).as_bytes());
-            // The file's last entry also carries the end of the
-            // file: `generate --write` drops trailing blank lines,
-            // so trimming the target's trailing blank line is the
-            // sanctioned repair, not an altered entry — the last
-            // entry compares with the trailing newlines stripped
-            // on both sides.
-            let same = if i + 1 == target_count {
-                local.trim_end_matches('\n') == target.trim_end_matches('\n')
-            } else {
-                local == target
-            };
-            if !same {
+            if !same_entry(
+                file,
+                old_entry,
+                target_file,
+                target_entry,
+                i + 1 == target_count,
+            ) {
                 report.findings.push(Finding {
                     rule: Rule::ChangesFileFormat,
                     file: name.clone(),
@@ -3898,10 +3927,8 @@ fn release_pairs<'a>(parsed: &'a Parsed, target_parsed: &'a Parsed) -> Vec<Relea
 /// OLDER, or the snapshot skip, or no entries, before touching
 /// it), so none of them burns anonymous quota. The predicates are
 /// the check's own, so gate and check cannot drift apart.
-pub(crate) fn has_version_delta(local: &PackageSnapshot, target: &PackageSnapshot) -> bool {
-    let parsed = parse_snapshot(local);
-    let target_parsed = parse_snapshot(target);
-    release_pairs(&parsed, &target_parsed).iter().any(|pair| {
+fn needs_releases(parsed: &Parsed, target_parsed: &Parsed) -> bool {
+    release_pairs(parsed, target_parsed).iter().any(|pair| {
         matches!((pair.old, pair.new), (Some(old), Some(new))
             if !old.contains('%')
                 && !new.contains('%')
@@ -4550,6 +4577,25 @@ fn in_scheme(releases: &[Release], new: &str) -> Vec<Release> {
 
 #[cfg(test)]
 mod tests {
+    fn has_version_delta(local: &PackageSnapshot, target: &PackageSnapshot) -> bool {
+        PreparedValidation::new(local, Some(target)).has_version_delta()
+    }
+
+    fn scope_to_submission(
+        report: ValidationReport,
+        local: &PackageSnapshot,
+        target: Option<&PackageSnapshot>,
+    ) -> ValidationReport {
+        let prepared = PreparedValidation::new(local, target);
+        scope_parsed(
+            report,
+            local,
+            target,
+            &prepared.parsed,
+            prepared.target_parsed.as_ref(),
+        )
+    }
+
     use super::*;
 
     fn snapshot(files: &[(&str, &str)]) -> PackageSnapshot {
@@ -9548,8 +9594,11 @@ mod tests {
     fn scoped_entry_sequence(local_changes: &str, target_changes: &str) -> Vec<Finding> {
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", local_changes)]);
         let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", target_changes)]);
-        let report = validate(&local, Some(&target), &ValidateOptions::default());
-        let scoped = scope_to_submission(report, &local, Some(&target));
+        let scoped = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions::default(),
+            true,
+        );
         scoped
             .findings
             .into_iter()

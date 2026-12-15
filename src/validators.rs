@@ -28,8 +28,7 @@ use crate::changelog::spec::{
     source_value_matches_expanded, TARBALL_SUFFIXES,
 };
 use crate::changelog::validate::{
-    scope_to_submission, validate as changelog_validate, PackageSnapshot, Rule, ValidateOptions,
-    ValidationReport,
+    validate_prepared, PackageSnapshot, PreparedValidation, Rule, ValidateOptions, ValidationReport,
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::local_build::{ServiceUrlOutcome, UrlDownloader};
@@ -561,10 +560,10 @@ impl ChangelogValidator {
                 && ctx.target_kind != Some(TargetKind::Tumbleweed),
             ..ValidateOptions::default()
         };
-        scope_to_submission(
-            changelog_validate(&local, target.as_ref(), &options),
-            &local,
-            target.as_ref(),
+        validate_prepared(
+            PreparedValidation::new(&local, target.as_ref()),
+            &options,
+            true,
         )
     }
 }

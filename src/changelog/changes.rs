@@ -345,39 +345,47 @@ pub fn parse_changes(text: &str) -> ChangesFile {
     }
 }
 
+pub(crate) fn same_entry(
+    local: &ChangesFile,
+    entry: &Entry,
+    target: &ChangesFile,
+    other: &Entry,
+    last: bool,
+) -> bool {
+    if local.lines[entry.separator_line - 1..entry.end_line]
+        == target.lines[other.separator_line - 1..other.end_line]
+    {
+        return true;
+    }
+    let a = normalize_changes_content(entry.raw(&local.lines).as_bytes());
+    let b = normalize_changes_content(other.raw(&target.lines).as_bytes());
+    // Only the final entry carries the blank lines dropped by generate --write.
+    if last {
+        a.trim_end_matches('\n') == b.trim_end_matches('\n')
+    } else {
+        a == b
+    }
+}
+
 /// The line spans of the `.changes` entries the new text adds over
 /// the old text: the newest entries with no matching entry in the
 /// old file. Old entries are matched from the end, by normalized
 /// raw text, so a deleted or edited old entry never hides an added
 /// one — only a suffix identical to the old file's counts as old.
-/// A file absent from the old text (`None`) is all added. Each span
-/// is `(separator_line, end_line)`, inclusive, covering the entry's
+/// Each span is `(separator_line, end_line)`, inclusive, covering the entry's
 /// separator, header, and body.
 pub(crate) fn added_entry_spans(new_text: &str, old_text: Option<&str>) -> Vec<(usize, usize)> {
     let staged = parse_changes(new_text);
-    let Some(old_text) = old_text else {
-        return staged
-            .entries
-            .iter()
-            .map(|entry| (entry.separator_line, entry.end_line))
-            .collect();
-    };
-    let base = parse_changes(old_text);
+    let base = old_text.map(parse_changes).unwrap_or_default();
+    added_parsed_spans(&staged, &base)
+}
+
+pub(crate) fn added_parsed_spans(staged: &ChangesFile, base: &ChangesFile) -> Vec<(usize, usize)> {
     let mut matched = 0;
     while matched < staged.entries.len() && matched < base.entries.len() {
         let staged_entry = &staged.entries[staged.entries.len() - 1 - matched];
         let base_entry = &base.entries[base.entries.len() - 1 - matched];
-        let staged_raw = normalize_changes_content(staged_entry.raw(&staged.lines).as_bytes());
-        let base_raw = normalize_changes_content(base_entry.raw(&base.lines).as_bytes());
-        // The file's last entry also carries the end of the file:
-        // the write path drops trailing blank lines, so the last
-        // pair compares with the trailing newlines stripped.
-        let same = if matched == 0 {
-            staged_raw.trim_end_matches('\n') == base_raw.trim_end_matches('\n')
-        } else {
-            staged_raw == base_raw
-        };
-        if !same {
+        if !same_entry(staged, staged_entry, base, base_entry, matched == 0) {
             break;
         }
         matched += 1;
