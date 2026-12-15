@@ -33,7 +33,8 @@ use crate::changelog::validate::{
     entry_sequence_finding_refuses, validate, PackageSnapshot, Rule, ValidateOptions,
 };
 use crate::checkout_record::{
-    encode_mtimes, git_config_get, git_config_set, parse_base_message, root_commit, root_message,
+    encode_mtimes, git_config_get, git_config_get_many, git_config_set, parse_base_message,
+    root_commit, root_message,
 };
 pub use crate::checkout_record::{open, open_read, Backend, Base, FileMtime, WorkingCopy};
 use crate::config::{Config, Identity};
@@ -1595,9 +1596,14 @@ pub fn record_submitted_pull_request(
 pub fn submitted_pull_request_provenance(
     dir: &Path,
 ) -> Result<Option<SubmittedProvenance>, GeectlError> {
-    let source = git_config_get(dir, "submitted-pull-request-source")?;
-    let base = git_config_get(dir, "submitted-pull-request-base")?;
-    let instance = git_config_get(dir, "submitted-pull-request-instance")?;
+    let [source, base, instance] = git_config_get_many(
+        dir,
+        [
+            "submitted-pull-request-source",
+            "submitted-pull-request-base",
+            "submitted-pull-request-instance",
+        ],
+    )?;
     match (source, base, instance) {
         (None, None, None) => Ok(None),
         (Some(source), Some(base), Some(instance)) => {
@@ -29057,6 +29063,60 @@ mod tests {
         )
         .unwrap();
         assert!(submitted_pull_request_provenance(&dir.path).is_err());
+    }
+
+    #[test]
+    fn submitted_pull_request_provenance_reads_keys_nul_separated() {
+        // The three provenance keys are read through one
+        // NUL-delimited `git config` call: a value carrying
+        // newlines cannot inject a key, and the last value wins
+        // when a key is set more than once.
+        let dir = TempDirGuard::new("submitted-pull-request-provenance-single-read");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        git_config_set(
+            &dir.path,
+            "submitted-pull-request-base",
+            "openSUSE/geectl@main",
+        )
+        .unwrap();
+        git_config_set(
+            &dir.path,
+            "submitted-pull-request-instance",
+            "https://src.opensuse.org",
+        )
+        .unwrap();
+        git(
+            &dir.path,
+            "config",
+            &[
+                "--local",
+                "--add",
+                "geectl.submitted-pull-request-source",
+                "scarabeus_iv/foo@feature\ngeectl.submitted-pull-request-instance\nhttps://evil",
+            ],
+            &[],
+        )
+        .unwrap();
+        git(
+            &dir.path,
+            "config",
+            &[
+                "--local",
+                "--add",
+                "geectl.submitted-pull-request-source",
+                "scarabeus_iv/foo@feature-2",
+            ],
+            &[],
+        )
+        .unwrap();
+        let provenance = submitted_pull_request_provenance(&dir.path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(provenance.source_repo, "scarabeus_iv/foo");
+        assert_eq!(provenance.source_branch, "feature-2");
+        assert_eq!(provenance.base_repo, "openSUSE/geectl");
+        assert_eq!(provenance.base_branch, "main");
+        assert_eq!(provenance.instance, "https://src.opensuse.org");
     }
 
     #[test]
