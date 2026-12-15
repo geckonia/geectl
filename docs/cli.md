@@ -25,7 +25,7 @@ Required coordinates are positionals where the leaf takes them; the build group 
 
 Mutations are dry-run by default: without `--live` only the plan is printed (on stderr as it is recorded, and in the payload as `dry_run: true` with a `plan`). Pass the global `--live` to perform the mutation.
 
-`remote set-project-meta` in dry-run reads the live meta and validates only the repositories and maintenance entries it changes, exactly as `--live` does; without OBS credentials the plan fails as a configuration error.
+`remote set-project-meta` in dry-run reads the live meta and validates only the repositories and maintenance entries it changes, exactly as `--live` does; without OBS credentials the plan fails closed with `MissingCredentials` (exit 51).
 
 `request file-delete` deletes a whole project only with `--whole-project`: omitting `--package` and `--repository` without it refuses.
 
@@ -71,14 +71,10 @@ credentials this way.
 flagged alias's URL replaces the configured URL, ahead of the
 `GEECTL_OBS_URL` environment variable and any working-copy state,
 and credentials resolve only from the flagged alias's own variables.
-A call with the flag and no credentials for that alias fails naming
-the variables to set — unless nothing is configured for any scope at
-all and the call would discard its credentials, in which case it
-proceeds with none (see below). That is the absent case: a
-half-configured pair for the alias is a configuration error at
-resolution when no token is set for the alias, while resolution
-for a URL returns none for absent
-credentials — only an operation that needs them fails closed. The
+A call with the flag and no credentials for that alias fails closed
+naming the variables to set. A half-configured pair for the alias is
+a configuration error at resolution when no token is set for the
+alias. The
 Gitea host is unaffected, but the account
 every Gitea call uses is selected the same way: with the flag, the
 call authenticates with the flagged alias's
@@ -90,44 +86,42 @@ The same rule applies to Gitea: `GEECTL_GITEA_TOKEN_<ALIAS>` (or
 `live`; the plain `GEECTL_GITEA_TOKEN` (or
 `GEECTL_GITEA_TOKEN_FILE`) applies to the configured Gitea URL only.
 
-Credentials resolve once per call, from one environment snapshot.
-A half-configured pair (username only, or password only) with no
+Credentials resolve once per call, from one environment snapshot,
+before any operation logic, validation, or local work runs. A
+half-configured pair (username only, or password only) with no
 token set for the same instance, or a malformed value — a malformed
 Basic value only when no token is set — fails fast with a
-configuration error before any work, in dry-run too — a dry
-run previews a live run, so it fails on the credentials the
-live run would fail on. A token takes precedence over a Basic
-pair for the same instance: both set resolve to the token, and
-a 401 on the token fails closed instead of falling back to the
-password. Absent is not misconfigured: a call
-that would discard its credentials — a dry-run plan for a
-mutation that only plans, or a public read (one that runs
-credential-free per docs/architecture.md) — skips the strict
-resolve when nothing is configured for any scope at all and
-proceeds with none. Any other read always resolves strictly, in
-dry-run too: it executes immediately, so it needs its
-credentials to run. When anything is configured anywhere,
-the strict resolve runs: a missing credential for the flagged
-alias fails closed naming the alias's variables. A live
-mutation always resolves strictly. An operation that needs
-credentials fails closed without them — a read, a live
-mutation, `try-change-state` (which reads the request first),
-`request accept`'s cleanup leg (which reads the request
-first), a filing (which verifies the target's recorded devel
-first — except an unflagged non-Factory dry-run without credentials,
-which plans with a note instead (a flagged --instance with nothing configured fails closed), and a home/branch source
-to a non-Factory target, which files without verification —
-and, for a non-Factory target, the Factory record too, which
-must name the target as the package's devel).
-What needs credentials is a property of the
-operation, not of the mode: the public reads (see
-Credentials in `docs/architecture.md`) run credential-free,
-and a dry-run plan step that needs credentials and has none
-reports the skip in the plan payload, not only on the debug
-channel. The same rule applies to the Gitea token: a
-half-configured or malformed token fails fast in dry-run
-too, while a missing token plans without one in dry-run (a
-planning client, public reads only) and fails closed live.
+configuration error before any work, wherever credentials are
+resolved: every live run and every dry-run plan alike. A dry-run
+plan resolves credentials like the live run does: a missing
+credential fails closed (`MissingCredentials`, exit 51) before
+anything runs, and a half-configured or malformed one fails fast
+the same way. A token takes precedence over a Basic pair for the
+same instance: both set resolve to the token, and a 401 on the token
+fails closed instead of falling back to the password. Every remote
+operation needs credentials: a missing credential fails closed
+before any backend is contacted. There is no anonymous read, no
+credential-free filing preview, and no token-free Gitea planning
+client. Local argument validation runs after credential resolution,
+so a bad flag fails as `InvalidInput` only once credentials resolve,
+and as `MissingCredentials` without them. The same rule applies to
+the Gitea token: a half-configured or malformed token fails fast
+wherever it is resolved, and a missing token fails closed live and
+in dry-run alike.
+
+One deliberate exception: the devel-packages index is a public
+static file, fetched without attaching credentials (the client is
+still built with credentials; the fetch just sends none). It is
+not a remote operation on a caller's behalf, only a lookup in a
+published mapping.
+
+Git transport is outside this contract for the leaves that create
+a checkout: `checkout`, `adopt`, and `checkout-pr` may invoke Git
+without geectl-managed Gitea credentials — an SSH key or agent, or
+an unauthenticated clone of a public repository. `update`, `commit`,
+and `push` require a configured token or SSH key before they run.
+The Gitea API client still needs a token: a pull-request read or
+any other Gitea call without one fails closed.
 
 ### `.env` file
 
@@ -191,8 +185,8 @@ directory's `.env` only.
 - `geectl remote revision-patch <PROJECT> <PACKAGE> <REV>` — Show the per-file diff of one revision against the previous one.
 - `geectl remote project-meta <PROJECT>` — Show a project's meta (title, description, persons, repositories).
 - `geectl remote set-project-meta <PROJECT>` — Set a project's meta, field by field or whole from a file; key flags: --from-file <FROM_FILE>, --title <TITLE>, --description <DESCRIPTION>, --devel-project <DEVEL_PROJECT>, --kind <KIND>, --add-person <ADD_PERSON>, --remove-person <REMOVE_PERSON>; not covered by the devel-project write guard: project-scoped, no package to resolve a devel mapping from
-- `geectl remote package-meta <PROJECT> <PACKAGE>` — Show a package's meta (title, description, persons, devel project); reads the authenticated route when credentials are configured, the public route otherwise.
-- `geectl remote package-scmsync <PROJECT> <PACKAGE>` — Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks; reads the authenticated route when credentials are configured, the public route otherwise.
+- `geectl remote package-meta <PROJECT> <PACKAGE>` — Show a package's meta (title, description, persons, devel project); reads the authenticated route — credentials are required.
+- `geectl remote package-scmsync <PROJECT> <PACKAGE>` — Show whether a package is git-backed and, when it is, the scmsync URL it syncs from with the repo and branch it tracks; reads the authenticated route — credentials are required.
 - `geectl remote convert-to-gitea <PROJECT> <PACKAGE>` — Convert an existing OBS package to a git-backed (Gitea) package: create the repo, push the package source to it, and wire the package scmsync to it; key flags: --repo <REPO>, --org <ORG>, --branch <BRANCH>, --description <DESCRIPTION>, --private, --gitea-instance <GITEA_INSTANCE>, --force; refuses already git-backed or linked packages, and waits for the OBS side to sync the pushed head. Prefer --org for shared devel git source: an org repo has more than one owner who can unblock it, while a repo under one account has a single owner. With --org the conversion first checks the org exists and the caller is an org owner, then copies the package's OBS maintainers into a `<repo>-maintainers` team with write access to the repo (pass --force to confirm the grant); a maintainer with no Gitea account refuses the conversion listing every unmapped name. A same-named team is reused only when it grants exactly write on the repo code — no access to every org repo, no repo creation, no admin or owner, and no read, admin or owner grant on any other permission unit — and holds no members outside the package's maintainers; either refuses naming the team; dry-run prints the plan lines, with the repo and team creates marked unverified (the name is not checked free).
 - `geectl remote set-package-meta <PROJECT> <PACKAGE>` — Set a package's meta, field by field or whole from a file; key flags: --from-file <FROM_FILE>, --title <TITLE>, --description <DESCRIPTION>, --devel-project <DEVEL_PROJECT>, --devel-package <DEVEL_PACKAGE>, --add-person <ADD_PERSON>, --remove-person <REMOVE_PERSON>, --force; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
 - `geectl remote update-package-meta-from-spec <PROJECT> <PACKAGE>` — Update a package's meta from its spec file; key flags: --spec <SPEC>, --force; with `GEECTL_GUARD_DEVEL_WRITES=1` refuses a devel-project target unless `--force`, exit 43
@@ -255,7 +249,7 @@ directory's `.env` only.
 - `geectl request decline <ID>` — Decline a submit request, with a comment as the reason; key flags: --comment <COMMENT>
 - `geectl request revoke <ID>` — Revoke (withdraw) a submit request, with a comment as the reason; key flags: --comment <COMMENT>
 - `geectl request change-state <ID> <STATE>` — Change a submit request's state to one of new/review/accepted/declined/revoked; key flags: --comment <COMMENT>, --force; dry-run prints `[dry-run] would: change state of submit request <ID> to <STATE> (unverified: dry-run does not read the request back)`
-- `geectl request try-change-state <ID> <STATE>` — Best-effort state change: try it, and report whether it happened; a dry-run reads the request first, so it needs credentials; key flags: --comment <COMMENT>, --force
+- `geectl request try-change-state <ID> <STATE>` — Best-effort state change: try it, and report whether it happened; a dry-run resolves credentials first, so it needs credentials; key flags: --comment <COMMENT>, --force
 - `geectl request add-review --comment <COMMENT> <ID>` — Ask a user, group, project, or package to review a submit request; key flags: --user <USER>, --group <GROUP>, --project <PROJECT>, --package <PACKAGE>
 - `geectl request change-review-state <ID> <STATE>` — Change the state of one review on a submit request: accept it, decline it, or reopen it to new; key flags: --user <USER>, --group <GROUP>, --project <PROJECT>, --package <PACKAGE>, --comment <COMMENT>
 - `geectl request add-comment --comment <COMMENT> <ID>` — Comment on a submit request, optionally as a reply to another comment; a new comment cannot be anchored to a diff position — reply to the existing diff comment instead; key flags: --parent <PARENT>

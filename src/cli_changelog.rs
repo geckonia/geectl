@@ -2,8 +2,8 @@
 //!
 //! Pre-file validation/generation for `.changes` entries. The
 //! commands work on a package directory on disk, optionally compared
-//! against a target project/package on the instance (public reads,
-//! no credentials). `validate` runs the sixteen rules; `--submission`
+//! against a target project/package on the instance (authenticated
+//! reads). `validate` runs the sixteen rules; `--submission`
 //! scopes the report to the entries the submission adds over the
 //! target, so frozen history never refuses. `generate`
 //! emits the diff-derived skeleton entry as a draft for a human to
@@ -23,7 +23,9 @@
 use crate::changelog::changes::normalize_changes_content;
 use crate::changelog::generate::{generate, message_bullets, prepend_entry, version_is_new};
 use crate::changelog::news::{extract_news_section, find_tarball, NewsSection};
-use crate::changelog::target::{resolve_changelog_target, resolve_target, Target};
+use crate::changelog::target::{
+    resolve_changelog_target, resolve_changelog_target_local, resolve_target, Target,
+};
 use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
 use crate::changelog::validate::{
     has_version_delta, scope_to_submission, validate, PackageSnapshot, Rule, ValidateOptions,
@@ -246,6 +248,16 @@ pub fn run_changelog(
             write,
         } => {
             let write = write || live;
+            // The gate resolves OBS when the flags name an OBS
+            // target, before the identity resolution or any other
+            // validation: auth precedes validation, in both modes.
+            // A generate with no target needs no client at all.
+            let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+            let obs = if target_project.is_some() || target_package.is_some() {
+                Some(obs_client(&http, debug, instance)?)
+            } else {
+                None
+            };
             // `--author` wins over the whole chain; without it the
             // author resolves through the identity chain (#405).
             let author = match author {
@@ -254,7 +266,7 @@ pub fn run_changelog(
                     &crate::config::load_config()?,
                     &crate::auth::snapshot_env(&[VC_REALNAME_VAR, VC_MAILADDR_VAR])?,
                     &dir,
-                    || obs_identity(debug, instance),
+                    || obs_identity(obs.as_ref(), debug, instance),
                 )?),
             };
             run_generate(
@@ -264,8 +276,8 @@ pub fn run_changelog(
                 author,
                 message,
                 write,
+                obs.as_ref(),
                 debug,
-                instance,
             )
         }
         ChangelogCommand::Identity { dir } => run_identity(&dir, debug, instance),
@@ -629,20 +641,6 @@ fn load_local(dir: &Path) -> Result<PackageSnapshot, GeectlError> {
 /// target that does not exist is `None` (a new package), never an
 /// error; any other failure propagates — a failed lookup must never
 /// read as good news.
-fn fetch_target(
-    debug: &Debug,
-    project: &str,
-    package: &str,
-    instance: Option<&str>,
-) -> Result<Option<PackageSnapshot>, GeectlError> {
-    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, _instances) = crate::cli_remote::obs_endpoint(instance)?;
-    let client =
-        ObsClient::with_base_and_credentials(&http, &base, crate::auth::Credentials::None)?
-            .with_debug(debug.clone());
-    fetch_target_with_client(&client, debug, project, package)
-}
-
 /// One level of a link chain: where it points, the revision it
 /// is listed at, and the md5 each of its files carries. The md5 is
 /// what names the level a merged file's content comes from: a file
@@ -932,7 +930,7 @@ fn resolve_validate_identity(debug: &Debug, instance: Option<&str>, dir: &Path) 
             &config,
             crate::config::identity_from_env_map(&env),
             dir,
-            Some(|| obs_identity(debug, instance)),
+            Some(|| obs_identity(None, debug, instance)),
         )?;
         Ok(identity)
     })();
@@ -961,6 +959,16 @@ fn run_validate(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
+    // The gate resolves OBS when the flags name an OBS target,
+    // before the submission check and the local load: auth
+    // precedes validation, in both modes. A git-ref or directory
+    // target needs no client at all.
+    let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+    let obs = if target_project.is_some() || target_package.is_some() {
+        Some(obs_client(&http, debug, instance)?)
+    } else {
+        None
+    };
     let target = resolve_target(target_project, target_package, target_git_ref, target_dir)?;
     // `--submission` without a target is refused before any work:
     // validating first and refusing after would run the NEWS and
@@ -979,7 +987,13 @@ fn run_validate(
         ),
     };
     let target_snapshot = match &target {
-        Some(Target::Obs((project, package))) => fetch_target(debug, project, package, instance)?,
+        Some(Target::Obs((project, package))) => fetch_target_with_client(
+            obs.as_ref()
+                .expect("gate resolves OBS when the flags name one"),
+            debug,
+            project,
+            package,
+        )?,
         Some(Target::GitRef(git_ref)) => Some(load_git_ref_snapshot(dir, git_ref)?.0),
         Some(Target::Dir(path)) => Some(load_target_dir(path)?),
         None => None,
@@ -1193,10 +1207,25 @@ pub(crate) fn resolve_changelog_identity(
     }
 }
 
+/// The strict OBS client for the changelog group: a
+/// half-configured, conflicting, or malformed set fails fast
+/// here, and a missing credential fails closed with
+/// `MissingCredentials` before any backend is contacted.
+fn obs_client<'a>(
+    http: &'a UreqClient,
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<ObsClient<'a>, GeectlError> {
+    let (base, credentials) = crate::cli_arms::resolve_obs(instance)?;
+    ObsClient::with_base_and_credentials(http, &base, credentials)
+        .map(|client| client.with_debug(debug.clone()))
+}
+
 /// The OBS-account level of the identity chain: the authenticated
-/// user's real name and email from `whois`. No username in the
-/// credentials (API-key auth carries none) yields nothing — the
-/// chain falls through to git. With `--instance`, nothing
+/// user's real name and email from `whois`. With a gate-resolved
+/// client given, the lookup runs on it. Without one, no username
+/// in the credentials (API-key auth carries none) yields nothing
+/// — the chain falls through to git. With `--instance`, nothing
 /// configured anywhere yields nothing the same way: the chain
 /// falls through to git, like no `--instance` with nothing
 /// configured. Anything configured anywhere means the flagged
@@ -1205,7 +1234,14 @@ pub(crate) fn resolve_changelog_identity(
 /// malformed credential is still a configuration error: it fails
 /// in the resolver below, never silently papered over by the git
 /// author.
-fn obs_identity(debug: &Debug, instance: Option<&str>) -> Result<Option<Identity>, GeectlError> {
+fn obs_identity(
+    client: Option<&ObsClient>,
+    debug: &Debug,
+    instance: Option<&str>,
+) -> Result<Option<Identity>, GeectlError> {
+    if let Some(client) = client {
+        return identity_from_obs_client(client);
+    }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
     let (base, instances) = crate::cli_remote::obs_endpoint(instance)?;
     if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
@@ -1248,11 +1284,16 @@ pub fn show_identity(
     }
     let env_identity = env_peek.ok().flatten();
     if resolve_obs {
+        // The gate resolves OBS strictly first: a resolve request
+        // with no credentials fails closed with MissingCredentials
+        // before any level reports.
+        let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+        let obs = obs_client(&http, debug, instance)?;
         return resolve_identity_with_source(
             config,
             Ok(env_identity),
             &dir,
-            Some(|| obs_identity(debug, instance)),
+            Some(|| obs_identity(Some(&obs), debug, instance)),
         );
     }
     if config.identity.is_none() && env_identity.is_none() {
@@ -1510,7 +1551,7 @@ fn run_identity(
         &crate::config::load_config()?,
         &crate::auth::snapshot_env(&[VC_REALNAME_VAR, VC_MAILADDR_VAR])?,
         dir,
-        || obs_identity(debug, instance),
+        || obs_identity(None, debug, instance),
     )
 }
 
@@ -1545,23 +1586,32 @@ fn run_resolve_target(
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    // An explicitly named target needs no OBS at all: resolve it
-    // before building the HTTP client, so an unknown --instance
-    // cannot fail a call that never touches OBS (the client is built
-    // only after the cheap exits, like `lookup_releases`). A
-    // malformed config still fails the call at startup unless the
-    // format comes from --format: the format is resolved before
+    // An explicitly named target needs no OBS at all, and neither
+    // does a plain git checkout's upstream ref: the local
+    // resolution routes to the OBS read — the gate decides the
+    // required client from local state, like the working-copy
+    // gate — so an unknown --instance cannot fail a call that
+    // never touches OBS (the client is built only after the
+    // local resolution, like `lookup_releases`). A malformed
+    // config still fails the call at startup unless the format
+    // comes from --format: the format is resolved before
     // dispatch and reads the config file when no --format flag is
     // given (see `resolve_format`).
     let explicit = resolve_target(target_project, target_package, target_git_ref, target_dir)?;
     if let Some(target) = &explicit {
         return Ok(resolve_target_output(dir, target));
     }
+    // A `.osc` checkout or a geectl working copy needs the server
+    // first (link origin, OBS target), so those fall through to
+    // the client build below; a plain git checkout resolves here,
+    // with no credentials and no OBS read.
+    if let Some(target) = resolve_changelog_target_local(dir, None)? {
+        return Ok(resolve_target_output(dir, &target));
+    }
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, _instances) = crate::cli_remote::obs_endpoint(instance)?;
+    let (base, credentials) = crate::cli_arms::resolve_obs(instance)?;
     let client =
-        ObsClient::with_base_and_credentials(&http, &base, crate::auth::Credentials::None)?
-            .with_debug(debug.clone());
+        ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     let target = resolve_changelog_target(&client, dir, explicit)?;
     Ok(resolve_target_output(dir, &target))
 }
@@ -1618,8 +1668,8 @@ fn run_generate(
     author: Option<String>,
     message: Vec<String>,
     write: bool,
+    obs: Option<&ObsClient>,
     debug: &Debug,
-    instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let author = match author {
         Some(author) => parse_author(&author)?,
@@ -1653,7 +1703,13 @@ fn run_generate(
     let target = resolve_target(target_project, target_package, None, None)?;
     let local = load_local(dir)?;
     let target_snapshot = match &target {
-        Some(Target::Obs((project, package))) => fetch_target(debug, project, package, instance)?,
+        Some(Target::Obs((project, package))) => fetch_target_with_client(
+            obs.as_ref()
+                .expect("gate resolves OBS when the flags name one"),
+            debug,
+            project,
+            package,
+        )?,
         // Generate has no --target-git-ref/--target-dir flags, so
         // its target is always an OBS project/package or none.
         Some(_) => unreachable!("generate names its target only as an OBS project/package"),
@@ -1737,7 +1793,7 @@ fn run_generate(
 mod tests {
     use super::*;
     use crate::changelog::upstream::UpstreamKind;
-    use crate::obs::test_support::FakeHttp;
+    use crate::obs::test_support::{basic_credentials, FakeHttp};
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
@@ -2819,17 +2875,17 @@ mod tests {
             ("l6", Some("l7")),
         ] {
             http = http.with_get(
-                &format!("https://api.opensuse.org/public/source/home:alice/{pkg}"),
+                &format!("https://api.opensuse.org/source/home:alice/{pkg}"),
                 &listing(pkg, target),
             );
             if let Some(t) = target {
                 http = http.with_get(
-                    &format!("https://api.opensuse.org/public/source/home:alice/{pkg}/_link"),
+                    &format!("https://api.opensuse.org/source/home:alice/{pkg}/_link"),
                     &link(t),
                 );
             }
         }
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo").unwrap_err();
         assert_eq!(err.kind, ErrorKind::ServerError);
@@ -2845,13 +2901,13 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/l6"),
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/l6"),
             "expansion never listed l6: {calls:?}"
         );
         assert!(
             !calls
                 .iter()
-                .any(|(url, _)| url == "https://api.opensuse.org/public/source/home:alice/l7"),
+                .any(|(url, _)| url == "https://api.opensuse.org/source/home:alice/l7"),
             "l7 was listed, so the expansion did not refuse at depth five: {calls:?}"
         );
     }
@@ -3342,30 +3398,30 @@ mod tests {
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PLAIN_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_LISTING,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 TARGET_CHANGES.as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 TARGET_SPEC,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
                 LINK_SPEC,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .unwrap()
@@ -3383,16 +3439,16 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                    true
                 ),
             ]
         );
@@ -3400,13 +3456,12 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes"
-                        .to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/foo.spec".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec".to_string(),
+                    true
                 ),
             ]
         );
@@ -3428,30 +3483,30 @@ mod tests {
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PLAIN_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_LISTING,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/FOO.CHANGES",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/FOO.CHANGES",
                 TARGET_CHANGES.as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/FOO.SPEC",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/FOO.SPEC",
                 TARGET_SPEC,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/FOO.SPEC",
+                "https://api.opensuse.org/source/home:alice/foo/FOO.SPEC",
                 LINK_SPEC,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .unwrap()
@@ -3481,30 +3536,30 @@ mod tests {
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PINNED_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 TARGET_AT_PIN,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_CURRENT,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 PINNED_CHANGES.as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 PINNED_SPEC,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .unwrap()
@@ -3519,17 +3574,17 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
 
             ]
@@ -3538,14 +3593,14 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -3564,34 +3619,34 @@ mod tests {
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 BASEREV_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 TARGET_AT_BASEREV,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=cccccccccccccccccccccccccccccccc",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=cccccccccccccccccccccccccccccccc",
                 TARGET_AT_REV,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_CURRENT,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 BASEREV_CHANGES.as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 BASEREV_SPEC,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .unwrap()
@@ -3606,17 +3661,17 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
 
             ]
@@ -3625,14 +3680,14 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -3659,34 +3714,34 @@ mod tests {
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\n";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 BRANCH_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 BRANCH_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_CURRENT,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 TARGET_AT_BASEREV,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 TARGET_CHANGES.as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 TARGET_SPEC,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
                 BRANCH_SPEC,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .unwrap()
@@ -3709,21 +3764,21 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
 
             ]
@@ -3732,13 +3787,12 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes"
-                        .to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/foo.spec".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec".to_string(),
+                    true
                 ),
             ]
         );
@@ -3747,10 +3801,10 @@ mod tests {
     #[test]
     fn fetch_target_returns_none_for_a_missing_target() {
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         assert!(
             fetch_target_with_client(&client, &debug, "home:alice", "foo")
@@ -3775,30 +3829,30 @@ mod tests {
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PLAIN_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 TARGET_SPEC,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
                 LINK_SPEC,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes",
+                "https://api.opensuse.org/source/home:alice/foo/foo.changes",
                 LINK_CHANGES.as_bytes(),
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .unwrap()
@@ -3813,12 +3867,12 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/foo.changes".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/foo.changes".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/foo.spec".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/foo.spec".to_string(),
+                    true
                 ),
             ]
         );
@@ -3840,30 +3894,30 @@ mod tests {
             "Name:           bar\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 BRANCH_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 BRANCH_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_CURRENT,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 TARGET_AT_BASEREV,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 TARGET_CHANGES.as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/bar.spec",
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec",
                 BRANCH_SPEC,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .unwrap()
@@ -3877,21 +3931,21 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_string(),
-                    false
+                    true
                 ),
 
             ]
@@ -3900,13 +3954,12 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/bar.spec".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/bar.spec".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes"
-                        .to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes".to_string(),
+                    true
                 ),
             ]
         );
@@ -3927,30 +3980,30 @@ mod tests {
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nPatch0:         foo.patch\n";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PLAIN_LINK,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 TARGET_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 TARGET_SPEC,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
                 LINK_SPEC,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/ghost.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/ghost.spec",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo").unwrap_err();
         assert_eq!(err.kind, ErrorKind::InvalidInput);
@@ -3972,18 +4025,18 @@ mod tests {
         const LINK_LISTING: &str = "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.patch\" md5=\"22222222222222222222222222222222\" size=\"200\" mtime=\"1700000001\"/><entry name=\"_link\"/><linkinfo project=\"openSUSE:Factory\" package=\"foo\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LINK_LISTING,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 PLAIN_LINK,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .expect_err("a dangling link is an error, not a new package");
@@ -4007,34 +4060,34 @@ mod tests {
         const LISTING_C: &str = "<directory name=\"foo\" rev=\"9\" vrev=\"1\" srcmd5=\"dddddddddddddddddddddddddddddddd\"><entry name=\"foo.spec\" md5=\"44444444444444444444444444444444\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"55555555555555555555555555555555\" size=\"300\" mtime=\"1700000002\"/></directory>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 LISTING_A,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 LINK_A,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 LISTING_B,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar/_link",
+                "https://api.opensuse.org/source/home:alice/bar/_link",
                 LINK_B,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 LISTING_C,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.changes",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.changes",
                 "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n".as_bytes(),
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.spec",
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let err = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .expect_err("a file that vanishes after the expansion fails closed");
@@ -4060,39 +4113,33 @@ mod tests {
         const C_SPEC: &str =
             "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\n";
         let http = FakeHttp::new()
+            .with_get("https://api.opensuse.org/source/home:alice/foo", LISTING_A)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
-                LISTING_A,
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo/_link",
+                "https://api.opensuse.org/source/home:alice/foo/_link",
                 LINK_A,
             )
+            .with_get("https://api.opensuse.org/source/home:alice/bar", LISTING_B)
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
-                LISTING_B,
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar/_link",
+                "https://api.opensuse.org/source/home:alice/bar/_link",
                 LINK_B,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo",
                 LISTING_C,
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/home:alice/bar/foo.changes",
+                "https://api.opensuse.org/source/home:alice/bar/foo.changes",
                 B_CHANGES.as_bytes(),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar/bar.spec",
+                "https://api.opensuse.org/source/home:alice/bar/bar.spec",
                 B_SPEC,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 C_SPEC,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (debug, _) = Debug::captured(true, false);
         let snapshot = fetch_target_with_client(&client, &debug, "home:alice", "foo")
             .unwrap()
@@ -4108,24 +4155,24 @@ mod tests {
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/bar".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/bar".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/bar/_link".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/bar/_link".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo".to_string(),
+                    true
                 ),
             ]
         );
@@ -4133,17 +4180,16 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/bar/bar.spec".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/bar/bar.spec".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/bar/foo.changes".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/bar/foo.changes".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec"
-                        .to_string(),
-                    false
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec".to_string(),
+                    true
                 ),
             ]
         );
@@ -4313,6 +4359,10 @@ mod tests {
 
     #[test]
     fn run_validate_refuses_two_target_sources() {
+        // Auth precedes the target routing: with no credentials
+        // the gate fails closed (51). The InvalidInput half is
+        // pinned at the CLI by
+        // `changelog_validate_two_target_sources_fails_with_credentials`.
         let dir = tempfile::tempdir().unwrap();
         let (debug, _) = Debug::captured(true, false);
         let err = run_validate(
@@ -4328,11 +4378,6 @@ mod tests {
             None,
         )
         .expect_err("two target sources are refused");
-        assert_eq!(err.kind, ErrorKind::InvalidInput);
-        assert!(
-            err.context.contains("three ways to name the target"),
-            "{}",
-            err.context
-        );
+        assert_eq!(err.kind, ErrorKind::MissingCredentials);
     }
 }

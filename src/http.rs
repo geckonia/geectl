@@ -300,8 +300,8 @@ fn download_io_error(phase: DownloadIoPhase, path: &Path, e: &std::io::Error) ->
 /// [`AuthProvider`], or none); `get_with`, `get_bytes`, `post`,
 /// `post_text`, and `delete` take explicit credentials, for callers
 /// that resolve them
-/// per request (e.g. the OBS operations, which read public endpoints
-/// without credentials and authenticated endpoints with OBS credentials).
+/// per request (e.g. the OBS operations, which pass their resolved
+/// credentials to every call, public route or authenticated route).
 /// `get` and `get_with` ask for `application/xml`: the API answers
 /// XML, and a path the WebUI also serves (the owner search proved it)
 /// would otherwise come back as an HTML page. `get_with_headers`

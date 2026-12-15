@@ -23,12 +23,9 @@
 //! Gitea arm).
 //!
 //! The write is dry-run by default and mutates only with the
-//! global `--live`. Credentials resolve once per call: a dry-run
-//! write resolves to none when nothing is configured for any scope
-//! at all, so it plans without its arm's credentials on both arms,
-//! while a live write fails closed naming them when they are
-//! missing. A half-set or malformed credential fails fast in
-//! dry-run too.
+//! global `--live`. Credentials resolve once per call: a missing
+//! credential fails closed naming it, in dry-run as in live runs.
+//! A half-set or malformed credential fails fast in dry-run too.
 //! The Gitea token resolves per URL — the matching alias's
 //! variables from the config file's `[instances]` table, else the
 //! plain variables — so the leaf works with the credential
@@ -134,42 +131,51 @@ pub fn run_meta(
 ) -> Result<(Value, String), GeectlError> {
     match command {
         MetaCommand::Set(args) => {
-            // The target and the fields are validated before any
-            // credential resolution, so an invalid target or an
-            // empty write fails as InvalidInput whether or not
-            // credentials are configured (the pull-request group
-            // validates its handles this way).
-            let target = set_meta_target(&args)?;
+            // The target flag is routing: it decides which
+            // client the gate resolves. The --repo value parses
+            // inside the Gitea arm, after the client resolves;
+            // the file read, the Gitea refusal, and the field
+            // validation all run after the gate, inside each arm.
+            let route = set_meta_route(&args)?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
             let (set, field_list) = if let Some(path) = &args.from_file {
                 // The whole-file write: the file's typed meta
                 // replaces the target's, fields it omits cleared.
                 // A Gitea target has no whole-file concept, so the
-                // flag refuses before any client is built — the
-                // error must not depend on whether a token is set.
-                let whole = match &target {
-                    MetaTarget::ObsProject { .. } => {
-                        WholeMeta::Project(read_project_meta_file(path)?)
+                // flag refuses — after the Gitea client resolves.
+                let set = match &route {
+                    SetMetaRoute::ObsProject { .. } | SetMetaRoute::ObsPackage { .. } => {
+                        crate::cli_arms::with_obs(debug, instance, |obs| {
+                            let target = route.obs_target();
+                            let whole = match &target {
+                                MetaTarget::ObsProject { .. } => {
+                                    WholeMeta::Project(read_project_meta_file(path)?)
+                                }
+                                MetaTarget::ObsPackage { .. } => {
+                                    WholeMeta::Package(read_package_meta_file(path)?)
+                                }
+                                MetaTarget::GiteaRepo { .. } => {
+                                    unreachable!("this arm runs only for OBS targets")
+                                }
+                            };
+                            let client = MetaClient::new(Some(obs), None);
+                            client.set_whole_meta(
+                                &target,
+                                whole,
+                                &dry_run,
+                                DevelGuardBypass::from_flag(args.force),
+                            )
+                        })?
                     }
-                    MetaTarget::ObsPackage { .. } => {
-                        WholeMeta::Package(read_package_meta_file(path)?)
-                    }
-                    MetaTarget::GiteaRepo { .. } => {
-                        return Err(GeectlError::new(
-                            ErrorKind::InvalidInput,
-                            "meta set --from-file has no Gitea arm: Gitea has no whole-file meta concept — repo settings are field-wise only, use --description/--url",
-                        ));
+                    SetMetaRoute::GiteaRepo { .. } => {
+                        crate::cli_arms::with_gitea(debug, instance, |_gitea| {
+                            Err(GeectlError::new(
+                                ErrorKind::InvalidInput,
+                                "meta set --from-file has no Gitea arm: Gitea has no whole-file meta concept — repo settings are field-wise only, use --description/--url",
+                            ))
+                        })?
                     }
                 };
-                let set = crate::cli_arms::with_obs(debug, live, instance, |obs| {
-                    let client = MetaClient::new(Some(obs), None);
-                    client.set_whole_meta(
-                        &target,
-                        whole,
-                        &dry_run,
-                        DevelGuardBypass::from_flag(args.force),
-                    )
-                })?;
                 (set, vec![format!("from-file: {}", path.display())])
             } else {
                 let fields = MetaFields {
@@ -178,29 +184,38 @@ pub fn run_meta(
                     clear_description: args.clear.contains(&ClearField::Description),
                     clear_url: args.clear.contains(&ClearField::Url),
                 };
-                fields.validate()?;
-                let field_list = fields.field_list();
-                let set = match &target {
-                    MetaTarget::ObsProject { .. } | MetaTarget::ObsPackage { .. } => {
-                        crate::cli_arms::with_obs(debug, live, instance, |obs| {
+                let (set, field_list) = match &route {
+                    SetMetaRoute::ObsProject { .. } | SetMetaRoute::ObsPackage { .. } => {
+                        crate::cli_arms::with_obs(debug, instance, |obs| {
+                            let target = route.obs_target();
+                            fields.validate()?;
+                            let field_list = fields.field_list();
                             let client = MetaClient::new(Some(obs), None);
-                            client.set_meta(
+                            let set = client.set_meta(
                                 &target,
                                 &fields,
                                 &dry_run,
                                 DevelGuardBypass::from_flag(args.force),
-                            )
+                            )?;
+                            Ok((set, field_list))
                         })?
                     }
-                    MetaTarget::GiteaRepo { .. } => {
-                        crate::cli_arms::with_gitea(debug, live, instance, |gitea| {
+                    SetMetaRoute::GiteaRepo { repo } => {
+                        crate::cli_arms::with_gitea(debug, instance, |gitea| {
+                            // The --repo value parses after the
+                            // Gitea client resolves.
+                            let (owner, repo) = parse_gitea_repo(repo)?;
+                            let target = MetaTarget::GiteaRepo { owner, repo };
+                            fields.validate()?;
+                            let field_list = fields.field_list();
                             let client = MetaClient::new(None, Some(gitea));
-                            client.set_meta(
+                            let set = client.set_meta(
                                 &target,
                                 &fields,
                                 &dry_run,
                                 DevelGuardBypass::from_flag(args.force),
-                            )
+                            )?;
+                            Ok((set, field_list))
                         })?
                     }
                 };
@@ -223,23 +238,50 @@ pub fn run_meta(
 }
 
 /// The target of a `meta set` call: `--project` (with `--package`
-/// for a package) or `--repo`. Neither target flag is an input
-/// error naming both; both together is refused by clap.
-fn set_meta_target(args: &SetMetaArgs) -> Result<MetaTarget, GeectlError> {
-    if let Some(project) = &args.project {
-        return Ok(match &args.package {
-            Some(package) => MetaTarget::ObsPackage {
+/// for a package) or `--repo`. Routing only — the `--repo` value
+/// stays raw here and parses inside the Gitea arm, after the
+/// Gitea client resolves. Neither target flag is an input error
+/// naming both; both together is refused by clap.
+#[derive(Debug)]
+enum SetMetaRoute {
+    ObsProject { project: String },
+    ObsPackage { project: String, package: String },
+    GiteaRepo { repo: String },
+}
+
+impl SetMetaRoute {
+    /// The OBS target for the OBS arms. The Gitea arm never calls
+    /// this: it builds its own target after parsing `--repo`.
+    fn obs_target(&self) -> MetaTarget {
+        match self {
+            SetMetaRoute::ObsProject { project } => MetaTarget::ObsProject {
+                project: project.clone(),
+            },
+            SetMetaRoute::ObsPackage { project, package } => MetaTarget::ObsPackage {
                 project: project.clone(),
                 package: package.clone(),
             },
-            None => MetaTarget::ObsProject {
+            SetMetaRoute::GiteaRepo { .. } => {
+                unreachable!("the Gitea arm builds its own target after parsing --repo")
+            }
+        }
+    }
+}
+
+fn set_meta_route(args: &SetMetaArgs) -> Result<SetMetaRoute, GeectlError> {
+    if let Some(project) = &args.project {
+        return Ok(match &args.package {
+            Some(package) => SetMetaRoute::ObsPackage {
+                project: project.clone(),
+                package: package.clone(),
+            },
+            None => SetMetaRoute::ObsProject {
                 project: project.clone(),
             },
         });
     }
     if let Some(repo) = &args.repo {
-        let (owner, repo) = parse_gitea_repo(repo)?;
-        return Ok(MetaTarget::GiteaRepo { owner, repo });
+        return Ok(SetMetaRoute::GiteaRepo { repo: repo.clone() });
     }
     Err(GeectlError::new(
         ErrorKind::InvalidInput,
@@ -510,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn set_meta_target_needs_a_target_flag() {
+    fn set_meta_route_needs_a_target_flag() {
         let args = SetMetaArgs {
             project: None,
             package: None,
@@ -521,7 +563,7 @@ mod tests {
             from_file: None,
             force: false,
         };
-        let err = set_meta_target(&args).unwrap_err();
+        let err = set_meta_route(&args).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err
             .to_string()
@@ -529,7 +571,10 @@ mod tests {
     }
 
     #[test]
-    fn set_meta_target_rejects_a_malformed_repo() {
+    fn set_meta_route_keeps_a_malformed_repo_raw() {
+        // The route only decides the arm: the --repo value parses
+        // inside the Gitea arm, after the client resolves, so a
+        // malformed value is not refused here.
         let args = SetMetaArgs {
             project: None,
             package: None,
@@ -540,8 +585,10 @@ mod tests {
             from_file: None,
             force: false,
         };
-        let err = set_meta_target(&args).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        match set_meta_route(&args).unwrap() {
+            SetMetaRoute::GiteaRepo { repo } => assert_eq!(repo, "pool"),
+            _ => panic!("wrong route"),
+        }
     }
 
     fn sample_set(target: MetaTarget, description: Option<&str>, url: Option<&str>) -> SetMeta {

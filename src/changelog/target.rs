@@ -109,7 +109,7 @@ pub fn resolve_target(
 /// the precedence in the module docs. The already-resolved explicit
 /// target wins; the rest reads the checkout (git config, `.osc`
 /// files, upstream, root commit) and the OBS instance (link origin,
-/// devel project). Public reads only; no credentials, nothing filed.
+/// devel project). Reads the instance; nothing filed.
 pub fn resolve_changelog_target(
     client: &ObsClient<'_>,
     dir: &Path,
@@ -156,13 +156,52 @@ pub fn resolve_changelog_target(
     if let Some(upstream) = git_upstream(dir)? {
         return Ok(Target::GitRef(upstream));
     }
-    Err(no_target(if in_repo {
+    Err(no_target_for(dir, in_repo))
+}
+
+/// The local-only half of [`resolve_changelog_target`]: the
+/// precedence steps that need no server — the explicit target,
+/// then a plain git checkout's upstream ref. Returns `Some` when
+/// a local step resolves, `None` when only a server step can
+/// decide: a `.osc` checkout (its link origin is a server read)
+/// or a geectl working copy (its OBS target is a server read, and
+/// it precedes the local git ref). The caller builds the client
+/// only on `None`, so a plain git checkout resolves with no
+/// credentials and no OBS read. A corrupt `.osc` store, or a
+/// broken git config, still fails here — local errors need no
+/// client to report.
+pub fn resolve_changelog_target_local(
+    dir: &Path,
+    explicit: Option<Target>,
+) -> Result<Option<Target>, GeectlError> {
+    if let Some(target) = explicit {
+        return Ok(Some(target));
+    }
+    if osc_store_version(dir)?.is_some() {
+        return Ok(None);
+    }
+    let in_repo = in_git_repo(dir)?;
+    if git_config(dir, in_repo, "project")?.is_some() {
+        return Ok(None);
+    }
+    match git_upstream(dir)? {
+        Some(upstream) => Ok(Some(Target::GitRef(upstream))),
+        None => Err(no_target_for(dir, in_repo)),
+    }
+}
+
+/// No resolvable target for `dir`: fail closed (`InvalidInput`,
+/// exit 2), never targetless-green. The reason names the fix; a
+/// checkout git cannot read is told apart from a directory that
+/// is no checkout at all.
+fn no_target_for(dir: &Path, in_repo: bool) -> GeectlError {
+    no_target(if in_repo {
         "no target to compare the .changes against - pass --target-git-ref <target-remote>/<branch> for a git checkout with no upstream"
     } else if dir.join(".git").symlink_metadata().is_ok() {
         "no target to compare the .changes against - the directory's git checkout could not be read: pass --target-project <project> --target-package <package>, --target-git-ref <target-remote>/<branch>, or --target-dir <path>"
     } else {
         "no target to compare the .changes against - the directory is not a git checkout: pass --target-project <project> --target-package <package>, --target-git-ref <target-remote>/<branch>, or --target-dir <path>"
-    }))
+    })
 }
 
 /// The server half of `resolve_changelog_target`: the OBS precedence
@@ -174,7 +213,7 @@ pub fn resolve_changelog_target(
 /// target when the precedence names another project, else `None`:
 /// a new package has no other project to compare against, and
 /// returning the branch's own project would compare the branch
-/// against itself. Public reads only; no credentials, nothing filed.
+/// against itself. Reads the instance; nothing filed.
 pub fn resolve_changelog_target_server(
     client: &ObsClient<'_>,
     own: &str,
@@ -560,7 +599,9 @@ fn has_commits(dir: &Path) -> Result<bool, GeectlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::test_support::{FakeHttp, RestoreVar, TestTempDir, HOME_ENV_LOCK};
+    use crate::obs::test_support::{
+        basic_credentials, FakeHttp, RestoreVar, TestTempDir, HOME_ENV_LOCK,
+    };
 
     const DIRECTORY_FIXTURE: &str = "<directory name=\"foo\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\">\
         <entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/>\
@@ -692,9 +733,64 @@ mod tests {
     }
 
     #[test]
+    fn local_resolution_returns_a_plain_git_checkout_upstream() {
+        // A clone tracks its origin: the upstream ref resolves
+        // with no client at all — the local half takes none.
+        let (_lock, parent, _home, _home_var) = sandbox("target-local-plain-git");
+        let src = TestTempDir::new("target-local-plain-git-src");
+        git(&src.0, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(src.0.join("foo.spec"), "Name: foo\n").unwrap();
+        commit(&src.0, "seed");
+        git(
+            &parent.0,
+            &["clone", "--quiet", src.0.to_str().unwrap(), "pkg"],
+        );
+        assert_eq!(
+            resolve_changelog_target_local(&parent.0.join("pkg"), None).unwrap(),
+            Some(Target::GitRef("origin/main".to_string()))
+        );
+    }
+
+    #[test]
+    fn local_resolution_fails_closed_for_a_checkout_without_upstream() {
+        let (_lock, dir, _home, _home_var) = sandbox("target-local-no-upstream");
+        git(&dir.0, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(dir.0.join("foo.spec"), "Name: foo\n").unwrap();
+        commit(&dir.0, "seed");
+        let err = resolve_changelog_target_local(&dir.0, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("no target to compare"),
+            "error: {err}"
+        );
+    }
+
+    #[test]
+    fn local_resolution_defers_to_the_server_for_an_osc_checkout() {
+        let dir = TestTempDir::new("target-local-osc");
+        let osc = dir.0.join(".osc");
+        std::fs::create_dir_all(osc.join("sources")).unwrap();
+        std::fs::write(osc.join("_osclib_version"), "2.0\n").unwrap();
+        std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
+        std::fs::write(osc.join("_package"), "foo\n").unwrap();
+        assert_eq!(resolve_changelog_target_local(&dir.0, None).unwrap(), None);
+    }
+
+    #[test]
+    fn local_resolution_defers_to_the_server_for_a_geectl_working_copy() {
+        let (_lock, dir, _home, _home_var) = sandbox("target-local-geectl-wc");
+        git(&dir.0, &["init", "--quiet", "-b", "main"]);
+        git(
+            &dir.0,
+            &["config", "--local", "geectl.project", "home:alice"],
+        );
+        assert_eq!(resolve_changelog_target_local(&dir.0, None).unwrap(), None);
+    }
+
+    #[test]
     fn explicit_target_wins_without_touching_the_checkout() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let target = resolve_changelog_target(
             &client,
             Path::new("does-not-exist"),
@@ -727,10 +823,10 @@ mod tests {
         std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             DIRECTORY_FIXTURE,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve(&client, &dir.0).unwrap(),
             Target::Obs(("home:Admin".to_string(), "foo".to_string()))
@@ -746,10 +842,10 @@ mod tests {
         std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><entry name=\"foo.spec\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let target = resolve(&client, &dir.0).unwrap();
         assert_eq!(
             target,
@@ -768,10 +864,10 @@ mod tests {
         std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &dir.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert_eq!(err.exit_code(), 3);
@@ -788,10 +884,10 @@ mod tests {
         std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             ErrorKind::ServerError,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &dir.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         assert_eq!(err.exit_code(), 6);
@@ -805,7 +901,7 @@ mod tests {
         std::fs::write(osc.join("_osclib_version"), "2.0\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &dir.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
@@ -822,7 +918,7 @@ mod tests {
         #[cfg(windows)]
         std::os::windows::fs::symlink_file("does-not-exist", dir.0.join(".git")).unwrap();
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &dir.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -837,10 +933,10 @@ mod tests {
     fn working_copy_with_a_maintenance_link_resolves_to_the_origin() {
         let (_lock, dir, _fake_home, _home) = sandbox("target-maint");
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"openSUSE:Maintenance:123\" package=\"foo\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         // The dir is the package dir: its basename is the package name.
         let pkg = dir.0.join("foo");
         std::fs::create_dir_all(&pkg).unwrap();
@@ -863,14 +959,14 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve(&client, &pkg).unwrap(),
             Target::Obs(("devel:languages:python".to_string(), "foo".to_string()))
@@ -886,18 +982,18 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new()
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"bar\"/></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve(&client, &pkg).unwrap(),
             Target::Obs(("home:bob".to_string(), "foo".to_string()))
@@ -913,18 +1009,18 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new()
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"Foo\"/></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -941,10 +1037,10 @@ mod tests {
         git(&pkg, &["init", "--quiet"]);
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             ErrorKind::ServerError,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         // The devel lookup never ran: the failure aborts resolution.
@@ -960,14 +1056,14 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::ServerError,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         // The spelling-variant list never ran.
@@ -983,18 +1079,18 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new()
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 ErrorKind::ServerError,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
         // The list was the last read: resolution aborted, no fallback.
@@ -1022,26 +1118,26 @@ mod tests {
         // beat the first commit: the target is the checkout itself.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 "<directory><entry name=\"foo.spec\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let root = git_out(&pkg, &["rev-parse", "HEAD"]);
         assert_eq!(resolve(&client, &pkg).unwrap(), Target::GitRef(root));
         // The OBS reads happened: the link and the Factory meta
         // were both fetched, not skipped.
         let calls: Vec<String> = http.get_calls().into_iter().map(|(url, _)| url).collect();
         assert!(
-            calls.contains(&"https://api.opensuse.org/public/source/home:bob/foo".to_string()),
+            calls.contains(&"https://api.opensuse.org/source/home:bob/foo".to_string()),
             "calls: {calls:?}"
         );
         assert!(
             calls.contains(
-                &"https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta".to_string()
+                &"https://api.opensuse.org/source/openSUSE:Factory/foo/_meta".to_string()
             ),
             "calls: {calls:?}"
         );
@@ -1141,10 +1237,10 @@ mod tests {
         std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><entry name=\"foo.spec\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let target = resolve(&client, &dir.0).unwrap();
         assert_eq!(target, Target::Dir(std::fs::canonicalize(&osc).unwrap()));
     }
@@ -1158,7 +1254,7 @@ mod tests {
         std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &dir.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
@@ -1172,7 +1268,7 @@ mod tests {
         std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &dir.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
@@ -1187,10 +1283,10 @@ mod tests {
         std::fs::write(osc.join("_project"), "home:bob\n").unwrap();
         std::fs::write(osc.join("_package"), "foo\n").unwrap();
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"bad name\" package=\"foo\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &dir.0).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid project"), "error: {err}");
@@ -1206,18 +1302,18 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.backend", "svn"]);
         let http = FakeHttp::new()
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"bar\"/></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("geectl.backend"), "error: {err}");
@@ -1232,14 +1328,14 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"bad name\" package=\"foo\"/></package>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid project"), "error: {err}");
@@ -1254,14 +1350,14 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 "<directory><linkinfo project=\"bad name\" package=\"foo\"/></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"/>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid project"), "error: {err}");
@@ -1276,18 +1372,18 @@ mod tests {
         git(&pkg, &["config", "--local", "geectl.project", "home:bob"]);
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:bob/foo",
+                "https://api.opensuse.org/source/home:bob/foo",
                 "<directory><linkinfo project=\"bad name\" package=\"foo\"/></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 ErrorKind::NotFound,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"bar\"/></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve(&client, &pkg).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid project"), "error: {err}");
@@ -1296,10 +1392,10 @@ mod tests {
     #[test]
     fn server_variant_returns_the_maintenance_link_origin() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"openSUSE:Maintenance:123\" package=\"foo\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve_changelog_target_server(
                 &client,
@@ -1317,10 +1413,10 @@ mod tests {
     #[test]
     fn server_variant_returns_the_suse_maintenance_link_origin() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"SUSE:Maintenance:123\" package=\"foo\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve_changelog_target_server(
                 &client,
@@ -1338,10 +1434,10 @@ mod tests {
     #[test]
     fn server_variant_returns_the_supplied_devel() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve_changelog_target_server(
                 &client,
@@ -1359,10 +1455,10 @@ mod tests {
     #[test]
     fn server_variant_returns_none_for_a_new_package() {
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve_changelog_target_server(&client, "home:bob", "foo", None).unwrap(),
             None
@@ -1373,10 +1469,10 @@ mod tests {
     #[test]
     fn server_variant_returns_none_without_a_devel_or_maintenance_origin() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve_changelog_target_server(&client, "home:bob", "foo", None).unwrap(),
             None
@@ -1386,10 +1482,10 @@ mod tests {
     #[test]
     fn server_variant_returns_none_when_the_devel_names_the_own_project() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             resolve_changelog_target_server(
                 &client,
@@ -1405,10 +1501,10 @@ mod tests {
     #[test]
     fn server_variant_with_a_failing_link_read_fails_closed() {
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             ErrorKind::ServerError,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve_changelog_target_server(
             &client,
             "home:bob",
@@ -1423,10 +1519,10 @@ mod tests {
     #[test]
     fn server_variant_with_an_invalid_maintenance_origin_fails_closed() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"openSUSE:Maintenance:123\" package=\"bad name\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve_changelog_target_server(&client, "home:bob", "foo", None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid package"), "error: {err}");
@@ -1435,10 +1531,10 @@ mod tests {
     #[test]
     fn server_variant_with_an_invalid_supplied_devel_fails_closed() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:bob/foo",
+            "https://api.opensuse.org/source/home:bob/foo",
             "<directory><linkinfo project=\"home:alice\" package=\"foo\"/></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = resolve_changelog_target_server(
             &client,
             "home:bob",

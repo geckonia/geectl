@@ -24,16 +24,12 @@
 //! request that does not exist is `not_found`.
 //!
 //! Credentials resolve once per call (see
-//! `auth::resolve_for_call`): a call that discards its credentials
-//! resolves to none when nothing is configured for any scope at
-//! all, so a dry-run plan prints without them, while a
-//! half-configured, conflicting, or malformed set fails fast with
-//! a `ConfigError` in both modes. The operations that need
-//! credentials fail closed
-//! without them: `try-change-state` reads the request first, and
-//! `request accept`'s cleanup leg reads the request first and
-//! reports an error in its cleanup section without them. With
-//! `--instance`, the flagged instance's credentials are strict.
+//! `auth::resolve_for_call`), strictly: a missing credential fails
+//! closed with `MissingCredentials` (exit 51) before any work, in
+//! dry-run as in live, while a half-configured, conflicting, or
+//! malformed set fails fast with a `ConfigError` in both modes.
+//! The operations that need credentials fail closed without them.
+//! With `--instance`, the flagged instance's credentials are strict.
 //!
 //! Text output echoes the query coordinates in one header line per
 //! command: the request id for the single-request reads and the
@@ -729,7 +725,7 @@ pub fn run_with_reviewer_groups(
     // its client closure (see `forward_check_exit_code`).
     let mut exit_code = 0u8;
     let (payload, text) = match command {
-        RequestCommand::Show { id } => with_client(debug, false, instance, |client| {
+        RequestCommand::Show { id } => with_client(debug, instance, |client| {
             let request = client.show_request(&id)?;
             let staleness = client.request_staleness(&request);
             let mut payload = request_json(&request);
@@ -741,7 +737,7 @@ pub fn run_with_reviewer_groups(
             );
             Ok((payload, text))
         }),
-        RequestCommand::Log { id } => with_client(debug, false, instance, |client| {
+        RequestCommand::Log { id } => with_client(debug, instance, |client| {
             let history = client.request_log(&id)?;
             let payload = json!({
                 "id": request_id_json(&id),
@@ -769,11 +765,11 @@ pub fn run_with_reviewer_groups(
             limit,
         } => {
             // The coordinates are read before `build_search` moves
-            // the filter values, and the search is built and
-            // validated before any credential resolution, so an
-            // invalid filter fails as InvalidInput whether or not
-            // credentials are configured (the file arms already
-            // validate their payloads this way).
+            // the filter values. The search builds and validates
+            // after the client resolves: auth precedes validation,
+            // so an invalid filter fails as InvalidInput once
+            // credentials resolve and as MissingCredentials
+            // without them.
             let ids: Vec<String> = request_ids.iter().map(u64::to_string).collect();
             let since_values: Vec<String> = since.iter().cloned().collect();
             let limit_values: Vec<String> = limit.iter().map(usize::to_string).collect();
@@ -795,28 +791,28 @@ pub fn run_with_reviewer_groups(
                 ("since", &since_values),
                 ("limit", &limit_values),
             ]);
-            let search = build_search(
-                request_ids,
-                project,
-                package,
-                source_project,
-                source_package,
-                target_project,
-                target_package,
-                creator,
-                who,
-                reviewer,
-                reviewer_group,
-                state,
-                types,
-                exclude_target_project,
-                with_history,
-                with_full_history,
-                since,
-                limit,
-            )?;
-            search.match_expr()?;
-            with_client(debug, false, instance, |client| {
+            with_client(debug, instance, |client| {
+                let search = build_search(
+                    request_ids,
+                    project,
+                    package,
+                    source_project,
+                    source_package,
+                    target_project,
+                    target_package,
+                    creator,
+                    who,
+                    reviewer,
+                    reviewer_group,
+                    state,
+                    types,
+                    exclude_target_project,
+                    with_history,
+                    with_full_history,
+                    since,
+                    limit,
+                )?;
+                search.match_expr()?;
                 let requests = client.search_requests(&search)?;
                 let payload = json!({
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
@@ -833,10 +829,8 @@ pub fn run_with_reviewer_groups(
             limit,
         } => {
             // `--package` names a package inside a project, so it
-            // is refused without `--project` before anything else,
-            // and the search is built and validated before any
-            // credential resolution, like the search arm.
-            validate_list_scope(&project, &package)?;
+            // is refused without `--project` — after the client
+            // resolves, like the search arm.
             let since_values: Vec<String> = since.iter().cloned().collect();
             let limit_values: Vec<String> = limit.iter().map(usize::to_string).collect();
             let coordinates = search_coordinates(&[
@@ -846,28 +840,32 @@ pub fn run_with_reviewer_groups(
                 ("since", &since_values),
                 ("limit", &limit_values),
             ]);
-            let search = build_search(
-                vec![],
-                project,
-                package,
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                vec![],
-                list_default_states(state),
-                vec![],
-                vec![],
-                false,
-                false,
-                since,
-                limit,
-            )?;
-            search.match_expr()?;
-            let result = with_client(debug, false, instance, |client| {
+            let result = with_client(debug, instance, |client| {
+                // Auth precedes validation: the scope, the search
+                // build and the match expression validate after the
+                // client resolves.
+                validate_list_scope(&project, &package)?;
+                let search = build_search(
+                    vec![],
+                    project,
+                    package,
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    list_default_states(state),
+                    vec![],
+                    vec![],
+                    false,
+                    false,
+                    since,
+                    limit,
+                )?;
+                search.match_expr()?;
                 let requests = client.search_requests(&search)?;
                 let payload = json!({
                     "requests": requests.iter().map(request_json).collect::<Vec<_>>(),
@@ -893,41 +891,6 @@ pub fn run_with_reviewer_groups(
             user,
             deadline_secs,
         } => {
-            // Exactly one of --mine, packages, --batch.
-            if [mine, !packages.is_empty(), batch.is_some()]
-                .iter()
-                .filter(|selected| **selected)
-                .count()
-                != 1
-            {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    "give <devel-project> <package>, --batch FILE, or --mine",
-                ));
-            }
-            if let Some(since) = &since {
-                if !mine {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        "--since YYYY-MM-DD goes with --mine",
-                    ));
-                }
-                if !valid_ymd_date(since) {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!("--since takes YYYY-MM-DD: {since:?}"),
-                    ));
-                }
-            }
-            // The wanted pairs are parsed before any credential
-            // resolution, like the search arm: a malformed word
-            // fails as InvalidInput whether or not credentials are
-            // configured.
-            let wanted: Vec<(String, String)> = match &batch {
-                Some(path) => read_forward_check_batch(path)?,
-                None if !packages.is_empty() => parse_forward_check_pairs(&packages, "arguments")?,
-                None => Vec::new(),
-            };
             // The SIGTERM flag is cleared and armed here, before
             // any lookup, so a run cut off either way reports
             // the packages it never reached as UNKNOWN instead
@@ -938,7 +901,47 @@ pub fn run_with_reviewer_groups(
             let deadline = deadline_secs.map(Duration::from_secs);
             arm_forward_check_interrupt(debug);
             let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            with_client(debug, false, instance, |client| {
+            with_client(debug, instance, |client| {
+                // Auth precedes validation: exactly one source,
+                // the --since shape, the batch/argument pairs and
+                // the names all validate after the client resolves,
+                // so a bad name fails as InvalidInput once
+                // credentials resolve and as MissingCredentials
+                // without them. The --mine names come from the
+                // server and validate in the second call below.
+                if [mine, !packages.is_empty(), batch.is_some()]
+                    .iter()
+                    .filter(|selected| **selected)
+                    .count()
+                    != 1
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::InvalidInput,
+                        "give <devel-project> <package>, --batch FILE, or --mine",
+                    ));
+                }
+                if let Some(since) = &since {
+                    if !mine {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "--since YYYY-MM-DD goes with --mine",
+                        ));
+                    }
+                    if !valid_ymd_date(since) {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!("--since takes YYYY-MM-DD: {since:?}"),
+                        ));
+                    }
+                }
+                let wanted: Vec<(String, String)> = match &batch {
+                    Some(path) => read_forward_check_batch(path)?,
+                    None if !packages.is_empty() => {
+                        parse_forward_check_pairs(&packages, "arguments")?
+                    }
+                    None => Vec::new(),
+                };
+                validate_forward_check_todo(&wanted)?;
                 let user = resolve_forward_check_user(user.as_deref(), instance, client)?;
                 let mut todo: Vec<(String, String)> = if mine {
                     let since = since.clone().unwrap_or_else(|| ymd_days_ago(14));
@@ -991,23 +994,24 @@ pub fn run_with_reviewer_groups(
             })
         }
         RequestCommand::OpenSubmissions { project, package } => {
-            let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-            // The Gitea client serves the pull-request part of the
-            // answer only (token, else planning client). A client
-            // that does not build leaves the read without one —
-            // the answer then fails naming the build error when the
-            // package names a repo, and answers from OBS alone
-            // when it names none.
-            let (gitea, gitea_error) = match gitea_client(&gitea_http, debug, instance, false) {
-                Ok(client) => (Some(client), None),
-                Err(err) => {
-                    debug.emit(&format!(
-                        "decision: no Gitea client for the open-submissions read: {err}"
-                    ));
-                    (None, Some(err))
-                }
-            };
-            with_client(debug, false, instance, |obs| {
+            with_client(debug, instance, |obs| {
+                let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+                // The Gitea client serves the pull-request part of
+                // the answer only (token).
+                // It builds after the OBS client: a client that
+                // does not build leaves the read without one —
+                // the answer then fails naming the build error
+                // when the package names a repo, and answers from
+                // OBS alone when it names none.
+                let (gitea, gitea_error) = match gitea_client(&gitea_http, debug, instance) {
+                    Ok(client) => (Some(client), None),
+                    Err(err) => {
+                        debug.emit(&format!(
+                            "decision: no Gitea client for the open-submissions read: {err}"
+                        ));
+                        (None, Some(err))
+                    }
+                };
                 let client = PullRequestClient::new(Some(obs), gitea.as_ref())
                     .with_debug(debug.clone())
                     .with_gitea_client_error(gitea_error);
@@ -1018,7 +1022,7 @@ pub fn run_with_reviewer_groups(
                 ))
             })
         }
-        RequestCommand::Diff { id, xml } => with_client(debug, false, instance, |client| {
+        RequestCommand::Diff { id, xml } => with_client(debug, instance, |client| {
             let diff = client.request_diff(&id, xml)?;
             // A content command: the payload is the diff, and the
             // text rendering is the diff verbatim. Content commands
@@ -1030,7 +1034,7 @@ pub fn run_with_reviewer_groups(
             let payload = json!({ "id": request_id_json(&id), "diff": diff, "xml": xml });
             Ok((payload, render_diff_text(&id, &diff)))
         }),
-        RequestCommand::ListComments { id } => with_client(debug, false, instance, |client| {
+        RequestCommand::ListComments { id } => with_client(debug, instance, |client| {
             let comments = client.list_comments(&id)?;
             let payload = json!({
                 "id": request_id_json(&id),
@@ -1094,7 +1098,7 @@ pub fn run_with_reviewer_groups(
         } => {
             let state = parse_state(&state)?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, false, instance, |client| {
+            with_client(debug, instance, |client| {
                 let changed = client.try_change_state(&id, state, &comment, force, &dry_run)?;
                 // `changed` is the library's would-change answer: in
                 // a dry run it is true only when the request exists
@@ -1138,14 +1142,16 @@ pub fn run_with_reviewer_groups(
             package,
             comment,
         } => {
-            let target = ReviewTarget::new(
-                user.as_deref(),
-                group.as_deref(),
-                project.as_deref(),
-                package.as_deref(),
-            )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, !live, instance, |client| {
+            with_client(debug, instance, |client| {
+                // Auth precedes validation: the review target
+                // validates after the client resolves.
+                let target = ReviewTarget::new(
+                    user.as_deref(),
+                    group.as_deref(),
+                    project.as_deref(),
+                    package.as_deref(),
+                )?;
                 client.add_review(&id, &target, &comment, &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -1195,14 +1201,16 @@ pub fn run_with_reviewer_groups(
                     format!("invalid review state: {state:?}"),
                 )
             })?;
-            let target = ReviewTarget::new(
-                user.as_deref(),
-                group.as_deref(),
-                project.as_deref(),
-                package.as_deref(),
-            )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, !live, instance, |client| {
+            with_client(debug, instance, |client| {
+                // Auth precedes validation: the review target
+                // validates after the client resolves.
+                let target = ReviewTarget::new(
+                    user.as_deref(),
+                    group.as_deref(),
+                    project.as_deref(),
+                    package.as_deref(),
+                )?;
                 client.change_review_state(&id, state, &target, &comment, &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -1238,7 +1246,7 @@ pub fn run_with_reviewer_groups(
         }
         RequestCommand::AddComment { id, body, parent } => {
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, !live, instance, |client| {
+            with_client(debug, instance, |client| {
                 client.add_comment(&id, &body, parent.as_deref(), &dry_run)?;
                 let mut payload = json!({
                     "id": request_id_json(&id),
@@ -1270,20 +1278,20 @@ pub fn run_with_reviewer_groups(
         }
         RequestCommand::FileRelease { release } => file_release(debug, live, instance, &release),
         RequestCommand::Supersede { old_id, new_id } => {
-            // The ids are validated before the client is built: a
-            // malformed, zero, or identical pair must fail here,
-            // not plan success and fail only live.
-            validate_supersede_ids(&old_id, &new_id)?;
             // The library's raw supersede has no dry-run of its own,
             // so the CLI records the plan here — but through the same
             // client the live path uses, so an unknown `--instance`
             // (or a broken instance config) fails the dry run like
             // every other request mutation instead of planning
             // success and failing only live. In dry-run no network
-            // happens and no credentials are needed: the client is
-            // built, the supersede is not called.
+            // happens: the client resolves, the supersede is not
+            // called. The ids validate after the client resolves,
+            // so a malformed, zero, or identical pair fails as
+            // InvalidInput once credentials resolve and as
+            // MissingCredentials without them, never as a plan.
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, !live, instance, |client| {
+            with_client(debug, instance, |client| {
+                validate_supersede_ids(&old_id, &new_id)?;
                 if dry_run.enabled() {
                     dry_run.note(&format!("would: supersede request {old_id} with {new_id}"));
                     let mut payload = json!({
@@ -1316,15 +1324,17 @@ pub fn run_with_reviewer_groups(
             target_package,
             description,
         } => {
-            let payload = ChangeDevelPayload::new(
-                &source_project,
-                &source_package,
-                &target_project,
-                &target_package,
-                &description,
-            )?;
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, !live, instance, |client| {
+            with_client(debug, instance, |client| {
+                // Auth precedes validation: the payload builds
+                // after the client resolves.
+                let payload = ChangeDevelPayload::new(
+                    &source_project,
+                    &source_package,
+                    &target_project,
+                    &target_package,
+                    &description,
+                )?;
                 let filing = SrFiling::new(client, &dry_run, ValidatorRegistry::new())
                     .with_debug(debug.clone());
                 let id = filing.file_change_devel(&payload)?;
@@ -1357,13 +1367,6 @@ pub fn run_with_reviewer_groups(
             group_role,
             description,
         } => {
-            let payload = AddRolePayload::new(
-                &target_project,
-                target_package.as_deref(),
-                person.as_deref().zip(person_role.as_deref()),
-                group.as_deref().zip(group_role.as_deref()),
-                &description,
-            )?;
             let target = match &target_package {
                 Some(package) => format!("{target_project}/{package}"),
                 None => target_project.clone(),
@@ -1377,7 +1380,16 @@ pub fn run_with_reviewer_groups(
             }
             let grantees = grantees.join(" and ");
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, !live, instance, |client| {
+            with_client(debug, instance, |client| {
+                // Auth precedes validation: the payload builds
+                // after the client resolves.
+                let payload = AddRolePayload::new(
+                    &target_project,
+                    target_package.as_deref(),
+                    person.as_deref().zip(person_role.as_deref()),
+                    group.as_deref().zip(group_role.as_deref()),
+                    &description,
+                )?;
                 let filing = SrFiling::new(client, &dry_run, ValidatorRegistry::new())
                     .with_debug(debug.clone());
                 let id = filing.file_add_role(&payload)?;
@@ -1411,40 +1423,42 @@ pub fn run_with_reviewer_groups(
             description,
             accept_in_hours,
         } => {
-            let target = match (package, repository) {
-                (Some(package), None) => DeleteTarget::Package(package),
-                (None, Some(repository)) => DeleteTarget::Repository(repository),
-                (None, None) if whole_project => DeleteTarget::WholeProject,
-                (None, None) => {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        "deleting a whole project needs --whole-project: pass it to confirm, or --package / --repository to delete part of the project",
-                    ));
-                }
-                // clap's `conflicts_with` refuses both flags together,
-                // so this arm is unreachable; it stays so a future
-                // flag change fails loudly instead of silently
-                // deleting the whole project.
-                (Some(_), Some(_)) => {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        "pass exactly one of --package and --repository, or --whole-project to delete the whole project",
-                    ));
-                }
-            };
-            let target_text = match &target {
-                DeleteTarget::Package(package) => format!("{target_project}/{package}"),
-                DeleteTarget::Repository(repository) => {
-                    format!("{target_project} (repository {repository})")
-                }
-                DeleteTarget::WholeProject => target_project.clone(),
-            };
-            let mut payload = DeletePayload::new(&target_project, target, &description)?;
-            if let Some(hours) = accept_in_hours {
-                payload = payload.with_accept_at_in_hours(hours)?;
-            }
             let dry_run = DryRun::new(!live).with_debug(debug.clone());
-            with_client(debug, !live, instance, |client| {
+            with_client(debug, instance, |client| {
+                // Auth precedes validation: the delete target and
+                // payload validate after the client resolves.
+                let target = match (package, repository) {
+                    (Some(package), None) => DeleteTarget::Package(package),
+                    (None, Some(repository)) => DeleteTarget::Repository(repository),
+                    (None, None) if whole_project => DeleteTarget::WholeProject,
+                    (None, None) => {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "deleting a whole project needs --whole-project: pass it to confirm, or --package / --repository to delete part of the project",
+                        ));
+                    }
+                    // clap's `conflicts_with` refuses both flags together,
+                    // so this arm is unreachable; it stays so a future
+                    // flag change fails loudly instead of silently
+                    // deleting the whole project.
+                    (Some(_), Some(_)) => {
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            "pass exactly one of --package and --repository, or --whole-project to delete the whole project",
+                        ));
+                    }
+                };
+                let target_text = match &target {
+                    DeleteTarget::Package(package) => format!("{target_project}/{package}"),
+                    DeleteTarget::Repository(repository) => {
+                        format!("{target_project} (repository {repository})")
+                    }
+                    DeleteTarget::WholeProject => target_project.clone(),
+                };
+                let mut payload = DeletePayload::new(&target_project, target, &description)?;
+                if let Some(hours) = accept_in_hours {
+                    payload = payload.with_accept_at_in_hours(hours)?;
+                }
                 let filing = SrFiling::new(client, &dry_run, ValidatorRegistry::new())
                     .with_debug(debug.clone());
                 let id = filing.file_delete_request(&payload)?;
@@ -1628,72 +1642,75 @@ fn file_request(
     file: &FileArgs,
     supersede: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
-    let mut cves = Vec::new();
-    for value in &file.cve {
-        cves.push(CveId::parse(value)?);
-    }
-    // Validate the local fields before any credential or network step:
-    // an invalid payload must fail as InvalidInput even offline or
-    // misconfigured. The target is not resolved yet, so the explicit
-    // target names stand in — the resolved target is validated again
-    // at construction below and on the filing path. The refile id is a
-    // local field too: a malformed --supersede fails here as well.
-    // The cleanup-scope refusal is not a local field: it stays on the
-    // filing path, so a Factory filing verifies the recorded devel
-    // first and a dry run with no credentials for the flagged alias
-    // fails closed naming the alias variables.
-    let _ = SrPayload::new(
-        &file.source_project,
-        &file.source_package,
-        file.target_project
-            .as_deref()
-            .unwrap_or(&file.source_project),
-        file.target_package
-            .as_deref()
-            .unwrap_or(&file.source_package),
-        &file.description,
-        &file.changes_entry,
-        &cves,
-    )?;
-    if let Some(old_id) = supersede {
-        validate_request_id(old_id)?;
-    }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    // The freshness check's expected head resolves lazily,
-    // live-only, after the source is found git-backed (meta
-    // `<scmsync>` or `_scmsync.obsinfo` fallback): a dry-run plan
-    // reads nothing, so no resolver is wired there; live, the
-    // filing path resolves the head through the resolver, so a
-    // malformed `gitea_url` / instance config never fails an
-    // OBS-native filing that never reaches Gitea.
-    let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    // The filing's warnings read the target package's pull
-    // requests too, so it runs with a Gitea client when one builds
-    // (token, else planning client). A client that does not build
-    // leaves the Gitea part off rather than failing an OBS-native
-    // filing — the build error rides the filing, so the skipped
-    // part names the cause in the JSON and the text, and in
-    // dry-run on the plan.
-    let (gitea, gitea_error) = match gitea_client(&gitea_http, debug, instance, false) {
-        Ok(client) => (Some(client), None),
-        Err(err) => {
-            debug.emit(&format!(
-                "decision: no Gitea client for the open-submission warnings: {err}"
-            ));
-            (None, Some(err))
-        }
-    };
-    let resolve_scm_head = GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
     with_client(
         debug,
         // The filing path verifies the devel record for every
         // target — Factory or devel — against the Factory package
         // meta, so a dry-run plan needs credentials like a live
-        // filing does: the credential-less plan exception no longer
-        // applies to any filing.
-        false,
+        // filing does. The client resolves before any local
+        // validation: auth precedes validation, in both modes.
         instance,
         |client| {
+            let mut cves = Vec::new();
+            for value in &file.cve {
+                cves.push(CveId::parse(value)?);
+            }
+            // Validate the local fields after the client resolves:
+            // an invalid payload fails as InvalidInput once
+            // credentials resolve. The target is not resolved yet,
+            // so the explicit target names stand in — the resolved
+            // target is validated again at construction below and
+            // on the filing path. The refile id is a local field
+            // too: a malformed --supersede fails here as well.
+            // The cleanup-scope refusal is not a local field: it
+            // stays on the filing path, so a Factory filing
+            // verifies the recorded devel first and a dry run
+            // with no credentials for the flagged alias fails
+            // closed naming the alias variables.
+            let _ = SrPayload::new(
+                &file.source_project,
+                &file.source_package,
+                file.target_project
+                    .as_deref()
+                    .unwrap_or(&file.source_project),
+                file.target_package
+                    .as_deref()
+                    .unwrap_or(&file.source_package),
+                &file.description,
+                &file.changes_entry,
+                &cves,
+            )?;
+            if let Some(old_id) = supersede {
+                validate_request_id(old_id)?;
+            }
+            // The freshness check's expected head resolves lazily,
+            // live-only, after the source is found git-backed (meta
+            // `<scmsync>` or `_scmsync.obsinfo` fallback): a dry-run
+            // plan reads nothing, so no resolver is wired there;
+            // live, the filing path resolves the head through the
+            // resolver, so a malformed `gitea_url` / instance
+            // config never fails an OBS-native filing that never
+            // reaches Gitea.
+            let gitea_http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
+            // The filing's warnings read the target package's pull
+            // requests too, so it runs with a Gitea client when one
+            // builds (token). A client that
+            // does not build leaves the Gitea part off rather than
+            // failing an OBS-native filing — the build error rides
+            // the filing, so the skipped part names the cause in
+            // the JSON and the text, and in dry-run on the plan.
+            let (gitea, gitea_error) = match gitea_client(&gitea_http, debug, instance) {
+                Ok(client) => (Some(client), None),
+                Err(err) => {
+                    debug.emit(&format!(
+                        "decision: no Gitea client for the open-submission warnings: {err}"
+                    ));
+                    (None, Some(err))
+                }
+            };
+            let resolve_scm_head =
+                GiteaClient::scm_head_resolver(&gitea_http, instance, debug.clone());
             // The target resolves here, on the client: an omitted
             // target project reads the recorded devel, and an omitted
             // target package defaults to the source package. The
@@ -2225,25 +2242,25 @@ fn file_maintenance_incident(
     supersede: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let source_packages: Vec<&str> = incident.source_package.iter().map(String::as_str).collect();
-    let mut payload = MaintenanceIncidentPayload::new(
-        &incident.source_project,
-        &source_packages,
-        &incident.target_project,
-        &incident.description,
-    )?;
-    if let Some(release_project) = &incident.release_project {
-        payload = payload.with_release_project(release_project)?;
-    }
-    if incident.with_cleanup {
-        payload = payload.with_cleanup()?;
-    }
-    // The refile id is a local field: a malformed --supersede fails
-    // here, before any credential or network step.
-    if let Some(old_id) = supersede {
-        validate_request_id(old_id)?;
-    }
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, !live, instance, |client| {
+    with_client(debug, instance, |client| {
+        // Auth precedes validation: the payload builds and the
+        // refile id validates after the client resolves.
+        let mut payload = MaintenanceIncidentPayload::new(
+            &incident.source_project,
+            &source_packages,
+            &incident.target_project,
+            &incident.description,
+        )?;
+        if let Some(release_project) = &incident.release_project {
+            payload = payload.with_release_project(release_project)?;
+        }
+        if incident.with_cleanup {
+            payload = payload.with_cleanup()?;
+        }
+        if let Some(old_id) = supersede {
+            validate_request_id(old_id)?;
+        }
         let filing =
             SrFiling::new(client, &dry_run, ValidatorRegistry::new()).with_debug(debug.clone());
         let filed_incident = match supersede {
@@ -2347,15 +2364,17 @@ fn file_maintenance_release(
 ) -> Result<(Value, String), GeectlError> {
     let source_packages: Vec<&str> = release.source_package.iter().map(String::as_str).collect();
     let target_packages: Vec<&str> = release.target_package.iter().map(String::as_str).collect();
-    let payload = MaintenanceReleasePayload::new(
-        &release.source_project,
-        &source_packages,
-        &release.target_project,
-        &target_packages,
-        &release.description,
-    )?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, !live, instance, |client| {
+    with_client(debug, instance, |client| {
+        // Auth precedes validation: the payload builds after the
+        // client resolves.
+        let payload = MaintenanceReleasePayload::new(
+            &release.source_project,
+            &source_packages,
+            &release.target_project,
+            &target_packages,
+            &release.description,
+        )?;
         let filing =
             SrFiling::new(client, &dry_run, ValidatorRegistry::new()).with_debug(debug.clone());
         let id = filing.file_maintenance_release(&payload)?;
@@ -2412,13 +2431,15 @@ fn file_release(
     release: &ReleaseArgs,
 ) -> Result<(Value, String), GeectlError> {
     let source_packages: Vec<&str> = release.source_package.iter().map(String::as_str).collect();
-    let payload = ReleasePayload::new(
-        &release.source_project,
-        &source_packages,
-        &release.description,
-    )?;
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, !live, instance, |client| {
+    with_client(debug, instance, |client| {
+        // Auth precedes validation: the payload builds after the
+        // client resolves.
+        let payload = ReleasePayload::new(
+            &release.source_project,
+            &source_packages,
+            &release.description,
+        )?;
         let filing =
             SrFiling::new(client, &dry_run, ValidatorRegistry::new()).with_debug(debug.clone());
         let id = filing.file_release(&payload)?;
@@ -2489,7 +2510,7 @@ fn act(
     verb: &str,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, !live, instance, |client| {
+    with_client(debug, instance, |client| {
         client.change_state(id, state, comment, force, &dry_run)?;
         let mut payload = json!({
             "id": request_id_json(id),
@@ -2593,8 +2614,8 @@ fn accept(
 
 /// Run the accept-time branch cleanup for request `id` and render
 /// it as payload and text. The accept stands regardless: a cleanup
-/// that cannot run at all (the request cannot be read, no
-/// credentials in dry-run) is reported as a payload with an `error`
+/// that cannot run at all (the request cannot be read — e.g. a
+/// transport failure) is reported as a payload with an `error`
 /// and a one-line text, never an error from this call.
 pub(crate) fn accept_cleanup(
     debug: &Debug,
@@ -2603,7 +2624,7 @@ pub(crate) fn accept_cleanup(
     instance: Option<&str>,
 ) -> (Value, String) {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    match with_client(debug, false, instance, |client| {
+    match with_client(debug, instance, |client| {
         client.cleanup_accepted_request(id, &dry_run)
     }) {
         Ok(cleanup) => (
@@ -2764,7 +2785,7 @@ pub(crate) fn forward(
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
-    with_client(debug, false, instance, |client| {
+    with_client(debug, instance, |client| {
         // The source-vs-base validator registry: the built-ins run
         // on every forward, live and dry-run alike — a forward
         // without one refuses live.
@@ -2992,22 +3013,19 @@ pub(crate) fn forward_action_text(action: &ForwardActionResult, dry_run: &DryRun
 /// client borrows the transport, so both live in this scope and
 /// the caller runs inside it.
 ///
-/// Credentials resolve once per call through the shared
-/// absent-vs-misconfigured gate (`cli_arms::resolve_obs_for_plan`):
-/// a call that discards its credentials (`plan`) resolves none
-/// when nothing is configured for any scope at all. A
-/// half-configured, conflicting, or malformed set fails fast here
-/// with a `ConfigError`, and a read or a live mutation fails closed
-/// without credentials (see `ObsClient::try_change_state` and
-/// `accept_cleanup`).
+/// Credentials resolve once per call through the shared strict
+/// resolver (`cli_arms::resolve_obs`): a half-configured,
+/// conflicting, or malformed set fails fast here with a
+/// `ConfigError`, and a call without credentials fails closed with
+/// `MissingCredentials` before any backend is contacted (see
+/// `ObsClient::try_change_state` and `accept_cleanup`).
 pub(crate) fn with_client<T>(
     debug: &Debug,
-    plan: bool,
     instance: Option<&str>,
     f: impl FnOnce(&ObsClient) -> Result<T, GeectlError>,
 ) -> Result<T, GeectlError> {
     let http = UreqClient::new(Timeout::default())?.with_debug(debug.clone());
-    let (base, credentials) = crate::cli_arms::resolve_obs_for_plan(plan, instance)?;
+    let (base, credentials) = crate::cli_arms::resolve_obs(instance)?;
     let client =
         ObsClient::with_base_and_credentials(&http, &base, credentials)?.with_debug(debug.clone());
     f(&client)
@@ -4571,7 +4589,7 @@ fn forward_check_gitea<'a>(
     if !needs_gitea {
         return Ok(None);
     }
-    Ok(Some(gitea_client(http, debug, instance, true)?))
+    Ok(Some(gitea_client(http, debug, instance)?))
 }
 
 // ---------- Tests ----------
@@ -6652,7 +6670,7 @@ mod tests {
         // Explicit flags win: no devel lookup happens at all, so
         // the client carries no canned response.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut file = file_args_for_target("home:alice:branches:foo", "foo");
         file.target_project = Some("devel:languages:python".to_string());
         assert_eq!(
@@ -6664,7 +6682,7 @@ mod tests {
     #[test]
     fn resolve_file_target_explicit_package_wins() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut file = file_args_for_target("home:alice:branches:foo", "foo");
         file.target_project = Some("devel:languages:python".to_string());
         file.target_package = Some("bar".to_string());
@@ -6679,10 +6697,10 @@ mod tests {
         // A branch source defaults to the recorded devel project
         // and package of its package in Factory.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("home:alice:branches:devel:languages:python", "foo");
         assert_eq!(
             resolve_file_target(&client, &file).unwrap(),
@@ -6698,10 +6716,10 @@ mod tests {
         // The source IS the recorded devel project and package:
         // the target is Factory, never the source itself.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("devel:languages:python", "foo");
         assert_eq!(
             resolve_file_target(&client, &file).unwrap(),
@@ -6715,10 +6733,10 @@ mod tests {
         // fixture stubs Factory/bar, not Factory/foo, and the explicit
         // package still overrides the recorded one.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/bar/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
             "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut file = file_args_for_target("home:alice:branches:devel:languages:python", "foo");
         file.target_package = Some("bar".to_string());
         assert_eq!(
@@ -6735,10 +6753,10 @@ mod tests {
         // read for `foo` — reading it for the source name would 404
         // and refuse a filing the record supports.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"python-foo\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut file =
             file_args_for_target("home:alice:branches:devel:languages:python", "python-foo");
         file.target_package = Some("foo".to_string());
@@ -6752,14 +6770,14 @@ mod tests {
     fn resolve_file_target_refuses_without_a_recorded_devel() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "qux devel:tools\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let file = file_args_for_target("home:alice:branches:foo", "foo");
         let err = resolve_file_target(&client, &file).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -6792,14 +6810,14 @@ mod tests {
         // two differ, and the context names the Factory package.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"></package>",
             )
             .with_get(
                 crate::obs::devel_packages::DEVEL_PACKAGES_URL,
                 "qux devel:tools\n",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let mut file =
             file_args_for_target("home:alice:branches:devel:languages:python", "python-foo");
         file.target_package = Some("foo".to_string());
@@ -7761,17 +7779,16 @@ mod tests {
     }
 
     #[test]
-    fn run_refuses_a_zero_limit_before_credential_lookup() {
-        // A zero limit fails in the preflight, before any
-        // credential lookup.
+    fn run_refuses_a_zero_limit_after_credential_lookup() {
+        // Auth precedes validation: with no credentials the gate
+        // fails closed before the limit is ever validated. (The
+        // with-credentials half is covered by the CLI test
+        // `request_search_with_zero_limit_fails_closed_without_credentials`.)
         let cli =
             TestCli::try_parse_from(["geectl", "search", "--limit", "0"]).expect("search parses");
         let err = run(cli.command, &Debug::disabled(), true, None)
-            .expect_err("a zero limit must fail in the preflight");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(err
-            .to_string()
-            .contains("a request search limit must be at least 1"));
+            .expect_err("a zero limit must fail at the gate without credentials");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     }
 
     #[test]

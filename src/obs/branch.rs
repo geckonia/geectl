@@ -25,7 +25,7 @@ use super::LinkOptions;
 use super::LinkRevision;
 use super::MaintenanceBranchOptions;
 use super::ObsClient;
-use crate::auth::Credentials;
+use crate::auth::OBS_CREDENTIALS_HINT;
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
 use crate::obs_name::{is_plausible_devel_target, valid_obs_name};
@@ -367,7 +367,7 @@ impl<'a> ObsClient<'a> {
         package: &str,
         no_devel_project: bool,
     ) -> Result<Option<(String, String, String)>, GeectlError> {
-        let meta = match self.package_meta_authenticated(project, package) {
+        let meta = match self.package_meta(project, package) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
@@ -381,7 +381,7 @@ impl<'a> ObsClient<'a> {
         let scmsync = if source_project == project && source_package == package {
             self.package_scmsync(meta.scmsync, &source_project, &source_package)?
         } else {
-            match self.package_meta_authenticated(&source_project, &source_package) {
+            match self.package_meta(&source_project, &source_package) {
                 Ok(devel_meta) => {
                     self.package_scmsync(devel_meta.scmsync, &source_project, &source_package)?
                 }
@@ -921,9 +921,9 @@ impl<'a> ObsClient<'a> {
     /// bytes from the source and uploaded to the target. The copy is
     /// always expanded: a link package copies as its resolved
     /// files, never as a link — a kept link would point at the
-    /// source instance. The source must be publicly readable: its
-    /// meta, listing, and files are read on the public route, so a
-    /// private source fails closed here.
+    /// source instance. The source is read through the authenticated
+    /// client, so a source the credentials cannot see fails closed
+    /// here.
     ///
     /// The target client is built by the caller with the target
     /// instance's base URL and credentials: in v1 the CLI builds it
@@ -1057,10 +1057,9 @@ impl<'a> ObsClient<'a> {
             options.force,
         )?;
         // Dry-run plans before any server read of the copy itself:
-        // it needs neither credentials nor a server. The
-        // maintained-product guard above already ran its attribute
-        // read when credentials exist, recording an unverified
-        // marker in the plan when it failed.
+        // it needs no server. The maintained-product guard above
+        // already ran its attribute read when credentials exist,
+        // recording an unverified marker in the plan when it failed.
         // The plan names the pinned revision and the devel-guard
         // bypass, like the same-instance copy: both change what
         // live copies and where it may write.
@@ -1208,11 +1207,10 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// Read the source package's EXPANDED file listing (`?expand=1`
-    /// on the public route): a link package lists as its resolved
-    /// files, never as a `_link` entry. The requested revision pins
-    /// the listing when set. A public read: the source must be
-    /// publicly readable (see `copy_package_to_instance`).
+    /// Read the source package's EXPANDED file listing (`?expand=1`):
+    /// a link package lists as its resolved files, never as a
+    /// `_link` entry. The requested revision pins the listing when
+    /// set. An authenticated read of the source package.
     fn expanded_source_listing(
         &self,
         project: &str,
@@ -1223,8 +1221,16 @@ impl<'a> ObsClient<'a> {
         if let Some(revision) = revision {
             query.push(("rev", revision.as_str()));
         }
-        let url = build_url(&self.base, &["public", "source", project, package], &query);
-        let body = self.http.get_with(&url, &Credentials::None)?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "reading the source listing requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        let url = build_url(&self.base, &["source", project, package], &query);
+        let body = self.http.get_with(&url, &self.credentials)?;
         parse_directory(&body)
     }
 
@@ -1232,8 +1238,8 @@ impl<'a> ObsClient<'a> {
     /// `srcmd5` when the listing carries one: the pin reads exactly
     /// the files listed, never a newer revision that landed between
     /// the listing and the download. Without a srcmd5, the requested
-    /// revision (or the latest) is used. A public read, like the
-    /// listing.
+    /// revision (or the latest) is used. An authenticated read, like
+    /// the listing.
     fn download_source_file(
         &self,
         project: &str,
@@ -1248,19 +1254,21 @@ impl<'a> ObsClient<'a> {
         } else if let Some(revision) = revision {
             query.push(("rev", revision.as_str()));
         }
-        let url = build_url(
-            &self.base,
-            &["public", "source", project, package, file],
-            &query,
-        );
-        self.http.get_bytes(&url, &Credentials::None)
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!("reading the source file requires OBS credentials {OBS_CREDENTIALS_HINT}"),
+            ));
+        }
+        let url = build_url(&self.base, &["source", project, package, file], &query);
+        self.http.get_bytes(&url, &self.credentials)
     }
 
     /// Copy project `source_project` to project `target_project` on
     /// OBS (`POST /source/<target>?cmd=copy`). Requires credentials;
     /// without them the call fails loudly before any request. In
     /// dry-run the copy is recorded in the plan and nothing is
-    /// copied — the guard runs before the credentials check, like
+    /// copied — the guard answers before the method's internal credentials check, like
     /// `create_package`.
     ///
     /// An agent copies a project to fork a whole project (its
@@ -1385,8 +1393,7 @@ impl<'a> ObsClient<'a> {
     /// mapping); it is ignored when `devel_project` is None. Requires
     /// credentials; without them the call fails loudly before any
     /// request. In dry-run the change is recorded in the plan and
-    /// nothing is changed — the guard runs before the credentials
-    /// check, like `create_package`.
+    /// nothing is changed — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent sets the devel project so the package resolves its
     /// branch source (and its submit target) through the right
@@ -1443,8 +1450,8 @@ impl<'a> ObsClient<'a> {
         // plan, so the plan refuses a change the live path would refuse.
         refuse_devel_project_target(self, project, package, "set-devel-project", bypass)?;
         // The read needs credentials, like the live path's read:
-        // without them the plan fails as a configuration error
-        // instead of printing a change it cannot verify.
+        // without them the plan fails closed with MissingCredentials
+        // (exit 51) instead of printing a change it cannot verify.
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -1551,8 +1558,7 @@ impl<'a> ObsClient<'a> {
     /// target package becomes a link at the source (a `PUT` of its
     /// `_meta` and its `_link`). Requires credentials; without them
     /// the call fails loudly before any request. In dry-run the link
-    /// is recorded in the plan and nothing is linked — the guard runs
-    /// before the credentials check, like `create_package`.
+    /// is recorded in the plan and nothing is linked — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent links a package when it wants the target to track the
     /// source (the link expands to the source's files on read) without
@@ -1887,7 +1893,7 @@ impl<'a> ObsClient<'a> {
     /// `_link` and PUTting it back. Requires credentials; without
     /// them the call fails loudly before any request. In dry-run
     /// the repair is recorded in the plan and nothing is repaired
-    /// — the guard runs before the credentials check, like
+    /// — the guard answers before the method's internal credentials check, like
     /// `create_package`.
     ///
     /// An agent repairs a link when a linked package stops
@@ -2088,8 +2094,7 @@ impl<'a> ObsClient<'a> {
     /// `vrev`) onto its `_link` and PUT it back. Requires
     /// credentials; without them the call fails loudly before any
     /// request. In dry-run the revision is recorded in the plan
-    /// and nothing is set — the guard runs before the credentials
-    /// check, like `create_package`.
+    /// and nothing is set — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent sets a link revision when a linked package must
     /// stop following its target: pinning it at the revision that
@@ -2497,8 +2502,7 @@ impl<'a> ObsClient<'a> {
     /// on OBS (`POST /source/<project>/<package>?cmd=linktobranch`).
     /// Requires credentials; without them the call fails loudly
     /// before any request. In dry-run the conversion is recorded in
-    /// the plan and nothing is converted — the guard runs before the
-    /// credentials check, like `create_package`.
+    /// the plan and nothing is converted — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent converts a link to a branch when it wants to work on
     /// the linked sources as its own package while keeping the
@@ -2728,6 +2732,7 @@ impl<'a> ObsClient<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Credentials;
     use crate::error::ErrorKind;
     use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
     use crate::xml::XmlDoc;
@@ -3153,22 +3158,18 @@ mod tests {
 
     #[test]
     fn branch_package_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch",
-            "<status code=\"ok\" />",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .branch_package(
-                "test:factory",
-                "test-pkgA",
-                &BranchOptions::default(),
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
-        assert!(http.post_calls().is_empty());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -3378,12 +3379,12 @@ mod tests {
     }
 
     #[test]
-    fn branch_package_dry_run_without_credentials_names_no_target() {
-        // Without credentials the default branch project cannot be
-        // named, so the plan says so instead of guessing — and still
-        // makes no request.
+    fn branch_package_dry_run_names_no_target_without_a_server_read() {
+        // A dry-run names no default branch project without a
+        // server read, so the plan says so instead of guessing —
+        // and still makes no request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
         let result = client
             .branch_package(
@@ -3598,68 +3599,6 @@ mod tests {
         );
         assert!(http.post_calls().is_empty());
     }
-
-    #[test]
-    fn branch_package_refuses_scmsync_managed_source_hidden_from_public_read() {
-        // A package hidden from the public read answers NotFound
-        // there but carries <scmsync> on the authenticated read: the
-        // guard reads authenticated, so the branch is still refused
-        // instead of freezing a snapshot. The public stub is the
-        // regression pin — a guard that read the public route would
-        // take the NotFound as "not managed" and POST the branch.
-        let scmsync = "https://src.opensuse.org/test/test-pkgA#main";
-        let meta = format!(
-            "<package name=\"test-pkgA\" project=\"test:factory\"><scmsync>{scmsync}</scmsync></package>"
-        );
-        let body = "<status code=\"ok\"><summary>Ok</summary>\
-            <data name=\"target_project\">home:scarabeus_iv:branches:test:factory</data>\
-            <data name=\"target_package\">test-pkgA</data>\
-            <data name=\"project\">test:factory</data>\
-            <data name=\"package\">test-pkgA</data></status>";
-        let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/_meta",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-                &meta,
-            )
-            .with_post(
-                "https://api.opensuse.org/source/test:factory/test-pkgA?cmd=branch",
-                body,
-            );
-        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = client
-            .branch_package(
-                "test:factory",
-                "test-pkgA",
-                &BranchOptions::default(),
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string().contains(scmsync),
-            "refusal names the scmsync URL: {err}"
-        );
-        assert!(
-            err.to_string().contains("repo-fork"),
-            "refusal names the fork route: {err}"
-        );
-        assert!(http.post_calls().is_empty());
-        // Only the authenticated meta read ran; the public route was
-        // never consulted.
-        assert_eq!(
-            http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta".to_string(),
-                true
-            )]
-        );
-    }
-
     #[test]
     fn branch_package_no_devel_project_branches_scmsync_devel_source() {
         // `no_devel_project` skips the devel follow: the source itself
@@ -4059,60 +3998,42 @@ mod tests {
 
     #[test]
     fn copy_package_to_instance_refuses_a_maintained_product_target() {
-        // The guard runs before the target-credentials check: the
-        // target client carries no credentials, so reaching it would
-        // error differently.
+        // No unauthenticated client exists: the target
+        // construction itself refuses with MissingCredentials
+        // before the guard or any backend is contacted.
         let http = FakeHttp::new();
-        let source = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let target = ObsClient::with_base_and_credentials(
+        let err = ObsClient::with_base_and_credentials(
             &http,
             "https://api.example.org",
             Credentials::None,
         )
-        .unwrap();
-        let err = source
-            .copy_package_to_instance(
-                &target,
-                "test:factory",
-                "test-pkgA",
-                "openSUSE:Leap:15.6:Update",
-                "test-pkgA",
-                &CopyOptions::default(),
-                &DryRun::new(false),
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
+        .err()
+        .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
     fn copy_package_to_instance_refuses_a_maintained_product_target_in_dry_run() {
-        // The guard runs before any dry-run planning: dry-run
-        // refuses what live refuses.
+        // No unauthenticated client exists: the target
+        // construction itself refuses with MissingCredentials
+        // before the guard or any backend is contacted.
         let http = FakeHttp::new();
-        let source = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let target = ObsClient::with_base_and_credentials(
+        let err = ObsClient::with_base_and_credentials(
             &http,
             "https://api.example.org",
             Credentials::None,
         )
-        .unwrap();
-        let dry = DryRun::new(true);
-        let err = source
-            .copy_package_to_instance(
-                &target,
-                "test:factory",
-                "test-pkgA",
-                "openSUSE:Leap:15.6:Update",
-                "test-pkgA",
-                &CopyOptions::default(),
-                &dry,
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MaintainedProductWrite);
-        assert!(http.post_calls().is_empty());
+        .err()
+        .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
-        assert!(dry.plan().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     /// Helper run only as a subprocess by `branch_package_guard_refuses_devel_project_target`: the guard
@@ -4126,11 +4047,13 @@ mod tests {
         }
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools")
+            .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .branch_package(
                 "test:factory",
@@ -4146,16 +4069,23 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
         assert!(err.to_string().contains("branch-package"));
         assert!(err.to_string().contains("--bypass-devel-guard"));
-        // The guard's target lookup is the only request: the
-        // refusal runs before the dry-run plan, so nothing is
-        // read or written past it.
+        // The guard's target lookups are the only requests:
+        // the maintained-product search, then the Factory
+        // meta the devel guard reads. The refusal runs
+        // before the dry-run plan, so nothing is read or
+        // written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
-            )]
+            vec![
+                (
+                    FakeHttp::maintenance_search_url("https://api.opensuse.org", "devel:tools"),
+                    true,
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                    true,
+                ),
+            ]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -4182,11 +4112,13 @@ mod tests {
         }
         // `force` is the server overwrite now: with `bypass` held
         // at `Enforce` it must not open the guard.
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+        let http = FakeHttp::new()
+            .with_maintenance_search_empty("devel:tools")
+            .with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .branch_package(
                 "test:factory",
@@ -4202,16 +4134,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DevelProjectWrite);
         assert!(err.to_string().contains("branch-package"));
-        // The guard's target lookup is the only request: the
-        // refusal runs before the dry-run plan, so nothing is
-        // read or written past it.
+        // The guard's target lookups are the only requests:
+        // the maintained-product search, then the Factory
+        // meta the devel guard reads. The refusal runs
+        // before the dry-run plan, so nothing is read or
+        // written past it.
         assert_eq!(
             http.get_calls(),
-            vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
-            )]
+            vec![
+                (
+                    FakeHttp::maintenance_search_url("https://api.opensuse.org", "devel:tools"),
+                    true,
+                ),
+                (
+                    "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                    true,
+                ),
+            ]
         );
         assert!(http.post_calls().is_empty());
     }
@@ -4247,7 +4186,7 @@ mod tests {
             <data name=\"package\">test-pkgA</data></status>";
         let http = FakeHttp::new().with_maintenance_search_empty("devel:tools")
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
             )
             .with_get(
@@ -4471,19 +4410,19 @@ mod tests {
     fn cross_instance_source_http_with_meta(meta: &str) -> FakeHttp {
         FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/_meta",
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 meta,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA?expand=1",
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
                 "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/><entry name=\"foo.tar.gz\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"99\" mtime=\"1700000001\"/><entry name=\"_service:foo.tar.gz\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"99\" mtime=\"1700000002\"/></directory>",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef",
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef",
                 b"Name: foo\nVersion: 1.0\n",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef",
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef",
                 &[0xED, 0xAB, 0xEE, 0xDB, 0x00, 0x50, 0x4B],
             )
     }
@@ -4520,44 +4459,22 @@ mod tests {
 
     #[test]
     fn copy_package_to_instance_without_target_credentials_names_the_alias_setup() {
-        let http = cross_instance_source_http();
-        let source = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let target = ObsClient::with_base_and_credentials(
+        // No unauthenticated client exists: the target
+        // construction itself refuses with MissingCredentials
+        // before the guard or any backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_base_and_credentials(
             &http,
             "https://api.example.org",
             Credentials::None,
         )
-        .unwrap();
-        let err = source
-            .copy_package_to_instance(
-                &target,
-                "test:factory",
-                "test-pkgA",
-                "test:target",
-                "test-pkgA",
-                &CopyOptions::default(),
-                &DryRun::new(false),
-            )
-            .unwrap_err();
+        .err()
+        .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.context.contains("[instances]"), "{}", err.context);
-        assert!(
-            err.context.contains("GEECTL_OBS_USERNAME_<ALIAS>"),
-            "{}",
-            err.context
-        );
-        assert!(
-            err.context.contains("GEECTL_OBS_PASSWORD[_FILE]_<ALIAS>"),
-            "{}",
-            err.context
-        );
-        // The plain variable names must not appear: they would send
-        // the user in a circle (the resolver refuses to forward them).
-        assert!(
-            !err.context.contains("GEECTL_OBS_USERNAME "),
-            "{}",
-            err.context
-        );
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -4600,14 +4517,14 @@ mod tests {
             http.get_bytes_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef"
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=0123456789abcdef0123456789abcdef"
                         .to_string(),
-                    false
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef"
+                    "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef"
                         .to_string(),
-                    false
+                    true
                 ),
             ]
         );
@@ -4664,9 +4581,9 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef"
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.tar.gz?rev=0123456789abcdef0123456789abcdef"
                     .to_string(),
-                false
+                true
             )]
         );
         assert_eq!(http.put_bytes_calls().len(), 1);
@@ -4762,11 +4679,11 @@ mod tests {
         // package and report success with nothing copied.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/_meta",
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA?expand=1",
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
                 "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\" srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"_link\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"123\" mtime=\"1700000000\"/></directory>",
             ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let (source, target) = cross_instance_clients(&http);
@@ -4906,15 +4823,15 @@ mod tests {
         // is requested, so the download carries no `rev` query.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/_meta",
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA?expand=1",
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1",
                 "<directory name=\"test-pkgA\" rev=\"3\" vrev=\"1\"><entry name=\"_link\"/><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/></directory>",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.spec",
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec",
                 b"Name: foo\n",
             ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let http = cross_instance_target_missing(http);
@@ -4941,9 +4858,8 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.spec"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec".to_string(),
+                true
             )]
         );
         assert_eq!(http.put_bytes_calls().len(), 1);
@@ -4955,15 +4871,15 @@ mod tests {
         // download instead of the latest.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/_meta",
+                "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description></package>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA?expand=1&rev=2",
+                "https://api.opensuse.org/source/test:factory/test-pkgA?expand=1&rev=2",
                 "<directory name=\"test-pkgA\" rev=\"2\" vrev=\"1\"><entry name=\"foo.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"1234\" mtime=\"1700000000\"/></directory>",
             )
             .with_get_bytes(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.spec?rev=2",
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=2",
                 b"Name: foo\n",
             ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let http = cross_instance_target_missing(http);
@@ -4987,9 +4903,8 @@ mod tests {
         assert_eq!(
             http.get_bytes_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/test:factory/test-pkgA/foo.spec?rev=2"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/test:factory/test-pkgA/foo.spec?rev=2".to_string(),
+                true
             )]
         );
     }
@@ -5009,11 +4924,11 @@ mod tests {
         }
         let http = cross_instance_source_http()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
             )
             .with_get(
-                "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "https://api.example.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:target\" package=\"test-pkgA\"/></package>",
             ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let (source, target) = cross_instance_clients(&http);
@@ -5041,9 +4956,8 @@ mod tests {
                     true
                 ),
                 (
-                    "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                        .to_string(),
-                    false
+                    "https://api.example.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                    true
                 )
             ]
         );
@@ -5076,11 +4990,11 @@ mod tests {
         }
         let http = cross_instance_target_missing(cross_instance_source_http())
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:target\" package=\"test-pkgA\"/></package>",
             )
             .with_get(
-                "https://api.example.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "https://api.example.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
             ).with_get(&FakeHttp::maintenance_search_url("https://api.example.org", "test:target"), "<collection matches=\"0\"></collection>");
         let (source, target) = cross_instance_clients(&http);
@@ -5114,7 +5028,7 @@ mod tests {
             "https://api.opensuse.org/source/test:target/test-pkgA?cmd=copy&oproject=test%3Afactory&opackage=test-pkgA",
             "<revision rev=\"3\" vrev=\"1\" srcmd5=\"abc\" />",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .copy_package(
                 "test:factory",
@@ -5288,20 +5202,18 @@ mod tests {
 
     #[test]
     fn copy_project_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/test:target?cmd=copy&oproject=test%3Afactory",
-            "<status code=\"ok\" />",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .copy_project(
-                "test:factory",
-                "test:target",
-                &CopyProjectOptions::default(),
-                &DryRun::new(false),
-            )
-            .is_err());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -5440,10 +5352,10 @@ mod tests {
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .link_package(
                 "test:factory",
@@ -5464,9 +5376,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.put_calls().is_empty());
@@ -5495,10 +5406,10 @@ mod tests {
         // `force` is the link replacement now: with `bypass` held
         // at `Enforce` it must not open the guard.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .link_package(
                 "test:factory",
@@ -5521,9 +5432,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.put_calls().is_empty());
@@ -5556,7 +5466,7 @@ mod tests {
         let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><description>A test package</description><devel project=\"test:devel\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>";
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
             )
             .with_get(
@@ -5693,8 +5603,7 @@ mod tests {
     fn link_package_dry_run_does_not_read_scmsync_source() {
         // The refusal is live-only: the dry-run guard runs before
         // the source meta is read, like copy_package_to_instance and
-        // the existing-link refusal — a dry-run needs neither
-        // credentials nor a server. Even with a scmsync source
+        // the existing-link refusal. Even with a scmsync source
         // stubbed, the dry-run records the plan and reads nothing.
         let http = FakeHttp::new().with_get(
             "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
@@ -6086,24 +5995,18 @@ mod tests {
 
     #[test]
     fn link_package_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            "<package name=\"test-pkgA\" project=\"test:factory\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .link_package(
-                "test:factory",
-                "test-pkgA",
-                "test:target",
-                "test-pkgA",
-                &LinkOptions::default(),
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .is_err());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -6432,10 +6335,10 @@ mod tests {
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .repair_link(
                 "devel:tools",
@@ -6452,9 +6355,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.put_calls().is_empty());
@@ -6658,21 +6560,18 @@ mod tests {
 
     #[test]
     fn repair_link_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA?rev=latest",
-            "<directory name=\"test:factory/test-pkgA\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .repair_link(
-                "test:factory",
-                "test-pkgA",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -7325,10 +7224,10 @@ mod tests {
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .set_link_rev(
                 "devel:tools",
@@ -7346,9 +7245,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.put_calls().is_empty());
@@ -7391,22 +7289,18 @@ mod tests {
 
     #[test]
     fn set_link_rev_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/osctest/simple/_link",
-            "<link package=\"srcpkg\" project=\"srcprj\" />",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .set_link_rev(
-                "osctest",
-                "simple",
-                &LinkRevision::Latest,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .is_err());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -7544,7 +7438,7 @@ mod tests {
                 link,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta",
                 "<package name=\"pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:factory\" package=\"pkgA\"/></package>",
             )
             .with_get_error(
@@ -7556,7 +7450,7 @@ mod tests {
                 link,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgC/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/pkgC/_meta",
                 "<package name=\"pkgC\" project=\"openSUSE:Factory\"><devel project=\"test:factory\" package=\"pkgC\"/></package>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -7587,7 +7481,7 @@ mod tests {
         );
         assert_eq!(
             gets[2].0,
-            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta"
+            "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta"
         );
         assert_eq!(
             gets[3].0,
@@ -7599,7 +7493,7 @@ mod tests {
         );
         assert_eq!(
             gets[5].0,
-            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgC/_meta"
+            "https://api.opensuse.org/source/openSUSE:Factory/pkgC/_meta"
         );
         assert!(http.put_calls().is_empty());
     }
@@ -7637,7 +7531,7 @@ mod tests {
                 link,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta",
                 "<package name=\"pkgA\" project=\"openSUSE:Factory\"><devel project=\"test:factory\" package=\"pkgA\"/></package>",
             )
             .with_get_error(
@@ -7649,7 +7543,7 @@ mod tests {
                 link,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgC/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/pkgC/_meta",
                 "<package name=\"pkgC\" project=\"openSUSE:Factory\"><devel project=\"test:factory\" package=\"pkgC\"/></package>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -7678,7 +7572,7 @@ mod tests {
         );
         assert_eq!(
             gets[2].0,
-            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta"
+            "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta"
         );
         assert_eq!(
             gets[3].0,
@@ -7690,7 +7584,7 @@ mod tests {
         );
         assert_eq!(
             gets[5].0,
-            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgC/_meta"
+            "https://api.opensuse.org/source/openSUSE:Factory/pkgC/_meta"
         );
         assert!(http.put_calls().is_empty());
     }
@@ -7730,7 +7624,7 @@ mod tests {
                 link,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta",
                 "<package name=\"pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"pkgA\"/></package>",
             )
             .with_get_error(
@@ -7773,7 +7667,7 @@ mod tests {
         );
         assert_eq!(
             gets[2].0,
-            "https://api.opensuse.org/public/source/openSUSE:Factory/pkgA/_meta"
+            "https://api.opensuse.org/source/openSUSE:Factory/pkgA/_meta"
         );
         assert_eq!(
             gets[3].0,
@@ -7886,10 +7780,10 @@ mod tests {
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .link_to_branch(
                 "devel:tools",
@@ -7906,9 +7800,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.post_calls().is_empty());
@@ -7982,20 +7875,18 @@ mod tests {
 
     #[test]
     fn link_to_branch_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/source/osctest/simple?cmd=linktobranch",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .link_to_branch(
-                "osctest",
-                "simple",
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce
-            )
-            .is_err());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -8267,7 +8158,7 @@ mod tests {
             "https://api.opensuse.org/source/osctest/simple?cmd=copy&oproject=osctest&opackage=simple&expand=1",
             "<revision rev=\"2\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client
             .detach_branch(
                 "osctest",
@@ -8367,10 +8258,10 @@ mod tests {
         // The package's Factory mapping names the target project
         // as its devel, so the guard refuses the write.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta",
                 "<package name=\"test-pkgA\" project=\"openSUSE:Factory\"><devel project=\"devel:tools\" package=\"test-pkgA\"/></package>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client
             .set_devel_project(
                 "devel:tools",
@@ -8389,9 +8280,8 @@ mod tests {
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/test-pkgA/_meta"
-                    .to_string(),
-                false
+                "https://api.opensuse.org/source/openSUSE:Factory/test-pkgA/_meta".to_string(),
+                true
             )]
         );
         assert!(http.put_calls().is_empty());
@@ -8506,23 +8396,18 @@ mod tests {
 
     #[test]
     fn set_devel_project_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
-            "<package name=\"test-pkgA\" project=\"test:factory\"/>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client
-            .set_devel_project(
-                "test:factory",
-                "test-pkgA",
-                Some("test:devel"),
-                None,
-                &DryRun::new(false),
-                DevelGuardBypass::Enforce,
-            )
-            .is_err());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]

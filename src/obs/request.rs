@@ -3903,7 +3903,7 @@ impl<'a> ObsClient<'a> {
     /// is not readable; any other probe failure reads the same way
     /// rather than as gone.
     fn source_not_found_reason(&self, source_project: &str, source_package: &str) -> String {
-        match self.package_meta_authenticated(source_project, source_package) {
+        match self.package_meta(source_project, source_package) {
             Ok(_) => format!("source not readable: {source_project}/{source_package}"),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 format!("source gone: {source_project}/{source_package}")
@@ -4400,7 +4400,7 @@ impl<'a> ObsClient<'a> {
         let not_deleted = || CleanupStep::Skipped {
             reason: "the home package was not deleted".to_string(),
         };
-        let (package_step, project_step) = match self.project_meta_authenticated(project) {
+        let (package_step, project_step) = match self.project_meta(project) {
             Ok(meta) => match meta.description.as_deref().map(parse_branch_marker) {
                 Some(Ok(Some(marker))) => {
                     if marker.target_project != project || marker.target_package != package {
@@ -4812,7 +4812,7 @@ impl<'a> ObsClient<'a> {
         // authenticated: a hidden parent still answers, so the
         // check runs; only a genuinely absent package answers
         // NotFound.
-        match self.package_meta_authenticated(&parent_project, &parent_package) {
+        match self.package_meta(&parent_project, &parent_package) {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
@@ -6081,12 +6081,18 @@ mod tests {
 
     #[test]
     fn has_open_sr_without_credentials_fails_closed() {
-        // No credentials: refused before any request, not made and 401'd.
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client.has_open_sr("foo").unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -6171,20 +6177,20 @@ mod tests {
         "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
     const FORWARD_FACTORY_META: &str =
         "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"foo\"/></package>";
-    /// The public read behind `devel_project`: the Factory
+    /// The authenticated read behind `devel_project`: the Factory
     /// package's recorded devel, as the no-link hop reads it.
     const FORWARD_FACTORY_PUBLIC_META_URL: &str =
-        "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta";
+        "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
     const FORWARD_FACTORY_PUBLIC_META_NO_DEVEL: &str =
         "<package name=\"foo\" project=\"openSUSE:Factory\"></package>";
     const FORWARD_FACTORY_PUBLIC_META_OTHER_DEVEL: &str =
         "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:languages:python\" package=\"other\"/></package>";
     const FORWARD_FACTORY_PUBLIC_META_BAR_URL: &str =
-        "https://api.opensuse.org/public/source/openSUSE:Factory/bar/_meta";
+        "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta";
     const FORWARD_FACTORY_PUBLIC_META_BAR_NO_DEVEL: &str =
         "<package name=\"bar\" project=\"openSUSE:Factory\"></package>";
     const FORWARD_FACTORY_PUBLIC_META_BAZ_URL: &str =
-        "https://api.opensuse.org/public/source/openSUSE:Factory/baz/_meta";
+        "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta";
     const FORWARD_FACTORY_PUBLIC_META_BAZ_NO_DEVEL: &str =
         "<package name=\"baz\" project=\"openSUSE:Factory\"></package>";
     const FORWARD_LEAP_META_URL: &str =
@@ -8922,13 +8928,18 @@ mod tests {
 
     #[test]
     fn create_request_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/request?cmd=create&addrevision=1",
-            "<request id=\"1400001\"></request>",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client.create_request(&payload()).is_err());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -9021,13 +9032,18 @@ mod tests {
 
     #[test]
     fn supersede_request_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/request/1397357?cmd=changestate&newstate=superseded&superseded_by=1397897",
-            "<status code=\"ok\" />",
-        );
-        let client = ObsClient::new(&http);
-        assert!(client.supersede_request("1397357", "1397897").is_err());
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -9053,7 +9069,7 @@ mod tests {
     #[test]
     fn package_requests_search_url_matches_source_or_target() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert_eq!(
             client
                 .package_requests_search_url("home:scarabeus_iv", "foo")
@@ -9121,13 +9137,18 @@ mod tests {
 
     #[test]
     fn open_requests_for_package_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .open_requests_for_package("home:scarabeus_iv", "foo")
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -9332,10 +9353,10 @@ description</description>
         // One call when nothing changed: the pinned revision is
         // the source's current revision, so no listing is read.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9359,10 +9380,10 @@ description</description>
         // A pin that is the current srcmd5 is fresh too, still
         // one call.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::Review,
             vec![submit_action(
@@ -9384,18 +9405,18 @@ description</description>
         // the action is stale and carries the refile command.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=42",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9425,18 +9446,18 @@ description</description>
         // listings and must not count.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9459,18 +9480,18 @@ description</description>
         // verdict is unknown rather than fresh.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9497,18 +9518,18 @@ description</description>
         // so the verdict is unknown rather than stale.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9535,18 +9556,18 @@ description</description>
         // verdict is stale with its refile, not unknown.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry mtime=\"1\" name=\"bar.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry mtime=\"1\" name=\"bar.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9570,18 +9591,18 @@ description</description>
         // not stale.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9608,18 +9629,18 @@ description</description>
         // so listings that differ only there are fresh.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"11111111111111111111111111111111\" mtime=\"1\" name=\"build.specials.obscpio\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"22222222222222222222222222222222\" mtime=\"1\" name=\"build.specials.obscpio\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9642,18 +9663,18 @@ description</description>
         // file added or removed.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"11111111111111111111111111111111\" mtime=\"1\" name=\"build.specials.obscpio\" size=\"1\" /><entry md5=\"dddddddddddddddddddddddddddddddd\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" mtime=\"1\" name=\"_scmsync.obsinfo\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9670,17 +9691,16 @@ description</description>
     }
 
     #[test]
-    fn staleness_unknown_when_source_unreadable_without_credentials() {
+    fn staleness_unknown_when_source_unreadable() {
         // A 404 on the source is unknown with the source named,
-        // never fresh. Without credentials there is no deciding
-        // read — the authenticated meta refuses before any request
-        // — so the reason says only that the source is not
-        // readable, never that it is gone.
+        // never fresh. The deciding meta read runs authenticated
+        // and fails, so the reason says only that the source is
+        // not readable, never that it is gone.
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9697,7 +9717,7 @@ description</description>
             staleness.actions[0].reason.as_deref(),
             Some("source not readable: home:alice/foo")
         );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 2);
     }
 
     #[test]
@@ -9708,7 +9728,7 @@ description</description>
         // not readable rather than gone.
         let http = FakeHttp::new()
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 ErrorKind::NotFound,
             )
             .with_get(
@@ -9736,8 +9756,8 @@ description</description>
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
                     "https://api.opensuse.org/source/home:alice/foo/_meta".to_string(),
@@ -9754,7 +9774,7 @@ description</description>
         // keeps the gone wording.
         let http = FakeHttp::new()
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -9786,18 +9806,18 @@ description</description>
         // cannot be read: unknown, not stale.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=42",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9821,10 +9841,10 @@ description</description>
         // A git SHA is not an OBS revision: the pin cannot be
         // compared, so the verdict is unknown.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9849,7 +9869,7 @@ description</description>
         // A closed request's source has moved on by design: nothing
         // is checked and no read is made.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::Accepted,
             vec![submit_action(
@@ -9869,7 +9889,7 @@ description</description>
     #[test]
     fn staleness_not_checked_without_submit_actions() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![RequestAction::Delete {
@@ -9888,7 +9908,7 @@ description</description>
     fn staleness_unpinned_action_is_fresh_without_reads() {
         // No pin: the request tracks the latest source.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9911,22 +9931,22 @@ description</description>
         // is stale.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 "<directory name=\"bar\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar?expand=1",
+                "https://api.opensuse.org/source/home:alice/bar?expand=1",
                 "<directory name=\"bar\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"bar.spec\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/bar?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice/bar?expand=1&rev=42",
                 "<directory name=\"bar\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"bar.spec\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::Review,
             vec![
@@ -9959,18 +9979,18 @@ description</description>
         // would also forward other people's commits there.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/devel:tools/foo",
+                "https://api.opensuse.org/source/devel:tools/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/devel:tools/foo?expand=1",
+                "https://api.opensuse.org/source/devel:tools/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/devel:tools/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/devel:tools/foo?expand=1&rev=42",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -9996,18 +10016,18 @@ description</description>
         // filing there needs the source to be the recorded devel.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=42",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10032,10 +10052,10 @@ description</description>
         // A link pins its expanded srcmd5: the pin is the current
         // linkinfo xsrcmd5, so the action is fresh in one call.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><linkinfo project=\"devel:example\" package=\"foo\" srcmd5=\"dddddddddddddddddddddddddddddddd\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" /></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10057,10 +10077,10 @@ description</description>
         // is the current serviceinfo lsrcmd5, so the action is
         // fresh in one call.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><serviceinfo code=\"succeeded\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" /></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10080,10 +10100,10 @@ description</description>
     fn staleness_unknown_when_source_lookup_fails() {
         // A non-404 failure on the source is unknown, never fresh.
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             ErrorKind::ServerError,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10108,14 +10128,14 @@ description</description>
         // cannot be read: unknown, not stale.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 ErrorKind::ServerError,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10142,11 +10162,11 @@ description</description>
         // source is really gone.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -10174,12 +10194,12 @@ description</description>
             http.get_calls(),
             vec![
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo".to_string(),
+                    true
                 ),
                 (
-                    "https://api.opensuse.org/public/source/home:alice/foo?expand=1".to_string(),
-                    false
+                    "https://api.opensuse.org/source/home:alice/foo?expand=1".to_string(),
+                    true
                 ),
                 (
                     "https://api.opensuse.org/source/home:alice/foo/_meta".to_string(),
@@ -10196,11 +10216,11 @@ description</description>
         // route, so the reason says not readable rather than gone.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 ErrorKind::NotFound,
             )
             .with_get(
@@ -10228,20 +10248,20 @@ description</description>
     }
 
     #[test]
-    fn staleness_unknown_when_head_listing_gone_without_credentials() {
-        // The head listing 404s and there are no credentials to
-        // decide with: the reason says only that the source is not
+    fn staleness_unknown_when_head_listing_gone() {
+        // The head listing 404s and the deciding meta read
+        // fails: the reason says only that the source is not
         // readable, never that it is gone.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10258,7 +10278,7 @@ description</description>
             staleness.actions[0].reason.as_deref(),
             Some("source not readable: home:alice/foo")
         );
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
     }
 
     #[test]
@@ -10266,10 +10286,10 @@ description</description>
         // A pin that is neither a revision number, an md5, nor a
         // SHA is not an OBS revision: unknown, in one call.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/home:alice/foo",
+            "https://api.opensuse.org/source/home:alice/foo",
             "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10295,14 +10315,14 @@ description</description>
         // is unknown, not fresh and not stale.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"ffffffffffffffffffffffffffffffff\" vrev=\"1\"></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::Review,
             vec![
@@ -10329,7 +10349,7 @@ description</description>
             staleness.actions[1].verdict,
             RequestStalenessVerdict::Unknown
         );
-        assert_eq!(http.get_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 3);
     }
 
     #[test]
@@ -10338,22 +10358,22 @@ description</description>
         // stale even when another cannot be checked.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=42",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /></directory>",
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:alice/bar",
+                "https://api.opensuse.org/source/home:alice/bar",
                 ErrorKind::NotFound,
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::Review,
             vec![
@@ -10380,7 +10400,7 @@ description</description>
             staleness.actions[1].verdict,
             RequestStalenessVerdict::Unknown
         );
-        assert_eq!(http.get_calls().len(), 4);
+        assert_eq!(http.get_calls().len(), 5);
     }
 
     #[test]
@@ -10388,7 +10408,7 @@ description</description>
         // A declined request is closed: nothing is checked and no
         // read is made.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::Declined,
             vec![submit_action(
@@ -10411,18 +10431,18 @@ description</description>
         // branch: the refile keeps it on accept.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=42",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10447,18 +10467,18 @@ description</description>
         // a branch: the refile cleans it up on accept.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice:branches:foo/foo",
+                "https://api.opensuse.org/source/home:alice:branches:foo/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice:branches:foo/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice:branches:foo/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice:branches:foo/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice:branches:foo/foo?expand=1&rev=42",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10483,18 +10503,18 @@ description</description>
         // the package of the same name: the refile names it.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=42",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -10519,18 +10539,18 @@ description</description>
         // refile path, and the reason names the missing piece.
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
                 "<directory name=\"foo\" rev=\"43\" srcmd5=\"cccccccccccccccccccccccccccccccc\" vrev=\"2\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:alice/foo?expand=1&rev=42",
+                "https://api.opensuse.org/source/home:alice/foo?expand=1&rev=42",
                 "<directory name=\"foo\" rev=\"42\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" vrev=\"1\"><entry md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" mtime=\"1\" name=\"foo.spec\" size=\"1\" /><entry md5=\"cccccccccccccccccccccccccccccccc\" mtime=\"1\" name=\"foo.tar.gz\" size=\"1\" /></directory>",
             );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let request = staleness_request(
             RequestState::New,
             vec![submit_action(
@@ -11444,20 +11464,18 @@ description</description>
 
     #[test]
     fn open_action_request_ids_without_credentials_fails_loud() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .open_action_request_ids(&ActionTarget {
-                action_type: "maintenance_incident",
-                source_project: Some("home:alice:branches:OBS_Maintained:foo"),
-                source_package: Some("foo"),
-                target_project: "openSUSE:Maintenance",
-                target_package: None,
-                target_repository: None,
-                shape: ActionShape::Any,
-            })
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12024,11 +12042,18 @@ description</description>
 
     #[test]
     fn show_request_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let err = obs.show_request("42").unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12184,14 +12209,18 @@ description</description>
 
     #[test]
     fn change_state_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::new(false);
-        let err = obs
-            .change_state("42", RequestState::Accepted, "ok", false, &dry)
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12627,16 +12656,18 @@ description</description>
 
     #[test]
     fn try_change_state_propagates_missing_credentials() {
-        // Missing credentials are a configuration failure, not a
-        // refused change: they propagate before any request.
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::new(false);
-        let err = obs
-            .try_change_state("42", RequestState::Accepted, "ok", false, &dry)
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12734,18 +12765,18 @@ description</description>
 
     #[test]
     fn try_change_state_dry_run_without_credentials_fails_closed() {
-        // The dry-run reads the request back first, and the read
-        // needs credentials: without them the dry run fails closed
-        // instead of planning a change it cannot verify.
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::new(true);
-        let err = obs
-            .try_change_state("42", RequestState::Accepted, "ok", false, &dry)
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -12913,15 +12944,18 @@ description</description>
 
     #[test]
     fn add_review_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::new(false);
-        let target = ReviewTarget::new(Some("Admin"), None, None, None).unwrap();
-        let err = obs
-            .add_review("42", &target, "please review", &dry)
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13055,15 +13089,18 @@ description</description>
 
     #[test]
     fn change_review_state_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::new(false);
-        let target = ReviewTarget::new(Some("Admin"), None, None, None).unwrap();
-        let err = obs
-            .change_review_state("42", ReviewState::Accepted, &target, "looks good", &dry)
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13195,11 +13232,18 @@ description</description>
 
     #[test]
     fn list_comments_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let err = obs.list_comments("42").unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13287,14 +13331,18 @@ description</description>
 
     #[test]
     fn add_comment_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::new(false);
-        let err = obs
-            .add_comment("42", "looks good to me", None, &dry)
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13344,11 +13392,18 @@ description</description>
 
     #[test]
     fn request_diff_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let err = obs.request_diff("42", false).unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13446,11 +13501,18 @@ description</description>
 
     #[test]
     fn search_requests_without_credentials_fails_closed() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let err = obs.search_requests(&RequestSearch::new()).unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -14136,7 +14198,7 @@ description</description>
     const CLEANUP_PROJECT_URL: &str =
         "https://api.opensuse.org/source/home:scarabeus_iv:branches:games";
     const CLEANUP_LIST_URL: &str =
-        "https://api.opensuse.org/public/source/home:scarabeus_iv:branches:games";
+        "https://api.opensuse.org/source/home:scarabeus_iv:branches:games";
     const CLEANUP_DEVEL_SEARCH_URL: &str =
         "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%3Abranches%3Agames%27%20and%20devel%2F%40package%3D%27descent3%27";
     const CLEANUP_MARKER: &str = "geectl-branch: fork=fbui/descent3#master source=games/descent3 target=home:scarabeus_iv:branches:games/descent3";

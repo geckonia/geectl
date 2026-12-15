@@ -24,10 +24,12 @@ skipped with a ref — entry-needs-detail still runs, without the news note.
 
 Validation runs over a package snapshot (file name → text) plus an
 optional target snapshot. A `.changes` snapshot is the normalized
-form of the file (see below); target reads are public
-(`list_files`, plus `cat` for `.spec` and a byte fetch for
-`.changes`, normalized at load like the local files) and never
-resolve credentials, even with `--instance`. A target that
+form of the file (see below); target reads run through the
+authenticated client (`list_files`, plus `cat` for `.spec` and a
+byte fetch for `.changes`, normalized at load like the local
+files): an OBS target resolves credentials (strictly with
+`--instance`) before the fetch, and a missing credential fails
+closed. A target that
 does not exist is a new package: the target-relative rules are
 skipped. Any other fetch failure is a hard error.
 

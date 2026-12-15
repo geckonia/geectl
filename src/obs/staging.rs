@@ -482,10 +482,9 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(http.get_calls().is_empty());
         use crate::auth::Credentials;
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .list_staging_projects("openSUSE:Factory", StagingReadOptions::default())
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }

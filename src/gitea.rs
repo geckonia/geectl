@@ -1945,29 +1945,6 @@ impl<'a> GiteaClient<'a> {
         })
     }
 
-    /// Build a client that only plans: no token is needed, and
-    /// none is required, because a planning client never sends a
-    /// request. A dry-run act resolves a token only when the call
-    /// cannot plan without it; a planning client is what the
-    /// act resolves to when it can.
-    pub fn with_base_planning(http: &'a dyn HttpClient, base: &str) -> Result<Self, GeectlError> {
-        validate_gitea_base(base)?;
-        Ok(Self {
-            http,
-            base: base.trim_end_matches('/').to_string(),
-            credentials: Credentials::None,
-            debug: Debug::disabled(),
-        })
-    }
-
-    /// True when a Gitea token is configured. Reads whose 404 is
-    /// meaningful only when authenticated (the fork existence
-    /// check in cleanup-forks: an anonymous read 404s for a
-    /// private fork too) check this first.
-    pub(crate) fn has_auth(&self) -> bool {
-        matches!(self.credentials, Credentials::Bearer { .. })
-    }
-
     /// Build a client for `base` with the credentials resolved for
     /// that URL: the matching alias's variables from the config
     /// file's `[instances]` table, the plain variables for the
@@ -2238,6 +2215,33 @@ impl<'a> GiteaClient<'a> {
         }
     }
 
+    /// Validate a repo-fork request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live fork should run.
+    pub(crate) fn fork_repo_plan(
+        owner: &str,
+        repo: &str,
+        options: &ForkRepoOptions,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        if let Some(name) = &options.new_name {
+            validate_gitea_name(name, "fork name")?;
+        }
+        if let Some(organization) = &options.organization {
+            validate_gitea_name(organization, "organization")?;
+        }
+        let target_name = options.new_name.as_deref().unwrap_or(repo);
+        // Dry-run plans before any server read; the target owner is
+        // named only when the caller gave an organization, else the
+        // caller's own account.
+        let target_owner = options.organization.as_deref().unwrap_or("your account");
+        Ok(dry_run.allow(&format!(
+            "fork repository {owner}/{repo} to {target_owner}/{target_name} (unverified: dry-run does not check the target name is free or a fork of the source)"
+        )))
+    }
+
     /// Fork a repository (`POST
     /// /api/v1/repos/{owner}/{repo}/forks`): the Gitea-side step of
     /// the `branch` composite. `ForkExists` returns the existing
@@ -2258,24 +2262,10 @@ impl<'a> GiteaClient<'a> {
         options: &ForkRepoOptions,
         dry_run: &DryRun,
     ) -> Result<Option<GiteaRepository>, GeectlError> {
-        validate_gitea_name(owner, "owner")?;
-        validate_gitea_name(repo, "repo")?;
-        if let Some(name) = &options.new_name {
-            validate_gitea_name(name, "fork name")?;
-        }
-        if let Some(organization) = &options.organization {
-            validate_gitea_name(organization, "organization")?;
-        }
-        let target_name = options.new_name.as_deref().unwrap_or(repo);
-        // Dry-run plans before any server read; the target owner is
-        // named only when the caller gave an organization, else the
-        // caller's own account.
-        let target_owner = options.organization.as_deref().unwrap_or("your account");
-        if !dry_run.allow(&format!(
-            "fork repository {owner}/{repo} to {target_owner}/{target_name} (unverified: dry-run does not check the target name is free or a fork of the source)"
-        )) {
+        if !Self::fork_repo_plan(owner, repo, options, dry_run)? {
             return Ok(None);
         }
+        let target_name = options.new_name.as_deref().unwrap_or(repo);
         let target_owner = match &options.organization {
             Some(organization) => organization.clone(),
             None => self.current_user_login()?,
@@ -2408,6 +2398,40 @@ impl<'a> GiteaClient<'a> {
         &self.base
     }
 
+    /// Validate a repo-delete request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live delete should run.
+    pub(crate) fn repo_delete_plan(
+        owner: &str,
+        repo: &str,
+        force: bool,
+        destroy_shipped_history: ShippedHistoryGuardBypass,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        if !dry_run.enabled() && !force {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to delete repository {owner}/{repo} without force: deleting a repository is destructive; pass force to confirm"
+                ),
+            ));
+        }
+        // Standalone suffix, like the other plan suffixes: the
+        // force suffix already closed its paren, so a leading
+        // semicolon would render "(force) (; destroy ...)".
+        let destroy = if destroy_shipped_history.bypasses() {
+            " (destroy shipped history)"
+        } else {
+            ""
+        };
+        Ok(dry_run.allow(&format!(
+            "delete repository {owner}/{repo}{}{destroy} (unverified: dry-run does not check the repository exists or is deletable)",
+            force_suffix(force)
+        )))
+    }
+
     /// Delete a repository (`DELETE /api/v1/repos/{owner}/{repo}`)
     /// and return the deleted name. DryRun-guarded like
     /// `delete_package`: the guard runs before the read, and the
@@ -2434,29 +2458,8 @@ impl<'a> GiteaClient<'a> {
         destroy_shipped_history: ShippedHistoryGuardBypass,
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
-        validate_gitea_name(owner, "owner")?;
-        validate_gitea_name(repo, "repo")?;
-        // Standalone suffix, like the other plan suffixes: the
-        // force suffix already closed its paren, so a leading
-        // semicolon would render "(force) (; destroy ...)".
-        let destroy = if destroy_shipped_history.bypasses() {
-            " (destroy shipped history)"
-        } else {
-            ""
-        };
-        if !dry_run.allow(&format!(
-            "delete repository {owner}/{repo}{}{destroy} (unverified: dry-run does not check the repository exists or is deletable)",
-            force_suffix(force)
-        )) {
+        if !Self::repo_delete_plan(owner, repo, force, destroy_shipped_history, dry_run)? {
             return Ok(None);
-        }
-        if !force {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "refusing to delete repository {owner}/{repo} without force: deleting a repository is destructive; pass force to confirm"
-                ),
-            ));
         }
         let existing = self.repo_get(owner, repo)?;
         // The pool-repo deletion guard: a pool repo that still
@@ -2559,24 +2562,14 @@ impl<'a> GiteaClient<'a> {
         Ok(repos)
     }
 
-    /// Create a repository (`POST /api/v1/user/repos`, or `POST
-    /// /api/v1/orgs/{org}/repos` with an org) and return the
-    /// created repo. The fixture primitive the live tests use,
-    /// and the repo the git-backed new-package flow's sources will
-    /// live in. DryRun-guarded like `fork_repo`: the guard runs
-    /// before any server read, and the result is `None` in
-    /// dry-run. The response is checked against what was asked
-    /// for — the name, the privacy flag, and the default branch
-    /// when one was named. Without an org the owner is the token
-    /// owner, unknown here without a read, so the name (not the
-    /// full name) is the identity guard; with an org the owner
-    /// is the org, and it is verified too.
-    pub fn repo_create(
-        &self,
+    /// Validate a repo-create request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live create should run.
+    pub(crate) fn repo_create_plan(
         name: &str,
         options: &RepoCreateOptions,
         dry_run: &DryRun,
-    ) -> Result<Option<GiteaRepository>, GeectlError> {
+    ) -> Result<bool, GeectlError> {
         validate_gitea_name(name, "repo")?;
         if let Some(branch) = &options.default_branch {
             validate_git_branch_name(branch)?;
@@ -2599,9 +2592,30 @@ impl<'a> GiteaClient<'a> {
             .as_ref()
             .map(|branch| format!(" (default branch {branch})"))
             .unwrap_or_default();
-        if !dry_run.allow(&format!(
+        Ok(dry_run.allow(&format!(
             "create repository {target}{private}{description}{default_branch} (unverified: dry-run does not check the name is free)"
-        )) {
+        )))
+    }
+
+    /// Create a repository (`POST /api/v1/user/repos`, or `POST
+    /// /api/v1/orgs/{org}/repos` with an org) and return the
+    /// created repo. The fixture primitive the live tests use,
+    /// and the repo the git-backed new-package flow's sources will
+    /// live in. DryRun-guarded like `fork_repo`: the guard runs
+    /// before any server read, and the result is `None` in
+    /// dry-run. The response is checked against what was asked
+    /// for — the name, the privacy flag, and the default branch
+    /// when one was named. Without an org the owner is the token
+    /// owner, unknown here without a read, so the name (not the
+    /// full name) is the identity guard; with an org the owner
+    /// is the org, and it is verified too.
+    pub fn repo_create(
+        &self,
+        name: &str,
+        options: &RepoCreateOptions,
+        dry_run: &DryRun,
+    ) -> Result<Option<GiteaRepository>, GeectlError> {
+        if !Self::repo_create_plan(name, options, dry_run)? {
             return Ok(None);
         }
         let request = RepoCreateRequest {
@@ -3763,6 +3777,36 @@ impl<'a> GiteaClient<'a> {
         }
     }
 
+    /// Validate a branch-create request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live create should run.
+    pub(crate) fn branch_create_plan(
+        owner: &str,
+        repo: &str,
+        branch: &str,
+        from: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        validate_gitea_name(owner, "owner")?;
+        validate_gitea_name(repo, "repo")?;
+        validate_git_branch_name(branch)?;
+        if let Some(from) = from {
+            if looks_like_full_commit_sha(from) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "cannot cut branch {branch} on {owner}/{repo} from commit {from}: Gitea's branch-create endpoint takes a branch name for the source, not a commit SHA; pass --from <branch> instead"
+                    ),
+                ));
+            }
+            validate_git_branch_name(from)?;
+        }
+        Ok(dry_run.allow(&format!(
+            "create branch {branch} on {owner}/{repo} from {}",
+            from.unwrap_or("<default branch>")
+        )))
+    }
+
     /// Create a branch on a repository (`POST
     /// /api/v1/repos/{owner}/{repo}/branches`): the
     /// release-branch cut — a new branch from a source branch,
@@ -3799,24 +3843,7 @@ impl<'a> GiteaClient<'a> {
         from: Option<&str>,
         dry_run: &DryRun,
     ) -> Result<Option<GiteaBranch>, GeectlError> {
-        validate_gitea_name(owner, "owner")?;
-        validate_gitea_name(repo, "repo")?;
-        validate_git_branch_name(branch)?;
-        if let Some(from) = from {
-            if looks_like_full_commit_sha(from) {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "cannot cut branch {branch} on {owner}/{repo} from commit {from}: Gitea's branch-create endpoint takes a branch name for the source, not a commit SHA; pass --from <branch> instead"
-                    ),
-                ));
-            }
-            validate_git_branch_name(from)?;
-        }
-        if !dry_run.allow(&format!(
-            "create branch {branch} on {owner}/{repo} from {}",
-            from.unwrap_or("<default branch>")
-        )) {
+        if !Self::branch_create_plan(owner, repo, branch, from, dry_run)? {
             return Ok(None);
         }
         // The source must exist before the create: a missing
@@ -4719,7 +4746,9 @@ impl<'a> GiteaClient<'a> {
     /// silent truncation — narrow the query instead. A blank query
     /// is an error before any call; surrounding whitespace is
     /// trimmed.
-    pub fn repo_search(&self, query: &str) -> Result<Vec<GiteaRepository>, GeectlError> {
+    /// The blank-query guard for `repo_search`, shared with the
+    /// CLI dispatch: a blank query fails before any request.
+    pub(crate) fn validate_repo_search_query(query: &str) -> Result<&str, GeectlError> {
         let query = query.trim();
         if query.is_empty() {
             return Err(GeectlError::new(
@@ -4727,6 +4756,11 @@ impl<'a> GiteaClient<'a> {
                 "repo search query must not be blank",
             ));
         }
+        Ok(query)
+    }
+
+    pub fn repo_search(&self, query: &str) -> Result<Vec<GiteaRepository>, GeectlError> {
+        let query = Self::validate_repo_search_query(query)?;
         self.search_paged::<GiteaRepository>(
             &["api", "v1", "repos", "search"],
             &[("q", query), ("includeDesc", "true")],
@@ -5959,7 +5993,7 @@ impl<'a> GiteaClient<'a> {
         // `<scmsync>` element, so a git-backed source would read
         // as plain here.
         let (source_project, source_package, scmsync) = if package == "_project" {
-            let meta = obs.project_meta_authenticated(project)?;
+            let meta = obs.project_meta(project)?;
             let source_project = match (&meta.devel, options.no_devel_project) {
                 (Some(devel_project), false) => {
                     self.debug.emit(&format!(
@@ -5973,7 +6007,7 @@ impl<'a> GiteaClient<'a> {
                 meta.scmsync
             } else {
                 // The devel project's meta carries its own scmsync.
-                obs.project_meta_authenticated(&source_project)?.scmsync
+                obs.project_meta(&source_project)?.scmsync
             };
             let scmsync = scmsync.ok_or_else(|| {
                 GeectlError::new(
@@ -5985,7 +6019,7 @@ impl<'a> GiteaClient<'a> {
             })?;
             (source_project, "_project".to_string(), scmsync)
         } else {
-            let meta = obs.package_meta_authenticated(project, package)?;
+            let meta = obs.package_meta(project, package)?;
             let (source_project, source_package) = match (&meta.devel, options.no_devel_project) {
                 (Some((devel_project, devel_package)), false) => {
                     self.debug.emit(&format!(
@@ -5999,8 +6033,7 @@ impl<'a> GiteaClient<'a> {
                 obs.package_scmsync(meta.scmsync, &source_project, &source_package)?
             } else {
                 // The devel source's meta carries its own scmsync.
-                let devel_meta =
-                    obs.package_meta_authenticated(&source_project, &source_package)?;
+                let devel_meta = obs.package_meta(&source_project, &source_package)?;
                 obs.package_scmsync(devel_meta.scmsync, &source_project, &source_package)?
             };
             let scmsync = match scmsync {
@@ -6009,7 +6042,7 @@ impl<'a> GiteaClient<'a> {
                     // The package itself is not git-managed. When
                     // its project is, the actionable alternative
                     // is forking the project.
-                    let hint = match obs.project_meta_authenticated(project) {
+                    let hint = match obs.project_meta(project) {
                         Ok(project_meta) if project_meta.scmsync.is_some() => format!(
                             "; the project {project} is managed in Git — fork the project (package \"_project\") instead"
                         ),
@@ -6513,7 +6546,7 @@ impl<'a> GiteaClient<'a> {
         project: &str,
         dry_run: &DryRun,
     ) -> CleanupForkEntry {
-        let (package, outcome) = match obs.project_meta_authenticated(project) {
+        let (package, outcome) = match obs.project_meta(project) {
             Ok(meta) => match meta.description.as_deref().map(parse_branch_marker) {
                 Some(Ok(Some(marker))) => {
                     let package = Some(marker.target_package.clone());
@@ -6550,10 +6583,8 @@ impl<'a> GiteaClient<'a> {
     /// The fork check and delete for a project whose marker parsed
     /// and names this project: a live fork is kept, a gone fork is
     /// cleaned up, a project fork is reported (it has no single home
-    /// package to delete). A 404 counts as gone only on an
-    /// authenticated read — an anonymous read 404s for a private
-    /// fork too, so without a token the check fails instead of
-    /// deleting a fork that may still be live.
+    /// package to delete). Every client is authenticated, so a 404
+    /// counts as gone: the fork does not exist.
     fn cleanup_fork_marker(
         &self,
         obs: &ObsClient,
@@ -6561,28 +6592,18 @@ impl<'a> GiteaClient<'a> {
         marker: &BranchMarker,
         dry_run: &DryRun,
     ) -> CleanupForkOutcome {
-        // A 404 means "gone" only on an authenticated read: an
-        // anonymous read 404s for a private fork too, so without a
-        // token the check reports failed instead of cleaning up a
-        // fork that may still be live.
+        // A 404 means "gone": every client is authenticated, so
+        // the read sees private forks too.
         if marker.target_package == "_project" {
             return match self.repo_get(&marker.fork_owner, &marker.fork_repo) {
                 Ok(_) => CleanupForkOutcome::ProjectFork {
                     fork: marker.fork(),
                     fork_obsolete: false,
                 },
-                Err(err) if err.kind() == ErrorKind::NotFound && self.has_auth() => {
-                    CleanupForkOutcome::ProjectFork {
-                        fork: marker.fork(),
-                        fork_obsolete: true,
-                    }
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    CleanupForkOutcome::ForkCheckFailed {
-                        reason: "cannot tell whether the fork exists without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private fork too"
-                            .to_string(),
-                    }
-                }
+                Err(err) if err.kind() == ErrorKind::NotFound => CleanupForkOutcome::ProjectFork {
+                    fork: marker.fork(),
+                    fork_obsolete: true,
+                },
                 Err(err) => CleanupForkOutcome::ForkCheckFailed {
                     reason: err.to_string(),
                 },
@@ -6592,18 +6613,12 @@ impl<'a> GiteaClient<'a> {
             Ok(_) => CleanupForkOutcome::Live {
                 fork: marker.fork(),
             },
-            Err(err) if err.kind() == ErrorKind::NotFound && self.has_auth() => {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
                 let (package, project_step) =
                     obs.delete_branch_home(project, &marker.target_package, dry_run);
                 CleanupForkOutcome::Deleted {
                     package,
                     project: project_step,
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                CleanupForkOutcome::ForkCheckFailed {
-                    reason: "cannot tell whether the fork exists without a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE): an anonymous read 404s for a private fork too"
-                        .to_string(),
                 }
             }
             Err(err) => CleanupForkOutcome::ForkCheckFailed {
@@ -6670,34 +6685,25 @@ impl<'a> GiteaClient<'a> {
         dry_run: &DryRun,
         budget: std::time::Duration,
     ) -> Result<bool, GeectlError> {
+        // One authenticated existence read decides: a 404
+        // means the project is really missing for this caller.
         match obs.project_meta(target) {
             Ok(_) => Ok(false),
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                // A hidden project 404s on the public read too, so
-                // the authenticated read decides: only a 404 there
-                // means the project is really missing for this
-                // caller.
-                match obs.project_meta_authenticated(target) {
-                    Ok(_) => Ok(false),
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        obs.create_project(target, title, description, dry_run)?;
-                        if dry_run.live() {
-                            if let Err(wait_err) =
-                                self.wait_for_branch_target_project(obs, target, budget)
-                            {
-                                // The wait timed out after this call
-                                // created the project: delete the
-                                // orphan it leaves behind.
-                                return Err(Self::delete_created_target_project(
-                                    obs, target, kind, dry_run, wait_err,
-                                ));
-                            }
-                        }
-                        self.debug.emit(&format!("created {kind} {target}"));
-                        Ok(true)
+                obs.create_project(target, title, description, dry_run)?;
+                if dry_run.live() {
+                    if let Err(wait_err) = self.wait_for_branch_target_project(obs, target, budget)
+                    {
+                        // The wait timed out after this call
+                        // created the project: delete the
+                        // orphan it leaves behind.
+                        return Err(Self::delete_created_target_project(
+                            obs, target, kind, dry_run, wait_err,
+                        ));
                     }
-                    Err(err) => Err(err),
                 }
+                self.debug.emit(&format!("created {kind} {target}"));
+                Ok(true)
             }
             Err(err) => Err(err),
         }
@@ -6735,7 +6741,7 @@ impl<'a> GiteaClient<'a> {
         err
     }
 
-    /// Poll the public project-meta read until project `target` is
+    /// Poll the authenticated project-meta read until project `target` is
     /// visible, bounded by `budget`: the server's API answers a
     /// creation before its backend registers the project, so a
     /// caller that forks into the project at once can fail on a
@@ -6853,7 +6859,7 @@ impl<'a> GiteaClient<'a> {
                 .iter()
                 .any(|repository| repository.name == target.1)
         } else {
-            match obs.project_meta_authenticated(&target.0) {
+            match obs.project_meta(&target.0) {
                 Ok(meta) => meta
                     .repositories
                     .iter()
@@ -6959,8 +6965,7 @@ impl<'a> GiteaClient<'a> {
                 // the drop is from the copy alone, and the debug
                 // line says skipped, not dropped.
                 if target_repositories.is_none() {
-                    target_repositories =
-                        Some(obs.project_meta_authenticated(target_project)?.repositories);
+                    target_repositories = Some(obs.project_meta(target_project)?.repositories);
                 }
                 if target_repositories
                     .as_ref()
@@ -7003,8 +7008,7 @@ impl<'a> GiteaClient<'a> {
                         // against the repositories the copy actually
                         // sees — not the public list, which may lag
                         // it.
-                        target_repositories =
-                            Some(obs.project_meta_authenticated(target_project)?.repositories);
+                        target_repositories = Some(obs.project_meta(target_project)?.repositories);
                     }
                     let existing = target_repositories.as_ref().and_then(|existing| {
                         existing
@@ -10113,7 +10117,7 @@ mod tests {
 
     #[test]
     fn repo_tree_stops_at_page_one() {
-        // Page one is truncated, but the public read never
+        // Page one is truncated, but the paginated read never
         // fetches a later page: the returned tree is page one
         // exactly as the server answered it, so a later auth,
         // rate-limit, or other failure can never hide as
@@ -14286,16 +14290,6 @@ mod tests {
         assert!(http.get_calls().is_empty());
     }
 
-    #[test]
-    fn planning_client_builds_without_a_token() {
-        // A planning client never sends a request, so it needs no
-        // token: the dry-run act resolves to it when the call can
-        // plan without a credential.
-        let http = FakeHttp::new();
-        let client = GiteaClient::with_base_planning(&http, "https://gitea.example.org").unwrap();
-        assert_eq!(client.base_url(), "https://gitea.example.org");
-    }
-
     /// A v1.0 `_maintainership.json`, shaped like the file osc's
     /// `test_maintainership.py::test_from_string_v1` parses.
     const MAINTAINERSHIP_V1: &str = r#"{
@@ -15800,17 +15794,26 @@ mod tests {
         let target = format!("home:scarabeus_iv:branches:{source_project}");
         let meta = project_meta(&target, None, None);
         http.with_get(
-            &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+            &format!("https://api.opensuse.org/source/{target}/_meta"),
             &meta,
         )
     }
 
     /// The source-project repository read the branch composite makes
-    /// after the OBS fork: the public meta of the project the branch
-    /// forked from, answered with the given repository XML (empty
-    /// when the project carries no repositories).
-    fn branch_source_repos_fixture(http: FakeHttp, source_project: &str, repos: &str) -> FakeHttp {
-        let meta = format!("<project name=\"{source_project}\">{repos}</project>");
+    /// after the OBS fork: the authenticated meta of the project the
+    /// branch forked from, answered with the given repository XML
+    /// (empty when the project carries no repositories) and the
+    /// given scmsync URL when the source project is git-backed.
+    fn branch_source_repos_fixture(
+        http: FakeHttp,
+        source_project: &str,
+        repos: &str,
+        scmsync: Option<&str>,
+    ) -> FakeHttp {
+        let scmsync = scmsync
+            .map(|url| format!("<scmsync>{url}</scmsync>"))
+            .unwrap_or_default();
+        let meta = format!("<project name=\"{source_project}\">{scmsync}{repos}</project>");
         // The Factory codestream repos the branch tests copy build
         // against `openSUSE:Factory/snapshot` and
         // `openSUSE:Tumbleweed/standard`: the copy resolves each
@@ -15818,18 +15821,33 @@ mod tests {
         // as existing. A test that needs one of them gone overrides
         // it with `with_get_error` — canned errors win over canned
         // bodies.
-        http.with_get(
-            &format!("https://api.opensuse.org/public/source/{source_project}/_meta"),
+        let http = http.with_get(
+            &format!("https://api.opensuse.org/source/{source_project}/_meta"),
             &meta,
-        )
-        .with_get(
-            "https://api.opensuse.org/source/openSUSE:Factory/_meta",
-            "<project name=\"openSUSE:Factory\"><repository name=\"snapshot\"><arch>x86_64</arch></repository></project>",
-        )
-        .with_get(
-            "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
-            "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><arch>x86_64</arch></repository></project>",
-        )
+        );
+        // The Factory/Tumbleweed path targets the copy resolves
+        // rebuild sources against. They live on the same
+        // authenticated meta URL as the source project's own repos
+        // now, so they are only canned when they do not collide
+        // with it: when the source project is Factory (or
+        // Tumbleweed) its own repos meta is that document, and a
+        // second registration would overwrite it.
+        let http = if source_project != "openSUSE:Factory" {
+            http.with_get(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><repository name=\"snapshot\"><arch>x86_64</arch></repository></project>",
+            )
+        } else {
+            http
+        };
+        if source_project != "openSUSE:Tumbleweed" {
+            http.with_get(
+                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
+                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+            )
+        } else {
+            http
+        }
     }
 
     /// Two repositories of a Factory codestream: the Factory repo
@@ -15918,11 +15936,11 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/devel:languages:python:test/_meta",
+                    "https://api.opensuse.org/source/devel:languages:python:test/_meta",
                     &project_meta("devel:languages:python:test", None, None),
                 )
                 .with_get_error_sequence(
-                    "https://api.opensuse.org/public/source/devel:languages:python:test/_meta",
+                    "https://api.opensuse.org/source/devel:languages:python:test/_meta",
                     &[ErrorKind::NotFound],
                 )
                 .with_get_error(
@@ -15943,7 +15961,7 @@ mod tests {
                 ),
             "games",
             "",
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -16013,7 +16031,7 @@ mod tests {
                 "games",
                 "descent3",
             ),
-        ), "games", "");
+        ), "games", "", None);
         let err = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -16071,7 +16089,7 @@ mod tests {
                 "games",
                 "descent3",
             ),
-        ), "games", "");
+        ), "games", "", None);
         let result = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -16150,11 +16168,11 @@ mod tests {
     fn maintenance_branch_obs_fixture(http: FakeHttp, target: &str) -> FakeHttp {
         let project = project_meta(target, None, None);
         http.with_get(
-            &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+            &format!("https://api.opensuse.org/source/{target}/_meta"),
             &project,
         )
         .with_get_error_sequence(
-            &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+            &format!("https://api.opensuse.org/source/{target}/_meta"),
             &[ErrorKind::NotFound],
         )
         .with_get(
@@ -16631,15 +16649,15 @@ mod tests {
 
     #[test]
     fn maintenance_branch_reuses_an_existing_target_project() {
-        // The project answers on the public read, so no project
-        // PUT runs: only the package PUT lands.
+        // The project answers on the authenticated meta read, so no
+        // project PUT runs: only the package PUT lands.
         let sha = "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa";
         let target = "home:scarabeus_iv:branches:OBS_Maintained:foo";
         let gitea_http = maintenance_branch_gitea_fixture(FakeHttp::new(), sha);
         let project = project_meta(target, None, None);
         let obs_http = FakeHttp::new()
             .with_get(
-                &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+                &format!("https://api.opensuse.org/source/{target}/_meta"),
                 &project,
             )
             .with_get(
@@ -16683,7 +16701,7 @@ mod tests {
         let project = project_meta(target, None, None);
         let obs_http = FakeHttp::new()
             .with_get(
-                &format!("https://api.opensuse.org/public/source/{target}/_meta"),
+                &format!("https://api.opensuse.org/source/{target}/_meta"),
                 &project,
             )
             .with_get(
@@ -16783,7 +16801,7 @@ mod tests {
                 "games",
                 "descent3",
             ),
-        ), "games", "");
+        ), "games", "", None);
         let result = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -16852,7 +16870,7 @@ mod tests {
             ),
             "network:messaging:xmpp",
             "",
-        );
+        Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"));
         let result = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -16867,8 +16885,8 @@ mod tests {
             result.target_project,
             "home:fbui:branches:network:messaging:xmpp"
         );
-        // Order pins the decision read: the authenticated read
-        // precedes any public read of the same meta.
+        // The source meta read is a single authenticated read:
+        // no public read of the same meta exists.
         let calls = obs_http.get_calls();
         let authenticated = calls
             .iter()
@@ -16882,11 +16900,9 @@ mod tests {
             calls
         );
         assert!(
-            calls.iter().enumerate().all(|(index, (url, _))| {
-                url != "https://api.opensuse.org/public/source/network:messaging:xmpp/_meta"
-                    || index > authenticated
-            }),
-            "the public source-project meta must not precede the authenticated read: {:?}",
+            !calls.iter().any(|(url, _)| url
+                == "https://api.opensuse.org/public/source/network:messaging:xmpp/_meta"),
+            "the source meta read must not use the public route: {:?}",
             calls
         );
     }
@@ -16941,7 +16957,7 @@ mod tests {
             ),
             "network:messaging:xmpp:devel",
             "",
-        )
+        Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"))
         .with_get(
             "https://api.opensuse.org/source/network:messaging:xmpp/_meta",
             &source_meta,
@@ -16960,29 +16976,24 @@ mod tests {
             result.target_project,
             "home:fbui:branches:network:messaging:xmpp:devel"
         );
-        // The devel source meta came from the authenticated
-        // endpoint, with credentials. The public devel-project
-        // meta the repository copy reads later carries no
-        // scmsync, so the pin is order: the authenticated read
-        // precedes any public read of the same meta.
+        // The devel meta read is a single authenticated read:
+        // no public read of the same meta exists.
         let calls = obs_http.get_calls();
         let authenticated = calls
             .iter()
             .position(|(url, _)| {
                 url == "https://api.opensuse.org/source/network:messaging:xmpp:devel/_meta"
             })
-            .expect("the devel source meta read hits the authenticated endpoint");
+            .expect("the devel meta read hits the authenticated endpoint");
         assert!(
             calls[authenticated].1,
-            "the devel source meta read carries credentials: {:?}",
+            "the devel meta read carries credentials: {:?}",
             calls
         );
         assert!(
-            calls.iter().enumerate().all(|(index, (url, _))| {
-                url != "https://api.opensuse.org/public/source/network:messaging:xmpp:devel/_meta"
-                    || index > authenticated
-            }),
-            "the public devel-project meta must not precede the authenticated read: {:?}",
+            !calls.iter().any(|(url, _)| url
+                == "https://api.opensuse.org/public/source/network:messaging:xmpp:devel/_meta"),
+            "the devel meta read must not use the public route: {:?}",
             calls
         );
     }
@@ -17044,6 +17055,7 @@ mod tests {
             ),
             "openSUSE:Factory",
             "",
+            None,
         );
         let result = client(&gitea_http)
             .branch(
@@ -17081,8 +17093,8 @@ mod tests {
     fn branch_generates_a_missing_target_project() {
         // Branching to a test project that does not exist yet
         // generates it as part of the branch: the explicit target
-        // is read first, the public read and the authenticated
-        // re-check both 404, and a `create_project` follows for
+        // is read first, the authenticated existence read 404s,
+        // and a `create_project` follows for
         // it — titled as a branch project for the package,
         // described as the test project for the git branch it is
         // wired to — before the OBS fork lands in it. The creation
@@ -17117,16 +17129,12 @@ mod tests {
                 &meta,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 &project_meta("home:fbui:test:descent3", None, None),
             )
             .with_get_error_sequence(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
-                &[ErrorKind::NotFound],
-            )
-            .with_get_error(
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
-                ErrorKind::NotFound,
+                &[ErrorKind::NotFound],
             )
             .with_put(
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
@@ -17135,7 +17143,7 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
                 &fork_status("home:fbui:test:descent3", "descent3", "games", "descent3"),
-            ), "games", "");
+            ), "games", "", None);
         let options = ForkOptions {
             target_project: Some("home:fbui:test:descent3".to_string()),
             ..ForkOptions::default()
@@ -17188,7 +17196,7 @@ mod tests {
                 .get_calls()
                 .iter()
                 .filter(|(url, _)| url
-                    == "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta")
+                    == "https://api.opensuse.org/source/home:fbui:test:descent3/_meta")
                 .count(),
             2
         );
@@ -17236,7 +17244,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -17253,7 +17261,7 @@ mod tests {
                     ),
                 "games",
                 factory_codestream_repos(),
-            ),
+            None),
             target,
             "descent3",
             &first_build_settled_body(target),
@@ -17366,7 +17374,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -17383,7 +17391,7 @@ mod tests {
                     ),
                 "games",
                 "<repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch></repository>",
-            ),
+            None),
             target,
             "descent3",
             &first_build_single_repo_body(target, "standard"),
@@ -17465,7 +17473,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -17486,7 +17494,7 @@ mod tests {
                     ),
                 "games",
                 "<repository name=\"live\"><arch>x86_64</arch><path project=\"openSUSE:Tumbleweed\" repository=\"standard\"/></repository><repository name=\"dead\"><arch>x86_64</arch><path project=\"openSUSE:Factory:NonFree\" repository=\"standard\"/></repository>",
-            ),
+            None),
             target,
             "descent3",
             &first_build_single_repo_body(target, "live"),
@@ -17568,7 +17576,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_get(
@@ -17585,7 +17593,7 @@ mod tests {
                 ),
             "games",
             "<repository name=\"standard\"><arch>x86_64</arch><path project=\"games\" repository=\"bogus\"/></repository>",
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -17611,15 +17619,17 @@ mod tests {
                 "skipped dead repository standard for test project home:fbui:test:descent3: none of its rebuild sources resolve".to_string(),
             ]
         );
-        // The bogus path resolved against the source list, with
-        // no HTTP read: no authenticated read of the source
-        // project was made at all.
-        assert!(
+        // The bogus path resolved against the source list the
+        // copy already read once: no second read of the source
+        // project was made for it.
+        assert_eq!(
             obs_http
                 .get_calls()
                 .iter()
-                .all(|(url, _)| url != "https://api.opensuse.org/source/games/_meta"),
-            "no authenticated source read was made: {:?}",
+                .filter(|(url, _)| url == "https://api.opensuse.org/source/games/_meta")
+                .count(),
+            1,
+            "one source read was made: {:?}",
             obs_http.get_calls()
         );
         assert!(
@@ -17671,7 +17681,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -17692,7 +17702,7 @@ mod tests {
                     ),
                 "games",
                 "<repository name=\"mixed\"><arch>x86_64</arch><path project=\"openSUSE:Tumbleweed\" repository=\"standard\"/><path project=\"openSUSE:Factory:NonFree\" repository=\"standard\"/></repository>",
-            ),
+            None),
             target,
             "descent3",
             &first_build_single_repo_body(target, "mixed"),
@@ -17771,7 +17781,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_get(
@@ -17788,7 +17798,7 @@ mod tests {
                 ),
             "games",
             "<repository name=\"dead\"><arch>x86_64</arch><path project=\"openSUSE:Factory:NonFree\" repository=\"standard\"/></repository>",
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -17864,7 +17874,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_get(
@@ -17885,7 +17895,7 @@ mod tests {
                 ),
             "games",
             dead_repo,
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -17967,7 +17977,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -17984,7 +17994,7 @@ mod tests {
                     ),
                 "games",
                 "<repository name=\"dod\"><arch>x86_64</arch><download arch=\"x86_64\" url=\"https://example.com/repo\" repotype=\"rpmmd\"/></repository>",
-            ),
+            None),
             target,
             "descent3",
             &first_build_single_repo_body(target, "dod"),
@@ -18062,7 +18072,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_post(
@@ -18071,7 +18081,7 @@ mod tests {
                 ),
             "games",
             "",
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -18142,7 +18152,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -18159,7 +18169,7 @@ mod tests {
                     ),
                 "games",
                 factory_codestream_repos(),
-            ),
+            None),
             target,
             "descent3",
             &first_build_settled_body(target),
@@ -18369,7 +18379,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -18386,7 +18396,7 @@ mod tests {
                     ),
                 "games",
                 factory_codestream_repos(),
-            ),
+            None),
             target,
             "descent3",
             &first_build_settled_body(target),
@@ -18465,7 +18475,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_get(
@@ -18486,7 +18496,7 @@ mod tests {
                 ),
             "games",
             factory_codestream_repos(),
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -18558,7 +18568,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_get(
@@ -18579,7 +18589,7 @@ mod tests {
                 ),
             "games",
             factory_codestream_repos(),
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -18660,7 +18670,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     // The authenticated meta changes as the copy
@@ -18674,6 +18684,7 @@ mod tests {
                     .with_get_sequence(
                         "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &[
+                            &target_meta_old,
                             &target_meta_old,
                             &target_meta_old,
                             &target_meta_old,
@@ -18696,7 +18707,7 @@ mod tests {
                     ),
                 "games",
                 factory_codestream_repos(),
-            ),
+            None),
             target,
             "descent3",
             &first_build_settled_body(target),
@@ -18796,7 +18807,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     // The authenticated meta changes as the copy
@@ -18813,6 +18824,7 @@ mod tests {
                     .with_get_sequence(
                         "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &[
+                            &target_meta_old,
                             &target_meta_old,
                             &target_meta_old,
                             &target_meta_old,
@@ -18836,7 +18848,7 @@ mod tests {
                     ),
                 "games",
                 &source_repos,
-            ),
+            None),
             target,
             "descent3",
             &first_build_settled_body(target),
@@ -18939,7 +18951,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_get(
@@ -18960,7 +18972,7 @@ mod tests {
                 ),
             "games",
             factory_codestream_repos(),
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -19025,7 +19037,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -19042,7 +19054,7 @@ mod tests {
                     ),
                 "games",
                 factory_codestream_repos(),
-            ),
+            None),
             target,
             "descent3",
             &first_build_running_body(target),
@@ -19103,7 +19115,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_get(
@@ -19120,7 +19132,7 @@ mod tests {
                 ),
             "games",
             factory_codestream_repos(),
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             first_build_deadline_secs: Some(0),
@@ -19189,7 +19201,7 @@ mod tests {
                         &meta,
                     )
                     .with_get(
-                        "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                        "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                         &project_meta(target, None, None),
                     )
                     .with_get(
@@ -19202,7 +19214,7 @@ mod tests {
                     ),
                 "games",
                 factory_codestream_repos(),
-            ),
+            None),
             target,
             "descent3",
             &first_build_settled_body(target),
@@ -19283,7 +19295,7 @@ mod tests {
                     &meta,
                 )
                 .with_get(
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                     &project_meta(target, None, None),
                 )
                 .with_get(
@@ -19300,7 +19312,7 @@ mod tests {
                 ),
             "games",
             factory_repo,
-        );
+        None);
         let options = ForkOptions {
             target_project: Some(target.to_string()),
             ..ForkOptions::default()
@@ -19353,81 +19365,13 @@ mod tests {
                 &meta,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
-                &project_meta("home:fbui:test:descent3", None, None),
-            )
-            .with_post(
-                "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
-                &fork_status("home:fbui:test:descent3", "descent3", "games", "descent3"),
-            ), "games", "");
-        let options = ForkOptions {
-            target_project: Some("home:fbui:test:descent3".to_string()),
-            ..ForkOptions::default()
-        };
-        let result = client(&gitea_http)
-            .with_debug(debug)
-            .branch(
-                &obs_client(&obs_http),
-                "games",
-                "descent3",
-                &options,
-                &DryRun::new(false),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.target_project, "home:fbui:test:descent3");
-        assert!(obs_http.put_calls().is_empty());
-        assert!(lines.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn branch_reuses_a_hidden_target_project() {
-        // The explicit target exists but is hidden
-        // (access-disabled): the public read 404s, the
-        // authenticated re-check sees it, and the branch reuses it
-        // untouched — no creation PUT, no debug line — and forks
-        // straight into it.
-        let fork_body = repo_json_branch(
-            "fbui",
-            "descent3",
-            Some(("jengelh", "descent3")),
-            "master",
-            false,
-        );
-        let gitea_http = fork_fixture(
-            FakeHttp::new().with_get(
-                "https://src.opensuse.org/api/v1/user",
-                r#"{"login": "fbui"}"#,
-            ),
-            "jengelh",
-            "descent3",
-            "https://src.opensuse.org/api/v1/repos/fbui/descent3",
-            &fork_body,
-        );
-        let (debug, lines) = Debug::captured(true, false);
-        let meta = package_meta(
-            "games",
-            "descent3",
-            Some("https://src.opensuse.org/jengelh/descent3#master"),
-            None,
-        );
-        let obs_http = branch_source_repos_fixture(FakeHttp::new()
-            .with_get(
-                "https://api.opensuse.org/source/games/descent3/_meta",
-                &meta,
-            )
-            .with_get_error(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
-                ErrorKind::NotFound,
-            )
-            .with_get(
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 &project_meta("home:fbui:test:descent3", None, None),
             )
             .with_post(
                 "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
                 &fork_status("home:fbui:test:descent3", "descent3", "games", "descent3"),
-            ), "games", "");
+            ), "games", "", None);
         let options = ForkOptions {
             target_project: Some("home:fbui:test:descent3".to_string()),
             ..ForkOptions::default()
@@ -19446,32 +19390,6 @@ mod tests {
         assert_eq!(result.target_project, "home:fbui:test:descent3");
         assert!(obs_http.put_calls().is_empty());
         assert!(lines.lock().unwrap().is_empty());
-        // The target was read twice — publicly, then with the
-        // client's credentials — and the authenticated read is what
-        // saw the hidden project; after the fork the source
-        // project's repository list is read too.
-        assert_eq!(
-            obs_http.get_calls(),
-            vec![
-                (
-                    "https://api.opensuse.org/source/games/descent3/_meta".to_string(),
-                    true
-                ),
-                (
-                    "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta"
-                        .to_string(),
-                    false
-                ),
-                (
-                    "https://api.opensuse.org/source/home:fbui:test:descent3/_meta".to_string(),
-                    true
-                ),
-                (
-                    "https://api.opensuse.org/public/source/games/_meta".to_string(),
-                    false
-                ),
-            ]
-        );
     }
 
     #[test]
@@ -19510,16 +19428,12 @@ mod tests {
                 &meta,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:scarabeus_iv:branches:games/_meta",
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:games/_meta",
                 &project_meta("home:scarabeus_iv:branches:games", None, None),
             )
             .with_get_error_sequence(
-                "https://api.opensuse.org/public/source/home:scarabeus_iv:branches:games/_meta",
-                &[ErrorKind::NotFound],
-            )
-            .with_get_error(
                 "https://api.opensuse.org/source/home:scarabeus_iv:branches:games/_meta",
-                ErrorKind::NotFound,
+                &[ErrorKind::NotFound],
             )
             .with_put(
                 "https://api.opensuse.org/source/home:scarabeus_iv:branches:games/_meta",
@@ -19533,7 +19447,7 @@ mod tests {
                     "games",
                     "descent3",
                 ),
-            ), "games", "");
+            ), "games", "", None);
         let result = client(&gitea_http)
             .with_debug(debug)
             .branch(
@@ -19596,7 +19510,7 @@ mod tests {
             &meta,
             "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master",
             &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
-        ), "games", "");
+        ), "games", "", None);
         let obs = ObsClient::with_credentials(
             &obs_http,
             Credentials::Bearer {
@@ -19626,7 +19540,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "https://api.opensuse.org/source/games/descent3/_meta",
-                "https://api.opensuse.org/public/source/games/_meta",
+                "https://api.opensuse.org/source/games/_meta",
             ]
         );
         assert!(obs_http.put_calls().is_empty());
@@ -19667,7 +19581,7 @@ mod tests {
                 &meta,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 ErrorKind::NetworkError,
             );
         let options = ForkOptions {
@@ -19722,7 +19636,7 @@ mod tests {
                 &meta,
             )
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -19785,25 +19699,13 @@ mod tests {
                 "https://api.opensuse.org/source/network:messaging:xmpp/_meta",
                 &meta,
             )
-            // The public read is the repository copy, not the
-            // source read: its body carries no scmsync, so a
-            // regression of the source read to the public route
-            // fails here instead of passing on a stubbed scmsync.
             .with_get(
-                "https://api.opensuse.org/public/source/network:messaging:xmpp/_meta",
-                "<project name=\"network:messaging:xmpp\"></project>",
-            )
-            .with_get(
-                "https://api.opensuse.org/public/source/home:fbui:test:xmpp/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:xmpp/_meta",
                 &project_meta("home:fbui:test:xmpp", None, None),
             )
             .with_get_error_sequence(
-                "https://api.opensuse.org/public/source/home:fbui:test:xmpp/_meta",
-                &[ErrorKind::NotFound],
-            )
-            .with_get_error(
                 "https://api.opensuse.org/source/home:fbui:test:xmpp/_meta",
-                ErrorKind::NotFound,
+                &[ErrorKind::NotFound],
             )
             .with_put(
                 "https://api.opensuse.org/source/home:fbui:test:xmpp/_meta",
@@ -19881,20 +19783,16 @@ mod tests {
                 &meta,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 &project_meta("home:fbui:test:descent3", None, None),
             )
             .with_get_error_sequence(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 &[
                     ErrorKind::NotFound,
                     ErrorKind::NotFound,
                     ErrorKind::NotFound,
                 ],
-            )
-            .with_get_error(
-                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
-                ErrorKind::NotFound,
             )
             .with_put(
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
@@ -19903,7 +19801,7 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fdescent3%23master&target_project=home%3Afbui%3Atest%3Adescent3",
                 &fork_status("home:fbui:test:descent3", "descent3", "games", "descent3"),
-            ), "games", "");
+            ), "games", "", None);
         let options = ForkOptions {
             target_project: Some("home:fbui:test:descent3".to_string()),
             ..ForkOptions::default()
@@ -19939,7 +19837,7 @@ mod tests {
         // on the first probe, with no sleep.
         let gitea_http = FakeHttp::new();
         let obs_http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+            "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
             ErrorKind::NotFound,
         );
         let err = client(&gitea_http)
@@ -19961,7 +19859,7 @@ mod tests {
         let gitea_http = FakeHttp::new();
         let obs_http = FakeHttp::new()
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -20010,7 +19908,7 @@ mod tests {
         let gitea_http = FakeHttp::new();
         let obs_http = FakeHttp::new()
             .with_get_error(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 ErrorKind::NotFound,
             )
             .with_get_error(
@@ -20085,16 +19983,12 @@ mod tests {
                 &meta,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 &project_meta("home:fbui:test:descent3", None, None),
             )
             .with_get_error_sequence(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
-                &[ErrorKind::NotFound],
-            )
-            .with_get_error(
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
-                ErrorKind::NotFound,
+                &[ErrorKind::NotFound],
             )
             .with_put(
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
@@ -20177,16 +20071,12 @@ mod tests {
                 &meta,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 &project_meta("home:fbui:test:descent3", None, None),
             )
             .with_get_error_sequence(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
-                &[ErrorKind::NotFound],
-            )
-            .with_get_error(
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
-                ErrorKind::NotFound,
+                &[ErrorKind::NotFound],
             )
             .with_put(
                 "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
@@ -20255,7 +20145,7 @@ mod tests {
                 &meta,
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:fbui:test:descent3/_meta",
+                "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
                 &project_meta("home:fbui:test:descent3", None, None),
             )
             .with_post_error(
@@ -20348,7 +20238,7 @@ mod tests {
             .with_post(
                 "https://api.opensuse.org/source/science/gsl?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgsl%23factory",
                 &fork_status("home:fbui:branches:science", "gsl", "science", "gsl"),
-            ), "science", "");
+            ), "science", "", None);
         let result = client(&gitea_http)
             .with_debug(debug)
             .branch(
@@ -20406,7 +20296,7 @@ mod tests {
             &named_meta,
             "https://api.opensuse.org/source/openSUSE:Factory/gsl?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgsl%23factory",
             &fork_status("home:fbui:branches:openSUSE:Factory", "gsl", "openSUSE:Factory", "gsl"),
-        ), "openSUSE:Factory", "");
+        ), "openSUSE:Factory", "", None);
         let options = ForkOptions {
             no_devel_project: true,
             ..ForkOptions::default()
@@ -20433,8 +20323,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "https://api.opensuse.org/source/openSUSE:Factory/gsl/_meta",
-                "https://api.opensuse.org/public/source/home:scarabeus_iv:branches:openSUSE:Factory/_meta",
-                "https://api.opensuse.org/public/source/openSUSE:Factory/_meta",
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:openSUSE:Factory/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
             ]
         );
     }
@@ -20533,7 +20423,7 @@ mod tests {
             &meta,
             "https://api.opensuse.org/source/games/descent3?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%3A443%2Ffbui%2Fdescent3%23master",
             &fork_status("home:fbui:branches:games", "descent3", "games", "descent3"),
-        ), "games", "");
+        ), "games", "", None);
         let client =
             GiteaClient::with_base(&gitea_http, "https://src.opensuse.org:443", bearer()).unwrap();
         let result = client
@@ -20660,7 +20550,7 @@ mod tests {
             &meta,
             "https://api.opensuse.org/source/home:adamm/git-quick-stats?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgit-quick-stats%23main",
             &fork_status("home:fbui:branches:home:adamm", "git-quick-stats", "home:adamm", "git-quick-stats"),
-        ), "home:adamm", "");
+        ), "home:adamm", "", None);
         let result = client(&gitea_http)
             .with_debug(debug)
             .branch(
@@ -20710,7 +20600,7 @@ mod tests {
             &meta,
             "https://api.opensuse.org/source/science/gsl?cmd=fork&scmsync=https%3A%2F%2Fsrc.opensuse.org%2Ffbui%2Fgsl%23slfo-main",
             &fork_status("home:fbui:branches:science", "gsl", "science", "gsl"),
-        ), "science", "");
+        ), "science", "", None);
         let options = ForkOptions {
             fork_branch: Some("slfo-main".to_string()),
             ..ForkOptions::default()
@@ -20925,7 +20815,7 @@ mod tests {
             ),
             "network:messaging:xmpp",
             "",
-        );
+        Some("https://src.opensuse.org/xmpp/_ObsPrj.git#master"));
         let result = client(&gitea_http)
             .branch(
                 &obs_client(&obs_http),
@@ -22490,7 +22380,7 @@ mod tests {
             "<status code=\"ok\" />",
         )
         .with_get(
-            "https://api.opensuse.org/public/source/home:scarabeus_iv:branches:games",
+            "https://api.opensuse.org/source/home:scarabeus_iv:branches:games",
             "<directory></directory>",
         )
         .with_get(
@@ -22566,54 +22456,6 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_forks_without_a_token_never_deletes_on_an_anonymous_404() {
-        // A planning client reads anonymously: a 404 there cannot
-        // tell a deleted fork from a private one, so the entry
-        // reports the check failed and nothing is deleted.
-        let gitea_http = FakeHttp::new()
-            .with_get_error(
-                "https://src.opensuse.org/api/v1/repos/fbui/descent3",
-                ErrorKind::NotFound,
-            )
-            .with_get(
-                "https://src.opensuse.org/api/v1/repos/adamm/gsl",
-                &repo_json_branch("adamm", "gsl", Some(("pool", "gsl")), "factory", false),
-            );
-        let obs_http = FakeHttp::new()
-            .with_get(CLEANUP_LIST_URL, &cleanup_list_body())
-            .with_get(
-                &cleanup_fork_meta_url(CLEANUP_GAMES_PROJECT),
-                &branch_project_meta(
-                    CLEANUP_GAMES_PROJECT,
-                    &cleanup_fork_description(CLEANUP_GAMES_MARKER),
-                ),
-            )
-            .with_get(
-                &cleanup_fork_meta_url(CLEANUP_SCIENCE_PROJECT),
-                &branch_project_meta(
-                    CLEANUP_SCIENCE_PROJECT,
-                    &cleanup_fork_description(CLEANUP_SCIENCE_MARKER),
-                ),
-            );
-        let planning = GiteaClient::with_base_planning(&gitea_http, BASE).unwrap();
-        let result = planning
-            .cleanup_forks(&obs_client(&obs_http), None, &DryRun::new(false))
-            .unwrap();
-        assert_eq!(result.projects.len(), 2);
-        assert!(matches!(
-            result.projects[0].outcome,
-            CleanupForkOutcome::ForkCheckFailed { .. }
-        ));
-        assert_eq!(
-            result.projects[1].outcome,
-            CleanupForkOutcome::Live {
-                fork: "adamm/gsl#factory".to_string(),
-            }
-        );
-        assert!(obs_http.delete_calls().is_empty());
-    }
-
-    #[test]
     fn cleanup_forks_reports_unmarked_and_unparsable_without_deleting() {
         let gitea_http = FakeHttp::new();
         let obs_http = FakeHttp::new()
@@ -22661,7 +22503,7 @@ mod tests {
                 ),
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:scarabeus_iv:branches:games",
+                "https://api.opensuse.org/source/home:scarabeus_iv:branches:games",
                 "<directory></directory>",
             );
         let dry_run = DryRun::new(true);
@@ -22720,7 +22562,7 @@ mod tests {
     #[test]
     fn cleanup_forks_needs_a_username_without_one() {
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
+        let obs = ObsClient::with_credentials(&http, bearer()).unwrap();
         let err = client(&FakeHttp::new())
             .cleanup_forks(&obs, None, &DryRun::new(false))
             .unwrap_err();
@@ -22763,7 +22605,7 @@ mod tests {
                 "<status code=\"ok\" />",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/home:fbui:branches:games",
+                "https://api.opensuse.org/source/home:fbui:branches:games",
                 "<directory></directory>",
             )
             .with_get(

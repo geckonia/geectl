@@ -104,13 +104,10 @@ impl Drop for Fixture {
     }
 }
 
-/// Run `f` with a vertical on the shared cache. The client makes
-/// no server calls, so it carries no credentials.
+/// Run `f` with a vertical on the shared cache. The vertical
+/// makes no server calls, so it is built without a client at all.
 fn with_vertical<R>(f: impl FnOnce(&LocalBuild) -> R) -> R {
-    let http = UreqClient::new(Timeout::default()).expect("default timeout is valid");
-    let client = ObsClient::with_base_and_credentials(&http, OBS_API_BASE, Credentials::None)
-        .expect("a client without credentials builds");
-    let vertical = LocalBuild::new(&client, live_cache_dir()).with_debug(Debug::disabled());
+    let vertical = LocalBuild::new(None, live_cache_dir()).with_debug(Debug::disabled());
     f(&vertical)
 }
 /// The OBS credentials for the chroot live tests, from the standard
@@ -141,7 +138,7 @@ fn with_chroot_vertical<R>(f: impl FnOnce(&LocalBuild) -> R) -> R {
     let http = UreqClient::new(Timeout::default()).expect("default timeout is valid");
     let client = ObsClient::with_base_and_credentials(&http, OBS_API_BASE, chroot_credentials())
         .expect("a client with OBS credentials builds");
-    let vertical = LocalBuild::new(&client, live_cache_dir()).with_debug(Debug::disabled());
+    let vertical = LocalBuild::new(Some(&client), live_cache_dir()).with_debug(Debug::disabled());
     f(&vertical)
 }
 

@@ -3665,6 +3665,10 @@ impl<'a> SrFiling<'a> {
     /// was skipped, so the caller drops the "(unverified: dry-run
     /// does not check ...)" qualifier from its plan text when the
     /// check ran.
+    // The skip only fires for a client without credentials;
+    // client construction refuses without them, so from the CLI
+    // the check always runs. The branch stays as defense for
+    // such a client.
     fn dedup_check_or_skip_in_dry_run<T>(
         &self,
         skipped_note: &str,
@@ -4475,7 +4479,7 @@ impl<'a> SrFiling<'a> {
         }
         let meta = self
             .obs
-            .package_meta_authenticated(&payload.source_project, &payload.source_package)?;
+            .package_meta(&payload.source_project, &payload.source_package)?;
         let Some((scmsync, obsinfo_body)) = self.obs.package_scmsync_with_obsinfo(
             meta.scmsync,
             &payload.source_project,
@@ -4602,7 +4606,7 @@ impl<'a> SrFiling<'a> {
         let record_owner = format!("{}/{}", check.meta_project, check.meta_package);
         match self
             .obs
-            .package_meta_authenticated(check.meta_project, check.meta_package)
+            .package_meta(check.meta_project, check.meta_package)
         {
             Err(err) if err.kind() == ErrorKind::NotFound => missing_package(),
             Err(err) => Err(err),
@@ -4721,7 +4725,7 @@ impl<'a> SrFiling<'a> {
                 // project refuses with the target named, a present
                 // one means the package really is missing and the
                 // first submission proceeds.
-                match self.obs.project_meta_authenticated(&payload.target_project) {
+                match self.obs.project_meta(&payload.target_project) {
                     Ok(_) => Ok(TargetDevelCheck::NoTargetPackage),
                     Err(probe) if probe.kind() == ErrorKind::NotFound => Err(GeectlError::new(
                         ErrorKind::InvalidInput,
@@ -4826,7 +4830,7 @@ impl<'a> SrFiling<'a> {
         if !self.obs.has_auth() {
             return Ok(());
         }
-        let scmsync = match self.obs.project_meta_authenticated(&payload.target_project) {
+        let scmsync = match self.obs.project_meta(&payload.target_project) {
             Ok(meta) => meta.scmsync,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
             Err(err) => {
@@ -4976,7 +4980,7 @@ impl<'a> SrFiling<'a> {
                 ));
                 continue;
             }
-            match self.obs.package_meta_authenticated(FACTORY_PROJECT, name) {
+            match self.obs.package_meta(FACTORY_PROJECT, name) {
                 Ok(_) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {
                     // No same-named source package: the dep may
@@ -5223,7 +5227,7 @@ impl<'a> SrFiling<'a> {
         let committed = ListingCommitted::new(&md5s, &names);
         let has_pending_downloads = has_pending_url_downloads(&source_view, &committed);
         let (downloader_vertical, construction_error) = if has_pending_downloads {
-            match local_build_for_check(&self.debug, self.obs) {
+            match local_build_for_check(&self.debug, Some(self.obs)) {
                 Ok(vertical) => (Some(vertical), None),
                 Err(err) => (None, Some(err)),
             }
@@ -5365,10 +5369,8 @@ impl<'a> SrFiling<'a> {
     /// package-named spec must not seed the comparison — the
     /// expansion may modify or remove it. Expanded reads ride
     /// the listing's revision, so a concurrent update cannot
-    /// change the comparison. Reads ride the
-    /// route the credentials allow (authenticated when held,
-    /// public otherwise), so a hidden package reads with
-    /// credentials and a public one without. Any read failure
+    /// change the comparison. Reads ride the authenticated route,
+    /// so a hidden package reads with credentials. Any read failure
     /// other than a missing file or package propagates: a failed
     /// read must not silently skip the check. A spec the listing
     /// advertised that fails to read is tried against the next
@@ -5551,8 +5553,8 @@ impl<'a> SrFiling<'a> {
         Ok(())
     }
 
-    /// Read one spec file of a package, on the route the
-    /// credentials allow. A missing file is `NotFound`, never an
+    /// Read one spec file of a package, on the authenticated
+    /// route. A missing file is `NotFound`, never an
     /// empty read.
     fn spec_text(&self, project: &str, package: &str, file: &str) -> Result<String, GeectlError> {
         if self.obs.has_auth() {
@@ -5562,8 +5564,8 @@ impl<'a> SrFiling<'a> {
         }
     }
 
-    /// List a package's files, on the route the credentials
-    /// allow. A missing package is `NotFound`.
+    /// List a package's files, on the authenticated route. A
+    /// missing package is `NotFound`.
     fn spec_listing(&self, project: &str, package: &str) -> Result<DirectoryListing, GeectlError> {
         if self.obs.has_auth() {
             self.obs.authed_directory_listing(project, package, &[])
@@ -5572,8 +5574,8 @@ impl<'a> SrFiling<'a> {
         }
     }
 
-    /// List a package's files with the link expanded, on the route
-    /// the credentials allow: the expanded form of
+    /// List a package's files with the link expanded, on the
+    /// authenticated route: the expanded form of
     /// [`Self::spec_listing`], for the validator check — a linked
     /// package shows the spec it builds from, not the link delta.
     fn spec_listing_expanded(
@@ -5591,7 +5593,7 @@ impl<'a> SrFiling<'a> {
     }
 
     /// Read one file of a package with the link expanded, on the
-    /// route the credentials allow: the expanded form of
+    /// authenticated route: the expanded form of
     /// [`Self::spec_text`]. `rev` pins the read to a listing
     /// revision — the listing's srcmd5 — so a concurrent update
     /// cannot change the comparison the read feeds; `None` reads
@@ -6325,17 +6327,18 @@ impl<'a> SrFiling<'a> {
             .join(", ");
         // The open-release check runs before the dry-run branch,
         // like the submit path's checks: a dry-run plan must refuse a
-        // filing the live check would refuse. Without credentials a
-        // dry-run cannot run the search, so it records the skip in
-        // the plan instead.
+        // filing the live check would refuse. The skip below only
+        // fires for a client without credentials; client
+        // construction refuses without them, so from the CLI the
+        // check always runs and the skip is dead defense.
         let dedup_checked = self
             .dedup_check_or_skip_in_dry_run(
                 "open-release check skipped: no OBS credentials in dry-run; the live filing checks for an open release targeting the same package or, for a non-patchinfo source, its prefix family first",
                 || {
                     // Live filing needs credentials before any read: the
-                    // patchinfo listing below falls back to the public route
-                    // without them, so a hidden incident's public NotFound would
-                    // mask the missing-credentials error. The search fails fast
+                    // patchinfo listing below reads authenticated, so without
+                    // them its 401 would mask the missing-credentials error.
+                    // The search fails fast
                     // on its own, but it runs after the listing.
                     if !self.obs.has_auth() {
                         return Err(GeectlError::new(
@@ -6483,9 +6486,10 @@ impl<'a> SrFiling<'a> {
         };
         // The open-release check runs before the dry-run branch,
         // like the submit path's checks: a dry-run plan must refuse a
-        // filing the live check would refuse. Without credentials a
-        // dry-run cannot run the search, so it records the skip in
-        // the plan instead.
+        // filing the live check would refuse. The skip below only
+        // fires for a client without credentials; client
+        // construction refuses without them, so from the CLI the
+        // check always runs and the skip is dead defense.
         let dedup_checked = self
             .dedup_check_or_skip_in_dry_run(
                 "open-release check skipped: no OBS credentials in dry-run; the live filing checks for an open release targeting the same source first",
@@ -6594,8 +6598,8 @@ impl<'a> SrFiling<'a> {
         // never prints "would file" for a filing the check
         // refuses. Scoped to Factory targets: only there is the
         // git file the record. Without credentials the
-        // git-backed status may be unknowable — a hidden source
-        // answers NotFound on the public read — and the dry-run
+        // git-backed status may be unknowable — the authenticated
+        // read fails closed without credentials — and the dry-run
         // then fails closed instead of planning a filing the
         // live run would refuse.
         if payload.target_project == FACTORY_PROJECT {
@@ -7659,72 +7663,29 @@ mod tests {
     }
 
     #[test]
-    fn scmsync_target_check_off_without_credentials() {
-        // With no credentials configured the check is off: a
-        // credential-less dry-run plan reads nothing.
-        let payload = SrPayload::new(
-            "home:alice:branches:devel:tools",
-            "foo",
-            "devel:tools",
-            "foo",
-            "Update foo to 2.0",
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .unwrap();
+    fn scmsync_target_check_without_credentials_fails_at_construction() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted, so the filing never runs.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
-        assert!(filing.file(&payload).unwrap().is_none());
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
     }
 
     #[test]
-    fn scmsync_target_check_off_without_credentials_live() {
-        // The live twin of the dry-run check-off test: without
-        // credentials the filing fails closed on the devel-record
-        // verification, before the scmsync guard and the version
-        // guard ever run — the Factory-record arm fails closed in
-        // live mode without credentials, like the target-meta arm
-        // (see [`check_factory_record`]). The scmsync guard's
-        // target-meta read is still skipped: the filing never
-        // reaches it, and never files a POST. A dry-run test
-        // cannot reach the guard at all: the dry-run branch
-        // returns first.
-        let payload = SrPayload::new(
-            "home:alice:branches:devel:tools",
-            "foo",
-            "devel:tools",
-            "foo",
-            "Update foo to 2.0",
-            "- Update to version 2.0.\n",
-            &[],
-        )
-        .unwrap();
-        // No spec stubs: the filing fails closed before the
-        // version guard runs, so no spec read happens.
+    fn scmsync_target_check_without_credentials_fails_at_construction_live() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted, so the filing never runs.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let dry = DryRun::new(false);
-        let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry, registry);
-        let err = filing.file(&payload).unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.context
-                .contains("verifying the devel record requires OBS credentials"),
-            "{}",
-            err.context
-        );
-        assert!(
-            !http
-                .get_calls()
-                .iter()
-                .any(|(url, _)| url.ends_with("/source/devel:tools/_meta")),
-            "the guard's target-meta read is skipped: {:?}",
-            http.get_calls()
-        );
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }
 
@@ -12953,22 +12914,34 @@ mod tests {
     }
 
     #[test]
-    fn check_source_validators_records_the_skip_on_a_credential_less_dry_run() {
-        // A non-Factory dry-run without credentials skips the
+
+    fn check_source_validators_records_the_skip_when_the_source_is_absent() {
+        // A dry-run whose source package is absent skips the
         // check — but the skip is recorded on the filing, not just
         // logged: the dry-run branch renders the skipped cell on
         // the plan, so a dry-run plan never would-files with empty
         // findings while the live filing may warn or refuse.
-        let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
+        let http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            ErrorKind::NotFound,
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let registry = ValidatorRegistry::new();
         let filing = SrFiling::new(&obs, &dry, registry);
         filing.check_source_validators(&payload()).unwrap();
-        assert!(http.get_calls().is_empty());
+        assert_eq!(
+            http.get_calls(),
+            vec![(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo".to_string(),
+                true
+            )]
+        );
         assert_eq!(
             filing.validator_skipped(),
-            vec!["skipped: source-vs-base validators: no OBS credentials in dry-run".to_string()]
+            vec![
+                "skipped: source-vs-base validators: no package home:scarabeus_iv/foo".to_string()
+            ]
         );
     }
 
@@ -15167,17 +15140,11 @@ mod tests {
     }
 
     #[test]
-    fn file_live_factory_target_hidden_target_refuses() {
-        // The target exists but is hidden from the public endpoint:
-        // the public read 404s while the authenticated read answers
-        // with a devel naming another project. The check must run on
-        // the authenticated read and refuse — a public read would
-        // have treated the 404 as "no record yet" and filed.
+    fn file_live_factory_target_with_a_foreign_devel_refuses() {
+        // The target records a devel naming another project: the
+        // check runs on the authenticated read and refuses — a
+        // 404 would have treated it as "no record yet" and filed.
         let http = FakeHttp::new()
-            .with_get_error(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
-                ErrorKind::NotFound,
-            )
             .with_get(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:other\" package=\"foo\"/></package>",
@@ -16517,43 +16484,28 @@ mod tests {
         // No OBS credentials: the dry-run fails closed before any
         // request. An anonymous read would 404 on a hidden target
         // and read as "no record yet", so the check refuses to run
-        // unauthenticated.
+        // unauthenticated — and no unauthenticated client exists
+        // at all, so the construction itself is the refusal.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
-        let err = filing.file(&factory_payload()).unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.context.contains(
-                "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-            ),
-            "{}",
-            err.context
-        );
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
-        assert!(dry.plan().is_empty());
     }
 
     #[test]
     fn file_live_factory_target_without_credentials_fails_closed() {
         // The same guard covers the live path: no credentials, no
-        // request, a MissingCredentials naming the credential env vars.
+        // request, a MissingCredentials naming the credential env
+        // vars — and no unauthenticated client exists at all, so
+        // the construction itself is the refusal.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let dry = DryRun::new(false);
-        let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry, registry);
-        let err = filing.file(&factory_payload()).unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.context.contains(
-                "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-            ),
-            "{}",
-            err.context
-        );
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }
@@ -17436,57 +17388,31 @@ mod tests {
     }
 
     #[test]
-    fn file_dry_run_devel_target_without_credentials_skips_verification() {
-        // No OBS credentials: a non-Factory dry-run plans without
-        // verifying — the check needs an authenticated read — and
-        // the plan records the skip. A Factory dry-run still fails
-        // closed (see the Factory tests).
+    fn file_dry_run_devel_target_without_credentials_fails_at_construction() {
+        // No OBS credentials: no unauthenticated client exists
+        // anymore, so the construction itself refuses with
+        // MissingCredentials before any backend is contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
-        let payload = devel_payload();
-        assert_eq!(filing.file(&payload).unwrap(), None);
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
-        assert_eq!(
-            dry.plan(),
-            vec![
-                "[dry-run] open-submission warnings skipped: no OBS credentials in dry-run; the live filing names them".to_string(),
-                "[dry-run] would: file submit request for foo to devel:other (unverified: dry-run does not check the scmsync target, source freshness, or open requests)".to_string(),
-                "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
-                "[dry-run] source: devel:languages:python/foo".to_string(),
-                "[dry-run] target: devel:other/foo".to_string(),
-                "[dry-run] description: Update foo to 2.0".to_string(),
-                format!("[dry-run] changes entry: {}", payload.changes_entry()),
-                format!("[dry-run] {}", payload.to_xml()),
-                "[dry-run] --- end of would-be submit request ---".to_string(),
-                "[dry-run] target devel verification skipped: no OBS credentials in dry-run; the live filing verifies devel:other/foo first".to_string(),
-                "[dry-run] would: supersede the open submit request from devel:languages:python/foo to devel:other/foo with the new request".to_string(),
-                "[dry-run] skipped: source-vs-base validators: no OBS credentials in dry-run".to_string(),
-            ]
-        );
     }
 
     #[test]
     fn file_live_devel_target_without_credentials_fails_closed() {
         // The same guard covers the live path: a live filing could
         // not file without credentials anyway, so it fails closed
-        // with a MissingCredentials naming the credential env vars.
+        // with a MissingCredentials naming the credential env
+        // vars — and no unauthenticated client exists at all, so
+        // the construction itself is the refusal.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let dry = DryRun::new(false);
-        let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry, registry);
-        let err = filing.file(&devel_payload()).unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.context.contains(
-                "verifying the target devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-            ),
-            "{}",
-            err.context
-        );
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }
@@ -18189,60 +18115,32 @@ mod tests {
     #[test]
     fn file_live_factory_record_without_credentials_fails_closed() {
         // No OBS credentials: a live filing to a plausible devel
-        // target fails closed at the Factory-record arm — the
-        // target-meta check is skipped for a home source, so this
-        // is the arm that refuses, with the credential env vars
-        // named.
+        // target fails closed at the Factory-record arm — and no
+        // unauthenticated client exists at all, so the
+        // construction itself is the refusal.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let dry = DryRun::new(false);
-        let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry, registry);
-        let err = filing.file(&payload()).unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.context.contains(
-                "verifying the devel record requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-            ),
-            "{}",
-            err.context
-        );
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
     }
 
     #[test]
-    fn file_dry_run_factory_record_without_credentials_skips_verification() {
-        // No OBS credentials in dry-run: the Factory-record arm is
-        // skipped silently — the plan records only the target-meta
-        // skip, and no read happens.
+    fn file_dry_run_factory_record_without_credentials_fails_at_construction() {
+        // No OBS credentials in dry-run: the Factory-record arm
+        // used to be skipped silently — but no unauthenticated
+        // client exists anymore, so the construction itself
+        // refuses with MissingCredentials before any backend is
+        // contacted.
         let http = FakeHttp::new();
-        let obs = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
-        let payload = payload();
-        assert_eq!(filing.file(&payload).unwrap(), None);
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
-        assert_eq!(
-            dry.plan(),
-            vec![
-                "[dry-run] open-submission warnings skipped: no OBS credentials in dry-run; the live filing names them".to_string(),
-                "[dry-run] would: file submit request for foo to devel:languages:python (unverified: dry-run does not check the scmsync target, source freshness, or open requests)"
-                    .to_string(),
-                "[dry-run] --- would-be submit request (dry-run) ---".to_string(),
-                "[dry-run] source: home:scarabeus_iv/foo".to_string(),
-                "[dry-run] target: devel:languages:python/foo".to_string(),
-                "[dry-run] description: Update foo to 2.0".to_string(),
-                format!("[dry-run] changes entry: {}", payload.changes_entry()),
-                format!("[dry-run] {}", payload.to_xml()),
-                "[dry-run] --- end of would-be submit request ---".to_string(),
-                "[dry-run] target devel verification skipped: home:scarabeus_iv/foo is a home/branch project, not a devel project".to_string(),
-                "[dry-run] would: supersede the open submit request from home:scarabeus_iv/foo to devel:languages:python/foo with the new request"
-                    .to_string(),
-                    "[dry-run] skipped: source-vs-base validators: no OBS credentials in dry-run".to_string(),
-            ]
-        );
     }
 
     #[test]
@@ -22242,26 +22140,19 @@ mod tests {
     }
 
     #[test]
-    fn file_maintenance_release_live_refuses_without_credentials_before_any_request() {
-        // Live filing without credentials fails fast: the patchinfo
-        // listing would fall back to the public route, so a hidden
-        // incident's public NotFound would mask the real
-        // missing-credentials error. No request of any kind goes out.
+
+    fn file_maintenance_release_without_credentials_fails_closed() {
+        // Live filing without credentials fails fast at client
+        // construction: no request of any kind goes out.
         let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::new(false);
-        let registry = ValidatorRegistry::new();
-        let filing = SrFiling::new(&obs, &dry, registry);
-        let err = filing
-            .file_maintenance_release(&release_payload())
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.context.contains("requires OBS credentials"),
-            "refusal names the missing credentials: {err}"
-        );
         assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -22498,30 +22389,6 @@ mod tests {
             .iter()
             .any(|line| line == "[dry-run] source: home:alice"));
     }
-
-    #[test]
-    fn file_release_dry_run_without_credentials_skips_the_open_release_check() {
-        // Without credentials a dry-run cannot run the search: the
-        // plan records the skip and keeps the "unverified" qualifier
-        // instead of failing closed.
-        let http = FakeHttp::new();
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
-        let payload = plain_release_payload();
-        assert_eq!(filing.file_release(&payload).unwrap(), None);
-        assert!(http.get_calls().is_empty());
-        assert!(http.post_calls().is_empty());
-        assert_eq!(
-            dry.plan()[0],
-            "[dry-run] open-release check skipped: no OBS credentials in dry-run; the live filing checks for an open release targeting the same source first"
-        );
-        assert_eq!(
-            dry.plan()[1],
-            "[dry-run] would: file release request for home:alice/foo, home:alice/bar (unverified: dry-run does not check for an open release targeting the same source)"
-        );
-    }
-
     #[test]
     fn file_release_live_files_with_add_revision() {
         let search_url = action_match_url(
@@ -22718,17 +22585,26 @@ mod tests {
     }
 
     #[test]
-    fn file_change_devel_dry_run_refuses_when_git_backed_status_is_unknown() {
-        // Without credentials the meta read is public: a hidden
-        // git-backed source 404s, which proves nothing — the live
-        // run with credentials would refuse the filing. The
-        // dry-run fails closed instead of planning a filing the
-        // live run refuses: no plan, no search, no post.
-        let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/devel:openSUSE:Factory/hwdata/_meta",
-            ErrorKind::NotFound,
+
+    fn file_change_devel_dry_run_files_when_the_source_meta_404s() {
+        // An authenticated meta 404 definitively means the source
+        // is not git-backed — a hidden source no longer exists to
+        // make the status unknowable — so the dry-run proceeds to
+        // the open change-devel check and plans the filing.
+        let search_url = action_match_url(
+            "change_devel",
+            &[
+                "target/@project='openSUSE:Factory'",
+                "target/@package='hwdata'",
+            ],
         );
-        let obs = ObsClient::new(&http);
+        let http = FakeHttp::new()
+            .with_get_error(
+                "https://api.opensuse.org/source/devel:openSUSE:Factory/hwdata/_meta",
+                ErrorKind::NotFound,
+            )
+            .with_get(&search_url, "<collection matches=\"0\"></collection>");
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry = DryRun::default();
         let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
         let payload = ChangeDevelPayload::new(
@@ -22739,17 +22615,13 @@ mod tests {
             "Record devel:openSUSE:Factory as the devel project of openSUSE:Factory/hwdata",
         )
         .expect("test change devel payload");
-        let err = filing.file_change_devel(&payload).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.to_string().contains(
-                "refusing to plan change devel for devel:openSUSE:Factory/hwdata to openSUSE:Factory/hwdata: the git-backed status of the source package cannot be determined without credentials"
-            ),
-            "error: {err}"
-        );
-        assert_eq!(http.get_calls().len(), 1);
+        assert_eq!(filing.file_change_devel(&payload).unwrap(), None);
+        assert_eq!(http.get_calls().len(), 2);
         assert!(http.post_calls().is_empty());
-        assert!(dry.plan().is_empty());
+        assert_eq!(
+            dry.plan()[0],
+            "[dry-run] would: file change devel request for devel:openSUSE:Factory/hwdata to openSUSE:Factory/hwdata"
+        );
     }
 
     #[test]
@@ -23558,30 +23430,6 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(dry.plan().is_empty());
     }
-
-    #[test]
-    fn file_forward_dry_run_without_credentials_skips_the_open_forward_check() {
-        // Without credentials a dry-run cannot run the guard search:
-        // the plan records the skip and still prints "would file".
-        let http = FakeHttp::new().with_get(
-            &warnings_search_url("devel:languages:python", "foo"),
-            "<collection matches=\"0\"></collection>",
-        );
-        let obs = ObsClient::new(&http);
-        let dry = DryRun::default();
-        let filing = SrFiling::new(&obs, &dry, ValidatorRegistry::new());
-        assert_eq!(filing.file_forward(&payload()).unwrap(), None);
-        assert!(http.post_calls().is_empty());
-        assert!(
-            dry.plan()
-                .iter()
-                .any(|line| line
-                    .contains("open-forward check skipped: no OBS credentials in dry-run")),
-            "plan: {:?}",
-            dry.plan()
-        );
-    }
-
     #[test]
     fn refuse_foreign_open_forward_fails_closed_without_a_username() {
         // Token credentials carry no username, so any open forward

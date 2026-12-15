@@ -4059,12 +4059,31 @@ impl<'a> ObsClient<'a> {
         parse_buildinfo(&body)
     }
 
+    /// Validate a rebuild request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live rebuild should run.
+    pub(crate) fn rebuild_package_plan(
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        Self::build_control_plan(
+            project,
+            repository,
+            arch,
+            package,
+            "rebuild package",
+            dry_run,
+        )
+    }
+
     /// Rebuild package `package` in `project`/`repository`/`arch` on OBS
     /// (`POST /build/<project>?cmd=rebuild&repository=<repository>&arch=<arch>&package=<package>`).
     /// Requires credentials; without them the call fails loudly before
     /// any request. In dry-run the rebuild is recorded in the plan and
-    /// nothing is rebuilt — the guard runs before the credentials
-    /// check, like `create_package`.
+    /// nothing is rebuilt — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent rebuilds a package to rerun a build that failed for a
     /// transient reason or to pick up a changed dependency, without
@@ -4091,13 +4110,32 @@ impl<'a> ObsClient<'a> {
         )
     }
 
+    /// Validate a restart request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live restart should run.
+    pub(crate) fn restart_build_plan(
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        Self::build_control_plan(
+            project,
+            repository,
+            arch,
+            package,
+            "restart the build of",
+            dry_run,
+        )
+    }
+
     /// Restart the build of package `package` in
     /// `project`/`repository`/`arch` on OBS (`POST
     /// /build/<project>?cmd=restartbuild&repository=<repository>&arch=<arch>&package=<package>`).
     /// Requires credentials; without them the call fails loudly before
     /// any request. In dry-run the restart is recorded in the plan and
-    /// nothing is restarted — the guard runs before the credentials
-    /// check, like `create_package`.
+    /// nothing is restarted — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent restarts a build that is stuck or running against
     /// stale inputs, without touching the sources.
@@ -4123,13 +4161,32 @@ impl<'a> ObsClient<'a> {
         )
     }
 
+    /// Validate an abort request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live abort should run.
+    pub(crate) fn abort_build_plan(
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        Self::build_control_plan(
+            project,
+            repository,
+            arch,
+            package,
+            "abort the build of",
+            dry_run,
+        )
+    }
+
     /// Abort the build of package `package` in
     /// `project`/`repository`/`arch` on OBS (`POST
     /// /build/<project>?cmd=abortbuild&repository=<repository>&arch=<arch>&package=<package>`).
     /// Requires credentials; without them the call fails loudly before
     /// any request. In dry-run the abort is recorded in the plan and
-    /// nothing is aborted — the guard runs before the credentials
-    /// check, like `create_package`.
+    /// nothing is aborted — the guard answers before the method's internal credentials check, like `create_package`.
     ///
     /// An agent aborts a build that is no longer wanted, for example
     /// after superseding the request that triggered it.
@@ -4167,6 +4224,25 @@ impl<'a> ObsClient<'a> {
     /// even when nothing is building — the backend swallows the
     /// "not building" failure and still answers ok — so for those
     /// two Ok carries no build state.
+    /// Validate build-control coordinates and note the dry-run
+    /// plan: client-free: the CLI resolves credentials before
+    /// calling it. Returns whether the live command should run.
+    /// `action` is the plan wording (`rebuild package`,
+    /// `restart the build of`, `abort the build of`).
+    pub(crate) fn build_control_plan(
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: &str,
+        action: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        Self::validate_build_coordinates(project, Some(package), repository, arch)?;
+        Ok(dry_run.allow(&format!(
+            "{action} {project}/{package} ({repository}/{arch})"
+        )))
+    }
+
     // Seven arguments: the four build coordinates, the command and
     // its wording, and the dry-run guard. A coordinates struct would
     // break the library's positional convention for exactly this
@@ -4182,10 +4258,7 @@ impl<'a> ObsClient<'a> {
         action: &str,
         dry_run: &DryRun,
     ) -> Result<(), GeectlError> {
-        Self::validate_build_coordinates(project, Some(package), repository, arch)?;
-        if !dry_run.allow(&format!(
-            "{action} {project}/{package} ({repository}/{arch})"
-        )) {
+        if !Self::build_control_plan(project, repository, arch, package, action, dry_run)? {
             return Ok(());
         }
         if !self.has_auth() {
@@ -4217,34 +4290,25 @@ impl<'a> ObsClient<'a> {
         }
     }
 
-    /// Wipe the binary packages of a project, or of one package in
-    /// it, on OBS (`POST /build/<project>?cmd=wipe`, with
-    /// `&package=`, `&arch=`, `&repository=` when set, and one
-    /// request per `code` when status filters are set). Requires
-    /// credentials; without them the call fails loudly before any
-    /// request. In dry-run the wipe is recorded in the plan and
-    /// nothing is wiped — the guard runs before the credentials
-    /// check, like `create_package`.
-    ///
-    /// An agent wipes binaries to force a clean rebuild surface,
-    /// or to drop the binaries of packages in a given build state.
-    /// At least one scope selector is required — `all`, `arch`,
-    /// `repository`, or a status filter — because an unscoped wipe
-    /// deletes every binary in the project; osc refuses that too.
-    /// `all` combines with no status filter: osc silently drops
-    /// `--all` when a filter is given, geectl refuses the
-    /// combination instead. Each status filter is its own request,
-    /// in the order given, like osc. The batch stops at the first
-    /// failing code; later codes are not attempted.
-    ///
-    /// Success is the `<status code="ok"/>` body; any other body
-    /// is a server error, never success.
-    pub fn wipe_binaries(
-        &self,
+    /// The wipe-binaries target name: the package path when a
+    /// package is named, the project otherwise. Shared by
+    /// `wipe_binaries` and its plan function, so the plan and the
+    /// live error name the same target.
+    fn wipe_binaries_target(project: &str, options: &WipeBinariesOptions) -> String {
+        match &options.package {
+            Some(package) => format!("package {project}/{package}"),
+            None => format!("project {project}"),
+        }
+    }
+
+    /// Validate a wipe-binaries request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live wipe should run.
+    pub(crate) fn wipe_binaries_plan(
         project: &str,
         options: &WipeBinariesOptions,
         dry_run: &DryRun,
-    ) -> Result<(), GeectlError> {
+    ) -> Result<bool, GeectlError> {
         if !valid_obs_name(project) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
@@ -4266,16 +4330,44 @@ impl<'a> ObsClient<'a> {
             }
         }
         validate_wipe_binaries_options(options)?;
-        let what = match &options.package {
-            Some(package) => format!("package {project}/{package}"),
-            None => format!("project {project}"),
-        };
-        if !dry_run.allow(&format!(
-            "wipe binaries in {what}{}",
+        Ok(dry_run.allow(&format!(
+            "wipe binaries in {}{}",
+            Self::wipe_binaries_target(project, options),
             wipe_binaries_scope_suffix(options)
-        )) {
+        )))
+    }
+
+    /// Wipe the binary packages of a project, or of one package in
+    /// it, on OBS (`POST /build/<project>?cmd=wipe`, with
+    /// `&package=`, `&arch=`, `&repository=` when set, and one
+    /// request per `code` when status filters are set). Requires
+    /// credentials; without them the call fails loudly before any
+    /// request. In dry-run the wipe is recorded in the plan and
+    /// nothing is wiped — the guard answers before the method's internal credentials check, like `create_package`.
+    ///
+    /// An agent wipes binaries to force a clean rebuild surface,
+    /// or to drop the binaries of packages in a given build state.
+    /// At least one scope selector is required — `all`, `arch`,
+    /// `repository`, or a status filter — because an unscoped wipe
+    /// deletes every binary in the project; osc refuses that too.
+    /// `all` combines with no status filter: osc silently drops
+    /// `--all` when a filter is given, geectl refuses the
+    /// combination instead. Each status filter is its own request,
+    /// in the order given, like osc. The batch stops at the first
+    /// failing code; later codes are not attempted.
+    ///
+    /// Success is the `<status code="ok"/>` body; any other body
+    /// is a server error, never success.
+    pub fn wipe_binaries(
+        &self,
+        project: &str,
+        options: &WipeBinariesOptions,
+        dry_run: &DryRun,
+    ) -> Result<(), GeectlError> {
+        if !Self::wipe_binaries_plan(project, options, dry_run)? {
             return Ok(());
         }
+        let what = Self::wipe_binaries_target(project, options);
         if !self.has_auth() {
             return Err(GeectlError::new(
                 ErrorKind::MissingCredentials,
@@ -4771,10 +4863,9 @@ impl<'a> ObsClient<'a> {
     }
 
     /// The repositories of `project`: their names, architectures, and
-    /// the repositories they build against. A public read: project
-    /// meta is public, so no credentials are needed. A 404 is an
-    /// error (unknown project). An empty list means the project has no
-    /// repositories.
+    /// the repositories they build against. An authenticated read of
+    /// the project meta. A 404 is an error (unknown project). An
+    /// empty list means the project has no repositories.
     pub fn list_repositories(&self, project: &str) -> Result<Vec<Repository>, GeectlError> {
         if !valid_obs_name(project) {
             return Err(GeectlError::new(
@@ -4782,9 +4873,43 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS project name: {project:?}"),
             ));
         }
-        let url = build_url(&self.base, &["public", "source", project, "_meta"], &[]);
-        let body = self.http.get_with(&url, &Credentials::None)?;
+        if !self.has_auth() {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "reading project repositories requires OBS credentials {OBS_CREDENTIALS_HINT}"
+                ),
+            ));
+        }
+        let url = build_url(&self.base, &["source", project, "_meta"], &[]);
+        let body = self.http.get_with(&url, &self.credentials)?;
         parse_repositories(&body)
+    }
+
+    /// Validate a repository-add request and note its dry-run plan:
+    /// client-free: the CLI resolves credentials before calling
+    /// it. Returns whether the live add should run.
+    pub(crate) fn add_repository_plan(
+        project: &str,
+        repository: &Repository,
+        disable_publish: bool,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        if !valid_obs_name(project) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("invalid OBS project name: {project:?}"),
+            ));
+        }
+        validate_repository(repository)?;
+        let mut plan = format!("add repository {} to project {project}", repository.name);
+        if disable_publish {
+            plan.push_str(" with publishing disabled");
+        }
+        // The dry-run guard: in dry-run the addition is recorded in
+        // the plan and nothing is added — not even the credentials
+        // check runs.
+        Ok(dry_run.allow(&plan))
     }
 
     /// Add `repository` to `project` (`PUT /source/<project>/_meta`
@@ -4803,7 +4928,7 @@ impl<'a> ObsClient<'a> {
     /// `disable_publish`, the added repository is also publish
     /// disabled. Requires OBS credentials. In dry-run the
     /// addition is recorded in the plan and nothing is written — the
-    /// guard runs before the credentials check, like
+    /// guard answers before the method's internal credentials check, like
     /// [`ObsClient::create_project`]. Returns what this call
     /// changed: [`AddRepositoryOutcome::Added`] when the repository
     /// was added, [`AddRepositoryOutcome::PublishDisabled`] when a
@@ -4820,21 +4945,7 @@ impl<'a> ObsClient<'a> {
         disable_publish: bool,
         dry_run: &DryRun,
     ) -> Result<AddRepositoryOutcome, GeectlError> {
-        if !valid_obs_name(project) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("invalid OBS project name: {project:?}"),
-            ));
-        }
-        validate_repository(repository)?;
-        let mut plan = format!("add repository {} to project {project}", repository.name);
-        if disable_publish {
-            plan.push_str(" with publishing disabled");
-        }
-        // The dry-run guard: in dry-run the addition is recorded in
-        // the plan and nothing is added — not even the credentials
-        // check runs.
-        if !dry_run.allow(&plan) {
+        if !Self::add_repository_plan(project, repository, disable_publish, dry_run)? {
             return Ok(AddRepositoryOutcome::Unchanged);
         }
         if !self.has_auth() {
@@ -4901,20 +5012,10 @@ impl<'a> ObsClient<'a> {
         })
     }
 
-    /// Remove the repository named `name` from `project` (`PUT
-    /// /source/<project>/_meta` with the project meta edited in
-    /// place), along with its publish-disable entry when one is set.
-    /// A repository that is not there is not an error — like
-    /// `osc repo remove`, which tolerates a nonexistent name — and
-    /// nothing is written then, unless a stale publish-disable entry
-    /// for it remains: that is removed too, and the write happens.
-    /// Requires OBS credentials. In dry-run the removal is
-    /// recorded in the plan and nothing is written — the guard runs
-    /// before the credentials check. Returns true when anything was
-    /// removed: the repository, or its publish-disable entry when the
-    /// repository itself is already gone.
-    pub fn remove_repository(
-        &self,
+    /// Validate a repository-remove request and note its dry-run
+    /// plan: client-free: the CLI resolves credentials before
+    /// calling it. Returns whether the live remove should run.
+    pub(crate) fn remove_repository_plan(
         project: &str,
         name: &str,
         dry_run: &DryRun,
@@ -4931,7 +5032,27 @@ impl<'a> ObsClient<'a> {
                 format!("invalid OBS repository name: {name:?}"),
             ));
         }
-        if !dry_run.allow(&format!("remove repository {name} from project {project}")) {
+        Ok(dry_run.allow(&format!("remove repository {name} from project {project}")))
+    }
+
+    /// Remove the repository named `name` from `project` (`PUT
+    /// /source/<project>/_meta` with the project meta edited in
+    /// place), along with its publish-disable entry when one is set.
+    /// A repository that is not there is not an error — like
+    /// `osc repo remove`, which tolerates a nonexistent name — and
+    /// nothing is written then, unless a stale publish-disable entry
+    /// for it remains: that is removed too, and the write happens.
+    /// Requires OBS credentials. In dry-run the removal is
+    /// recorded in the plan and nothing is written — the guard answers before the method's internal credentials check. Returns true when anything was
+    /// removed: the repository, or its publish-disable entry when the
+    /// repository itself is already gone.
+    pub fn remove_repository(
+        &self,
+        project: &str,
+        name: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, GeectlError> {
+        if !Self::remove_repository_plan(project, name, dry_run)? {
             return Ok(false);
         }
         if !self.has_auth() {
@@ -7399,16 +7520,17 @@ mod tests {
 
     #[test]
     fn results_fails_closed_without_credentials() {
-        let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/build/testproject/_result",
-            RESULTS_FIXTURE,
-        );
-        let client = ObsClient::new(&http);
-        let err = client
-            .results("testproject", &ResultsQuery::default())
-            .unwrap_err();
+        // Without credentials the client refuses at construction,
+        // before any request.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -9905,7 +10027,7 @@ mod tests {
     fn linked_sources_bound_unpinned_uses_the_link_time_when_the_target_has_none() {
         let http = FakeHttp::new()
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "https://api.opensuse.org/source/testproject/testpkg/_link",
                 "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
             )
             .with_get(
@@ -9933,7 +10055,7 @@ mod tests {
         // transport blip must not silently move the bound forward
         // and judge a stale job current.
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+            "https://api.opensuse.org/source/testproject/testpkg/_link",
             ErrorKind::NetworkError,
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9958,7 +10080,7 @@ mod tests {
         // An unparsable `_link` is an error too: only a parsed
         // link without a `rev` is unpinned.
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+            "https://api.opensuse.org/source/testproject/testpkg/_link",
             "<link project=\"openSUSE:Factory\" package=\"testpkg\"",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -9981,7 +10103,7 @@ mod tests {
     #[test]
     fn linked_sources_bound_pinned_uses_the_link_time() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+            "https://api.opensuse.org/source/testproject/testpkg/_link",
             "<link project=\"openSUSE:Factory\" package=\"testpkg\" rev=\"abc\"/>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10247,7 +10369,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"aarch64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result><result project=\"testproject\" repository=\"openSUSE_Leap_16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10290,7 +10412,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"><details>nothing provides libfoo</details></status></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10330,7 +10452,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"><details>nothing provides libfoo</details></status></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10360,7 +10482,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"><details>nothing provides libfoo</details></status></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10399,7 +10521,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"weird\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10449,7 +10571,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
             )
             .with_get(
@@ -10461,7 +10583,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "https://api.opensuse.org/source/testproject/testpkg/_link",
                 "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
             )
             .with_get(
@@ -10497,7 +10619,7 @@ mod tests {
             "https://api.opensuse.org/build/testproject/_result?package=testpkg&multibuild=1",
             "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
         ).with_get(
-            "https://api.opensuse.org/public/source/testproject/testpkg",
+            "https://api.opensuse.org/source/testproject/testpkg",
             "<directory><entry name=\"testpkg.spec\"/></directory>",
         ).with_get(
             "https://api.opensuse.org/source/testproject/testpkg/_history?limit=1",
@@ -10522,7 +10644,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"building\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10552,7 +10674,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
             )
             .with_get(
@@ -10564,7 +10686,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "https://api.opensuse.org/source/testproject/testpkg/_link",
                 "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
             )
             .with_get(
@@ -10598,7 +10720,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"failed\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
             )
             .with_get(
@@ -10610,7 +10732,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "https://api.opensuse.org/source/testproject/testpkg/_link",
                 "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
             )
             .with_get(
@@ -10658,7 +10780,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"failed\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10712,7 +10834,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"failed\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10774,7 +10896,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"unresolvable\"/></result><result project=\"testproject\" repository=\"openSUSE_Leap_16.0\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10823,7 +10945,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10845,7 +10967,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10868,7 +10990,7 @@ mod tests {
                 "service in progress",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -10890,7 +11012,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
             )
             .with_get_error_text(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 ErrorKind::ServerError,
                 "service in progress",
             );
@@ -10917,7 +11039,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -10943,7 +11065,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
             )
             .with_get(
@@ -10970,7 +11092,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"succeeded\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -11076,7 +11198,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -11106,7 +11228,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -11129,7 +11251,7 @@ mod tests {
                 "<resultlist state=\"abc\"><result project=\"testproject\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"testpkg\" code=\"blocked\"/></result></resultlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><linkinfo project=\"openSUSE:Factory\" package=\"testpkg\"/></directory>",
             )
             .with_get(
@@ -11141,7 +11263,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg/_link",
+                "https://api.opensuse.org/source/testproject/testpkg/_link",
                 "<link project=\"openSUSE:Factory\" package=\"testpkg\"/>",
             )
             .with_get(
@@ -11175,7 +11297,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -11208,7 +11330,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get_event_stream_delay(std::time::Duration::from_secs(30));
@@ -11240,7 +11362,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get_event_stream_delay(std::time::Duration::from_secs(8))
@@ -11277,7 +11399,7 @@ mod tests {
                 "<revisionlist><revision rev=\"1\" vrev=\"1\"><srcmd5>0123456789abcdef0123456789abcdef</srcmd5><time>1700000000</time></revision></revisionlist>",
             )
             .with_get(
-                "https://api.opensuse.org/public/source/testproject/testpkg",
+                "https://api.opensuse.org/source/testproject/testpkg",
                 "<directory><entry name=\"testpkg.spec\"/></directory>",
             )
             .with_get(
@@ -11660,19 +11782,17 @@ mod tests {
 
     #[test]
     fn build_log_fails_closed_without_credentials() {
+        // Without credentials the client refuses at construction,
+        // before any request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .build_log(
-                "testproject",
-                "foo",
-                "standard",
-                "x86_64",
-                &BuildLogQuery::default(),
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13039,13 +13159,17 @@ mod tests {
 
     #[test]
     fn buildinfo_fails_closed_without_credentials() {
+        // Without credentials the client refuses at construction,
+        // before any request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .buildinfo("testproject", "foo", "standard", "x86_64")
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -13070,11 +13194,17 @@ mod tests {
 
     #[test]
     fn buildconfig_fails_closed_without_credentials() {
+        // Without credentials the client refuses at construction,
+        // before any request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client.buildconfig("testproject", "standard").unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -14742,12 +14872,12 @@ mod tests {
     }
 
     #[test]
-    fn list_repositories_reads_the_public_meta() {
+    fn list_repositories_reads_the_authenticated_meta() {
         let http = FakeHttp::new().with_get(
-            "https://api.opensuse.org/public/source/testproject/_meta",
+            "https://api.opensuse.org/source/testproject/_meta",
             "<project name=\"testproject\"><repository name=\"standard\"><arch>x86_64</arch><arch>i586</arch><path project=\"openSUSE.org:openSUSE:Tumbleweed\" repository=\"standard\"/></repository></project>",
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let repos = client.list_repositories("testproject").unwrap();
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].name, "standard");
@@ -14755,12 +14885,12 @@ mod tests {
             repos[0].arch,
             vec!["x86_64".to_string(), "i586".to_string()]
         );
-        // The public read carries no credentials.
+        // The read carries credentials.
         assert_eq!(
             http.get_calls(),
             vec![(
-                "https://api.opensuse.org/public/source/testproject/_meta".to_string(),
-                false
+                "https://api.opensuse.org/source/testproject/_meta".to_string(),
+                true
             )]
         );
     }
@@ -14768,10 +14898,10 @@ mod tests {
     #[test]
     fn list_repositories_404_is_an_error_not_an_empty_list() {
         let http = FakeHttp::new().with_get_error(
-            "https://api.opensuse.org/public/source/nosuchproject/_meta",
+            "https://api.opensuse.org/source/nosuchproject/_meta",
             ErrorKind::NotFound,
         );
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = client.list_repositories("nosuchproject").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
     }
@@ -14779,7 +14909,7 @@ mod tests {
     #[test]
     fn list_repositories_rejects_an_invalid_name_without_http() {
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         assert!(client.list_repositories("bad/project").is_err());
         assert!(http.get_calls().is_empty());
     }
@@ -15023,14 +15153,17 @@ mod tests {
 
     #[test]
     fn add_repository_without_credentials_is_a_missing_credentials_error() {
+        // Without credentials the client refuses at construction,
+        // before any request.
         let http = FakeHttp::new();
-        let client = ObsClient::new(&http);
-        let err = client
-            .add_repository("test:factory", &new_repo(), false, &DryRun::new(false))
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
+        assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -15436,14 +15569,11 @@ mod tests {
             ErrorKind::InvalidInput
         );
         assert!(http.get_calls().is_empty());
-        let client = ObsClient::new(&http);
-        assert_eq!(
-            client
-                .remove_repository("test:factory", "standard", &dry_run)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::MissingCredentials
-        );
+        // Without credentials the client refuses at construction.
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.get_calls().is_empty());
         assert!(http.put_calls().is_empty());
     }
@@ -16033,19 +16163,17 @@ mod tests {
 
     #[test]
     fn wipe_binaries_without_credentials_fails_closed() {
-        let http = FakeHttp::new().with_post(
-            "https://api.opensuse.org/build/test:factory?cmd=wipe",
-            "<status code=\"ok\"/>",
-        );
-        let client = ObsClient::new(&http);
-        let options = WipeBinariesOptions {
-            all: true,
-            ..WipeBinariesOptions::default()
-        };
-        assert!(client
-            .wipe_binaries("test:factory", &options, &DryRun::new(false))
-            .is_err());
+        // Without credentials the client refuses at construction,
+        // before any request.
+        let http = FakeHttp::new();
+        let err = ObsClient::with_credentials(&http, crate::auth::Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(http.get_calls().is_empty());
         assert!(http.post_calls().is_empty());
+        assert!(http.put_calls().is_empty());
+        assert!(http.delete_calls().is_empty());
     }
 
     #[test]
@@ -16172,18 +16300,14 @@ mod tests {
 
     #[test]
     fn build_control_missing_credentials_is_an_error_without_http() {
+        // No unauthenticated client exists: the construction
+        // itself refuses with MissingCredentials before any
+        // backend is contacted.
         use crate::auth::Credentials;
         let http = FakeHttp::new();
-        let client = ObsClient::with_credentials(&http, Credentials::None).unwrap();
-        let err = client
-            .rebuild_package(
-                "test:factory",
-                "standard",
-                "x86_64",
-                "test-pkgA",
-                &DryRun::new(false),
-            )
-            .unwrap_err();
+        let err = ObsClient::with_credentials(&http, Credentials::None)
+            .err()
+            .expect("a credential-less client must refuse");
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
         assert!(http.post_calls().is_empty());
     }
