@@ -2271,7 +2271,9 @@ fn single_content_length(headers: &ureq::http::header::HeaderMap) -> Option<u64>
 /// in the same list would arrive as coded bytes, since ureq
 /// decodes content codings, not transfer codings. Only `chunked`
 /// is supported: any other token, or a value that cannot be read
-/// as text, refuses the response.
+/// as text, refuses the response. A repeated `chunked` token —
+/// in one field or across fields — refuses too: chunked may be
+/// applied only once, and the transport dechunks only once.
 fn chunked_transfer(headers: &ureq::http::header::HeaderMap) -> Result<bool, GeectlError> {
     let mut chunked = false;
     for value in headers.get_all("transfer-encoding").iter() {
@@ -2290,6 +2292,18 @@ fn chunked_transfer(headers: &ureq::http::header::HeaderMap) -> Result<bool, Gee
                 continue;
             }
             if token.eq_ignore_ascii_case("chunked") {
+                // `chunked` may be applied only once: a second
+                // token — in the same field or another one —
+                // means the body was chunked twice, and ureq
+                // dechunks only once, so the inner framing
+                // would arrive as file content. Refuse it
+                // before any bytes are returned.
+                if chunked {
+                    return Err(GeectlError::new(
+                        ErrorKind::ServerError,
+                        "response applies chunked Transfer-Encoding more than once; only a single chunked coding is supported",
+                    ));
+                }
                 chunked = true;
             } else {
                 return Err(GeectlError::new(
@@ -4848,6 +4862,80 @@ mod tests {
         );
         let (outcome, _) = ranged_read_raw(response, 8);
         assert_eq!(outcome.unwrap(), body);
+    }
+
+    #[test]
+    fn ranged_206_repeated_chunked_in_one_field_is_a_server_error() {
+        // `chunked` may be applied only once: a second token in
+        // the same field means the body was chunked twice, and
+        // ureq dechunks only once, so the inner framing would
+        // arrive as file content. The fixture declares identity,
+        // so only the repetition is under test.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "chunked, chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("more than once"),
+            "refusal names the repetition: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_repeated_chunked_across_fields_is_a_server_error() {
+        // The same repetition across two `Transfer-Encoding`
+        // fields: a second field can carry the coding the first
+        // one hides, so both fields are inspected.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "chunked"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("more than once"),
+            "refusal names the repetition: {err}"
+        );
+    }
+
+    #[test]
+    fn ranged_206_repeated_chunked_mixed_case_is_a_server_error() {
+        // Token matching is case-insensitive, so a differently
+        // cased second token is the same repetition.
+        let body = b"abcdefgh";
+        let response = raw_chunked_response(
+            "206 Partial Content",
+            &[
+                ("Content-Range", "bytes 0-7/8"),
+                ("Content-Encoding", "identity"),
+                ("Transfer-Encoding", "Chunked, CHUNKED"),
+            ],
+            body,
+        );
+        let (outcome, _) = ranged_read_raw(response, 8);
+        let err = outcome.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(
+            err.to_string().contains("more than once"),
+            "refusal names the repetition: {err}"
+        );
     }
 
     #[test]
