@@ -6756,34 +6756,36 @@ impl<'a> GiteaClient<'a> {
     /// only when the full 500 ms delay still fits inside the
     /// budget, and the deadline is re-checked on wake, so no read
     /// starts past the deadline. Either way the original
-    /// not-found is returned.
+    /// not-found is returned. The decision is the shared
+    /// [`crate::obs::client::admit_retry_delay`], read on the
+    /// client's retry clock, so the wake path is deterministic in
+    /// tests.
     fn wait_for_branch_target_project(
         &self,
         obs: &ObsClient,
         target: &str,
         budget: std::time::Duration,
     ) -> Result<(), GeectlError> {
-        let deadline = std::time::Instant::now() + budget;
+        let deadline = obs.retry_clock.now() + budget;
         let delay = std::time::Duration::from_millis(500);
         let mut probe = 0;
         loop {
             match obs.project_meta(target) {
                 Ok(_) => return Ok(()),
                 Err(err) if err.kind() == ErrorKind::NotFound => {
-                    // Retry admission: only sleep when the full
-                    // delay still fits inside the budget, so the
-                    // next read cannot start past the deadline, and
-                    // re-check the deadline on wake, so a delayed
-                    // wake cannot start one past it either. Either
-                    // refusal returns the original not-found.
-                    let fits = deadline
-                        .checked_duration_since(std::time::Instant::now())
-                        .is_some_and(|remaining| remaining > delay);
-                    if !fits {
-                        return Err(err);
-                    }
-                    std::thread::sleep(delay);
-                    if std::time::Instant::now() >= deadline {
+                    // Retry admission is the shared
+                    // [`crate::obs::client::admit_retry_delay`]
+                    // decision: only sleep when the full delay still
+                    // fits inside the budget, so the next read cannot
+                    // start past the deadline, and re-check the
+                    // deadline on wake, so a delayed wake cannot
+                    // start one past it either. Either refusal
+                    // returns the original not-found.
+                    if !crate::obs::client::admit_retry_delay(
+                        obs.retry_clock.as_ref(),
+                        deadline,
+                        delay,
+                    ) {
                         return Err(err);
                     }
                     probe += 1;
@@ -7900,6 +7902,7 @@ mod tests {
     use crate::http::Timeout;
     use crate::http::UreqClient;
     use crate::obs::test_support::basic_credentials;
+    use crate::obs::test_support::ControllableRetryClock;
     use crate::obs::test_support::FakeHttp;
     use crate::obs::test_support::RestoreVar;
     use crate::obs::test_support::GITEA_ENV_LOCK;
@@ -19892,6 +19895,81 @@ mod tests {
         assert_eq!(obs_http.get_calls().len(), 1);
     }
 
+    #[test]
+    fn branch_target_project_registration_wait_waking_past_deadline_returns_original_error_without_reissue(
+    ) {
+        // An admitted 500 ms delay that wakes at or past the deadline
+        // must keep the original not-found, send no second read, and
+        // emit no probe line: the probe is emitted only after the
+        // wake check passes. The controllable clock sleeps 500 ms
+        // plus a 1 ms overshoot, so the admitted delay wakes exactly
+        // at the 501 ms deadline — the shape the real clock reaches
+        // only via OS sleep overshoot. No real time passes.
+        let (debug, lines) = Debug::captured(true, false);
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+            ErrorKind::NotFound,
+        );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(
+            std::time::Duration::from_millis(1),
+        ));
+        let obs = ObsClient::with_credentials(&obs_http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client(&gitea_http)
+            .with_debug(debug)
+            .wait_for_branch_target_project(
+                &obs,
+                "home:fbui:test:descent3",
+                std::time::Duration::from_millis(501),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(obs_http.get_calls().len(), 1);
+        assert_eq!(clock.slept(), std::time::Duration::from_millis(500));
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn branch_target_project_registration_wait_waking_before_deadline_reissues_then_refuses() {
+        // The same admitted 500 ms delay with a clock that sleeps
+        // exactly 500 ms wakes strictly inside the 501 ms budget, so
+        // the retry emits the probe and re-reads — and the second
+        // not-found then refuses, because only 1 ms of budget is
+        // left. The pair pins both wake outcomes: past the deadline
+        // the original error returns with no second read, before it
+        // the retry re-reads once.
+        let (debug, lines) = Debug::captured(true, false);
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+            ErrorKind::NotFound,
+        );
+        let clock = std::sync::Arc::new(ControllableRetryClock::new(std::time::Duration::ZERO));
+        let obs = ObsClient::with_credentials(&obs_http, basic_credentials())
+            .unwrap()
+            .with_retry_clock(clock.clone());
+        let err = client(&gitea_http)
+            .with_debug(debug)
+            .wait_for_branch_target_project(
+                &obs,
+                "home:fbui:test:descent3",
+                std::time::Duration::from_millis(501),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(obs_http.get_calls().len(), 2);
+        assert_eq!(clock.slept(), std::time::Duration::from_millis(500));
+        let got: Vec<String> = lines.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            [
+                "retry: branch target project registration probe 1/501ms: still not found"
+                    .to_string()
+            ]
+        );
+    }
     #[test]
     fn branch_deletes_the_created_target_project_when_the_wait_times_out() {
         // The wait times out after the branch created the target
