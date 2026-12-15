@@ -11638,14 +11638,40 @@ mod tests {
         // commit as geectl. The system config is excluded from
         // this one spawn: geectl's spawns scrub ambient
         // `GIT_CONFIG_NOSYSTEM`, so the test pins it here to keep
-        // the assertion independent of `/etc/gitconfig`.
+        // the assertion independent of `/etc/gitconfig`. Empty
+        // HOME plus `GIT_CONFIG_NOSYSTEM=1` still leaves git's
+        // identity fallback: with only `user.name` configured,
+        // git takes the email from `EMAIL`, and with no name at
+        // all it falls back to the system account and hostname —
+        // so on a host where either supplies an identity, the
+        // plain commit succeeds (#1219). The test stages that
+        // shape — a local `user.name` and `EMAIL` in the
+        // environment — and pins `user.useConfigOnly=true` for
+        // this one spawn, so the refusal is deterministic: only
+        // configured identity counts, and none is configured.
+        // The name is set after the no-identity assertions above,
+        // so it is the test's staged shape, not something
+        // `write_record` wrote.
+        git(
+            &dir.path,
+            "config",
+            &["--local", "user.name", "Jane Packager"],
+            &[],
+        )
+        .unwrap();
         write_file(&dir.path, "foo.spec", "Name: foo\n");
         git_ok(&dir.path, &["add", "-A"]);
         assert!(git(
             &dir.path,
             "commit",
             &["-m", "plain user commit"],
-            &[("GIT_CONFIG_NOSYSTEM", "1")],
+            &[
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("EMAIL", "jane@example.com"),
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "user.useConfigOnly"),
+                ("GIT_CONFIG_VALUE_0", "true"),
+            ],
         )
         .is_err());
         // The synthesized commit still carries the synthetic
