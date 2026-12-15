@@ -20928,7 +20928,7 @@ fn update_invalid_rev_fails_fast_without_credentials() {
 #[test]
 fn update_continue_dry_run_plans_the_staged_files() {
     let dir = TempDir::new();
-    let (checkout, _base, _upstream) = stopped_rebase_checkout(&dir);
+    let (checkout, _base, upstream) = stopped_rebase_checkout(&dir);
     // Resolve the content but leave it unstaged: the plan stages it.
     std::fs::write(checkout.join("foo.spec"), "Name: resolved\n").unwrap();
     let out = geectl_isolated(&dir)
@@ -20972,6 +20972,19 @@ fn update_continue_dry_run_plans_the_staged_files() {
         "text: {text}"
     );
     assert!(text.contains("would stage foo.spec"), "text: {text}");
+
+    git_in(
+        &checkout,
+        &["config", "--local", "geectl.pending-base-rev", &upstream],
+    );
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .args(["--format", "text", "update", "--continue"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("would continue the stopped rebase and adopt the parked update target in home:alice/foo"), "{text}");
 }
 
 #[test]
@@ -21145,6 +21158,107 @@ fn update_abort_dry_run_plans_nothing_without_a_rebase() {
             .any(|line| line.contains("nothing to abort: no rebase is in progress")),
         "plan: {plan:?}"
     );
+    let trace = dir.0.join("abort-trace.json");
+    let out = geectl_isolated(&dir)
+        .current_dir(&checkout)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .args(["--format", "text", "update", "--abort"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("nothing to abort in home:alice/foo"),
+        "{text}"
+    );
+    assert!(
+        text.contains("nothing to abort: no rebase is in progress"),
+        "{text}"
+    );
+    // A second probe could see a different rebase than the one used by the plan.
+    let events = std::fs::read_to_string(trace).unwrap();
+    assert_eq!(events.matches("\"--absolute-git-dir\"").count(), 1);
+}
+
+#[test]
+fn update_continue_preview_stages_resolutions_after_rebase_quit() {
+    let dir = TempDir::new();
+    let (checkout, _, upstream) = stopped_rebase_checkout(&dir);
+    git_in(&checkout, &["rebase", "--quit"]);
+    std::fs::write(checkout.join("foo.spec"), "Name: resolved\n").unwrap();
+    for parked in [false, true] {
+        if parked {
+            git_in(
+                &checkout,
+                &["config", "--local", "geectl.pending-base-rev", &upstream],
+            );
+        }
+        let out = geectl_isolated(&dir)
+            .current_dir(&checkout)
+            .args(["--format", "text", "update", "--continue"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let action = if parked {
+            "would stage the resolved files and adopt the parked update target in home:alice/foo"
+        } else {
+            "would stage the resolved files in home:alice/foo"
+        };
+        assert!(text.contains(action), "{text}");
+        assert!(text.contains("would stage foo.spec"), "{text}");
+        assert!(!text.contains("would continue the rebase"), "{text}");
+    }
+}
+
+#[test]
+fn update_continue_preview_preserves_the_parked_target_across_output_modes() {
+    let dir = TempDir::new();
+    let checkout = git_submit_checkout(&dir);
+    let head = git_head(&checkout);
+    let key = "geectl.pending-base-rev";
+    git_in(&checkout, &["config", "--local", key, &head]);
+    for format in ["json", "text"] {
+        let preview = |debug: bool| {
+            let mut cmd = geectl_isolated(&dir);
+            cmd.current_dir(&checkout).args(["--format", format]);
+            if debug {
+                cmd.arg("--debug");
+            }
+            let out = cmd.args(["update", "--continue"]).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(git_out(&checkout, &["config", "--local", key]).trim(), head);
+            out
+        };
+        let plain = preview(false);
+        let debug = preview(true);
+        assert_ne!(debug.stderr, plain.stderr);
+        assert_eq!(debug.stdout, plain.stdout);
+        if format == "json" {
+            let result: serde_json::Value = serde_json::from_slice(&plain.stdout).unwrap();
+            assert_eq!(result["dry_run"], true);
+            assert!(result["plan"].as_array().unwrap().iter().any(|line| {
+                line.as_str()
+                    .unwrap()
+                    .contains("would adopt the parked update target")
+            }));
+        } else {
+            assert!(String::from_utf8_lossy(&plain.stdout)
+                .contains("dry-run: would adopt the parked update target in home:alice/foo"));
+        }
+    }
 }
 
 #[test]
