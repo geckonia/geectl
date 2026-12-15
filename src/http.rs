@@ -4750,8 +4750,14 @@ mod tests {
         let observations = Arc::new(Mutex::new(Vec::new()));
         let probe_slot = Arc::clone(&slot);
         let probe_observations = Arc::clone(&observations);
+        let responses = vec![first, second];
+        // Observe the retry: the probe fires once per connection,
+        // and the connection serving the last response is the
+        // retry, so the observed index follows the response list
+        // instead of a hardcoded connection number.
+        let retry_connection = responses.len() - 1;
         let probe: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |n: usize| {
-            if n == 1 {
+            if n == retry_connection {
                 let state = probe_slot
                     .lock()
                     .unwrap()
@@ -4760,8 +4766,7 @@ mod tests {
                 probe_observations.lock().unwrap().push(state);
             }
         });
-        let (port, count, shutdown, server) =
-            serve_attempt_responses(vec![first, second], Some(probe));
+        let (port, count, shutdown, server) = serve_attempt_responses(responses, Some(probe));
         let url = format!("http://127.0.0.1:{port}/pkg.spec");
         let client = UreqClient::new(Timeout::default()).unwrap();
         let outcome = client.get_bytes_with_headers_on_slot(
@@ -7932,16 +7937,18 @@ mod tests {
         AlwaysOk,
     }
 
-    /// A loopback server that answers `get_to_file` downloads with
-    /// `body`, failing attempts per `behavior`. Returns the port,
-    /// the request count, and the server thread. The server stays
-    /// up past the longest backoff gap (4 s) so a retrying client
-    /// still finds it on its last attempt. Each connection runs on
-    /// its own thread, so a stalled connection never blocks the
-    /// retry behind it.
-    fn serve_download(
-        body: Vec<u8>,
-        behavior: DownloadBehavior,
+    /// The shared accept loop for the loopback servers that answer
+    /// each connection on its own thread (`serve_download`,
+    /// `serve_attempt_responses`): binds, counts connections, and
+    /// stops on the shutdown flag (when given), the 8 s idle
+    /// backstop, or the 30 s deadline. `on_connection` runs on the
+    /// connection's own thread with its connection index, so a
+    /// stalled connection never blocks the retry behind it. A real
+    /// server answers connections concurrently; the test server
+    /// does the same.
+    fn serve_loopback(
+        shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        on_connection: impl Fn(std::net::TcpStream, u32) + Send + Sync + 'static,
     ) -> (
         u16,
         std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -7952,6 +7959,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count_clone = count.clone();
+        let on_connection = std::sync::Arc::new(on_connection);
         let handle = std::thread::spawn(move || {
             let mut last_request: Option<std::time::Instant> = None;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -7963,52 +7971,24 @@ mod tests {
                         // One thread per connection: a stalled
                         // connection holds its thread for the whole
                         // stall sleep, and the retry must not wait
-                        // behind it. A real server answers
-                        // connections concurrently; the test server
-                        // does the same.
-                        let body = body.clone();
+                        // behind it.
+                        let on_connection = std::sync::Arc::clone(&on_connection);
                         std::thread::spawn(move || {
-                            let mut stream = stream;
-                            use std::io::Write;
                             // On macOS/BSD, the accepted stream inherits the
                             // listener's non-blocking mode: without this
                             // the read below returns WouldBlock at once
                             // (and the read timeout is a no-op), so the
                             // server answers a request it never read.
                             let _ = stream.set_nonblocking(false);
-                            let _ =
-                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                            let _ = read_request(&mut stream);
-                            let fail = match behavior {
-                                DownloadBehavior::SeverOnce | DownloadBehavior::StallOnce => n == 0,
-                                DownloadBehavior::SeverAlways | DownloadBehavior::StallAlways => {
-                                    true
-                                }
-                                DownloadBehavior::AlwaysOk => false,
-                            };
-                            let headers = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(headers.as_bytes());
-                            if fail {
-                                let half = body.len() / 2;
-                                let _ = stream.write_all(&body[..half]);
-                                if matches!(
-                                    behavior,
-                                    DownloadBehavior::StallOnce | DownloadBehavior::StallAlways
-                                ) {
-                                    // Hold the socket open past the
-                                    // client's read timeout (1 s in the
-                                    // stall tests) before closing it.
-                                    std::thread::sleep(std::time::Duration::from_secs(3));
-                                }
-                            } else {
-                                let _ = stream.write_all(&body);
-                            }
+                            on_connection(stream, n);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if let Some(shutdown) = &shutdown {
+                            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
+                        }
                         if let Some(last) = last_request {
                             // Past the longest backoff gap (4 s) with
                             // margin: the client may still be
@@ -8027,6 +8007,53 @@ mod tests {
             }
         });
         (port, count, handle)
+    }
+
+    /// A loopback server that answers `get_to_file` downloads with
+    /// `body`, failing attempts per `behavior`. Returns the port,
+    /// the request count, and the server thread. The server stays
+    /// up past the longest backoff gap (4 s) so a retrying client
+    /// still finds it on its last attempt. Each connection runs on
+    /// its own thread, so a stalled connection never blocks the
+    /// retry behind it.
+    fn serve_download(
+        body: Vec<u8>,
+        behavior: DownloadBehavior,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicU32>,
+        std::thread::JoinHandle<()>,
+    ) {
+        serve_loopback(None, move |mut stream, n| {
+            use std::io::Write;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = read_request(&mut stream);
+            let fail = match behavior {
+                DownloadBehavior::SeverOnce | DownloadBehavior::StallOnce => n == 0,
+                DownloadBehavior::SeverAlways | DownloadBehavior::StallAlways => true,
+                DownloadBehavior::AlwaysOk => false,
+            };
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(headers.as_bytes());
+            if fail {
+                let half = body.len() / 2;
+                let _ = stream.write_all(&body[..half]);
+                if matches!(
+                    behavior,
+                    DownloadBehavior::StallOnce | DownloadBehavior::StallAlways
+                ) {
+                    // Hold the socket open past the
+                    // client's read timeout (1 s in the
+                    // stall tests) before closing it.
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+            } else {
+                let _ = stream.write_all(&body);
+            }
+        })
     }
 
     /// A loopback server that answers each connection with the
@@ -8053,59 +8080,20 @@ mod tests {
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::thread::JoinHandle<()>,
     ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
-        listener.set_nonblocking(true).expect("nonblocking");
-        let port = listener.local_addr().expect("local addr").port();
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let count_clone = count.clone();
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shutdown_clone = shutdown.clone();
-        let handle = std::thread::spawn(move || {
-            let mut last_request: Option<std::time::Instant> = None;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            loop {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let n = count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        last_request = Some(std::time::Instant::now());
-                        let response = responses
-                            .get(n as usize)
-                            .cloned()
-                            .unwrap_or_else(|| responses.last().cloned().unwrap_or_default());
-                        let probe = probe.clone();
-                        std::thread::spawn(move || {
-                            let mut stream = stream;
-                            use std::io::Write;
-                            let _ = stream.set_nonblocking(false);
-                            let _ =
-                                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-                            let _ = read_request(&mut stream);
-                            if let Some(probe) = probe {
-                                probe(n as usize);
-                            }
-                            let _ = stream.write_all(&response);
-                        });
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if shutdown_clone.load(std::sync::atomic::Ordering::SeqCst) {
-                            break;
-                        }
-                        if let Some(last) = last_request {
-                            // Past the longest backoff gap (4 s) with
-                            // margin: the client may still be
-                            // sleeping before its last attempt.
-                            if last.elapsed() > std::time::Duration::from_secs(8) {
-                                break;
-                            }
-                        }
-                        if std::time::Instant::now() > deadline {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
+        let (port, count, handle) = serve_loopback(Some(shutdown_clone), move |mut stream, n| {
+            use std::io::Write;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let response = responses
+                .get(n as usize)
+                .cloned()
+                .unwrap_or_else(|| responses.last().cloned().unwrap_or_default());
+            let _ = read_request(&mut stream);
+            if let Some(probe) = &probe {
+                probe(n as usize);
             }
+            let _ = stream.write_all(&response);
         });
         (port, count, shutdown, handle)
     }
