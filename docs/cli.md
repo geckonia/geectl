@@ -432,7 +432,7 @@ See the [PTF workflow](ptf-flow.md).
 
 The working-copy leaves operate on the checkout in the current
 directory: `checkout` writes `<dir>/<project>/<package>/` under the
-current directory (a `:` in a project or package name becomes `_` in
+current directory (a `:` in a project or package name becomes `%3A` in
 the directory name); without a package it writes one working copy
 per package in the project, multibuild flavors collapsing onto the
 base package. The rest open the checkout found there. `commit`
