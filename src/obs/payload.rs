@@ -4148,9 +4148,9 @@ impl<'a> SrFiling<'a> {
         // a dry-run plan must refuse a filing the live check would
         // refuse, so the Gitea merge preflight - which runs the
         // forward in dry-run - catches the refusal before the
-        // irreversible merge. The live call below stays the last
-        // gate before the filing POST, so a live filing refused
-        // elsewhere never pays for the spec reads. A dry-run
+        // irreversible merge. The live call below runs before the
+        // filing POST, after the earlier refusals, so a live filing
+        // refused elsewhere never pays for the spec reads. A dry-run
         // without credentials never reaches this call for a
         // Factory target: the target check above already fails
         // closed without them, live and dry-run alike - and a
@@ -4341,14 +4341,15 @@ impl<'a> SrFiling<'a> {
         // A version bump can introduce a new mandatory dep that is
         // not in Factory yet: refuse the filing until the dep lands
         // (or the filer names it allowed), so the submit never
-        // commits to an update Factory cannot install. The last
-        // gate before the filing POST, after every other refusal:
+        // commits to an update Factory cannot install. It runs
+        // before the filing POST, after the earlier refusals:
         // a filing refused elsewhere never pays for the spec reads.
         // Factory targets only — a filing elsewhere is never
         // refused for a dep correctly absent from Factory. The
         // dry-run path runs the same check before the dry-run
         // branch, so a dry-run plan refuses instead of printing
-        // "would file" - this live call stays the last gate.
+        // "would file" - the source-validator check follows this
+        // one before the POST.
         self.check_new_factory_dependencies(payload)?;
         self.check_source_validators(payload)?;
         let (id, filer) = self.obs.create_request(payload)?;
@@ -4916,9 +4917,8 @@ impl<'a> SrFiling<'a> {
     /// no target deps, so a first submission checks every hard dep.
     /// The check runs on the dry-run path too, before the plan
     /// prints - a dry-run plan refuses a filing the live check
-    /// would refuse - and live as the last gate before the
-    /// filing POST: see the call sites in
-    /// [`SrFiling::file_with_supersede`].
+    /// would refuse - and live before the filing POST: see the
+    /// call sites in [`SrFiling::file_with_supersede`].
     fn check_new_factory_dependencies(&self, payload: &SrPayload) -> Result<(), GeectlError> {
         if payload.target_project != FACTORY_PROJECT {
             self.debug.emit(&format!(
