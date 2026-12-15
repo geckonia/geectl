@@ -210,6 +210,25 @@ the call the agent makes unchanged:
 The operations are the same verbs with the same arguments for both backends, except `checkout-pr`, which is git-only: it clones a Gitea pull request's head branch and has no OBS-native form. `checkout` and `update` populate the base differently per backend (clone vs synthesized repository; fetch vs download), and `commit` dispatches on the backend kind. `status` and `diff` run the same local git operations against the base in both cases: the OBS source API serves the synced tree of a git-backed package exactly like an OBS-native one, so the same code path runs. The backend kind is recorded in the checkout at checkout time, for routing writes only.
 The layer operates on the checkout through git, via a small `Git` wrapper around the git binary (argv-only, no shell). The wrapper passes `-c commit.gpgsign=false -c core.autocrlf=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`, so the working copy holds the server bytes exactly on every platform. It scrubs `GIT_*` environment variables (directory, config, identity, and transport variables) before every spawn, so the user's environment leaves every call unaffected; a call carries only the `GIT_*` the layer sets itself (the token header, a temporary index). Mutating git calls add `--no-verify`; diff output adds `--no-ext-diff --no-color --no-textconv`; pathspecs are literal (`--literal-pathspecs`), so a file named like a glob is treated as a path. Clone, fetch, and push use a configurable network timeout (`GEectl_GIT_NETWORK_TIMEOUT_SECS`, seconds, default 300); local git operations use the fixed 300 s timeout.
 
+## Recovery decisions
+
+`resolve` and `update --continue` check unmerged files for conflict markers
+before staging. The `update --continue` preview derives the plan lines and
+the text summary from the same observation. A parked target can coexist
+with either a rebase or unmerged files.
+
+| Rebase | Unmerged files | Parked Git target | Continuation |
+| --- | --- | --- | --- |
+| Active | Any | Either | Stage resolved files if present, continue the rebase, adopt any parked target on success. |
+| Inactive | Present | Either | Stage resolved files and adopt any parked target. |
+| Inactive | None | Present | Adopt the parked target. A resolvable target outside HEAD's ancestry is refused on adoption. |
+| Inactive | None | Absent | Preview reports nothing to continue. Live `update --continue` refuses; `resolve` can still restore an autostash. |
+
+`update --abort` uses one rebase check for the plan and summary. Without
+an active rebase, preview reports nothing to abort and live execution
+refuses. A successful abort clears the
+pending base and scmsync URL and attempts to restore the autostash.
+
 ## Conflicts, DryRun, errors
 
 **Conflicts:** on `update`, local commits rebase onto the new base and git merges text changes. A real conflict stays in the tree as a merge conflict, `status` shows `C`, and the error names the files. The agent edits the file, then runs `update --continue`, which stages the resolved files (the git equivalent of marking resolved) and finishes the rebase; the agent owns the content. `update --abort` abandons the rebase instead and restores the pre-rebase tree. A file that still holds conflict markers fails `update --continue`. When the resolutions are already staged, `update --continue` continues the rebase directly. When the rebase already finished by hand, `update --continue` adopts the parked target instead. Unrelated unstaged edits are stashed around the rebase continue (git requires a clean worktree to continue) and restored afterwards, so they stay unstaged; when the continue fails with the stashed edits still in the stash, the error names it. `commit` requires a conflict-free tree.

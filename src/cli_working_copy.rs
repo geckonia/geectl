@@ -990,74 +990,49 @@ pub fn update(
 /// Continue a stopped rebase: stage the resolved files and finish
 /// the rebase, reported as an update.
 fn update_continue(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+    use working_copy::ResolutionPlan;
+
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let mut wc = open_working_copy(live, None)?;
-    match working_copy::update_continue(&mut wc, &dry_run)? {
-        Some(report) => Ok(update_result(&wc, Some(&report), false, None)),
-        None => {
-            let payload = json!({
-                "project": wc.project,
-                "package": wc.package,
-            });
-            // Four states, matching the plan: a rebase in
-            // progress continues; unmerged files with no rebase
-            // stage (the rebase already finished); a parked
-            // target with neither adopts; neither means nothing
-            // waits.
-            let result_line = if working_copy::rebase_in_progress(&wc)? {
-                if working_copy::pending_target_waiting(&wc)? {
-                    format!(
-                        "dry-run: would continue the stopped rebase and adopt the parked update target in {}/{}",
-                        wc.project, wc.package
-                    )
-                } else {
-                    format!(
-                        "dry-run: would continue the stopped rebase in {}/{}",
-                        wc.project, wc.package
-                    )
-                }
-            } else if working_copy::rebase_waiting(&wc)? {
-                // The continue also adopts a target parked by the
-                // stopped update, when one waits.
-                let parked = working_copy::pending_target_waiting(&wc)?;
-                if parked {
-                    format!(
-                        "dry-run: would stage the resolved files and adopt the parked update target in {}/{}",
-                        wc.project, wc.package
-                    )
-                } else {
-                    format!(
-                        "dry-run: would stage the resolved files in {}/{}",
-                        wc.project, wc.package
-                    )
-                }
-            } else if working_copy::pending_target_waiting(&wc)? {
-                format!(
-                    "dry-run: would adopt the parked update target in {}/{}",
-                    wc.project, wc.package
-                )
-            } else {
-                format!("nothing to continue in {}/{}", wc.project, wc.package)
-            };
-            Ok(mutation_result(
-                payload,
-                format!("project: {} package: {}", wc.project, wc.package),
-                result_line,
-                true,
-                plan_of(&dry_run),
-            ))
+    let Some(plan) = working_copy::plan_resolution(&wc, &dry_run)? else {
+        let report = working_copy::update_continue(&mut wc, &dry_run)?;
+        return Ok(update_result(&wc, report.as_ref(), false, None));
+    };
+    let action = match plan {
+        ResolutionPlan::Continue { adopt_target: true } => {
+            "dry-run: would continue the stopped rebase and adopt the parked update target"
         }
-    }
+        ResolutionPlan::Continue {
+            adopt_target: false,
+        } => "dry-run: would continue the stopped rebase",
+        ResolutionPlan::Stage { adopt_target: true } => {
+            "dry-run: would stage the resolved files and adopt the parked update target"
+        }
+        ResolutionPlan::Stage {
+            adopt_target: false,
+        } => "dry-run: would stage the resolved files",
+        ResolutionPlan::AdoptTarget => "dry-run: would adopt the parked update target",
+        ResolutionPlan::Nothing => "nothing to continue",
+    };
+    Ok(mutation_result(
+        json!({"project": wc.project, "package": wc.package}),
+        format!("project: {} package: {}", wc.project, wc.package),
+        format!("{action} in {}/{}", wc.project, wc.package),
+        true,
+        plan_of(&dry_run),
+    ))
 }
 
 /// Abandon a stopped rebase: drop the rebase state and restore
 /// the pre-rebase tree.
 fn update_abort(debug: &Debug, live: bool) -> Result<(Value, String), GeectlError> {
+    use working_copy::AbortOutcome;
+
     let dry_run = DryRun::new(!live).with_debug(debug.clone());
     let mut wc = open_working_copy(live, None)?;
     let header = format!("project: {} package: {}", wc.project, wc.package);
-    match working_copy::abort_rebase(&mut wc, &dry_run)? {
-        Some(()) => {
+    let action = match working_copy::abort_rebase_outcome(&mut wc, &dry_run)? {
+        AbortOutcome::Aborted => {
             let payload = json!({
                 "project": wc.project,
                 "package": wc.package,
@@ -1070,30 +1045,18 @@ fn update_abort(debug: &Debug, live: bool) -> Result<(Value, String), GeectlErro
                 wc.package,
                 wc.base.display()
             );
-            Ok(mutation_result(payload, header, result_line, false, None))
+            return Ok(mutation_result(payload, header, result_line, false, None));
         }
-        None => {
-            let payload = json!({
-                "project": wc.project,
-                "package": wc.package,
-            });
-            let result_line = if working_copy::rebase_in_progress(&wc)? {
-                format!(
-                    "dry-run: would abort the stopped rebase in {}/{}",
-                    wc.project, wc.package
-                )
-            } else {
-                format!("nothing to abort in {}/{}", wc.project, wc.package)
-            };
-            Ok(mutation_result(
-                payload,
-                header,
-                result_line,
-                true,
-                plan_of(&dry_run),
-            ))
-        }
-    }
+        AbortOutcome::WouldAbort => "dry-run: would abort the stopped rebase",
+        AbortOutcome::Nothing => "nothing to abort",
+    };
+    Ok(mutation_result(
+        json!({"project": wc.project, "package": wc.package}),
+        header,
+        format!("{action} in {}/{}", wc.project, wc.package),
+        true,
+        plan_of(&dry_run),
+    ))
 }
 
 /// The `update` result: the old and new base, the conflicts a
