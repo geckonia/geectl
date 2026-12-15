@@ -5492,15 +5492,33 @@ fn refresh_mtimes(wc: &mut WorkingCopy) -> Result<(), GeectlError> {
 /// same base, so they never disagree about the checkout.
 pub fn status(wc: &WorkingCopy) -> Result<Vec<StatusEntry>, GeectlError> {
     let base = wc.base_commit()?;
-    let cached = name_status(&wc.root, &["--cached", &base])?;
-    let worktree = name_status(&wc.root, &[])?;
-    let untracked = git(
-        &wc.root,
-        "ls-files",
-        &["--others", "--exclude-standard", "-z"],
-        &[],
-    )?;
-    let unmerged = unmerged_files(wc)?;
+    // Keep the two diffs that can refresh the index on the same thread.
+    let (cached, worktree, untracked, unmerged) = std::thread::scope(|scope| {
+        let read_worktree = || {
+            let changes = name_status(&wc.root, &[])?;
+            Ok::<_, GeectlError>((changes, unmerged_files(wc)))
+        };
+        let worker = std::thread::Builder::new().spawn_scoped(scope, read_worktree);
+        let cached = name_status(&wc.root, &["--cached", &base]);
+        let untracked = git(
+            &wc.root,
+            "ls-files",
+            &["--others", "--exclude-standard", "-z"],
+            &[],
+        );
+        let worktree = match worker {
+            Ok(handle) => handle.join().unwrap_or_else(|_| {
+                Err(GeectlError::new(
+                    ErrorKind::InternalError,
+                    "git status worker panicked",
+                ))
+            }),
+            Err(_) => read_worktree(),
+        };
+        let cached = cached?;
+        let (worktree, unmerged) = worktree?;
+        Ok::<_, GeectlError>((cached, worktree, untracked?, unmerged?))
+    })?;
     // One map for the merged `XY` pair per path (a linear
     // find per entry is O(n^2) on a large checkout), one set
     // for the entries already reported.
@@ -17369,6 +17387,7 @@ mod tests {
         write_file(&dir.path, "a.txt", "changed\n");
         git_ok(&dir.path, &["add", "a.txt"]);
         git_ok(&dir.path, &["commit", "--quiet", "-m", "local change"]);
+        write_file(&dir.path, "b.txt", "unstaged\n");
         write_file(&dir.path, "u.txt", "untracked\n");
         let mut found: Vec<(String, StatusCode)> = status(&wc)
             .unwrap()
@@ -17380,6 +17399,7 @@ mod tests {
             found,
             vec![
                 ("a.txt".to_string(), StatusCode::Modified),
+                ("b.txt".to_string(), StatusCode::Modified),
                 ("u.txt".to_string(), StatusCode::Unknown),
             ]
         );
