@@ -478,8 +478,10 @@ pub(crate) fn git_config_get(dir: &Path, key: &str) -> Result<Option<String>, Ge
 
 /// Read several `geectl.*` config keys in one `git config` call:
 /// one entry per requested key, in order, `None` for a missing
-/// key. The read goes through the shared record reader, so the
-/// three provenance keys cost one invocation, not three.
+/// key — when at least one key matches; see the shared record
+/// reader for the empty-repo trace case. The read goes through
+/// the shared record reader, so the three provenance keys cost
+/// one invocation, not three.
 pub(crate) fn git_config_get_many<const N: usize>(
     dir: &Path,
     keys: [&str; N],
