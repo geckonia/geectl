@@ -71,6 +71,20 @@ impl RetryClock for SystemRetryClock {
         std::thread::sleep(duration)
     }
 }
+
+/// The one shared production retry clock: SystemRetryClock
+/// holds no state, so every client borrows this single allocation
+/// instead of allocating one per client. Tests inject their own
+/// clock through the test-only with_retry_clock setter.
+static SYSTEM_RETRY_CLOCK: OnceLock<Arc<dyn RetryClock>> = OnceLock::new();
+
+/// The shared production retry clock.
+fn system_retry_clock() -> Arc<dyn RetryClock> {
+    SYSTEM_RETRY_CLOCK
+        .get_or_init(|| Arc::new(SystemRetryClock))
+        .clone()
+}
+
 /// The shared deadline-bounded retry decision, used by every retry
 /// that admits a fixed delay against a budget: admit the delay only
 /// when it fits strictly inside the remaining budget, sleep on the
@@ -111,7 +125,7 @@ impl<'a> ObsClient<'a> {
                     base: OBS_API_BASE.to_string(),
                     credentials,
                     debug: Debug::disabled(),
-                    retry_clock: std::sync::Arc::new(SystemRetryClock),
+                    retry_clock: system_retry_clock(),
                     devel_packages_memo: OnceLock::new(),
                 })
             }
@@ -154,7 +168,7 @@ impl<'a> ObsClient<'a> {
                     base,
                     credentials,
                     debug: Debug::disabled(),
-                    retry_clock: std::sync::Arc::new(SystemRetryClock),
+                    retry_clock: system_retry_clock(),
                     devel_packages_memo: OnceLock::new(),
                 })
             }
@@ -352,5 +366,21 @@ mod tests {
         let url = client.search_url("foo").unwrap();
         assert!(url.starts_with("https://api.opensuse.org/search/request?match="));
         assert!(!url.contains("/evil"));
+    }
+
+    #[test]
+    fn both_constructors_share_the_system_retry_clock() {
+        // The system clock holds no state, so both constructors
+        // borrow the one shared allocation instead of allocating
+        // a clock per client.
+        let http = FakeHttp::new();
+        let a = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let b = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            basic_credentials(),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&a.retry_clock, &b.retry_clock));
     }
 }
