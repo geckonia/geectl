@@ -129,9 +129,11 @@ flags pin the author and committer keys as well as `user.*`: git resolves an aut
 `committer.*` re-author the commit. A plain `git commit` in a fresh checkout has no identity to
 inherit from the checkout: the checkout's config names no author. Git still consults the wider
 configuration — `author.*`, `committer.*` and `user.*` at any scope, plus the `GIT_AUTHOR_*` and
-`GIT_COMMITTER_*` environment — so the commit fails loudly only when none of those supplies a complete
-author and committer; when they do, the commit succeeds under that inferred identity. The push authenticates with the configured Gitea
-token, scoped to the Gitea instance the same way as the clone.
+`GIT_COMMITTER_*` environment — and, when none of those supplies an identity, it falls back to the
+`EMAIL` environment variable or the system account and hostname. So the commit fails loudly only
+when no source at all supplies a complete author and committer; when any does, the commit succeeds
+under that inferred identity. The push authenticates with the configured Gitea token, scoped to the
+Gitea instance the same way as the clone.
 Before the push, `commit` runs the pre-push sanity checks (see "Pre-push sanity checks"): a failed check blocks the push.
 
 ## Services before commit
