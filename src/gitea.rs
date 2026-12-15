@@ -6751,7 +6751,12 @@ impl<'a> GiteaClient<'a> {
     /// fails loudly once the budget runs out instead of hanging.
     /// The budget is a parameter so tests can pass a zero budget
     /// for the never-registers case instead of waiting out the
-    /// 30 s the branch passes.
+    /// 30 s the branch passes. The budget governs retry admission,
+    /// not cancellation of an in-flight read: a retry is admitted
+    /// only when the full 500 ms delay still fits inside the
+    /// budget, and the deadline is re-checked on wake, so no read
+    /// starts past the deadline. Either way the original
+    /// not-found is returned.
     fn wait_for_branch_target_project(
         &self,
         obs: &ObsClient,
@@ -6759,20 +6764,33 @@ impl<'a> GiteaClient<'a> {
         budget: std::time::Duration,
     ) -> Result<(), GeectlError> {
         let deadline = std::time::Instant::now() + budget;
+        let delay = std::time::Duration::from_millis(500);
         let mut probe = 0;
         loop {
             match obs.project_meta(target) {
                 Ok(_) => return Ok(()),
-                Err(err)
-                    if err.kind() == ErrorKind::NotFound
-                        && std::time::Instant::now() < deadline =>
-                {
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // Retry admission: only sleep when the full
+                    // delay still fits inside the budget, so the
+                    // next read cannot start past the deadline, and
+                    // re-check the deadline on wake, so a delayed
+                    // wake cannot start one past it either. Either
+                    // refusal returns the original not-found.
+                    let fits = deadline
+                        .checked_duration_since(std::time::Instant::now())
+                        .is_some_and(|remaining| remaining > delay);
+                    if !fits {
+                        return Err(err);
+                    }
+                    std::thread::sleep(delay);
+                    if std::time::Instant::now() >= deadline {
+                        return Err(err);
+                    }
                     probe += 1;
                     self.debug.emit(&format!(
                         "retry: branch target project registration probe {probe}/{}: still not found",
                         ObsClient::format_budget(budget)
                     ));
-                    std::thread::sleep(std::time::Duration::from_millis(500));
                 }
                 Err(err) => return Err(err),
             }
@@ -19848,6 +19866,30 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn branch_target_project_registration_wait_refuses_a_retry_when_the_budget_cannot_fit_the_delay(
+    ) {
+        // The same admission rule as the package-create retry: with
+        // a 400 ms budget the full 500 ms delay never fits inside
+        // it, so no retry is admitted and the helper returns the
+        // original not-found after one read instead of sleeping
+        // and starting the next read past the deadline.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new().with_get_error(
+            "https://api.opensuse.org/source/home:fbui:test:descent3/_meta",
+            ErrorKind::NotFound,
+        );
+        let err = client(&gitea_http)
+            .wait_for_branch_target_project(
+                &obs_client(&obs_http),
+                "home:fbui:test:descent3",
+                std::time::Duration::from_millis(400),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(obs_http.get_calls().len(), 1);
     }
 
     #[test]
