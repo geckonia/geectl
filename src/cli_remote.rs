@@ -126,7 +126,7 @@ use crate::plan::{
 use crate::table::{render_table, with_header};
 use crate::url::normalize_authority;
 use crate::working_copy::{
-    check_file_names, download_verified, ensure_commit_identity, token_env, GiteaAuth,
+    check_file_names, commit_identity, download_verified, git_with_identity, token_env, GiteaAuth,
 };
 use crate::xml::xml_attr_blank;
 use crate::xml::xml_content_blank;
@@ -6659,10 +6659,11 @@ fn convert_to_gitea_push_and_wire(
     }
     let scmsync_url = convert_scmsync_url(clone_url, scmsync_base, branch)?;
     // Build the git repo and push the source. The commit uses the
-    // configured identity, or the synthesized pair written into
-    // the repo-local config when no identity is configured
-    // anywhere. The token goes into the push's environment as a
-    // scoped header, never into argv.
+    // configured identity, or the synthesized pair when no
+    // identity is configured anywhere — passed per-invocation,
+    // never written into the fresh repo's config. The token goes
+    // into the push's environment as a scoped header, never into
+    // argv.
     let git =
         |subcommand: &str, args: &[&str], env: &[(&str, &str)]| -> Result<String, GeectlError> {
             let output = run_git(root, subcommand, args, env)?;
@@ -6681,8 +6682,13 @@ fn convert_to_gitea_push_and_wire(
     // `-f`: a shipped `.gitignore` matching the package's own
     // source would otherwise silently drop files from the push.
     git("add", &["-A", "-f"], &[])?;
-    ensure_commit_identity(root)?;
-    git(
+    // The commit carries the resolved identity for this one
+    // invocation only: nothing is written into the fresh repo's
+    // config, so no later commit there inherits it.
+    let identity = commit_identity(root)?;
+    git_with_identity(
+        root,
+        &identity,
         "commit",
         &["-m", &format!("Convert {project}/{package} to git-backed")],
         &[],
