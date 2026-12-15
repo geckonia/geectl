@@ -5093,10 +5093,9 @@ impl<'a> ObsClient<'a> {
     /// followed by read-back confirming the target state returns
     /// success without another POST, and an inconclusive
     /// read-back can lead to another POST only if the budget
-    /// check passes. The budget is checked after the read-back
-    /// and before the 500 ms retry delay, so the next POST can
-    /// land after the deadline: with a 400 ms budget the helper
-    /// posts twice, the second POST past the deadline. The check is
+    /// check passes. The 500 ms delay must fit strictly inside the
+    /// remaining budget, and the deadline is checked again on wake.
+    /// In-flight requests and read-back can finish later. Confirmation is
     /// end-state-based, not attribution-based: it proves the request
     /// is in the target state, not that this call's POST put it
     /// there — if another actor moved it first, this call's comment
@@ -5151,7 +5150,7 @@ impl<'a> ObsClient<'a> {
                     // point on the debug channel, and the probe that
                     // carries it reports its number against the
                     // retry budget.
-                    match self.show_request(&id.to_string()) {
+                    let decision = match self.show_request(&id.to_string()) {
                         Ok(request) if request.state.name == state => {
                             self.debug.emit(&format!(
                                 "decision: request {id} already in target state {}; not re-issuing",
@@ -5166,11 +5165,11 @@ impl<'a> ObsClient<'a> {
                                 Self::format_budget(budget),
                                 request.state.name.as_str()
                             ));
-                            self.debug.emit(&format!(
+                            format!(
                                 "decision: request {id} still {}, re-issuing {}",
                                 request.state.name.as_str(),
                                 state.as_str()
-                            ));
+                            )
                         }
                         Err(read_err) => {
                             // Both legs failed with a network error,
@@ -5209,16 +5208,21 @@ impl<'a> ObsClient<'a> {
                                 "retry: change_state request {id} probe {probe}/{}: state unknown",
                                 Self::format_budget(budget)
                             ));
-                            self.debug.emit(&format!(
+                            format!(
                                 "decision: request {id} state unknown, re-issuing {}",
                                 state.as_str()
-                            ));
+                            )
                         }
+                    };
+                    let delay = std::time::Duration::from_millis(500);
+                    if deadline.saturating_duration_since(std::time::Instant::now()) <= delay {
+                        return Err(err);
                     }
+                    std::thread::sleep(delay);
                     if std::time::Instant::now() >= deadline {
                         return Err(err);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    self.debug.emit(&decision);
                 }
                 Err(err) => return Err(err),
             }
@@ -5286,11 +5290,9 @@ impl<'a> ObsClient<'a> {
     ///   timeout followed by read-back confirming the target state
     ///   returns success without another POST, and an inconclusive
     ///   read-back can lead to another POST only if the budget
-    ///   check passes. The budget is checked after the read-back
-    ///   and before the 500 ms retry delay, so the next POST can
-    ///   land after the deadline. A
-    ///   request that never changes state still fails loudly once
-    ///   the budget runs out.
+    ///   check passes before and after the 500 ms retry delay.
+    ///   No retry is admitted at or after the deadline. The budget
+    ///   does not interrupt an in-flight POST or its read-back.
     ///   Only transient
     ///   failures retry — anything else fails fast, except a
     ///   well-formed id that does not exist, which 404s and retries
@@ -12376,23 +12378,11 @@ description</description>
     }
 
     #[test]
-    fn change_state_persistent_server_error_surfaces_after_the_budget() {
-        // A request that never changes state still fails loudly
-        // once the budget runs out: with a 400 ms budget the helper
-        // tries twice (the first failure, one 500 ms sleep, the
-        // second failure past the deadline) and returns the server
-        // error instead of hanging. The production budget is 60 s,
-        // passed by change_state; the helper takes the budget so
-        // this test does not have to wait it out. The state check
-        // between attempts has no canned read, so it treats the
-        // state as unknown and keeps retrying.
+    fn change_state_refuses_retry_when_delay_exceeds_remaining_budget() {
+        // The read-back still runs, but a 500 ms retry cannot fit in 400 ms.
         let http = FakeHttp::new().with_post_error_sequence(
             "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
-            &[
-                ErrorKind::ServerError,
-                ErrorKind::ServerError,
-                ErrorKind::ServerError,
-            ],
+            &[ErrorKind::ServerError, ErrorKind::ServerError],
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let err = obs
@@ -12405,7 +12395,8 @@ description</description>
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(http.post_calls().len(), 1);
+        assert_eq!(http.get_calls().len(), 1);
     }
 
     #[test]
@@ -12441,31 +12432,31 @@ description</description>
 
     #[test]
     fn change_state_server_error_with_unreachable_read_keeps_retrying() {
-        // The narrow pair matters: the request may already be in
-        // the target state, so an unreachable read-back does not
-        // fail fast — the retry keeps going until the budget runs
-        // out, and returns the server error.
+        // Only a network error on both legs stops recovery immediately.
         let http = FakeHttp::new()
             .with_post_error_sequence(
                 "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
-                &[ErrorKind::ServerError, ErrorKind::ServerError],
+                &[ErrorKind::ServerError],
+            )
+            .with_post(
+                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
+                "<status code=\"ok\" />",
             )
             .with_get_error(
                 "https://api.opensuse.org/request/42?withhistory=1",
                 ErrorKind::NetworkError,
             );
         let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = obs
-            .post_changestate_with_retry(
-                "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
-                "looks good",
-                42,
-                RequestState::Accepted,
-                std::time::Duration::from_millis(400),
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ServerError);
+        obs.change_state(
+            "42",
+            RequestState::Accepted,
+            "looks good",
+            false,
+            &DryRun::new(false),
+        )
+        .expect("a server error and unreachable read-back permit a retry");
         assert_eq!(http.post_calls().len(), 2);
+        assert_eq!(http.get_calls().len(), 1);
     }
 
     #[test]
@@ -14122,19 +14113,11 @@ description</description>
     }
 
     #[test]
-    fn debug_change_state_unknown_state_reports_probe_and_decision() {
-        // No canned read for the state check, so every probe reads
-        // the state as unknown and keeps retrying: with a 1500 ms
-        // budget the helper tries four times (three 500 ms sleeps).
+    fn debug_change_state_unknown_state_does_not_announce_an_expired_retry() {
         let (debug, lines) = Debug::captured(true, false);
         let http = FakeHttp::new().with_post_error_sequence(
             "https://api.opensuse.org/request/42?cmd=changestate&newstate=accepted",
-            &[
-                ErrorKind::ServerError,
-                ErrorKind::ServerError,
-                ErrorKind::ServerError,
-                ErrorKind::ServerError,
-            ],
+            &[ErrorKind::ServerError],
         );
         let obs = ObsClient::with_credentials(&http, basic_credentials())
             .unwrap()
@@ -14145,24 +14128,15 @@ description</description>
                 "looks good",
                 42,
                 RequestState::Accepted,
-                std::time::Duration::from_millis(1500),
+                std::time::Duration::from_millis(500),
             )
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
-        assert_eq!(http.post_calls().len(), 4);
+        assert_eq!(http.post_calls().len(), 1);
         let got: Vec<String> = lines.lock().unwrap().clone();
         assert_eq!(
             got,
-            [
-                "retry: change_state request 42 probe 1/1500ms: state unknown".to_string(),
-                "decision: request 42 state unknown, re-issuing accepted".to_string(),
-                "retry: change_state request 42 probe 2/1500ms: state unknown".to_string(),
-                "decision: request 42 state unknown, re-issuing accepted".to_string(),
-                "retry: change_state request 42 probe 3/1500ms: state unknown".to_string(),
-                "decision: request 42 state unknown, re-issuing accepted".to_string(),
-                "retry: change_state request 42 probe 4/1500ms: state unknown".to_string(),
-                "decision: request 42 state unknown, re-issuing accepted".to_string(),
-            ]
+            ["retry: change_state request 42 probe 1/500ms: state unknown"]
         );
     }
 
