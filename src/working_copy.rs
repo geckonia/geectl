@@ -653,6 +653,16 @@ fn refuse_normalized_scope_escape(operation: &str) -> GeectlError {
     )
 }
 
+/// The position of the `[` that opens a bracketed IPv6 host, if
+/// any: only a `[` before the first `:` — at the start of the host
+/// after optional userinfo — counts. A `[` after the first `:` is
+/// in the repository path or command (`git@host:repo[1].git`,
+/// `host::cmd[1]`) and is never an authority bracket: reading it
+/// as one would treat the path as the host and skip the real one.
+fn host_bracket_at(url: &str) -> Option<usize> {
+    url.find('[').filter(|&at| !url[..at].contains(':'))
+}
+
 /// The host of an scp-like `[user@]host:path` remote, or `None`
 /// when the URL is not scp-shaped. Only the host shape decides —
 /// the path may be relative, absolute, or empty: git invokes SSH
@@ -674,12 +684,14 @@ fn refuse_normalized_scope_escape(operation: &str) -> GeectlError {
 /// are scp-like. A bracketed host
 /// (`git@[::1]:owner/repo`) keeps its colons inside the brackets;
 /// the user part, when present, is dropped — the host is what the
-/// instance check needs.
+/// instance check needs. A `[` after the first `:` is in the
+/// repository path (`git@host:repo[1].git`) and is never a host
+/// bracket — see `host_bracket_at`.
 fn scp_like_host(url: &str) -> Option<&str> {
     if url.contains("://") {
         return None;
     }
-    if let Some(bracket_at) = url.find('[') {
+    if let Some(bracket_at) = host_bracket_at(url) {
         let after_bracket = &url[bracket_at..];
         let end = after_bracket.find(']')?;
         let host = &after_bracket[1..end];
@@ -2074,9 +2086,11 @@ fn configured_remote_url(wc: &WorkingCopy, remote: &str) -> Result<Option<String
 /// `ext::` outright) — it is a remote transport, never a local
 /// path. A `::` with a user@ (`git@host::cmd`) or a bracketed
 /// host (`[::1]::cmd`) is scp-like SSH instead, and a `::` inside
-/// a local path (`/tmp/foo::bar`) is just a path.
+/// a local path (`/tmp/foo::bar`) is just a path. A `[` in the
+/// command (`host::cmd[1]`) is data, not a host bracket — see
+/// `host_bracket_at`.
 fn is_bare_double_colon_transport(url: &str) -> bool {
-    if url.contains("://") || url.contains('[') {
+    if url.contains("://") || host_bracket_at(url).is_some() {
         return false;
     }
     match url.split_once(':') {
@@ -23935,6 +23949,35 @@ mod tests {
             ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Push).unwrap(),
             Some(key)
         );
+        // A `[` in the repository path is path data, not an
+        // authority bracket: a foreign second push URL whose
+        // path carries `repo[1].git` still withholds the key,
+        // in either order — and a matching host with the same
+        // path spelling still applies it.
+        set_pushurls(&[
+            "ssh://git@forge.example/alice/foo.git",
+            "git@other.example:repo[1].git",
+        ]);
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Push).unwrap(),
+            None
+        );
+        set_pushurls(&[
+            "git@other.example:repo[1].git",
+            "ssh://git@forge.example/alice/foo.git",
+        ]);
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Push).unwrap(),
+            None
+        );
+        set_pushurls(&[
+            "ssh://git@forge.example/alice/foo.git",
+            "git@forge.example:repo[1].git",
+        ]);
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Push).unwrap(),
+            Some(key)
+        );
         let _ = origin;
     }
 
@@ -36628,6 +36671,21 @@ mod tests {
         );
         assert_eq!(split_scp_like("[::1]::cmd"), Some(("::1", ":cmd")));
         assert_eq!(split_scp_like("code.opensuse.org::cmd"), None);
+        // A `[` in the repository path is path data, not an
+        // authority bracket: the host is read before the first
+        // `:`, so `repo[1].git` parses with its plain host.
+        assert_eq!(
+            split_scp_like("git@code.opensuse.org:repo[1].git"),
+            Some(("code.opensuse.org", "repo[1].git"))
+        );
+        assert_eq!(
+            split_scp_like("git@code.opensuse.org:[1].git"),
+            Some(("code.opensuse.org", "[1].git"))
+        );
+        assert_eq!(
+            split_scp_like("code.opensuse.org:owner/repo[1]"),
+            Some(("code.opensuse.org", "owner/repo[1]"))
+        );
         // A user@ before a single-letter host is not a drive:
         // the drive test applies to the whole prefix before
         // the colon.
@@ -36655,6 +36713,8 @@ mod tests {
             "git@code.opensuse.org::cmd",
             "git@[::1]::cmd",
             "[::1]::cmd",
+            "git@code.opensuse.org:repo[1].git",
+            "git@code.opensuse.org:[1].git",
         ] {
             assert!(is_ssh_remote_url(url), "{url} is SSH");
         }
@@ -36691,6 +36751,7 @@ mod tests {
             "host::cmd",
             "ext::ssh -o BatchMode=yes",
             "127.0.0.1::/bin/true",
+            "host::cmd[1]",
         ] {
             assert!(
                 is_bare_double_colon_transport(url),
@@ -36705,6 +36766,7 @@ mod tests {
             "foo/bar::cmd",
             "ssh://host/repo",
             "git@host:owner/repo",
+            "git@host:repo[1].git",
         ] {
             assert!(!is_bare_double_colon_transport(url), "{url} is not one");
         }
