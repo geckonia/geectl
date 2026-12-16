@@ -196,6 +196,12 @@ pub(crate) struct FakeHttp {
     patch_calls: Mutex<Vec<(String, String, bool)>>,
     mutation_calls: Mutex<Vec<(String, String)>>,
     put_calls: Mutex<Vec<(String, String, bool)>>,
+    /// Hooks run after recording each byte PUT of a URL, before
+    /// answering it: a test can mutate the fixture mid-exchange
+    /// — restage a file between two staged PUTs, for instance —
+    /// so the test can tell a snapshot read from a live read. A
+    /// hook must not call back into the fake.
+    put_hooks: Mutex<HashMap<String, std::sync::Arc<dyn Fn() + Send + Sync>>>,
     put_bytes: Mutex<HashMap<String, String>>,
     put_bytes_calls: Mutex<Vec<(String, Vec<u8>, bool)>>,
 }
@@ -254,6 +260,7 @@ impl FakeHttp {
             patch_calls: Mutex::new(Vec::new()),
             mutation_calls: Mutex::new(Vec::new()),
             put_calls: Mutex::new(Vec::new()),
+            put_hooks: Mutex::new(HashMap::new()),
             put_bytes: Mutex::new(HashMap::new()),
             put_bytes_calls: Mutex::new(Vec::new()),
         }
@@ -699,6 +706,21 @@ impl FakeHttp {
             .unwrap()
             .insert(url.to_string(), body.to_string());
         self
+    }
+
+    /// Run `hook` after recording each byte PUT of `url`, before
+    /// answering it. The hook mutates the fixture mid-exchange —
+    /// a restage between two staged PUTs, for instance — so the
+    /// test can tell a snapshot read from a live read at the PUT.
+    /// The hook runs on the calling thread with no fake lock held;
+    /// it must not call back into the fake. Registration takes
+    /// `&self` so a test can register after the checkout exists,
+    /// when the fixture path is known.
+    pub(crate) fn add_put_hook(&self, url: &str, hook: Box<dyn Fn() + Send + Sync>) {
+        self.put_hooks
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), std::sync::Arc::from(hook));
     }
 
     pub(crate) fn with_put_error_sequence(self, url: &str, kinds: &[ErrorKind]) -> Self {
@@ -1561,6 +1583,13 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push((url.to_string(), body.to_vec(), authed));
+        // A registered hook mutates the fixture mid-exchange; it
+        // runs with no fake lock held (the Arc is cloned out
+        // first), so it cannot deadlock on the fake's mutexes.
+        let hook = self.put_hooks.lock().unwrap().get(url).cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
         // A byte PUT is a PUT: the same canned error sequence
         // applies as for a text PUT.
         if let Some(kind) = self

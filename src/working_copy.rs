@@ -18889,6 +18889,100 @@ mod tests {
         let _ = dir;
     }
 
+    #[test]
+    fn commit_obs_initial_put_sends_the_snapshot_bytes_for_a_restaged_file() {
+        // #1235: the initial staged PUTs send the snapshot's bytes,
+        // never the live index. The validate answer lists two files
+        // missing, so the commit stages both — and a restage lands
+        // mid-commit: the fake restages bar.spec at different bytes
+        // while the first PUT is served, after the pre-send check
+        // passed. The second PUT must still carry the captured
+        // "Name: qux\n": a live read would send the restaged
+        // "Name: baz\n". The next pre-send check then refuses the
+        // moved index, as designed, so the commit ends in
+        // CommitInputsChanged after the second PUT proved the
+        // snapshot read. The SHA-256 read has no such hook point:
+        // it runs before the first PUT, straight after the
+        // pre-send check, so no fake call can restage between the
+        // check and the read — the helper itself is pinned by
+        // `snapshot_content_reads_the_captured_blob_after_a_restage`.
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let missing = "<directory error=\"missing\" name=\"foo\"><entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" name=\"foo.spec\" /><entry md5=\"624e25637f02237aa44090b0297387d9\" name=\"bar.spec\" /></directory>";
+        let http = checkout_http()
+            .with_post(validate_url, missing)
+            .with_put_bytes(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+                "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
+            )
+            .with_put_bytes(
+                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=repository",
+                "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        write_file(&wc.root, "bar.spec", "Name: qux\n");
+        add(&wc, &["bar.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        // The restage lands mid-commit: the hook runs while the
+        // first PUT is served — after the pre-send check passed,
+        // before the second file is read. A raw `git add` stages
+        // it, as the production `add` would; the hook cannot
+        // borrow the working copy.
+        let root = wc.root.clone();
+        http.add_put_hook(
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+            Box::new(move || {
+                write_file(&root, "bar.spec", "Name: baz\n");
+                git_ok(&root, &["add", "bar.spec"]);
+            }),
+        );
+        let err = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            true,
+            false,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
+        let message = err.to_string();
+        assert!(message.contains("bar.spec"), "{message}");
+        // Both PUTs carried the captured bytes, not the restaged
+        // live ones — and no final pass went out: the next
+        // pre-send check refused first.
+        let puts = http.put_bytes_calls();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
+        );
+        assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
+        assert_eq!(
+            puts[1].0,
+            "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=repository"
+        );
+        assert_eq!(puts[1].1, b"Name: qux\n".to_vec());
+        assert_eq!(http.post_calls().len(), 1);
+        // Setup check: the live read really sees the restage — the
+        // second PUT's bytes came from the snapshot, not from here.
+        assert_eq!(
+            String::from_utf8(index_content(&wc, "bar.spec").unwrap()).unwrap(),
+            "Name: baz\n"
+        );
+        let _ = dir;
+    }
+
     /// A valid staged `.changes` entry: 67-dash separators,
     /// descending headers, a substantive newest body.
     fn valid_changes() -> String {
