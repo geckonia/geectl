@@ -44,9 +44,17 @@
 #   cross-instance live test needs both stacks up. The second stack
 #   gets its own OBS checkout: the two backends mount the checkout,
 #   and sharing one between two running backends is unproven.)
+#   PROVISION_LOCK_TIMEOUT_SECONDS=30 bash tests/live/provision.sh
+#   (how long to wait when another provision.sh run is already
+#   working on the same checkout; default 1800)
 #
 # Exit code is non-zero if any step fails. The instance is left running
-# on failure for inspection; `tests/live/teardown.sh` removes it.
+# on failure for inspection; `tests/live/teardown.sh` removes it. A
+# retry after a failure refuses to clean the checkout while the
+# left-running containers still mount it — tear down first.
+# Two runs on the same checkout are serialized by a lock (see
+# PROVISION_LOCK_TIMEOUT_SECONDS below): the second waits for the
+# first instead of racing its clone and cleanup.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -63,6 +71,16 @@ case "$OBS_SOURCE_DIR" in
     /*|[A-Za-z]:[\/]*) ;;
     *) OBS_SOURCE_DIR="$PWD/$OBS_SOURCE_DIR" ;;
 esac
+# Resolve symlinks in the parent directory (macOS /tmp is a symlink
+# to /private/tmp): a symlinked spelling would mint a different
+# provision lock and a different in-use comparison for the same
+# checkout. The checkout itself may not exist yet, so only the
+# parent is resolved here; the checkout is resolved again once it
+# exists, before the cleanup.
+obs_parent="$(cd "$(dirname "$OBS_SOURCE_DIR")" 2>/dev/null && pwd -P || true)"
+if [ -n "$obs_parent" ]; then
+    OBS_SOURCE_DIR="$obs_parent/$(basename "$OBS_SOURCE_DIR")"
+fi
 OBS_REPO="https://github.com/openSUSE/open-build-service.git"
 # Compose command resolution (see tests/live/compose-engine.sh):
 # an explicit COMPOSE wins; otherwise the probe is engine-backed
@@ -132,6 +150,7 @@ fi
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 BASE_URL="http://127.0.0.1:${FRONTEND_PORT}"
 READINESS_TIMEOUT_SECONDS="${READINESS_TIMEOUT_SECONDS:-600}"
+PROVISION_LOCK_TIMEOUT_SECONDS="${PROVISION_LOCK_TIMEOUT_SECONDS:-1800}"
 
 # Fail fast on missing prerequisites: without git the clone fails
 # late, and without curl the readiness loop spins until the
@@ -166,6 +185,409 @@ fi
 # overwrite a good record with a dead engine's command.
 # Best-effort: a failed write warns and provisioning continues.
 record_compose_engine "$SCRIPT_DIR" "$COMPOSE"
+
+# Provision lock and in-use guard for the cleanup below. Two runs
+# on the same checkout must not race the clone or the cleanup, and a
+# retry after a failed provision must not unlink state a
+# still-running stack owns: the lock serializes the starts, and the
+# in-use check refuses the cleanup while any running container
+# mounts the checkout. The lock is a directory under
+# ${TMPDIR:-/tmp}, named by a checksum of the checkout path so each
+# checkout has its own; it is held from here until the long-running
+# services are up (after that the in-use check is what protects the
+# checkout — a later run sees the running containers and refuses).
+# A lock whose holder pid is dead is stale and is stolen; a live
+# holder is waited on up to PROVISION_LOCK_TIMEOUT_SECONDS. The lock
+# is released by an EXIT trap, so a failing run never leaves it held.
+provision_lock_dir="${TMPDIR:-/tmp}/geectl-live-provision-$(printf '%s' "$OBS_SOURCE_DIR" | cksum | awk '{print $1}').lock"
+provision_lock_held=""
+
+release_provision_lock() {
+    if [ -n "$provision_lock_held" ]; then
+        trap - EXIT
+        rm -rf -- "$provision_lock_dir"
+        provision_lock_held=""
+    fi
+}
+
+acquire_provision_lock() {
+    local deadline=$((SECONDS + PROVISION_LOCK_TIMEOUT_SECONDS))
+    local lock_pid waited_without_pid=0
+    while true; do
+        if mkdir "$provision_lock_dir" 2>/dev/null; then
+            printf '%s\n' "$$" > "$provision_lock_dir/pid"
+            provision_lock_held=1
+            trap release_provision_lock EXIT
+            return 0
+        fi
+        if [ ! -d "$provision_lock_dir" ]; then
+            echo "cannot create provision lock directory $provision_lock_dir" >&2
+            exit 1
+        fi
+        if lock_pid="$(cat "$provision_lock_dir/pid" 2>/dev/null)" && [ -n "$lock_pid" ]; then
+            waited_without_pid=0
+            if kill -0 "$lock_pid" 2>/dev/null; then
+                if [ "$SECONDS" -ge "$deadline" ]; then
+                    echo "another provision.sh is already running for $OBS_SOURCE_DIR (pid $lock_pid, lock $provision_lock_dir); giving up after ${PROVISION_LOCK_TIMEOUT_SECONDS}s" >&2
+                    exit 1
+                fi
+                sleep 5
+                continue
+            fi
+            echo "Removing stale provision lock for dead pid $lock_pid ..."
+            rm -rf -- "$provision_lock_dir"
+            continue
+        fi
+        # No readable pid: the holder is between mkdir and writing
+        # its pid, or it died in that window. Wait a bounded time
+        # for the pid to appear, then treat the lock as stale.
+        waited_without_pid=$((waited_without_pid + 5))
+        if [ "$waited_without_pid" -ge 60 ]; then
+            echo "Removing provision lock with no holder pid ..."
+            rm -rf -- "$provision_lock_dir"
+            waited_without_pid=0
+            continue
+        fi
+        sleep 5
+    done
+}
+
+# Whether podman unshare works (cached): it is the only way to look
+# inside a mapped-uid directory the invoking user cannot read, and
+# to remove files it owns. A podman without a working unshare is
+# treated as no podman at all for the cleanup below.
+podman_unshare_probed=""
+podman_unshare_ok=""
+
+podman_unshare_usable() {
+    if [ -n "$podman_unshare_probed" ]; then
+        [ "$podman_unshare_ok" = "1" ]
+        return
+    fi
+    podman_unshare_probed=1
+    if command -v podman >/dev/null 2>&1 && podman unshare true >/dev/null 2>&1; then
+        podman_unshare_ok=1
+    else
+        podman_unshare_ok=0
+    fi
+    [ "$podman_unshare_ok" = "1" ]
+}
+
+# Resolve a directory through symlinks (pwd -P), falling back to
+# the given spelling when it cannot be resolved (missing, or
+# unreadable without podman). Callers that must know the true
+# location use resolve_dir_or_fail instead.
+resolve_dir() {
+    local dir="$1"
+    local resolved
+    if resolved="$(cd "$dir" 2>/dev/null && pwd -P)" && [ -n "$resolved" ]; then
+        printf '%s\n' "$resolved"
+    else
+        printf '%s\n' "$dir"
+    fi
+}
+
+# Resolve a state directory through symlinks, failing when it
+# cannot be resolved at all: an unresolvable directory has no
+# proven location inside the checkout, so nothing under it may be
+# removed.
+resolve_dir_or_fail() {
+    local dir="$1"
+    local resolved
+    if resolved="$(cd "$dir" 2>/dev/null && pwd -P)" && [ -n "$resolved" ]; then
+        printf '%s\n' "$resolved"
+        return 0
+    fi
+    if podman_unshare_usable; then
+        if resolved="$(podman unshare sh -c 'cd "$1" && pwd -P' _ "$dir" 2>/dev/null)" && [ -n "$resolved" ]; then
+            printf '%s\n' "$resolved"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# True when a bind-mount source is the checkout, a directory inside
+# it, or a parent of it (a mount of a parent exposes the checkout).
+path_mounts_checkout() {
+    local src="$1"
+    local checkout="$2"
+    case "$src" in
+        "$checkout"|"$checkout"/*) return 0 ;;
+    esac
+    case "$checkout" in
+        "$src"|"$src"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Refuse to touch the checkout while any running container mounts
+# it — this project's containers, another project's, or one started
+# by hand. A failed provision leaves its containers running (see the
+# header), so a retry that cleaned here would pull the pid file out
+# from under a live frontend. The check queries the compose engine
+# first (a failure there is fatal: without a container list the
+# checkout cannot be proven free) and then the other engine if it
+# is installed (a failure there only warns: that engine's daemon is
+# most likely down, so it has no running containers — and the chosen
+# engine's check already covers every stack this script can start).
+# A container that stops between the listing and its inspect is
+# skipped: it no longer holds the checkout.
+check_checkout_not_in_use() {
+    local engine candidate
+    local engines=()
+    local ids mounts container_id src resolved_src checkout_resolved
+    engines=("$compose_bin")
+    for candidate in docker podman; do
+        if [ "$candidate" != "$compose_bin" ]; then
+            engines+=("$candidate")
+        fi
+    done
+    checkout_resolved="$(resolve_dir "$OBS_SOURCE_DIR")"
+    for engine in "${engines[@]}"; do
+        command -v "$engine" >/dev/null 2>&1 || continue
+        if ! ids="$("$engine" ps -q 2>/dev/null)"; then
+            if [ "$engine" = "$compose_bin" ]; then
+                echo "cannot list running $engine containers; refusing to clean $OBS_SOURCE_DIR without knowing whether it is in use" >&2
+                exit 1
+            fi
+            echo "warning: cannot list running $engine containers; skipping that engine's in-use check" >&2
+            continue
+        fi
+        [ -n "$ids" ] || continue
+        # Word-splitting $ids is intended: container ids contain no
+        # whitespace.
+        # shellcheck disable=SC2086
+        for container_id in $ids; do
+            if ! mounts="$("$engine" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\n"}}{{end}}{{end}}' "$container_id" 2>/dev/null)"; then
+                echo "warning: cannot inspect running container $container_id ($engine); assuming it stopped and skipping it" >&2
+                continue
+            fi
+            while IFS= read -r src; do
+                [ -n "$src" ] || continue
+                resolved_src="$(resolve_dir "$src")"
+                if path_mounts_checkout "$resolved_src" "$checkout_resolved" || path_mounts_checkout "$src" "$OBS_SOURCE_DIR"; then
+                    echo "checkout $OBS_SOURCE_DIR is in use by running container $container_id ($engine), which mounts $src; stop it first (tests/live/teardown.sh with the same COMPOSE_PROJECT_NAME and OBS_SOURCE_DIR) and retry" >&2
+                    exit 1
+                fi
+            done <<<"$mounts"
+        done
+    done
+}
+
+# True when every ancestor of $1, except $1 itself, is searchable,
+# so a host stat of $1 is conclusive: a missing $1 is then absent,
+# not hidden behind an unreadable directory. Returns false when an
+# ancestor cannot be searched (the target may or may not exist below
+# it). A missing ancestor ends the walk as absent: nothing below it
+# can exist.
+path_ancestors_searchable() {
+    local target="$1"
+    local rest part prefix
+    prefix="/"
+    rest="${target#/}"
+    while [ -n "$rest" ]; do
+        # The last component is the target itself, whose own
+        # searchability does not affect the stat.
+        if [ "${rest#*/}" = "$rest" ]; then
+            break
+        fi
+        part="${rest%%/*}"
+        rest="${rest#*/}"
+        [ -n "$part" ] || continue
+        prefix="$prefix$part"
+        if [ ! -e "$prefix" ] && [ ! -L "$prefix" ]; then
+            return 0
+        fi
+        if [ ! -x "$prefix" ]; then
+            return 1
+        fi
+        prefix="$prefix/"
+    done
+    return 0
+}
+
+# Classify a state directory for discovery: absent, readable, or
+# unreadable (exists but the invoking user cannot list it, e.g.
+# mapped-uid ownership from a rootless podman run). A dangling
+# symlink, or a directory whose existence cannot be determined at
+# all, fails the run: neither may be silently treated as absent.
+# Sets DIR_STATUS.
+sphinx_dir_status() {
+    local dir="$1"
+    if [ -L "$dir" ] && [ ! -e "$dir" ]; then
+        echo "state directory $dir is a dangling symlink; refusing to clean a directory that cannot be resolved" >&2
+        exit 1
+    fi
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+        if [ -r "$dir" ] && [ -x "$dir" ]; then
+            DIR_STATUS=readable
+        else
+            DIR_STATUS=unreadable
+        fi
+        return 0
+    fi
+    # Host stat says absent — conclusive only when every ancestor
+    # is searchable; otherwise the directory may exist below an
+    # unreadable ancestor.
+    if path_ancestors_searchable "$dir"; then
+        DIR_STATUS=absent
+        return 0
+    fi
+    if podman_unshare_usable; then
+        # The test's exit code alone cannot tell absence from an
+        # unshare failure: both exit non-zero. Ask for a marker so
+        # a failed probe fails the run instead of silently
+        # treating the directory as absent.
+        local answer
+        answer="$(podman unshare sh -c 'if [ -e "$1" ] || [ -L "$1" ]; then printf present; else printf absent; fi' _ "$dir" 2>/dev/null)" || {
+            echo "cannot tell whether state directory $dir exists (podman unshare failed); remove the state by hand or make the checkout readable" >&2
+            exit 1
+        }
+        case "$answer" in
+            present) DIR_STATUS=unreadable ;;
+            absent) DIR_STATUS=absent ;;
+            *)
+                echo "cannot tell whether state directory $dir exists (podman unshare gave an unexpected answer); remove the state by hand or make the checkout readable" >&2
+                exit 1
+                ;;
+        esac
+        return 0
+    fi
+    echo "cannot tell whether state directory $dir exists (an ancestor is not searchable) and podman unshare is unavailable; remove the state by hand or make the checkout readable" >&2
+    exit 1
+}
+
+# Fail the run unless a state directory resolves to a location
+# inside the checkout: a symlinked parent must not redirect the
+# deletion outside it.
+verify_within_checkout() {
+    local dir="$1"
+    local resolved
+    if ! resolved="$(resolve_dir_or_fail "$dir")"; then
+        echo "cannot resolve state directory $dir; refusing to clean a directory with no proven location inside the checkout" >&2
+        exit 1
+    fi
+    case "$resolved" in
+        "$resolved_checkout"|"$resolved_checkout"/*) ;;
+        *)
+            echo "state directory $dir resolves to $resolved, outside the checkout $resolved_checkout; refusing to clean outside the checkout" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# List the daemon-state files in one state directory into the
+# global stale_sphinx array. Readable directories are globbed on
+# the host; unreadable ones are listed through podman unshare,
+# where the invoking user is root and can read them. A directory
+# that cannot be listed either way fails the run instead of
+# silently contributing nothing.
+discover_state_in_dir() {
+    local dir="$1"
+    shift
+    local pattern match resolved
+    sphinx_dir_status "$dir"
+    if [ "$DIR_STATUS" = "absent" ]; then
+        return 0
+    fi
+    verify_within_checkout "$dir"
+    if [ "$DIR_STATUS" = "readable" ]; then
+        shopt -s nullglob
+        for pattern in "$@"; do
+            # The pattern is a fixed filename glob from this script,
+            # not user input; the unquoted expansion is the glob.
+            # A pattern with no wildcard (the single pid file) is a
+            # literal path: nullglob leaves it as-is whether the
+            # file exists or not, so only add it when it is there.
+            # shellcheck disable=SC2086
+            for match in "$dir"/$pattern; do
+                if [ -e "$match" ] || [ -L "$match" ]; then
+                    stale_sphinx+=("$match")
+                fi
+            done
+        done
+        shopt -u nullglob
+        return 0
+    fi
+    # Unreadable from the host: list through the user namespace.
+    if ! podman_unshare_usable; then
+        echo "cannot list state directory $dir (permission denied) and podman unshare is unavailable; remove the state by hand or make the checkout readable" >&2
+        exit 1
+    fi
+    if ! resolved="$(resolve_dir_or_fail "$dir")"; then
+        echo "cannot resolve state directory $dir; refusing to clean a directory with no proven location inside the checkout" >&2
+        exit 1
+    fi
+    local find_args=("$resolved" -maxdepth 1 "(")
+    local first=1
+    for pattern in "$@"; do
+        if [ "$first" = "1" ]; then
+            first=0
+        else
+            find_args+=(-o)
+        fi
+        find_args+=(-name "$pattern")
+    done
+    find_args+=(")" -print)
+    local found
+    if ! found="$(podman unshare find "${find_args[@]}" 2>/dev/null)"; then
+        echo "cannot list state directory $dir through podman unshare" >&2
+        exit 1
+    fi
+    while IFS= read -r match; do
+        [ -n "$match" ] || continue
+        stale_sphinx+=("$match")
+    done <<<"$found"
+}
+
+# True when a path exists — as a file, a directory, or a dangling
+# symlink. The host test is conclusive only when the parent
+# directory is searchable; otherwise the user namespace is asked,
+# and a run that cannot tell fails instead of reporting absent.
+entry_exists() {
+    local path="$1"
+    local parent answer
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        return 0
+    fi
+    parent="$(dirname "$path")"
+    if [ -x "$parent" ]; then
+        return 1
+    fi
+    if ! podman_unshare_usable; then
+        echo "cannot tell whether $path still exists (its parent is not searchable) and podman unshare is unavailable; remove the state by hand or make the checkout readable" >&2
+        exit 1
+    fi
+    answer="$(podman unshare sh -c 'if [ -e "$1" ] || [ -L "$1" ]; then printf yes; else printf no; fi' _ "$path" 2>/dev/null)" || {
+        echo "cannot tell whether $path still exists (podman unshare failed)" >&2
+        exit 1
+    }
+    case "$answer" in
+        yes) return 0 ;;
+        no) return 1 ;;
+        *)
+            echo "cannot tell whether $path still exists (podman unshare gave an unexpected answer)" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# Re-check every discovered state file for existence, into the
+# global remaining array. Uses entry_exists, so a dangling symlink
+# counts as remaining and an unverifiable entry fails the run.
+collect_remaining() {
+    remaining=()
+    local stale_file
+    for stale_file in "${stale_sphinx[@]}"; do
+        if entry_exists "$stale_file"; then
+            remaining+=("$stale_file")
+        fi
+    done
+}
+
+acquire_provision_lock
+check_checkout_not_in_use
 
 # The OBS source checkout. A depth-1 clone is enough: the backend runs
 # from the checkout and the frontend builds from it; history is never
@@ -246,6 +668,75 @@ else
     echo "OBS source HEAD: (not a git checkout)"
 fi
 
+# A reused OBS checkout carries the search daemon's runtime state
+# from the previous stack run: the thinking-sphinx pid file in
+# src/api/log, the real-time index files in
+# src/api/db/sphinx/development, and the binlog in
+# src/api/tmp/binlog/development (see the generated
+# src/api/config/development.sphinx.conf). The pid file is the fatal one: the
+# frontend starts searchd through thinking-sphinx, which treats a
+# pid file naming a live pid as a running daemon and never execs a
+# new one — and a pid recycled by the fresh container makes the
+# start fall through to Process.wait(nil) and kill the frontend
+# before the API comes up. The index files describe the previous
+# run's database, which teardown removed with the volumes, so they
+# are stale too. Remove only the daemon state
+# (pid/lock/kill/ram/meta/binlog); the running daemon rebuilds what
+# it needs, and nothing else in the checkout is touched. A fresh
+# clone has none of these files, so this is a no-op there. The stack
+# is down at this point only when teardown ran: a failed provision
+# leaves its containers running, so the lock and the in-use check
+# above refuse the retry until the stack is torn down. Only the
+# configured development pid file is removed (see
+# src/api/config/development.sphinx.conf: pid_file =
+# .../log/development.sphinx.pid): a *.sphinx.pid glob would also
+# match other Rails environments. Every state directory is resolved
+# through symlinks and verified to stay inside the checkout, so a
+# symlinked parent such as src/api/log cannot redirect the deletion
+# outside it. Directories the invoking user cannot list (mapped-uid
+# ownership from a rootless podman run) are discovered through
+# podman unshare instead of silently contributing nothing, and a
+# file that still exists afterwards — including a dangling symlink,
+# which -e alone misses — fails the provision here instead of
+# killing the frontend later on a recycled pid.
+resolved_checkout="$(resolve_dir "$OBS_SOURCE_DIR")"
+sphinx_log_dir="$OBS_SOURCE_DIR/src/api/log"
+sphinx_index_dir="$OBS_SOURCE_DIR/src/api/db/sphinx/development"
+sphinx_binlog_dir="$OBS_SOURCE_DIR/src/api/tmp/binlog/development"
+stale_sphinx=()
+remaining=()
+DIR_STATUS=""
+discover_state_in_dir "$sphinx_log_dir" "development.sphinx.pid"
+discover_state_in_dir "$sphinx_index_dir" "*.lock" "*.kill" "*.ram" "*.meta" "binlog.*"
+discover_state_in_dir "$sphinx_binlog_dir" "binlog.*"
+if [ "${#stale_sphinx[@]}" -gt 0 ]; then
+    echo "Removing stale sphinx daemon state ..."
+    # Rootless podman runs the containers as a mapped uid, so files
+    # the daemon created can be owned by that uid and unremovable
+    # by the invoking user; a plain rm then fails, and with set -e
+    # that would abort provisioning. Retry leftovers through the
+    # user namespace, where the invoking user is root. If files
+    # still remain, fail here with the names and the fix instead of
+    # letting the frontend die later on the recycled pid.
+    rm -f -- "${stale_sphinx[@]}" || true
+    collect_remaining
+    if [ "${#remaining[@]}" -gt 0 ] && podman_unshare_usable; then
+        echo "Retrying ${#remaining[@]} files through podman unshare ..."
+        podman unshare rm -f -- "${remaining[@]}" || true
+        collect_remaining
+    fi
+    if [ "${#remaining[@]}" -gt 0 ]; then
+        echo "cannot remove stale sphinx daemon state (check ownership):" >&2
+        printf '  %s\n' "${remaining[@]}" >&2
+        if command -v podman >/dev/null 2>&1; then
+            echo "remove them by hand, or fix ownership first (e.g. podman unshare chown -R 0:0 on the checkout)" >&2
+        else
+            echo "remove them by hand" >&2
+        fi
+        exit 1
+    fi
+fi
+
 # Download-on-demand is off in the development backend: the backend
 # config template sets no `enable_download_on_demand`, so the
 # scheduler never writes a doddata entry for a download-on-demand
@@ -319,6 +810,12 @@ $COMPOSE "${COMPOSE_FILES[@]}" run --rm --no-deps \
 # boots instead of exiting on a missing database.
 echo "Starting backend and frontend ..."
 $COMPOSE "${COMPOSE_FILES[@]}" up -d backend frontend
+
+# The long-running services are up, so the containers now mount the
+# checkout and the in-use check protects it for any later run:
+# release the start lock here instead of holding it through the
+# readiness probes.
+release_provision_lock
 
 # Download-on-demand cache: link the mounted payload into the place
 # the backend expects it. The payload is bind-mounted at the
