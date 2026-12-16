@@ -66,7 +66,7 @@ esac
 OBS_REPO="https://github.com/openSUSE/open-build-service.git"
 # Compose command resolution (see tests/live/compose-engine.sh):
 # an explicit COMPOSE wins; otherwise the probe is engine-backed
-# (`compose ls` lists projects through the engine API), preferring
+# (`compose ps` lists the project stack through the engine API), preferring
 # podman when it answers, else docker. `compose version` only
 # prints the provider version and a provider binary on PATH proves
 # nothing about the engine, so neither selects an engine. CI pins
