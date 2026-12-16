@@ -227,7 +227,10 @@ fn named_remote_repo(
     let instance_host = url_host(instance_url).ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ConfigError,
-            format!("cannot read a host from the configured Gitea URL {instance_url:?}"),
+            format!(
+                "cannot read a host from the configured Gitea URL {:?}",
+                strip_url_userinfo(instance_url)
+            ),
         )
     })?;
     // An SSH remote names its host without a scheme the API client
@@ -295,11 +298,50 @@ fn strip_url_userinfo(url: &str) -> String {
 /// `None` when the URL has no host to read, its scheme is unknown,
 /// or the authority is malformed (trailing garbage after a bracketed
 /// host, an empty port, a non-numeric port).
+/// A `<transport>::<address>` spelling (see git-remote-helpers)
+/// names the helper git invokes, so the address after the `::` is
+/// the URL the transport reads: `https::https://forge.example/...`
+/// is an HTTPS origin to forge.example, not an unknown scheme. A
+/// known transport prefix is stripped before parsing, so the gate
+/// sees the transport git will use. The prefix must come before
+/// any `://`: a `::` inside the path of an ordinary URL — or an
+/// IPv6 literal — is not a transport prefix. The `ext` helper is
+/// deliberately not stripped: git never honors it here
+/// (`protocol.ext.allow=never`), so `ext::https://...` is not an
+/// HTTPS origin. An IPv6 host is bracketed in the key, so a host
+/// with a port (`[2001:db8::1]:8443`) never collides with a bare
+/// literal (`[2001:db8::1:8443]`).
 fn url_host(url: &str) -> Option<String> {
+    // Strip a `<transport>::` prefix naming a transport git
+    // honors, and parse the address after it. Only a prefix
+    // before any `://` counts: a `::` later in the URL is part
+    // of the address, not a transport.
+    let mut url = url;
+    while let Some(colons) = url.find("::") {
+        if url[..colons].contains("://") {
+            break;
+        }
+        let (transport, rest) = url.split_at(colons);
+        match transport.to_ascii_lowercase().as_str() {
+            "http" | "https" | "ssh" | "git" | "ftp" | "ftps" | "file" => {
+                url = &rest[2..];
+            }
+            _ => break,
+        }
+    }
     // An scp-like remote has no `://`: its key is the `ssh://` host.
+    // A `<helper>::` remote is refused by the split below — it is a
+    // helper transport, not an scp-like remote — so it never keys as
+    // `ssh://ext` (see `split_scp_like`).
     if !url.contains("://") {
         let (host, _) = split_scp_like(url)?;
-        return Some(format!("ssh://{}", host.to_ascii_lowercase()));
+        let host = host.to_ascii_lowercase();
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        return Some(format!("ssh://{host}"));
     }
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
@@ -337,19 +379,249 @@ fn url_host(url: &str) -> Option<String> {
         return None;
     }
     let port = port.unwrap_or(default_port);
-    if port == default_port {
-        Some(format!("{scheme}://{}", host.to_ascii_lowercase()))
+    let host = host.to_ascii_lowercase();
+    let host = if host.contains(':') {
+        format!("[{host}]")
     } else {
-        Some(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
+        host
+    };
+    if port == default_port {
+        Some(format!("{scheme}://{host}"))
+    } else {
+        Some(format!("{scheme}://{host}:{port}"))
     }
+}
+
+/// The path of a `scheme://` URL, with its leading `/` when it
+/// names one, else empty: the part after the authority, up to any
+/// query or fragment. `None` when the URL has no `://` at all (an
+/// scp-like remote or a local path names no path this way). Named
+/// apart from `crate::url::url_path`, which returns the path plus
+/// query for display and yields `/` for a bare host.
+fn http_url_path(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let path = match rest.find('/') {
+        Some(at) => &rest[at..],
+        None => "",
+    };
+    let end = path.find(['?', '#']).unwrap_or(path.len());
+    Some(path[..end].to_string())
+}
+
+/// A URL path with Git's normalization applied, resolved by the
+/// `url` crate (WHATWG dot-segment resolution) with the Git
+/// rules the crate does not enforce applied around it: unreserved
+/// `%XX` escapes decode on both sides first — Git matches
+/// `/%67itea/repo` under `/gitea` — and a `..` above the root
+/// refuses (`None`): Git exits 128 on `/gitea/../../gitea/repo`
+/// (invalid path segment) instead of clamping it to `/gitea/repo`
+/// the way WHATWG does. Only unreserved escapes decode, so `%2f`
+/// never becomes a separator and `%3f` never a query; empty
+/// segments from `//` are preserved on both sides, so they cannot
+/// change a scope decision. `None` also when the path does not
+/// parse as a URL path at all: the callers refuse, fail-closed.
+/// A literal backslash also refuses (`None`): Git treats it as an
+/// ordinary path character, not a separator, while WHATWG parsing
+/// would turn it into one and resolve dot segments across it, so
+/// `/outside\..\team/repo` would look under `/team` while Git
+/// matches nothing there (exit 1).
+fn normalize_url_path(path: &str) -> Option<String> {
+    let decoded = decode_unreserved_escapes(path);
+    // A literal backslash is an ordinary character in a Git URL
+    // path, not a separator: WHATWG parsing would turn it into
+    // one and then resolve dot segments across it, so
+    // `/outside\..\team/repo` would look under `/team` while Git
+    // matches nothing there (plusky CR7). Refuse rather than
+    // guess: the callers fail closed on `None`.
+    if decoded.contains('\\') {
+        return None;
+    }
+    if path_traverses_above_root(&decoded) {
+        return None;
+    }
+    if decoded.is_empty() {
+        return Some(String::new());
+    }
+    // The host is a placeholder that is never fetched: only the
+    // path comes back out. It parses the decoded path so the
+    // library, not this module, resolves the dot segments.
+    let url = url::Url::parse(&format!("https://scope.invalid{decoded}")).ok()?;
+    Some(url.path().to_string())
+}
+
+/// A path with every `%XX` escape for an unreserved character
+/// (`A-Z a-z 0-9 - _ . ~`, RFC 3986 §2.3) decoded: Git matches a
+/// scoped header against the decoded path. Reserved escapes stay
+/// encoded, so decoding cannot change the path's shape — no new
+/// separator, query, or fragment — only its spelling.
+fn decode_unreserved_escapes(path: &str) -> String {
+    let mut decoded = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(at) = rest.find('%') {
+        decoded.push_str(&rest[..at]);
+        let esc = &rest[at..];
+        let decoded_byte = if esc.len() >= 3 {
+            // `get` returns `None` when the slice is not on a char
+            // boundary, so a multi-byte character after `%` stays
+            // literal instead of panicking the slice.
+            esc.get(1..3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .filter(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                })
+        } else {
+            None
+        };
+        if let Some(byte) = decoded_byte {
+            decoded.push(byte as char);
+            rest = &rest[at + 3..];
+        } else {
+            decoded.push('%');
+            rest = &rest[at + 1..];
+        }
+    }
+    decoded.push_str(rest);
+    decoded
+}
+
+/// True when `path` resolves a `..` segment above its root: the
+/// one Git rule WHATWG parsing does not enforce — it clamps the
+/// `..` away — so the caller checks it on the decoded path before
+/// handing the path to the `url` crate. Empty segments from `//`
+/// carry no depth, and `.` segments none either.
+fn path_traverses_above_root(path: &str) -> bool {
+    let mut depth: usize = 0;
+    for segment in path.split('/') {
+        match segment {
+            ".." => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return true;
+                };
+                depth = next;
+            }
+            "." | "" => {}
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
+/// True when the path `url_p` is the scope path `scope_p` or
+/// under it, following how Git matches the scoped token header
+/// against the request URLs a destination produces: a scope
+/// ending in `/` covers its own path without that slash — the
+/// request appends `/info/refs` under it — and the bare
+/// destination equal to the scope minus exactly one trailing
+/// separator, even when what remains ends in a slash: Git
+/// matches the configured remote before issuing the request,
+/// so a bare `/team/` remote under a `/team//` scope receives
+/// the header on GET `/team/info/refs` (plusky CR, loopback
+/// `git ls-remote` probe). Repeated separators are never
+/// collapsed: a scope of `/team//` covers `/team//repo` and
+/// not `/team/repo` — Git withholds the header from the second
+/// (`git config --get-urlmatch` exits 1 there) — so stripping
+/// more than one trailing slash from the scope would pass
+/// destinations the push reaches without the token.
+fn path_is_under_scope_path(url_p: &str, scope_p: &str) -> bool {
+    if let Some(without_slash) = scope_p.strip_suffix('/') {
+        if url_p.starts_with(scope_p) {
+            return true;
+        }
+        // The scope without its single trailing separator: the
+        // destination's own requests append `/info/refs` under
+        // it. Exactly one separator is removed: a bare
+        // destination that is the scope minus that separator
+        // passes even when the remainder ends in a slash, since
+        // Git matches the configured remote first.
+        url_p == without_slash
+    } else {
+        url_p == scope_p || url_p.starts_with(&format!("{scope_p}/"))
+    }
+}
+
+/// True when `url` is under the token scope `scope`: the same
+/// scheme, host, and port key, and a path that is the scope path
+/// or under it once normalized. The token header is sent only to
+/// URLs under the configured instance URL, path included, so a
+/// destination outside the scope would push without the token.
+/// The comparison follows Git's path normalization (see
+/// [`normalize_url_path`]): a path that only looks under the
+/// scope through `.` or `..` segments, literal or percent-encoded,
+/// is outside it. Repeated separators in the scope are kept, not
+/// collapsed (see [`path_is_under_scope_path`]): a `/team//`
+/// scope covers `/team//repo`, not `/team/repo`, and the bare
+/// `/team/` destination, the scope minus exactly one trailing
+/// separator. `false` when
+/// either URL has no host to read.
+fn url_is_under_scope(url: &str, scope: &str) -> bool {
+    let (Some(url_key), Some(scope_key)) = (url_host(url), url_host(scope)) else {
+        return false;
+    };
+    if url_key != scope_key {
+        return false;
+    }
+    let Some(url_p) = normalize_url_path(&http_url_path(url).unwrap_or_default()) else {
+        return false;
+    };
+    let Some(scope_p) = normalize_url_path(&http_url_path(scope).unwrap_or_default()) else {
+        return false;
+    };
+    path_is_under_scope_path(url_p.as_str(), scope_p.as_str())
+}
+
+/// True when `url` only looks under the token scope `scope`: its
+/// raw path is under the scope path, but its normalized path is
+/// not. Git matches the scoped token header against the
+/// normalized path, so such a destination would receive no token
+/// — the gate refuses it before anything is planned. A foreign
+/// host is outside the scope raw and normalized alike and keeps
+/// its existing behavior: this refuses exactly the smuggling
+/// class, and nothing else.
+fn url_path_escapes_scope_by_normalization(url: &str, scope: &str) -> bool {
+    let (Some(url_key), Some(scope_key)) = (url_host(url), url_host(scope)) else {
+        return false;
+    };
+    if url_key != scope_key {
+        return false;
+    }
+    let url_p = http_url_path(url).unwrap_or_default();
+    let scope_p = http_url_path(scope).unwrap_or_default();
+    let raw_under = path_is_under_scope_path(url_p.as_str(), scope_p.as_str());
+    if !raw_under {
+        return false;
+    }
+    // A path that cannot normalize — traversal above the root,
+    // or an unparsable path — escapes by definition: Git rejects
+    // it outright, so it is never under the scope.
+    let Some(url_n) = normalize_url_path(&url_p) else {
+        return raw_under;
+    };
+    let Some(scope_n) = normalize_url_path(&scope_p) else {
+        return raw_under;
+    };
+    !path_is_under_scope_path(url_n.as_str(), scope_n.as_str())
+}
+
+/// Refuse a destination whose path escapes the token scope once
+/// normalized. The message never names the URL — it can embed
+/// credentials — only the scope class.
+fn refuse_normalized_scope_escape(operation: &str) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ConfigError,
+        format!(
+            "a git-backed {operation} cannot use an http(s) destination outside one token scope: the destination's path escapes the configured Gitea instance URL once normalized — the token header is only sent to URLs under that instance, so keep every destination under it"
+        ),
+    )
 }
 
 /// Split an scp-like `[user@]host:path` remote into its host and
 /// path. `None` for anything else: a URL with a scheme (handled by
 /// `url_host`'s `://` branch), a local path (no `:`), or a `host:`
-/// with an empty host or a path that is empty or absolute. A
-/// single-letter drive prefix with a backslash path (`C:\repo`) is
-/// a Windows path, not an scp-like remote with a one-letter host.
+/// with an empty host or an empty path. An absolute path is a real
+/// scp-like destination (`host:/srv/repo.git`), not a local path:
+/// git accepts it. A single-letter drive prefix with a slash path
+/// (`C:\repo`, `C:/repo`) is a Windows path, not an scp-like
+/// remote with a one-letter host.
 /// A bracketed host (`git@[::1]:owner/repo`) keeps its colons inside
 /// the brackets; the user part, when present, is dropped — the host
 /// is what the instance check needs.
@@ -357,31 +629,71 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
     if url.contains("://") {
         return None;
     }
-    let (host, path) = if let Some(bracket_at) = url.find('[') {
-        let after_bracket = &url[bracket_at..];
-        let end = after_bracket.find(']')?;
-        let host = &after_bracket[1..end];
-        let path = after_bracket[end + 1..].strip_prefix(':')?;
-        // Anything before the `[` is a `user@` prefix, not a path.
-        let prefix = &url[..bracket_at];
-        if !prefix.is_empty() && !prefix.ends_with('@') {
+    // A one-letter drive prefix with a relative path (`c:repo`)
+    // is a drive-relative Windows path, not an scp-like remote
+    // with a one-letter host — on Windows only. On Unix the same
+    // spelling is an scp-like remote, and gix-url reads it as SSH
+    // there; on Windows it classifies it as a local path, so the
+    // split below would never see it — the check here states the
+    // platform rule explicitly instead of relying on the library's
+    // classification (plusky CR7).
+    if cfg!(windows) {
+        if let Some((left, _)) = url.split_once(':') {
+            if left.len() == 1 && left.as_bytes()[0].is_ascii_alphabetic() {
+                return None;
+            }
+        }
+    }
+    // A `<helper>::` remote is not an scp-like remote: git invokes
+    // the helper for it, so `ext::command` must never split as host
+    // `ext` with path `:command` (plusky CR6). gix-url classifies
+    // the transport; only its SSH reading falls through to the
+    // split below. When the library cannot parse the input at all
+    // — a bracketed-IPv6 scp-like host, which it rejects — the
+    // split below still decides, as before.
+    if let Ok(parsed) = gix_url::parse(url.as_bytes()) {
+        if !matches!(parsed.scheme, gix_url::Scheme::Ssh) {
             return None;
         }
-        (host, path)
-    } else {
-        let (left, path) = url.split_once(':')?;
-        if left.is_empty() || left.contains('/') {
-            return None;
+    }
+    let (host, path) = match url.find('[') {
+        // The bracket must sit in the authority, before the first
+        // `:` that separates host from path: a `[` in the path
+        // (`host:path@[::1]:owner/repo`, `git@host:repo[1].git`)
+        // is path text, not a host. (Area audit: the old guard
+        // only checked the prefix ends with `@`, so the first
+        // split as host `::1` and the second refused a valid
+        // remote outright.)
+        Some(bracket_at) if !url[..bracket_at].contains(':') => {
+            let after_bracket = &url[bracket_at..];
+            let end = after_bracket.find(']')?;
+            let host = &after_bracket[1..end];
+            let path = after_bracket[end + 1..].strip_prefix(':')?;
+            // Anything before the `[` is a `user@` prefix, not a path.
+            let prefix = &url[..bracket_at];
+            if !prefix.is_empty() && !prefix.ends_with('@') {
+                return None;
+            }
+            (host, path)
         }
-        // A single-letter drive prefix with a backslash path
-        // (`C:\repo`) is a Windows path, not an scp-like remote
-        // with a one-letter host.
-        if left.len() == 1 && left.as_bytes()[0].is_ascii_alphabetic() && path.starts_with('\\') {
-            return None;
+        _ => {
+            let (left, path) = url.split_once(':')?;
+            if left.is_empty() || left.contains('/') {
+                return None;
+            }
+            // A single-letter drive prefix with a slash path
+            // (`C:\repo`, `C:/repo`) is a Windows path, not an
+            // scp-like remote with a one-letter host.
+            if left.len() == 1
+                && left.as_bytes()[0].is_ascii_alphabetic()
+                && (path.starts_with('\\') || path.starts_with('/'))
+            {
+                return None;
+            }
+            (left.rsplit('@').next()?, path)
         }
-        (left.rsplit('@').next()?, path)
     };
-    if host.is_empty() || path.is_empty() || path.starts_with('/') {
+    if host.is_empty() || path.is_empty() {
         return None;
     }
     Some((host, path))
@@ -918,48 +1230,225 @@ fn ssh_network_command(ssh_key: Option<&Path>) -> String {
     ssh_network_command_with(ssh_multiplex_command(), ssh_key)
 }
 
-/// The checkout's live `origin` remote URL, read from the local
-/// git config at the moment of the check: the recorded scmsync URL
-/// is written once at checkout, and a later `git remote set-url
-/// origin` leaves it stale — the key allow decision must judge
-/// the remote the fetch/push will actually use, not the one the
-/// checkout was cloned from. A checkout that records no scmsync
-/// URL (a PR checkout records none) still has a live origin to
-/// judge. `Ok(None)` when the checkout has no `origin` remote;
-/// the caller then withholds the key. A stderr on failure means
-/// the config itself is broken, and that is an error, like
-/// `named_remote_repo`.
-fn live_origin_url(wc: &WorkingCopy) -> Result<Option<String>, GeectlError> {
-    let (success, stdout, stderr) = git_status(
-        &wc.root,
-        "config",
-        &["--local", "--get", "remote.origin.url"],
-        &[],
-    )?;
+/// Which transport URL `git remote get-url` resolves for `origin`:
+/// the fetch URL, or the push URL (`--push`, falling back to the
+/// fetch URL when no push URL is configured).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OriginUrlKind {
+    Fetch,
+    Push,
+}
+
+/// The checkout's live `origin` remote URL, as git resolves it
+/// for the transport: `git remote get-url` applies
+/// `url.*.insteadOf` (and `remote.origin.pushurl` / `pushInsteadOf`
+/// for the push URL), so the URL judged here is the one the fetch
+/// or push will actually use — not the raw configured value a
+/// later `git remote set-url` or an insteadOf rewrite leaves
+/// behind. The recorded scmsync URL is written once at checkout
+/// and goes stale the same way, so it is never judged. A checkout
+/// that records no scmsync URL (a PR checkout records none) still
+/// has a live origin to judge. `Ok(None)` when the checkout has
+/// no `origin` remote; the caller then withholds the key. A stderr
+/// on failure means the config itself is broken, and that is an
+/// error, like `named_remote_repo`.
+pub(crate) fn live_origin_url(
+    wc: &WorkingCopy,
+    kind: OriginUrlKind,
+) -> Result<Option<String>, GeectlError> {
+    let mut args: Vec<&str> = vec!["get-url"];
+    if matches!(kind, OriginUrlKind::Push) {
+        args.push("--push");
+    }
+    args.push("origin");
+    let (success, stdout, stderr) = git_status(&wc.root, "remote", &args, &[])?;
     if success {
         let url = stdout.trim().to_string();
         Ok(if url.is_empty() { None } else { Some(url) })
-    } else if stderr.trim().is_empty() {
+    } else if stderr.contains("No such remote 'origin'") || stderr.trim().is_empty() {
         Ok(None)
     } else {
-        Err(git_error("config", stderr.as_bytes()))
+        Err(git_error("remote", stderr.as_bytes()))
     }
+}
+
+/// Every push destination `git remote get-url --push --all`
+/// resolves for `origin`: each configured `pushurl`, in order —
+/// `git push origin` writes to all of them, not just the first,
+/// so a gate that reads only the first leaves the rest
+/// unauthenticated. With no `pushurl` configured the fetch URL
+/// stands in for the push, exactly as `live_origin_url` reads
+/// it. Empty when the checkout has no `origin` remote; a stderr
+/// on failure means the config itself is broken, and that is an
+/// error, like `named_remote_repo`.
+pub(crate) fn live_origin_urls(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
+    let (success, stdout, stderr) = git_status(
+        &wc.root,
+        "remote",
+        &["get-url", "--push", "--all", "origin"],
+        &[],
+    )?;
+    if success {
+        Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect())
+    } else if stderr.contains("No such remote 'origin'") || stderr.trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(git_error("remote", stderr.as_bytes()))
+    }
+}
+
+/// The full set of effective transport URLs for an operation
+/// that both fetches and pushes (`commit`, `push`): the push
+/// destinations plus the fetch URL, each once. The fetch URL is
+/// the one `git fetch origin` uses; the push destinations are
+/// the ones `git push origin` writes to. A checkout with no
+/// `origin` remote contributes no URL; the caller then withholds
+/// the key.
+fn effective_transport_urls(
+    wc: &WorkingCopy,
+    push_urls: &[String],
+) -> Result<Vec<String>, GeectlError> {
+    let mut urls: Vec<String> = push_urls.to_vec();
+    if let Some(fetch) = live_origin_url(wc, OriginUrlKind::Fetch)? {
+        if !urls.contains(&fetch) {
+            urls.push(fetch);
+        }
+    }
+    Ok(urls)
+}
+
+/// Refuse a remote with multiple push destinations geectl cannot
+/// authenticate as one set: git pushes to every configured
+/// destination, so an SSH-first, HTTPS-second remote would
+/// partially update before the HTTPS leg fails, and a second SSH
+/// host would inherit the identity selected for the first.
+/// Destinations are one set only when they all share the scheme,
+/// host, and port of the first — the `url_host` key, whose
+/// default ports are folded in — so one token header or one SSH
+/// key covers them all. When a token is the credential, every
+/// HTTPS destination must also sit under the token's instance URL
+/// (`token_url`): the header is scoped to that URL, path included,
+/// so a destination outside it would push without the token while
+/// the first receives it. Every destination in the set is
+/// scope-checked, including the first: the scope is a property of
+/// each destination, not of its position, so an out-of-scope
+/// destination refuses whichever position it holds. A destination
+/// whose scheme cannot be read (a local path, or a malformed URL)
+/// cannot be proven covered, so it refuses too. A single
+/// destination always passes this set check — the coherence of
+/// one destination is vacuous — and so does a checkout with no
+/// `origin` remote; a lone smuggled destination is refused by the
+/// ambiguous-path check in the gates instead. Destinations are
+/// named by their 1-based index, never by URL: a push URL can
+/// embed credentials, and those must never land in stderr or a
+/// pasted log.
+fn refuse_unsupported_push_destinations(
+    urls: &[String],
+    token_url: Option<&str>,
+    operation: &str,
+) -> Result<(), GeectlError> {
+    if urls.len() <= 1 {
+        return Ok(());
+    }
+    let first_key = match url_host(&urls[0]) {
+        Some(key) => key,
+        None => {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "a git-backed {operation} cannot push to multiple destinations when destination 1 is not a URL git can authenticate"
+                ),
+            ));
+        }
+    };
+    for (i, url) in urls.iter().enumerate().skip(1) {
+        // 1-based, so the index matches the destination's
+        // position in `git config --get-all remote.origin.pushurl`.
+        let destination = i + 1;
+        let key = match url_host(url) {
+            Some(key) => key,
+            None => {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "a git-backed {operation} cannot push to multiple destinations when destination {destination} is not a URL git can authenticate"
+                    ),
+                ));
+            }
+        };
+        if key != first_key {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "a git-backed {operation} cannot push to multiple destinations on different transports: destination 1 and destination {destination} do not share one scheme, host, and port — git pushes to every configured destination, so keep one push destination or several on the same host"
+                ),
+            ));
+        }
+    }
+    // The token header is scoped to the configured instance URL,
+    // path included: an HTTPS destination outside that scope
+    // would push without the token. Every destination in the set
+    // is checked, including the first — the scope is a property
+    // of each destination, not of its position. An SSH
+    // destination needs no such check — the key is host-scoped,
+    // not path-scoped — and a missing token means there is no
+    // scope to check (the HTTPS destinations are refused by the
+    // token-need check that follows).
+    if let Some(scope) = token_url {
+        for (i, url) in urls.iter().enumerate() {
+            // 1-based, so the index matches the destination's
+            // position in `git config --get-all remote.origin.pushurl`.
+            let destination = i + 1;
+            let key = match url_host(url) {
+                Some(key) => key,
+                None => {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        format!(
+                            "a git-backed {operation} cannot push to multiple destinations when destination {destination} is not a URL git can authenticate"
+                        ),
+                    ));
+                }
+            };
+            if (key.starts_with("http://") || key.starts_with("https://"))
+                && !url_is_under_scope(url, scope)
+            {
+                return Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    format!(
+                        "a git-backed {operation} cannot push to multiple destinations outside one token scope: destination {destination} is not under the configured Gitea instance URL — the token header is only sent to URLs under that instance, so keep every push destination under it"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The configured SSH key for a network operation against the
 /// checkout's live `origin` remote: the key only when the origin
 /// names the Gitea host the key belongs to (see
-/// `ssh_key_for_origin`). The live remote is read only when a key
-/// is configured — without one there is nothing to scope, and the
+/// `ssh_key_for_origin`). The remote is the effective URL for the
+/// operation's transport (`kind`): a rewrite that turns an SSH
+/// origin into an HTTPS one — or the reverse — changes which host
+/// the key is scoped to, exactly as it changes what git fetches
+/// or pushes. The live remote is read only when a key is
+/// configured — without one there is nothing to scope, and the
 /// read must not fail a fetch that needs no key.
 fn ssh_key_for_live_origin<'a>(
     wc: &WorkingCopy,
     auth: &GiteaAuth<'a>,
+    kind: OriginUrlKind,
 ) -> Result<Option<&'a Path>, GeectlError> {
     let Some(key) = auth.ssh_key else {
         return Ok(None);
     };
-    let origin_url = live_origin_url(wc)?;
+    let origin_url = live_origin_url(wc, kind)?;
     Ok(ssh_key_for_origin(
         Some(key),
         auth.url,
@@ -2727,7 +3216,14 @@ pub fn checkout(
                 // A SHA pin names the commit the fresh clone
                 // resets to; the plan clones nothing, so the pin
                 // is named, never verified.
-                let mut line = format!("would clone {url} into {}", target.display());
+                // The URL is named without its userinfo: a
+                // scmsync URL can embed credentials, and a plan
+                // line must never print them.
+                let mut line = format!(
+                    "would clone {} into {}",
+                    strip_url_userinfo(url),
+                    target.display()
+                );
                 if let Some(sha) = pin {
                     line.push_str(&format!(" and reset to {sha}"));
                 }
@@ -3230,9 +3726,15 @@ fn clone_git(
     gitea_auth: Option<&GiteaAuth<'_>>,
 ) -> Result<String, GeectlError> {
     if !(clone_url.starts_with("http://") || clone_url.starts_with("https://")) {
+        // The URL is named without its userinfo: a scmsync URL
+        // can embed credentials, and those must never land in
+        // stderr or a pasted log.
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("refusing to clone a {label} that is not http(s): {clone_url:?}"),
+            format!(
+                "refusing to clone a {label} that is not http(s): {:?}",
+                strip_url_userinfo(clone_url)
+            ),
         ));
     }
     std::fs::create_dir_all(target.parent().unwrap_or(dir)).map_err(|e| {
@@ -7803,6 +8305,22 @@ pub fn commit(
     dry_run: &DryRun,
     bypass: DevelGuardBypass,
 ) -> Result<Option<CommitReport>, GeectlError> {
+    // The instance check needs no credentials: the configured
+    // base string alone proves the checkout belongs to this
+    // instance, before any guard reads the server.
+    wc.check_apiurl(instance_base)?;
+    // The Git push needs its origin credentials, and the fetch
+    // before it needs them too, so they are proven for both
+    // transports before any argument validates and before the
+    // dry-run plan records anything: a commit that would fail
+    // on a missing token must not validate the message first,
+    // and a dry-run commit on a pull-request checkout must
+    // refuse like live does instead of recording a
+    // would-commit plan. An OBS-backend commit pushes through
+    // the API and needs no Git credentials.
+    if matches!(wc.backend, Backend::Git) {
+        require_gitea_auth_for_fetch_and_push(gitea_auth, wc, "commit", "the push authenticates")?;
+    }
     // An empty message aborts `git commit` on the git path and
     // sends an empty comment on the OBS path: refuse it up front,
     // on both.
@@ -7816,10 +8334,6 @@ pub fn commit(
     // that reads the server: it is local state only, and the
     // plan refuses a commit the live path would refuse.
     refuse_when_worktree_not_clean(wc, require_clean_worktree)?;
-    // The instance check needs no credentials: the configured
-    // base string alone proves the checkout belongs to this
-    // instance, before any guard reads the server.
-    wc.check_apiurl(instance_base)?;
     // A maintained product is never written into directly: the
     // route is `maintenance maintenance-branch` plus a maintenance
     // incident request. The refusal runs before the dry-run plan,
@@ -7836,19 +8350,6 @@ pub fn commit(
     // commit writes through the queried server, so it keeps the
     // server-mediated fallbacks.
     if !is_pull_request_checkout(wc) {
-        // The Git push needs its origin credentials, so they are
-        // proven before the guards read the server: a commit that
-        // would fail on a missing token must not contact OBS
-        // first. An OBS-backend commit pushes through the API and
-        // needs no Git credentials.
-        if matches!(wc.backend, Backend::Git) {
-            require_gitea_auth_for_origin(
-                gitea_auth,
-                || live_origin_url(wc),
-                "commit",
-                "the push authenticates",
-            )?;
-        }
         // The guards read the server, so the matched client is
         // required before them; a pull-request checkout runs no
         // guard and needs no client at all.
@@ -8596,6 +9097,92 @@ fn require_matched_obs_client<'a, 'b>(
 /// the snapshot instead of being sent. The changelog gate runs
 /// after the service gate's outputs are staged, on the final
 /// staged state, before the staged changes become a commit. The
+/// Whether the origin URL names an http(s) transport: the
+/// canonical `url_host` key, whose scheme is lowercased, so an
+/// origin recorded as `HTTPS://...` is an `https` origin, like
+/// git treats it. `None` — a local path, or no origin at all —
+/// is not an http(s) transport.
+fn is_http_origin(url: Option<&str>) -> bool {
+    url.and_then(url_host)
+        .is_some_and(|key| key.starts_with("http://") || key.starts_with("https://"))
+}
+
+/// The transport gate for an operation that both fetches and
+/// pushes (`commit`, `push`): the credential must suit every
+/// effective transport URL, not just the push URL — both live
+/// paths fetch origin first, so a private HTTPS fetch with an
+/// SSH push needs the token even though the push takes the key.
+/// The push destinations are refused first when they cannot be
+/// authenticated as one set (see
+/// `refuse_unsupported_push_destinations`): a refusal there
+/// names the remote, not the credential. The origin reads run
+/// only when a credential is present: a checkout with no
+/// credential fails on the credential first, without spending a
+/// git config read. An origin whose scheme is unknown (a local
+/// path, or no origin at all) keeps the token-or-key gate.
+pub(crate) fn require_gitea_auth_for_fetch_and_push<'a, 'b>(
+    gitea_auth: Option<&'a GiteaAuth<'b>>,
+    wc: &WorkingCopy,
+    operation: &str,
+    authenticates: &str,
+) -> Result<&'a GiteaAuth<'b>, GeectlError> {
+    let auth = gitea_auth
+        .filter(|auth| auth.token.is_some() || auth.ssh_key.is_some())
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "a git-backed {operation} needs a Gitea token or SSH key: {authenticates} with one of them"
+                ),
+            )
+        })?;
+    let push_urls = live_origin_urls(wc)?;
+    // The token scope is the configured instance URL when a token
+    // is present: only then does the header's path scope
+    // constrain the destinations (see
+    // `refuse_unsupported_push_destinations`).
+    let token_url = auth.token.map(|_| auth.url);
+    refuse_unsupported_push_destinations(&push_urls, token_url, operation)?;
+    let urls = effective_transport_urls(wc, &push_urls)?;
+    // A destination whose raw path only looks under the token
+    // scope receives no token — Git matches the scoped header
+    // against the normalized path — so the gate refuses it
+    // before anything is planned. This covers the fetch URL and
+    // single destinations, which the multi-destination check
+    // above never sees.
+    if let Some(scope) = token_url {
+        for url in &urls {
+            if url_path_escapes_scope_by_normalization(url, scope) {
+                return Err(refuse_normalized_scope_escape(operation));
+            }
+        }
+    }
+    if auth.token.is_none() && urls.iter().any(|url| is_http_origin(Some(url))) {
+        // Name what actually authenticates where: only the
+        // fetch, only the push, or both — the caller-supplied
+        // wording says "the push" even when only the fetch is
+        // HTTPS. The no-credential message above keeps it: with
+        // no credential at all, nothing authenticates anywhere.
+        let fetch_is_http = live_origin_url(wc, OriginUrlKind::Fetch)
+            .map(|fetch| is_http_origin(fetch.as_deref()))
+            .unwrap_or(false);
+        let push_is_http = push_urls.iter().any(|url| is_http_origin(Some(url)));
+        let authenticates = match (fetch_is_http, push_is_http) {
+            (true, true) => "the fetch and the push authenticate",
+            (true, false) => "the fetch authenticates",
+            (false, true) => "the push authenticates",
+            (false, false) => authenticates,
+        };
+        return Err(GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!(
+                "a git-backed {operation} against an http(s) origin needs a Gitea token: the configured SSH key cannot authenticate it — {authenticates} with the token header, not the key"
+            ),
+        ));
+    }
+    Ok(auth)
+}
+
 /// The Gitea credential a git network operation against the
 /// checkout's live `origin` can actually authenticate with: an
 /// `http(s)` origin authenticates with the token header only — the
@@ -8609,7 +9196,7 @@ fn require_matched_obs_client<'a, 'b>(
 /// only when a credential is present: a checkout with no
 /// credential fails on the credential first, without spending a
 /// git config read.
-fn require_gitea_auth_for_origin<'a, 'b>(
+pub(crate) fn require_gitea_auth_for_origin<'a, 'b>(
     gitea_auth: Option<&'a GiteaAuth<'b>>,
     origin_url: impl FnOnce() -> Result<Option<String>, GeectlError>,
     operation: &str,
@@ -8625,14 +9212,20 @@ fn require_gitea_auth_for_origin<'a, 'b>(
                 ),
             )
         })?;
-    // The scheme comes from the canonical `url_host` key, whose
-    // scheme is lowercased: an origin recorded as `HTTPS://...`
-    // is an `https` origin, like git treats it.
-    let http_origin = origin_url()?
-        .as_deref()
-        .and_then(url_host)
-        .is_some_and(|key| key.starts_with("http://") || key.starts_with("https://"));
-    if http_origin && auth.token.is_none() {
+    let origin = origin_url()?;
+    // A token does not cover an origin whose raw path only looks
+    // under the instance URL: Git matches the scoped header
+    // against the normalized path, so the origin would fetch
+    // without the token. A foreign host keeps its existing
+    // behavior — it is outside the scope raw and normalized
+    // alike, and the check below only fires on the smuggling
+    // class.
+    if let (Some(scope), Some(origin)) = (auth.token.map(|_| auth.url), origin.as_deref()) {
+        if url_path_escapes_scope_by_normalization(origin, scope) {
+            return Err(refuse_normalized_scope_escape(operation));
+        }
+    }
+    if is_http_origin(origin.as_deref()) && auth.token.is_none() {
         return Err(GeectlError::new(
             ErrorKind::MissingCredentials,
             format!(
@@ -8848,6 +9441,16 @@ pub fn push(
     // The configured base must be the checkout's own instance
     // before the plan reads the server or the push moves the base.
     wc.check_apiurl(obs_base)?;
+    // The credential gate is scheme-scoped like commit's: a key-only
+    // credential clears an SSH origin, and an http(s) origin fails
+    // closed naming the missing token instead of failing late on
+    // a 401 — and the fetch before the push is judged too, so a
+    // private HTTPS fetch with an SSH push refuses here as well.
+    // It runs here — after the instance check, before the
+    // dry-run plan records anything — so a refused push leaves
+    // the plan empty, in dry-run as in live.
+    let auth =
+        require_gitea_auth_for_fetch_and_push(gitea_auth, wc, "push", "the push authenticates")?;
     // No maintained-product or devel guard here, unlike `commit`:
     // neither guard applies to this leaf as written. The
     // maintained-product guard on the git-backed route fails
@@ -8878,16 +9481,6 @@ pub fn push(
         record_push_plan(wc, dry_run)?;
         return Ok(None);
     }
-    // The credential gate is scheme-scoped like commit's: a key-only
-    // credential clears an SSH origin, and an http(s) origin fails
-    // closed naming the missing token instead of failing late on
-    // a 401.
-    let auth = require_gitea_auth_for_origin(
-        gitea_auth,
-        || live_origin_url(wc),
-        "push",
-        "the push authenticates",
-    )?;
     let mut header = String::new();
     let mut key = String::new();
     let env = token_env(auth, &mut header, &mut key);
@@ -8913,7 +9506,7 @@ pub fn push(
         "fetch",
         &["origin"],
         &env,
-        ssh_key_for_live_origin(wc, auth)?,
+        ssh_key_for_live_origin(wc, auth, OriginUrlKind::Fetch)?,
     )?;
     let upstream_after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
         .trim()
@@ -8995,7 +9588,7 @@ pub fn push(
             "push",
             &["--no-verify", &lease, "origin", &refspec],
             &env,
-            ssh_key_for_live_origin(wc, auth)?,
+            ssh_key_for_live_origin(wc, auth, OriginUrlKind::Push)?,
         )?;
         head
     };
@@ -9082,12 +9675,8 @@ fn commit_git(
     // strands a local commit on a detached HEAD.
     refuse_pinned(wc, "commit", "commit there")?;
     refuse_git_link(wc)?;
-    let auth = require_gitea_auth_for_origin(
-        gitea_auth,
-        || live_origin_url(wc),
-        "commit",
-        "the push authenticates",
-    )?;
+    let auth =
+        require_gitea_auth_for_fetch_and_push(gitea_auth, wc, "commit", "the push authenticates")?;
     // The base is the pushed head this commit moves from: bind it
     // once, so the checks below read one value instead of
     // re-matching the base at every use.
@@ -9128,7 +9717,7 @@ fn commit_git(
         "fetch",
         &["origin"],
         &env,
-        ssh_key_for_live_origin(wc, auth)?,
+        ssh_key_for_live_origin(wc, auth, OriginUrlKind::Fetch)?,
     )?;
     if let Some(before) = &upstream_before {
         let after = git(&wc.root, "rev-parse", &["@{u}"], &[])?
@@ -9232,7 +9821,7 @@ fn commit_git(
                     "push",
                     &["--no-verify", &lease, "origin", &refspec],
                     &env,
-                    ssh_key_for_live_origin(wc, auth)?,
+                    ssh_key_for_live_origin(wc, auth, OriginUrlKind::Push)?,
                 )?;
             }
             // No upstream: the push keeps the old shape — the
@@ -9243,7 +9832,7 @@ fn commit_git(
                     "push",
                     &["--no-verify", "origin", "HEAD"],
                     &env,
-                    ssh_key_for_live_origin(wc, auth)?,
+                    ssh_key_for_live_origin(wc, auth, OriginUrlKind::Push)?,
                 )?;
             }
             // The pair only disagrees under a concurrent upstream
@@ -9645,6 +10234,27 @@ pub fn update(
     // base string alone proves the checkout belongs to this
     // instance, before any plan or server read.
     wc.check_apiurl(instance_base)?;
+    // The shared Git credential check runs here — after the
+    // instance check, before the dry-run plan records anything:
+    // a refused update leaves the plan empty, in dry-run as in
+    // live, instead of recording a would-update action first and
+    // refusing after. The check runs only when a credential is
+    // configured: an empty credential (a struct naming neither a
+    // token nor a key) is the same as no credential — a public or
+    // local origin fetches anonymously, like before — so it skips
+    // the gate instead of failing it. The live and dry-run paths
+    // below carry no gate of their own.
+    if matches!(wc.backend, Backend::Git) {
+        if let Some(auth) = gitea_auth.filter(|auth| auth.token.is_some() || auth.ssh_key.is_some())
+        {
+            require_gitea_auth_for_origin(
+                Some(auth),
+                || live_origin_url(wc, OriginUrlKind::Fetch),
+                "update",
+                "the fetch authenticates",
+            )?;
+        }
+    }
     if !dry_run.allow(&format!(
         "update working copy {}/{}",
         wc.project, wc.package
@@ -9778,6 +10388,11 @@ fn record_update_plan(
             Ok(())
         }
         Backend::Git => {
+            // The credential gate runs in `update`, before the
+            // dry-run plan records anything: a refused update
+            // leaves the plan empty, so this path names the fetch
+            // like before whether a credential is configured or
+            // not.
             let pin = match rev {
                 Some(rev) => match RevisionSpec::parse(rev)? {
                     RevisionSpec::Sha(sha) => Some(sha),
@@ -10110,7 +10725,7 @@ pub fn refuse_not_submittable_git(
     if !dry_run.enabled() {
         let auth = require_gitea_auth_for_origin(
             gitea_auth,
-            || live_origin_url(wc),
+            || live_origin_url(wc, OriginUrlKind::Fetch),
             "submit",
             "the fetch authenticates",
         )?;
@@ -10122,7 +10737,7 @@ pub fn refuse_not_submittable_git(
             "fetch",
             &["origin"],
             &env,
-            ssh_key_for_live_origin(wc, auth)?,
+            ssh_key_for_live_origin(wc, auth, OriginUrlKind::Fetch)?,
         )?;
     }
     refuse_when_remote_ahead(wc)?;
@@ -10596,6 +11211,11 @@ fn update_git(
     gitea_auth: Option<&GiteaAuth<'_>>,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
 ) -> Result<UpdateReport, GeectlError> {
+    // The credential gate runs in `update`, before the revision
+    // parses: a key-only credential against an http(s) origin
+    // fails as MissingCredentials, not InvalidInput, and a
+    // credential-less update fetches a public origin anonymously,
+    // like before.
     let pin = match rev {
         Some(rev) => match RevisionSpec::parse(rev)? {
             RevisionSpec::Sha(sha) => Some(sha),
@@ -10638,7 +11258,7 @@ fn update_git(
     // commit and submit fetches: the recorded scmsync URL is stale
     // once the remote is re-pointed, and a PR checkout records none.
     let ssh_key = match gitea_auth {
-        Some(auth) => ssh_key_for_live_origin(wc, auth)?,
+        Some(auth) => ssh_key_for_live_origin(wc, auth, OriginUrlKind::Fetch)?,
         None => None,
     };
     // The target: an explicit `--rev` SHA pins it outright (it
@@ -10685,10 +11305,20 @@ fn update_git(
                         // origin: fetch the base branch from the
                         // pull request's target repo, then verify
                         // again.
-                        let auth = gitea_auth.ok_or_else(|| {
+                        // The base fetch is always an HTTPS fetch
+                        // under the configured instance URL, so only
+                        // a token authenticates it: a key-only
+                        // credential passes the origin gate (an SSH
+                        // origin takes the key) but cannot
+                        // authenticate the base fetch, which would
+                        // fail late with a raw 401 on a private base
+                        // repo. Require the token up front.
+                        let auth = gitea_auth
+                            .filter(|auth| auth.token.is_some())
+                            .ok_or_else(|| {
                             GeectlError::new(
                                 ErrorKind::MissingCredentials,
-                                "updating a checkout backed by a pull request needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
+                                "updating a checkout backed by a pull request needs a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
                             )
                         })?;
                         let (base_owner, base_name) =
@@ -14986,6 +15616,73 @@ mod tests {
     }
 
     #[test]
+    fn commit_with_key_only_auth_on_http_origin_fails_before_validating_message() {
+        // The credential gate runs before any argument validates:
+        // with an http(s) origin and only an SSH key, a commit
+        // with an empty message fails as MissingCredentials, not
+        // InvalidInput, in both modes — and the dry-run plan
+        // stays empty.
+        let dir = TempDirGuard::new("git-commit-key-only-empty-message");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        for live in [false, true] {
+            let dry_run = DryRun::new(!live);
+            let err = commit(
+                &mut wc,
+                Some(&client),
+                &client.base,
+                &Config::default(),
+                "",
+                ServiceSkips::none(),
+                true,
+                false,
+                Some(&key_only),
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+            assert!(
+                err.context.contains("needs a Gitea token"),
+                "{}",
+                err.context
+            );
+            if !live {
+                assert!(
+                    dry_run.plan().is_empty(),
+                    "refused commit left a plan: {:?}",
+                    dry_run.plan()
+                );
+            }
+        }
+        // With a token the gate clears and the empty message
+        // fails as InvalidInput, like before.
+        let err = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "",
+            ServiceSkips::none(),
+            true,
+            false,
+            Some(&test_auth()),
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
     fn commit_refuses_a_maintained_product_checkout_before_any_server_read() {
         // The guard runs before any server read: the checkout
         // fixture needs no canned responses past the checkout
@@ -16144,6 +16841,64 @@ mod tests {
             .plan()
             .iter()
             .any(|line| line.contains("update package meta of alice/foo from spec")));
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_pr_dry_run_with_key_only_auth_on_http_origin_fails_before_planning() {
+        // The gate runs on a pull-request checkout too: a
+        // dry-run commit with only an SSH key against the
+        // checkout's http(s) origin refuses as MissingCredentials
+        // instead of recording a would-commit plan.
+        let dir = TempDirGuard::new("pr-checkout-plan-key-only");
+        let origin = git_pr_origin(&dir.path);
+        let pr_url = format!("{}/api/v1/repos/alice/foo/pulls/7", origin.base);
+        let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
+        let (client, gitea) = pr_clients(&http, &origin.base);
+        let key_only = GiteaAuth {
+            token: None,
+            url: origin.base.as_str(),
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&key_only),
+        )
+        .unwrap();
+        let mut wc = open(&wc.root).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let dry = DryRun::new(true);
+        let err = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            false,
+            Some(&key_only),
+            &dry,
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("needs a Gitea token"),
+            "{}",
+            err.context
+        );
+        assert!(
+            dry.plan().is_empty(),
+            "refused commit left a plan: {:?}",
+            dry.plan()
+        );
         let _ = dir;
     }
 
@@ -21817,11 +22572,17 @@ mod tests {
             ssh_key: Some(key),
             ..test_auth()
         };
-        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), Some(key));
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Fetch).unwrap(),
+            Some(key)
+        );
         // A stale record naming a foreign host does not withhold
         // the key from the live origin.
         wc.scmsync_url = Some("https://github.com/foreign/repo".to_string());
-        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), Some(key));
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Fetch).unwrap(),
+            Some(key)
+        );
         // Re-pointed at a foreign host: the key stays home,
         // whatever the checkout recorded.
         git_ok(
@@ -21833,7 +22594,10 @@ mod tests {
                 "git@github.com:scarabeusiv/geectl.git",
             ],
         );
-        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), None);
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Fetch).unwrap(),
+            None
+        );
         // Re-pointed back: the key rides again.
         git_ok(
             &dir.path,
@@ -21844,14 +22608,250 @@ mod tests {
                 "git@src.opensuse.org:scarabeus_iv/foo.git",
             ],
         );
-        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), Some(key));
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Fetch).unwrap(),
+            Some(key)
+        );
         // No origin remote at all: the key is withheld.
         git_ok(&dir.path, &["remote", "remove", "origin"]);
-        assert_eq!(ssh_key_for_live_origin(&wc, &auth).unwrap(), None);
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Fetch).unwrap(),
+            None
+        );
         // Without a key there is nothing to scope, and no config
         // read runs: a checkout with no origin still resolves.
         let no_key = test_auth();
-        assert_eq!(ssh_key_for_live_origin(&wc, &no_key).unwrap(), None);
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &no_key, OriginUrlKind::Fetch).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn live_origin_url_resolves_the_effective_url() {
+        // `git remote get-url` applies `url.*.insteadOf` (and the
+        // push URL rules), so the gate judges the transport git
+        // will use — not the raw configured value. Both rewrite
+        // directions, for the fetch URL and the push URL.
+        let dir = TempDirGuard::new("live-origin-effective");
+        let wc = git_submit_checkout(&dir);
+        // Raw SSH, rewritten to HTTPS: both URLs read HTTPS.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "git@src.opensuse.org:bob/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.https://src.opensuse.org/.insteadOf",
+                "git@src.opensuse.org:",
+            ],
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Fetch)
+                .unwrap()
+                .as_deref(),
+            Some("https://src.opensuse.org/bob/foo.git")
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Push)
+                .unwrap()
+                .as_deref(),
+            Some("https://src.opensuse.org/bob/foo.git")
+        );
+        // Raw HTTPS, rewritten to SSH: both URLs read SSH.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/bob/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--unset",
+                "url.https://src.opensuse.org/.insteadOf",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.git@src.opensuse.org:.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Fetch)
+                .unwrap()
+                .as_deref(),
+            Some("git@src.opensuse.org:bob/foo.git")
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Push)
+                .unwrap()
+                .as_deref(),
+            Some("git@src.opensuse.org:bob/foo.git")
+        );
+        // A push-only rewrite splits them: the fetch stays on the
+        // rewritten SSH URL while the push goes elsewhere.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.git@github.com:.pushInsteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Fetch)
+                .unwrap()
+                .as_deref(),
+            Some("git@src.opensuse.org:bob/foo.git")
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Push)
+                .unwrap()
+                .as_deref(),
+            Some("git@github.com:bob/foo.git")
+        );
+        // No origin remote at all: both kinds read as missing,
+        // not as a config error.
+        git_ok(&dir.path, &["remote", "remove", "origin"]);
+        assert_eq!(live_origin_url(&wc, OriginUrlKind::Fetch).unwrap(), None);
+        assert_eq!(live_origin_url(&wc, OriginUrlKind::Push).unwrap(), None);
+    }
+
+    #[test]
+    fn ssh_key_for_live_origin_judges_the_effective_url() {
+        // Key selection judges the effective URL too: a rewrite
+        // that moves the origin to another host moves the key
+        // with it — a key for the Gitea host must not ride into
+        // an SSH fetch of a foreign host the raw URL happened to
+        // name as local, and the reverse.
+        let dir = TempDirGuard::new("live-origin-key-effective");
+        let wc = git_submit_checkout(&dir);
+        let key = Path::new("/home/user/.ssh/id_example");
+        let auth = GiteaAuth {
+            ssh_key: Some(key),
+            ..test_auth()
+        };
+        // Raw HTTPS on the Gitea host, rewritten to SSH on a
+        // foreign host: the key stays home for both transports.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.git@github.com:.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Fetch).unwrap(),
+            None
+        );
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Push).unwrap(),
+            None
+        );
+        // Raw SSH on a foreign host, rewritten to HTTPS on the
+        // Gitea host: the key rides (inert for the HTTPS fetch,
+        // but the host match is the effective one).
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "git@github.com:bob/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--unset",
+                "url.git@github.com:.insteadOf",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.https://src.opensuse.org/.insteadOf",
+                "git@github.com:",
+            ],
+        );
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Fetch).unwrap(),
+            Some(key)
+        );
+        // A push-only rewrite splits the transports: with a raw
+        // HTTPS origin, the fetch rewrites to SSH on the Gitea
+        // host (key rides) while the push rewrites to a foreign
+        // host (key withheld). The push rule matches the raw URL,
+        // so it replaces the fetch rewrite for the push.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/bob/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--unset",
+                "url.https://src.opensuse.org/.insteadOf",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.git@src.opensuse.org:.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.git@github.com:.pushInsteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Fetch).unwrap(),
+            Some(key)
+        );
+        assert_eq!(
+            ssh_key_for_live_origin(&wc, &auth, OriginUrlKind::Push).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -22001,6 +23001,1346 @@ mod tests {
             "the push authenticates",
         )
         .is_err());
+        // No origin remote: either credential passes — there is no
+        // transport URL to judge.
+        assert!(require_gitea_auth_for_origin(
+            Some(&key_only),
+            || Ok(None),
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
+        assert!(require_gitea_auth_for_origin(
+            Some(&with_token),
+            || Ok(None),
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
+        // A token does not cover an origin whose raw path only
+        // looks under the instance URL: Git matches the scoped
+        // header against the normalized path.
+        let scoped_token = GiteaAuth {
+            token: Some("test-token"),
+            url: "https://forge.example/gitea",
+            ssh_key: None,
+        };
+        let err = match require_gitea_auth_for_origin(
+            Some(&scoped_token),
+            || {
+                Ok(Some(
+                    "https://forge.example/gitea/../other/repo.git".to_string(),
+                ))
+            },
+            "commit",
+            "the push authenticates",
+        ) {
+            Ok(_) => panic!("a smuggled origin must not clear the gate"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("token scope"), "{}", err.context);
+    }
+
+    #[test]
+    fn live_origin_urls_lists_every_push_destination() {
+        // `git push origin` writes to every configured push
+        // destination, so the gate must see all of them — not
+        // just the first, like `live_origin_url` reads.
+        let dir = TempDirGuard::new("live-origin-urls");
+        let wc = git_submit_checkout(&dir);
+        // No pushurl: the fetch URL stands in for the push.
+        assert_eq!(
+            live_origin_urls(&wc).unwrap(),
+            vec!["https://src.opensuse.org/scarabeus_iv/foo".to_string()]
+        );
+        // Two pushurls: both, in order; the fetch URL is not
+        // among them.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://src.opensuse.org/scarabeus_iv/foo.git",
+            ],
+        );
+        assert_eq!(
+            live_origin_urls(&wc).unwrap(),
+            vec![
+                "git@src.opensuse.org:scarabeus_iv/foo.git".to_string(),
+                "https://src.opensuse.org/scarabeus_iv/foo.git".to_string(),
+            ]
+        );
+        // No origin remote at all: no destinations, not a
+        // config error.
+        git_ok(&dir.path, &["remote", "remove", "origin"]);
+        assert!(live_origin_urls(&wc).unwrap().is_empty());
+    }
+
+    #[test]
+    fn effective_transport_urls_cover_fetch_and_push_once() {
+        // The fetch URL plus every push destination, each once:
+        // the common single-remote checkout lists its URL once,
+        // not twice.
+        let dir = TempDirGuard::new("effective-transport-urls");
+        let wc = git_submit_checkout(&dir);
+        let push = live_origin_urls(&wc).unwrap();
+        assert_eq!(
+            effective_transport_urls(&wc, &push).unwrap(),
+            vec!["https://src.opensuse.org/scarabeus_iv/foo".to_string()]
+        );
+        // A push URL distinct from the fetch URL joins it.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.pushurl",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        let push = live_origin_urls(&wc).unwrap();
+        assert_eq!(
+            effective_transport_urls(&wc, &push).unwrap(),
+            vec![
+                "git@src.opensuse.org:scarabeus_iv/foo.git".to_string(),
+                "https://src.opensuse.org/scarabeus_iv/foo".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn refuse_unsupported_push_destinations_needs_one_credential_set() {
+        // Zero or one destination always passes.
+        assert!(refuse_unsupported_push_destinations(&[], None, "commit").is_ok());
+        assert!(refuse_unsupported_push_destinations(
+            &["git@src.opensuse.org:bob/foo.git".to_string()],
+            None,
+            "commit",
+        )
+        .is_ok());
+        // Several destinations on one scheme, host, and port
+        // pass: one token header or one SSH key covers them.
+        // An scp-like remote and its `ssh://` spelling name the
+        // same host, and an explicit default port folds into the
+        // implicit one.
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "git@src.opensuse.org:bob/foo.git".to_string(),
+                "ssh://git@src.opensuse.org/bob/bar.git".to_string(),
+            ],
+            None,
+            "push",
+        )
+        .is_ok());
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "https://src.opensuse.org/bob/foo.git".to_string(),
+                "https://src.opensuse.org:443/bob/bar.git".to_string(),
+            ],
+            None,
+            "push",
+        )
+        .is_ok());
+        // Mixed schemes refuse: an SSH-first, HTTPS-second remote
+        // would partially update before the HTTPS leg fails.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                "git@src.opensuse.org:bob/foo.git".to_string(),
+                "https://src.opensuse.org/bob/foo.git".to_string(),
+            ],
+            None,
+            "commit",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("different transports"),
+            "{}",
+            err.context
+        );
+        // A second SSH host refuses: it would inherit the
+        // identity selected for the first.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                "git@src.opensuse.org:bob/foo.git".to_string(),
+                "git@github.com:bob/foo.git".to_string(),
+            ],
+            None,
+            "commit",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        // A second host on another port refuses too: two
+        // deployments on one DNS name are different forges.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                "https://src.opensuse.org/bob/foo.git".to_string(),
+                "https://src.opensuse.org:8443/bob/foo.git".to_string(),
+            ],
+            None,
+            "commit",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        // A destination whose scheme cannot be read (a local
+        // path) cannot be proven covered, so it refuses.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                "git@src.opensuse.org:bob/foo.git".to_string(),
+                "/srv/mirror/foo.git".to_string(),
+            ],
+            None,
+            "commit",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+    }
+
+    #[test]
+    fn is_http_origin_sees_the_helper_syntax() {
+        // `https::https://...` invokes the HTTPS helper, so the
+        // gate must see it as an http(s) origin — a key-only
+        // credential must not pass.
+        assert!(is_http_origin(Some(
+            "https::https://forge.example.org/owner/repo"
+        )));
+        assert!(is_http_origin(Some(
+            "http::http://127.0.0.1:3000/owner/repo"
+        )));
+        assert!(!is_http_origin(Some(
+            "ssh::git@forge.example.org:owner/repo"
+        )));
+        assert!(!is_http_origin(Some(
+            "ext::https://forge.example.org/owner/repo"
+        )));
+        assert!(!is_http_origin(Some("git@forge.example.org:owner/repo")));
+        assert!(!is_http_origin(None));
+        assert!(!is_http_origin(Some("/tmp/origin")));
+    }
+
+    #[test]
+    fn url_is_under_scope_cases() {
+        assert!(url_is_under_scope(
+            "https://src.opensuse.org/gitea/bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(url_is_under_scope(
+            "https://src.opensuse.org/gitea",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(url_is_under_scope(
+            "https://src.opensuse.org/gitea/bob/foo.git",
+            "https://src.opensuse.org/gitea/"
+        ));
+        // A scope without a path covers the whole host, and the
+        // default port folds in.
+        assert!(url_is_under_scope(
+            "https://src.opensuse.org:443/bob/foo.git",
+            "https://src.opensuse.org"
+        ));
+        assert!(!url_is_under_scope(
+            "https://src.opensuse.org/other/bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        // A path that merely starts with the scope path is not
+        // under it: `/gitea-evil` is a different path.
+        assert!(!url_is_under_scope(
+            "https://src.opensuse.org/gitea-evil/bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(!url_is_under_scope(
+            "https://other.example.org/gitea/bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(!url_is_under_scope(
+            "https://src.opensuse.org:8443/gitea/bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(!url_is_under_scope(
+            "git@src.opensuse.org:bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        // A path that only looks under the scope does not pass:
+        // Git normalizes dot segments before matching the scoped
+        // header, so `/gitea/../other` is `/other`, and an encoded
+        // `%2e%2e` normalizes the same way.
+        assert!(!url_is_under_scope(
+            "https://src.opensuse.org/gitea/../other/repo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(!url_is_under_scope(
+            "https://src.opensuse.org/gitea/%2e%2e/other/repo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(!url_is_under_scope(
+            "https://src.opensuse.org/gitea/%2E%2E/other/repo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        // Dot segments that stay under the scope normalize to a
+        // path that is still under it.
+        assert!(url_is_under_scope(
+            "https://src.opensuse.org/gitea/./bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(url_is_under_scope(
+            "https://src.opensuse.org/gitea/sub/../bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        // A `..` above the root is not under any scope: Git exits
+        // 128 on it (invalid path segment) instead of clamping it
+        // under the scope (plusky CR6).
+        assert!(!url_is_under_scope(
+            "https://src.opensuse.org/gitea/../../gitea/repo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(!url_is_under_scope(
+            "https://src.opensuse.org/%2e%2e/repo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        // The reverse mismatch: Git matches an unreserved escape
+        // under the scope, so the gate must too.
+        assert!(url_is_under_scope(
+            "https://src.opensuse.org/%67itea/bob/foo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        assert!(url_is_under_scope(
+            "https://src.opensuse.org/gitea/bob/%66oo.git",
+            "https://src.opensuse.org/gitea"
+        ));
+        // A literal backslash is an ordinary character in a Git
+        // URL path, not a separator: WHATWG parsing would turn it
+        // into one and resolve `/outside\..\team` to `/team`,
+        // while Git matches nothing there (plusky CR7, probed with
+        // `git config --get-urlmatch`, exit 1). The destination is
+        // not under the scope, raw-under or not.
+        assert!(!url_is_under_scope(
+            "https://scope.invalid/outside\\..\\team/repo",
+            "https://scope.invalid/team"
+        ));
+        assert!(!url_is_under_scope(
+            "https://scope.invalid/team\\..\\other/repo",
+            "https://scope.invalid/team"
+        ));
+
+        // A scope ending in repeated separators covers only
+        // destinations that keep them: Git withholds the header
+        // from `/team/repo` under a `/team//` scope (`git config
+        // --get-urlmatch` exits 1) while matching `/team//repo`.
+        assert!(url_is_under_scope(
+            "https://forge.example/team//repo.git",
+            "https://forge.example/team//"
+        ));
+        assert!(!url_is_under_scope(
+            "https://forge.example/team/repo.git",
+            "https://forge.example/team//"
+        ));
+        // A destination that is the scope minus its single
+        // trailing separator still passes: its requests append
+        // `/info/refs` under the scope.
+        assert!(url_is_under_scope(
+            "https://forge.example/team",
+            "https://forge.example/team/"
+        ));
+        // The bare destination under a double-slash scope passes
+        // too: it is the scope minus exactly one trailing
+        // separator, and Git matches the configured remote before
+        // issuing the request, so the header is sent on GET
+        // `/team/info/refs` (plusky CR, loopback `git ls-remote`
+        // probe with an `X-Review-Probe` header scoped to
+        // `/team//`).
+        assert!(url_is_under_scope(
+            "https://forge.example/team/",
+            "https://forge.example/team//"
+        ));
+        // Exactly one separator is removed: under a `/team///`
+        // scope the `/team//` destination passes and `/team/`
+        // does not.
+        assert!(url_is_under_scope(
+            "https://forge.example/team//",
+            "https://forge.example/team///"
+        ));
+        assert!(!url_is_under_scope(
+            "https://forge.example/team/",
+            "https://forge.example/team///"
+        ));
+    }
+
+    #[test]
+    fn refuse_unsupported_push_destinations_rejects_a_helper_mixed_pair_in_both_orders() {
+        // Plusky CR6: `ext::command` fell through to SCP parsing as
+        // host `ext` and passed the same-transport check alongside
+        // `ssh://ext/repo`. A helper transport is not a URL git can
+        // authenticate, so the mixed pair refuses whichever order
+        // the destinations hold.
+        for urls in [
+            ["ext::command".to_string(), "ssh://ext/repo".to_string()],
+            ["ssh://ext/repo".to_string(), "ext::command".to_string()],
+        ] {
+            let err = refuse_unsupported_push_destinations(&urls, None, "push").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(
+                err.context.contains("not a URL git can authenticate"),
+                "{}",
+                err.context
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_unsupported_push_destinations_rejects_above_root_traversal_with_a_valid_second_destination(
+    ) {
+        // Plusky CR6: `/gitea/../../gitea/repo` only looks under
+        // the scope — Git exits 128 on it — so the set refuses it
+        // in either position, while two valid destinations pass.
+        // The second destination is a valid push URL: the test
+        // covers both outcomes, not just the refusal.
+        let scope = Some("https://forge.example/gitea");
+        for urls in [
+            [
+                "https://forge.example/gitea/bob/foo.git".to_string(),
+                "https://forge.example/gitea/../../gitea/repo.git".to_string(),
+            ],
+            [
+                "https://forge.example/gitea/../../gitea/repo.git".to_string(),
+                "https://forge.example/gitea/bob/foo.git".to_string(),
+            ],
+        ] {
+            let err = refuse_unsupported_push_destinations(&urls, scope, "push").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(err.context.contains("token scope"), "{}", err.context);
+        }
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "https://forge.example/gitea/bob/foo.git".to_string(),
+                "https://forge.example/gitea/bob/bar.git".to_string(),
+            ],
+            scope,
+            "push",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn refuse_unsupported_push_destinations_rejects_a_backslash_destination() {
+        // Plusky CR7: a literal backslash is an ordinary character
+        // in a Git URL path, not a separator — WHATWG parsing would
+        // resolve `/outside\..\gitea` to `/gitea` and pass the scope
+        // check while Git matches nothing there (probed with `git
+        // config --get-urlmatch`, exit 1). The multi-destination
+        // check refuses it, and the escape check refuses a raw-under
+        // path whose normalization fails.
+        let scope = Some("https://forge.example/gitea");
+        let err = refuse_unsupported_push_destinations(
+            &[
+                "https://forge.example/gitea/bob/foo.git".to_string(),
+                "https://forge.example/outside\\..\\gitea/repo.git".to_string(),
+            ],
+            scope,
+            "push",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("token scope"), "{}", err.context);
+        // The raw path is under the scope, so only the failed
+        // normalization refuses it: the backslash sits after a real
+        // `/gitea/` prefix here, not in place of it.
+        assert!(url_path_escapes_scope_by_normalization(
+            "https://forge.example/gitea/bob\\..\\other/repo.git",
+            "https://forge.example/gitea"
+        ));
+    }
+
+    #[test]
+    fn git_urlmatch_probes_pin_scope_normalization() {
+        // The behaviour probes plusky CR6/CR7 ground the fix in: git
+        // exits 128 on a `..` above the root, matches an unreserved
+        // escape under the scope, and resolves an encoded `..`
+        // within the root to a path outside it, and matches nothing
+        // with a literal backslash in the path (plusky CR7). These
+        // pin git's
+        // semantics, not geectl's implementation of them.
+        let dir = TempDirGuard::new("git-urlmatch-probes");
+        let probe = |url: &str| {
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "http.https://forge.example/gitea.reviewprobe=yes",
+                    "config",
+                    "--get-urlmatch",
+                    "http.reviewprobe",
+                    url,
+                ])
+                .current_dir(&dir.path)
+                .output()
+                .unwrap()
+        };
+        let traversal = probe("https://forge.example/gitea/../../gitea/repo");
+        assert_eq!(traversal.status.code(), Some(128));
+        let encoded = probe("https://forge.example/%67itea/repo");
+        assert!(encoded.status.success());
+        assert_eq!(String::from_utf8_lossy(&encoded.stdout).trim(), "yes");
+        let plain = probe("https://forge.example/gitea/repo");
+        assert!(plain.status.success());
+        assert_eq!(String::from_utf8_lossy(&plain.stdout).trim(), "yes");
+        let within_root = probe("https://forge.example/gitea/%2e%2e/repo");
+        assert_eq!(within_root.status.code(), Some(1));
+        // A literal backslash is an ordinary character in a Git URL
+        // path, not a separator: neither a path that only looks
+        // under the scope through one nor a raw-under path with one
+        // matches the scope.
+        let backslash_outside = probe("https://forge.example/outside\\..\\gitea/repo");
+        assert_eq!(backslash_outside.status.code(), Some(1));
+        let backslash_raw_under = probe("https://forge.example/gitea\\..\\other/repo");
+        assert_eq!(backslash_raw_under.status.code(), Some(1));
+
+        // A scope ending in repeated separators covers only
+        // destinations that keep them (plusky CR on #1248): Git
+        // matches `/team//repo` under `/team//` and nothing under
+        // it from `/team/repo`. The bare `/team/` destination
+        // matches too: Git matches the configured remote before
+        // issuing the request, so the header is sent on GET
+        // `/team/info/refs` (plusky CR, loopback `git ls-remote`
+        // probe). A separate `--get-urlmatch` probe of that
+        // derived request URL exits 1, but it does not simulate
+        // the request Git issues for the configured remote, so
+        // it must not ground a refusal here.
+        let double_slash_probe = |url: &str| {
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "http.https://forge.example/team//.reviewprobe=yes",
+                    "config",
+                    "--get-urlmatch",
+                    "http.reviewprobe",
+                    url,
+                ])
+                .current_dir(&dir.path)
+                .output()
+                .unwrap()
+        };
+        let double_slash_repo = double_slash_probe("https://forge.example/team//repo");
+        assert!(double_slash_repo.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&double_slash_repo.stdout).trim(),
+            "yes"
+        );
+        let single_slash_repo = double_slash_probe("https://forge.example/team/repo");
+        assert_eq!(single_slash_repo.status.code(), Some(1));
+        let bare_team = double_slash_probe("https://forge.example/team/");
+        assert!(bare_team.status.success());
+    }
+
+    #[test]
+    fn refuse_unsupported_push_destinations_rejects_a_repeated_separator_scope_mismatch() {
+        // Plusky CR: a `/team//` token scope covers `/team//repo`
+        // but not `/team/repo` — Git withholds the header from the
+        // second (`git config --get-urlmatch` exits 1) — so the set
+        // refuses it in either position, before the first
+        // destination is updated, while two destinations that keep
+        // the separators pass.
+        let scope = Some("https://forge.example/team//");
+        for (urls, bad) in [
+            (
+                [
+                    "https://forge.example/team//bob/foo.git".to_string(),
+                    "https://forge.example/team/bob/bar.git".to_string(),
+                ],
+                2,
+            ),
+            (
+                [
+                    "https://forge.example/team/bob/bar.git".to_string(),
+                    "https://forge.example/team//bob/foo.git".to_string(),
+                ],
+                1,
+            ),
+        ] {
+            let err = refuse_unsupported_push_destinations(&urls, scope, "push").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(err.context.contains("token scope"), "{}", err.context);
+            assert!(
+                err.context.contains(&format!("destination {bad}")),
+                "{}",
+                err.context
+            );
+        }
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "https://forge.example/team//bob/foo.git".to_string(),
+                "https://forge.example/team//bob/bar.git".to_string(),
+            ],
+            scope,
+            "push",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn refuse_unsupported_push_destinations_never_names_a_url() {
+        // Plusky CR4 finding 1: the refusal names destinations by
+        // index, never by URL — a push URL can embed credentials,
+        // and the marker in the userinfo must not appear in the
+        // error context, in the JSON rendering of the error, or
+        // (through the same context) in the text rendering.
+        let marker = "MARKER7Q";
+        let first = format!("https://{marker}-user:{marker}-pass@forge-a.example.org/bob/foo.git");
+        let second = format!("https://{marker}-user:{marker}-pass@forge-b.example.org/bob/foo.git");
+        // Different transports: both URLs used to be embedded.
+        let err =
+            refuse_unsupported_push_destinations(&[first.clone(), second.clone()], None, "commit")
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(!err.context.contains(marker), "{}", err.context);
+        assert!(
+            err.context.contains("destination 1 and destination 2"),
+            "{}",
+            err.context
+        );
+        assert!(
+            !err.to_json().to_string().contains(marker),
+            "{}",
+            err.to_json()
+        );
+        // First destination unreadable: it used to be embedded.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                format!("ftp://{marker}-user:{marker}-pass@forge-a.example.org/bob/foo.git"),
+                second.clone(),
+            ],
+            None,
+            "commit",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(!err.context.contains(marker), "{}", err.context);
+        assert!(err.context.contains("destination 1"), "{}", err.context);
+        assert!(!err.to_json().to_string().contains(marker));
+        // Second destination unreadable: it used to be embedded.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                first,
+                format!("ftp://{marker}-user:{marker}-pass@forge-b.example.org/bob/foo.git"),
+            ],
+            None,
+            "commit",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(!err.context.contains(marker), "{}", err.context);
+        assert!(err.context.contains("destination 2"), "{}", err.context);
+        assert!(!err.to_json().to_string().contains(marker));
+    }
+
+    #[test]
+    fn refuse_unsupported_push_destinations_enforces_the_token_scope() {
+        // Plusky CR4 finding 2: the token header is scoped to the
+        // configured instance URL, path included — a second
+        // destination outside that scope would push without the
+        // token, so the set refuses.
+        let scope = Some("https://src.opensuse.org/gitea");
+        // Both destinations under the scope pass.
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
+                "https://src.opensuse.org/gitea/bob/bar.git".to_string(),
+            ],
+            scope,
+            "push",
+        )
+        .is_ok());
+        // A second destination under a different path refuses,
+        // naming the destination by index, never by URL.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
+                "https://src.opensuse.org/other/bob/foo.git".to_string(),
+            ],
+            scope,
+            "push",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("token scope"), "{}", err.context);
+        assert!(err.context.contains("destination 2"), "{}", err.context);
+        // A path that merely starts with the scope path is not
+        // under it.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
+                "https://src.opensuse.org/gitea-evil/bob/foo.git".to_string(),
+            ],
+            scope,
+            "push",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        // The first destination is scope-checked too: with the
+        // out-of-scope destination first and the in-scope one
+        // second, the set still refuses, naming destination 1.
+        let err = refuse_unsupported_push_destinations(
+            &[
+                "https://src.opensuse.org/other/bob/foo.git".to_string(),
+                "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
+            ],
+            scope,
+            "push",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("token scope"), "{}", err.context);
+        assert!(err.context.contains("destination 1"), "{}", err.context);
+        // An SSH destination needs no scope check: the key is
+        // host-scoped, not path-scoped.
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "git@src.opensuse.org:bob/foo.git".to_string(),
+                "ssh://git@src.opensuse.org/bob/bar.git".to_string(),
+            ],
+            scope,
+            "push",
+        )
+        .is_ok());
+        // Without a token there is no scope to check.
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "https://src.opensuse.org/gitea/bob/foo.git".to_string(),
+                "https://src.opensuse.org/other/bob/foo.git".to_string(),
+            ],
+            None,
+            "push",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn fetch_and_push_gate_refuses_a_destination_that_escapes_the_token_scope_when_normalized() {
+        // Plusky CR finding 2: a destination whose raw path looks
+        // under the token scope but whose normalized path escapes
+        // it receives no token — Git matches the scoped header
+        // against the normalized path — so the gate refuses before
+        // anything is planned. Both the literal `..` and the
+        // encoded `%2e%2e` variants.
+        let with_token = GiteaAuth {
+            token: Some("test-token"),
+            url: "https://forge.example/gitea",
+            ssh_key: None,
+        };
+        for smuggled in [
+            "https://forge.example/gitea/../other/repo.git",
+            "https://forge.example/gitea/%2e%2e/other/repo.git",
+        ] {
+            // The smuggled URL as the fetch URL, with a normal
+            // push destination: the multi-destination check never
+            // sees the fetch URL, so the gate itself must refuse.
+            let dir = TempDirGuard::new("fetch-push-gate-normalized-escape");
+            let wc = git_submit_checkout(&dir);
+            git_ok(
+                &dir.path,
+                &["config", "--local", "remote.origin.url", smuggled],
+            );
+            git_ok(
+                &dir.path,
+                &[
+                    "config",
+                    "--local",
+                    "remote.origin.pushurl",
+                    "https://forge.example/gitea/scarabeus_iv/foo.git",
+                ],
+            );
+            let err =
+                fetch_and_push_gate_err(Some(&with_token), &wc, "push", "the push authenticates");
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(err.context.contains("token scope"), "{}", err.context);
+            // The smuggled URL as the only destination.
+            let dir = TempDirGuard::new("fetch-push-gate-normalized-escape-single");
+            let wc = git_submit_checkout(&dir);
+            git_ok(
+                &dir.path,
+                &["config", "--local", "remote.origin.url", smuggled],
+            );
+            let err =
+                fetch_and_push_gate_err(Some(&with_token), &wc, "push", "the push authenticates");
+            assert_eq!(err.kind(), ErrorKind::ConfigError);
+            assert!(err.context.contains("token scope"), "{}", err.context);
+        }
+        // The control: a destination that stays under the scope
+        // once normalized passes.
+        let dir = TempDirGuard::new("fetch-push-gate-normalized-ok");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://forge.example/gitea/sub/../scarabeus_iv/foo.git",
+            ],
+        );
+        assert!(require_gitea_auth_for_fetch_and_push(
+            Some(&with_token),
+            &wc,
+            "push",
+            "the push authenticates",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn fetch_and_push_gate_refuses_a_destination_outside_the_token_scope() {
+        // Plusky CR4 finding 2, at the gate: a token scoped to
+        // the `/gitea` instance path does not cover a second push
+        // destination under `/other`, so the gate refuses before
+        // anything is planned.
+        let with_token = GiteaAuth {
+            token: Some("abc"),
+            url: "https://src.opensuse.org/gitea",
+            ssh_key: None,
+        };
+        let dir = TempDirGuard::new("fetch-push-gate-token-scope");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://src.opensuse.org/gitea/scarabeus_iv/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://src.opensuse.org/other/scarabeus_iv/foo.git",
+            ],
+        );
+        let err = fetch_and_push_gate_err(Some(&with_token), &wc, "push", "the push authenticates");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(err.context.contains("token scope"), "{}", err.context);
+        // Both destinations under the scope pass the gate.
+        let dir = TempDirGuard::new("fetch-push-gate-token-scope-ok");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://src.opensuse.org/gitea/scarabeus_iv/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://src.opensuse.org/gitea/scarabeus_iv/bar.git",
+            ],
+        );
+        assert!(require_gitea_auth_for_fetch_and_push(
+            Some(&with_token),
+            &wc,
+            "push",
+            "the push authenticates",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn update_git_with_key_only_auth_on_http_helper_origin_fails_before_parsing() {
+        // Plusky CR4 finding 3, fetch-only gate: `https::https://`
+        // invokes the HTTPS helper, so a key-only credential must
+        // fail the gate before the malformed --rev parses — the
+        // same ordering as the plain `https://` origin.
+        let dir = TempDirGuard::new("git-update-key-only-helper");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                &format!("https::{}", origin.url),
+            ],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("not-a-rev"),
+            Some(&key_only),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("needs a Gitea token"),
+            "{}",
+            err.context
+        );
+        // With a token the gate clears and the malformed revision
+        // fails as InvalidInput, like before.
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("not-a-rev"),
+            Some(&test_auth()),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
+    fn commit_with_key_only_auth_on_http_helper_origin_fails_before_validating_message() {
+        // Plusky CR4 finding 3, fetch-and-push gate: the same
+        // `https::` origin must fail the commit gate before the
+        // empty message validates.
+        let dir = TempDirGuard::new("git-commit-key-only-helper");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                &format!("https::{}", origin.url),
+            ],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        for live in [false, true] {
+            let dry_run = DryRun::new(!live);
+            let err = commit(
+                &mut wc,
+                Some(&client),
+                &client.base,
+                &Config::default(),
+                "",
+                ServiceSkips::none(),
+                true,
+                false,
+                Some(&key_only),
+                &dry_run,
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+            assert!(
+                err.context.contains("needs a Gitea token"),
+                "{}",
+                err.context
+            );
+            if !live {
+                assert!(
+                    dry_run.plan().is_empty(),
+                    "refused commit left a plan: {:?}",
+                    dry_run.plan()
+                );
+            }
+        }
+        let _ = origin;
+    }
+
+    /// The error a fetch-and-push gate call returns, panicking
+    /// when the gate passes: `Result<&GiteaAuth, _>` cannot use
+    /// `unwrap_err` because `GiteaAuth` deliberately has no
+    /// `Debug` (it carries the token).
+    fn fetch_and_push_gate_err(
+        auth: Option<&GiteaAuth<'_>>,
+        wc: &WorkingCopy,
+        operation: &str,
+        authenticates: &str,
+    ) -> GeectlError {
+        match require_gitea_auth_for_fetch_and_push(auth, wc, operation, authenticates) {
+            Ok(_) => panic!("the fetch-and-push gate must refuse here"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn fetch_and_push_gate_judges_both_transports() {
+        // Plusky CR3 finding 1: both live paths fetch origin
+        // first, so the gate must judge the fetch URL as well as
+        // the push URL — a key-only credential clears an SSH
+        // push but cannot authenticate a private HTTPS fetch.
+        let key = Path::new("/home/user/.ssh/id_example");
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(key),
+        };
+        let with_token = GiteaAuth {
+            token: Some("token"),
+            url: "https://src.opensuse.org",
+            ssh_key: None,
+        };
+        // HTTPS fetch, SSH push, key-only: refuses naming the
+        // token — the regression the push-only gate missed.
+        let dir = TempDirGuard::new("fetch-push-gate-https-fetch");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.pushurl",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        let err = fetch_and_push_gate_err(Some(&key_only), &wc, "commit", "the push authenticates");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("needs a Gitea token"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context.contains("the fetch authenticates"),
+            "{}",
+            err.context
+        );
+        // SSH fetch, HTTPS push, key-only: refuses too.
+        let dir = TempDirGuard::new("fetch-push-gate-https-push");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.pushurl",
+                "https://src.opensuse.org/scarabeus_iv/foo.git",
+            ],
+        );
+        let err = fetch_and_push_gate_err(Some(&key_only), &wc, "push", "the push authenticates");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("the push authenticates"),
+            "{}",
+            err.context
+        );
+        // SSH fetch, SSH push, key-only: passes.
+        let dir = TempDirGuard::new("fetch-push-gate-ssh-both");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        assert!(require_gitea_auth_for_fetch_and_push(
+            Some(&key_only),
+            &wc,
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
+        // HTTPS fetch, HTTPS push, token: passes.
+        let dir = TempDirGuard::new("fetch-push-gate-token-both");
+        let wc = git_submit_checkout(&dir);
+        assert!(require_gitea_auth_for_fetch_and_push(
+            Some(&with_token),
+            &wc,
+            "push",
+            "the push authenticates",
+        )
+        .is_ok());
+        // Both transports HTTPS with a key only: refuses, naming
+        // the fetch and the push — both need the token.
+        let dir = TempDirGuard::new("fetch-push-gate-https-both-key-only");
+        let wc = git_submit_checkout(&dir);
+        let err = fetch_and_push_gate_err(Some(&key_only), &wc, "commit", "the push authenticates");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("the fetch and the push authenticate"),
+            "{}",
+            err.context
+        );
+        // With no credential at all the origins are never read:
+        // the call fails on the credential first.
+        assert_eq!(
+            fetch_and_push_gate_err(None, &wc, "commit", "the push authenticates").kind(),
+            ErrorKind::MissingCredentials
+        );
+        // No origin remote: both credentials pass — there is no
+        // transport URL to judge.
+        let dir = TempDirGuard::new("fetch-push-gate-no-origin");
+        let wc = git_submit_checkout(&dir);
+        git_ok(&dir.path, &["remote", "remove", "origin"]);
+        assert!(live_origin_urls(&wc).unwrap().is_empty());
+        assert!(require_gitea_auth_for_fetch_and_push(
+            Some(&key_only),
+            &wc,
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
+        assert!(require_gitea_auth_for_fetch_and_push(
+            Some(&with_token),
+            &wc,
+            "push",
+            "the push authenticates",
+        )
+        .is_ok());
+        // The no-credential ordering, pinned: corrupt the config
+        // so every remote read errors, and the gate must still
+        // fail on the credential first — reads-first would return
+        // the config error instead.
+        let dir = TempDirGuard::new("fetch-push-gate-broken-config");
+        let wc = git_submit_checkout(&dir);
+        std::fs::write(
+            dir.path.join(".git").join("config"),
+            "[broken
+",
+        )
+        .unwrap();
+        assert!(live_origin_urls(&wc).is_err());
+        let err = fetch_and_push_gate_err(None, &wc, "commit", "the push authenticates");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("needs a Gitea token or SSH key"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn fetch_and_push_gate_refuses_unsupported_destinations() {
+        // Plusky CR3 finding 2: the gate refuses multiple push
+        // destinations that cannot be authenticated as one set,
+        // before any credential is judged.
+        let key = Path::new("/home/user/.ssh/id_example");
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(key),
+        };
+        // Two SSH destinations on one host pass with a key.
+        let dir = TempDirGuard::new("fetch-push-gate-same-host");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "ssh://git@src.opensuse.org/scarabeus_iv/bar.git",
+            ],
+        );
+        assert!(require_gitea_auth_for_fetch_and_push(
+            Some(&key_only),
+            &wc,
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
+        // Mixed schemes refuse, naming the remote.
+        let dir = TempDirGuard::new("fetch-push-gate-mixed");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://src.opensuse.org/scarabeus_iv/foo.git",
+            ],
+        );
+        let err = fetch_and_push_gate_err(Some(&key_only), &wc, "push", "the push authenticates");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("different transports"),
+            "{}",
+            err.context
+        );
+        // Distinct SSH hosts refuse too.
+        let dir = TempDirGuard::new("fetch-push-gate-two-hosts");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "git@github.com:scarabeus_iv/foo.git",
+            ],
+        );
+        let err = fetch_and_push_gate_err(Some(&key_only), &wc, "push", "the push authenticates");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        // Two valid same-host SSH destinations with absolute
+        // paths pass with a key: an absolute path is a real
+        // scp-like destination, not an unauthenticatable URL.
+        let dir = TempDirGuard::new("fetch-push-gate-abs-paths");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "git@forge.example:/srv/a.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "git@forge.example:/srv/a.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "git@forge.example:/srv/b.git",
+            ],
+        );
+        assert!(require_gitea_auth_for_fetch_and_push(
+            Some(&key_only),
+            &wc,
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
+        // Two IPv6 endpoints that only look alike refuse as
+        // different transports: `[2001:db8::1]:8443` is a host with
+        // a port, `[2001:db8::1:8443]` a bare literal.
+        let dir = TempDirGuard::new("fetch-push-gate-ipv6-pair");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://[2001:db8::1]:8443/a.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://[2001:db8::1]:8443/a.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://[2001:db8::1:8443]/b.git",
+            ],
+        );
+        let err = fetch_and_push_gate_err(Some(&key_only), &wc, "push", "the push authenticates");
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.context.contains("different transports"),
+            "{}",
+            err.context
+        );
     }
 
     #[test]
@@ -25074,6 +27414,292 @@ mod tests {
             "plan: {:?}",
             dry_run.plan()
         );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_with_key_only_auth_on_http_origin_fails_before_parsing() {
+        // The scheme-scoped credential gate runs before the
+        // revision parses: with an http(s) origin and only an SSH
+        // key, a malformed --rev fails as MissingCredentials in
+        // both modes, and a token clears the gate so the same
+        // malformed --rev fails as InvalidInput instead.
+        let dir = TempDirGuard::new("git-update-key-only");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("not-a-rev"),
+            Some(&key_only),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("needs a Gitea token"),
+            "{}",
+            err.context
+        );
+        // The dry-run plan fails the same way: the gate runs
+        // before the plan parses the revision — and before the
+        // plan records anything, so the refused call leaves the
+        // plan empty.
+        let dry_run = DryRun::new(true);
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("not-a-rev"),
+            Some(&key_only),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            dry_run.plan().is_empty(),
+            "refused update left a plan: {:?}",
+            dry_run.plan()
+        );
+        // With a token the gate clears and the malformed revision
+        // fails as InvalidInput, like before.
+        let with_token = GiteaAuth {
+            token: Some("token"),
+            url: "https://src.opensuse.org",
+            ssh_key: None,
+        };
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("not-a-rev"),
+            Some(&with_token),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // A key-only credential clears the gate for an SSH origin,
+        // so the malformed revision fails as InvalidInput there.
+        git(
+            &wc.root,
+            "config",
+            &[
+                "--local",
+                "remote.origin.url",
+                "ssh://git@src.opensuse.org/bob/foo.git",
+            ],
+            &[],
+        )
+        .unwrap();
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("not-a-rev"),
+            Some(&key_only),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_gate_judges_the_effective_origin_url() {
+        // The update gate judges the effective origin: an SSH
+        // URL rewritten to HTTPS refuses a key-only credential
+        // (the fetch would run over HTTPS), and an HTTPS URL
+        // rewritten to SSH clears it — in dry-run as in live.
+        let dir = TempDirGuard::new("git-update-effective-origin");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        // Raw SSH, rewritten to HTTPS: the gate refuses before
+        // the revision parses, and the dry-run plan stays empty.
+        git(
+            &wc.root,
+            "config",
+            &[
+                "--local",
+                "remote.origin.url",
+                "git@src.opensuse.org:bob/foo.git",
+            ],
+            &[],
+        )
+        .unwrap();
+        git(
+            &wc.root,
+            "config",
+            &[
+                "--local",
+                "url.https://src.opensuse.org/.insteadOf",
+                "git@src.opensuse.org:",
+            ],
+            &[],
+        )
+        .unwrap();
+        for live in [false, true] {
+            let dry_run = DryRun::new(!live);
+            let err = update(
+                &mut wc,
+                Some(&client),
+                &client.base,
+                Some("not-a-rev"),
+                Some(&key_only),
+                &dry_run,
+                &no_pr_target,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+            if !live {
+                assert!(
+                    dry_run.plan().is_empty(),
+                    "refused update left a plan: {:?}",
+                    dry_run.plan()
+                );
+            }
+        }
+        // Raw HTTPS, rewritten to SSH: the gate clears and the
+        // malformed revision fails as InvalidInput instead.
+        git(
+            &wc.root,
+            "config",
+            &[
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/bob/foo.git",
+            ],
+            &[],
+        )
+        .unwrap();
+        git(
+            &wc.root,
+            "config",
+            &[
+                "--local",
+                "--unset",
+                "url.https://src.opensuse.org/.insteadOf",
+            ],
+            &[],
+        )
+        .unwrap();
+        git(
+            &wc.root,
+            "config",
+            &[
+                "--local",
+                "url.git@src.opensuse.org:.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+            &[],
+        )
+        .unwrap();
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some("not-a-rev"),
+            Some(&key_only),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_with_empty_auth_behaves_like_no_auth() {
+        // A credential struct naming neither a token nor a key is
+        // the same as no credential: the update plans (and runs)
+        // like a credential-less one, instead of failing the gate
+        // a missing credential would fail.
+        let dir = TempDirGuard::new("git-update-empty-auth");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let empty = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: None,
+        };
+        // Dry-run: the plan names the fetch, identical to the
+        // credential-less plan.
+        let dry_run = DryRun::new(true);
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&empty),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        let empty_plan = dry_run.plan();
+        assert!(
+            empty_plan
+                .iter()
+                .any(|line| line.contains("would fetch origin")),
+            "plan: {empty_plan:?}"
+        );
+        let dry_run = DryRun::new(true);
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert_eq!(dry_run.plan(), empty_plan);
+        // Live: the anonymous fetch runs like a credential-less
+        // one — the remote moves, the rebase lands.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&empty),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
         let _ = origin;
     }
 
@@ -31255,7 +33881,7 @@ mod tests {
         );
         assert_eq!(
             url_host("http://[::1]:3000/owner/repo"),
-            Some("http://::1:3000".to_string())
+            Some("http://[::1]:3000".to_string())
         );
         assert_eq!(
             url_host("https://src.opensuse.org"),
@@ -31288,10 +33914,57 @@ mod tests {
         );
         assert_eq!(
             url_host("git@[::1]:owner/repo"),
-            Some("ssh://::1".to_string())
+            Some("ssh://[::1]".to_string())
         );
         assert_eq!(url_host("ftp://example.org/owner/repo"), None);
         assert_eq!(url_host("https:///owner/repo"), None);
+        // A `<transport>::` prefix names the helper git invokes:
+        // the address after it is the URL the transport reads.
+        assert_eq!(
+            url_host("https::https://src.opensuse.org/owner/repo"),
+            Some("https://src.opensuse.org".to_string())
+        );
+        assert_eq!(
+            url_host("http::http://127.0.0.1:3000/owner/repo"),
+            Some("http://127.0.0.1:3000".to_string())
+        );
+        assert_eq!(
+            url_host("ssh::git@code.opensuse.org:owner/repo.git"),
+            Some("ssh://code.opensuse.org".to_string())
+        );
+        assert_eq!(
+            url_host("HTTPS::https://src.opensuse.org/owner/repo"),
+            Some("https://src.opensuse.org".to_string())
+        );
+        // A `::` inside the path, or an IPv6 literal, is not a
+        // transport prefix.
+        assert_eq!(
+            url_host("https://src.opensuse.org/owner/repo::with::colons"),
+            Some("https://src.opensuse.org".to_string())
+        );
+        // An unknown transport prefix stays unknown, and a local
+        // path containing `::` stays a local path.
+        assert_eq!(url_host("weird::https://src.opensuse.org/owner/repo"), None);
+        // Host and port stay distinct for IPv6: `[2001:db8::1]:8443`
+        // is a host with a port, `[2001:db8::1:8443]` a bare literal
+        // with no port — they must not produce the same key.
+        assert_ne!(
+            url_host("https://[2001:db8::1]:8443/owner/repo"),
+            url_host("https://[2001:db8::1:8443]/owner/repo")
+        );
+        // `ext::` names a helper git never honors here
+        // (`protocol.ext.allow=never`), so it stays unknown rather
+        // than reading as the address after it.
+        assert_eq!(url_host("ext::https://forge.example.org/owner/repo"), None);
+        assert_eq!(url_host("/srv/mirror::foo.git"), None);
+        // A `<helper>::` remote never keys as an SSH host: git
+        // invokes the helper for it (plusky CR6). `git@host::cmd`
+        // still keys as SSH — git invokes SSH for that spelling.
+        assert_eq!(url_host("ext::command"), None);
+        assert_eq!(url_host("ext::/bin/true"), None);
+        assert_eq!(url_host("host::cmd"), None);
+        assert_eq!(url_host("127.0.0.1::/bin/true"), None);
+        assert_eq!(url_host("git@host::cmd"), Some("ssh://host".to_string()));
         // Malformed authorities refuse rather than returning junk:
         // trailing garbage after a bracketed host, a non-numeric
         // port, an empty port.
@@ -31366,15 +34039,52 @@ mod tests {
         );
         assert_eq!(split_scp_like("/tmp/origin"), None);
         assert_eq!(split_scp_like("https://code.opensuse.org/owner/repo"), None);
-        assert_eq!(split_scp_like("code.opensuse.org:/abs/path"), None);
+        assert_eq!(
+            split_scp_like("code.opensuse.org:/abs/path"),
+            Some(("code.opensuse.org", "/abs/path"))
+        );
+        assert_eq!(
+            split_scp_like("git@forge.example:/srv/a.git"),
+            Some(("forge.example", "/srv/a.git"))
+        );
+        // A Windows drive path is still not a remote, with a
+        // forward slash as with a backslash.
+        assert_eq!(split_scp_like("C:/repo"), None);
         assert_eq!(split_scp_like("git@code.opensuse.org:"), None);
         assert_eq!(split_scp_like(":owner/repo"), None);
-        // A Windows drive path is not an scp-like remote; the
-        // backslash is what marks it — a one-letter host with a
-        // plain relative path still parses.
+        // A Windows drive path is not an scp-like remote: a slash
+        // after a one-letter drive marks it on every platform.
         assert_eq!(split_scp_like("C:\\repo"), None);
         assert_eq!(split_scp_like("c:\\Users\\repo"), None);
-        assert_eq!(split_scp_like("c:repo"), Some(("c", "repo")));
+        // A one-letter drive prefix with a plain relative path is
+        // a drive-relative Windows path on Windows, and an scp-like
+        // remote with a one-letter host everywhere else (plusky
+        // CR7: the Windows job failed the Unix assertion because
+        // gix-url classifies it as a local path there).
+        if cfg!(windows) {
+            assert_eq!(split_scp_like("c:repo"), None);
+        } else {
+            assert_eq!(split_scp_like("c:repo"), Some(("c", "repo")));
+        }
+        // A `<helper>::` remote is not an scp-like remote (plusky
+        // CR6): it never splits as a host. `git@host::cmd` still
+        // splits — git invokes SSH for that spelling.
+        assert_eq!(split_scp_like("ext::command"), None);
+        assert_eq!(split_scp_like("ext::/bin/true"), None);
+        assert_eq!(split_scp_like("host::cmd"), None);
+        assert_eq!(split_scp_like("127.0.0.1::/bin/true"), None);
+        assert_eq!(split_scp_like("git@host::cmd"), Some(("host", ":cmd")));
+        // A `[` in the path is path text, not a host (area audit):
+        // the bracket only names a host when it sits in the
+        // authority, before the first `:`.
+        assert_eq!(
+            split_scp_like("host:path@[::1]:owner/repo"),
+            Some(("host", "path@[::1]:owner/repo"))
+        );
+        assert_eq!(
+            split_scp_like("git@other.invalid:repo[1].git"),
+            Some(("other.invalid", "repo[1].git"))
+        );
     }
 
     #[test]
@@ -32371,6 +35081,70 @@ mod tests {
             .trim()
             .to_string();
         assert_eq!(origin_head, origin.head);
+    }
+
+    #[test]
+    fn push_dry_run_with_key_only_auth_on_http_origin_fails_before_planning() {
+        // The credential gate runs before the dry-run plan: with
+        // an http(s) origin and only an SSH key, the push refuses
+        // as MissingCredentials in both modes, and the dry-run
+        // plan stays empty — the live refusal is not a plan.
+        let dir = TempDirGuard::new("git-push-dry-run-key-only");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        for live in [false, true] {
+            let dry_run = DryRun::new(!live);
+            let err = push(
+                &mut wc,
+                Some(&client),
+                &client.base,
+                Some(&key_only),
+                &dry_run,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+            assert!(
+                err.context.contains("needs a Gitea token"),
+                "{}",
+                err.context
+            );
+            if !live {
+                assert!(
+                    dry_run.plan().is_empty(),
+                    "refused push left a plan: {:?}",
+                    dry_run.plan()
+                );
+            }
+        }
+        // With a token the gate clears and the dry-run plan
+        // records the push, like before.
+        let dry_run = DryRun::new(true);
+        let report = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&test_auth()),
+            &dry_run,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(dry_run
+            .plan()
+            .iter()
+            .any(|note| note.contains("would push main to origin/main (force-with-lease)")));
+        let _ = origin;
     }
 
     #[test]
@@ -33790,6 +36564,134 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_pr_base_with_empty_auth_fails_like_no_auth() {
+        // The pull-request base fetch checks the credential's
+        // content, not its existence: a struct naming neither a
+        // token nor a key refuses like no credential at all,
+        // instead of proceeding to an anonymous fetch of the
+        // base branch. The reader still resolves the pull
+        // request (it carries a token), so the refusal comes
+        // from the base fetch's own check.
+        let dir = TempDirGuard::new("git-update-pr-base-empty-auth");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        // The base head is a commit the checkout's origin never
+        // had, so the base fetch — not the presence check — is
+        // what needs the credential.
+        let absent_base = "0123456789abcdef0123456789abcdef01234567";
+        let http = http
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
+                &pr_json(7, "open", false, "factory", absent_base, &origin.head),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50",
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let reader = test_pr_target(&http, Some(&auth));
+        let empty = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: None,
+        };
+        for update_auth in [None, Some(&empty)] {
+            let err = update(
+                &mut wc,
+                Some(&client),
+                &client.base,
+                None,
+                update_auth,
+                &DryRun::new(false),
+                &reader,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+            assert!(
+                err.context.contains("needs a Gitea token"),
+                "{}",
+                err.context
+            );
+        }
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_pr_base_fetch_needs_a_token_not_just_a_key() {
+        // Carried OCR low (a27deef verdict L1): the pull-request
+        // base fetch is always an HTTPS fetch under the configured
+        // instance URL, so a key-only credential must fail closed
+        // with MissingCredentials before the fetch — not late with
+        // a raw 401 on a private base repo. The origin is a local
+        // path, so the update gate passes a key-only credential (a
+        // non-HTTP origin takes either credential) and the base
+        // fetch is what needs the token: an SSH origin cannot fetch
+        // deterministically in this harness, and the local-path
+        // origin exercises the same hole — the gate passes the key,
+        // the base fetch needs the token.
+        let dir = TempDirGuard::new("git-update-pr-base-key-only");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        // The origin is the local bare repo: the update gate sees
+        // a non-HTTP origin, and `git fetch origin` succeeds
+        // without a network.
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                origin.path.to_str().unwrap(),
+            ],
+        );
+        // The base head is a commit the checkout's origin never
+        // had, so the base fetch — not the presence check — is
+        // what needs the credential.
+        let absent_base = "0123456789abcdef0123456789abcdef01234567";
+        let http = http
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7",
+                &pr_json(7, "open", false, "factory", absent_base, &origin.head),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/alice/foo/pulls/7/reviews?page=1&limit=50",
+                "[]",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let reader = test_pr_target(&http, Some(&auth));
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&key_only),
+            &DryRun::new(false),
+            &reader,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("needs a Gitea token"),
+            "{}",
+            err.context
+        );
         let _ = origin;
     }
 

@@ -119,7 +119,21 @@ Git transport is outside this contract for the leaves that create
 a checkout: `checkout`, `adopt`, and `checkout-pr` may invoke Git
 without geectl-managed Gitea credentials — an SSH key or agent, or
 an unauthenticated clone of a public repository. `update`, `commit`,
-and `push` require a configured token or SSH key before they run.
+and `push` require a configured credential before they run, and the
+credential must suit the origin: an HTTP(S) origin authenticates
+with the token header only, so those leaves need a token there —
+an SSH key alone does not satisfy an HTTP(S) origin, and the run
+fails closed with `MissingCredentials` before any argument
+validates. An SSH origin takes either a token or a key. The origin
+is the one git resolves for the transport: a `url.*.insteadOf`
+rewrite (or a separate push URL) changes which scheme the gate
+sees, exactly as it changes what git fetches or pushes.
+Several push destinations must be authenticatable as one set: they
+must share one scheme, host, and port, and — when the credential is
+a token — every HTTPS destination must sit under the configured
+Gitea instance URL, because the token header is sent only to URLs
+under that instance. A remote with destinations outside that scope
+refuses before anything is planned or pushed.
 The Gitea API client still needs a token: a pull-request read or
 any other Gitea call without one fails closed.
 

@@ -110,8 +110,8 @@ struct GiteaCredentials {
 /// authenticates the git transport, it does not replace the token,
 /// so an alias with a key but no token yields a key-only
 /// credential — the push authenticates with the key, while an
-/// `http(s)` origin still needs a token (see the commit gate in
-/// `working_copy`).
+/// `http(s)` origin still needs a token (see the gate in this
+/// file and the operation gates in `working_copy`).
 fn gitea_auth(
     endpoints: &Endpoints,
     instance: Option<&str>,
@@ -179,7 +179,8 @@ fn gitea_auth_ref(auth: &Option<GiteaCredentials>) -> Option<working_copy::Gitea
 /// before the leaf validates or touches the network. The key is
 /// additive: it authenticates the git transport, it does not
 /// replace the token — an http(s) origin still needs a token,
-/// which the library re-checks at the operation.
+/// which the gate checks against the live origin before
+/// validation and the library re-checks at the operation.
 fn require_gitea_auth(endpoints: &Endpoints) -> Result<GiteaCredentials, GeectlError> {
     gitea_auth(endpoints, endpoints.instance.as_deref())?.ok_or_else(|| {
         GeectlError::new(
@@ -217,6 +218,46 @@ enum GiteaNeed {
     Never,
 }
 
+/// The leaf the gate runs for: the name the credential refusal
+/// carries, what the leaf's credential authenticates, and — for a
+/// leaf that only fetches — which transport URL the gate judges.
+/// A leaf that fetches and then pushes carries no single origin:
+/// its gate judges every effective transport URL (the fetch URL
+/// plus all push destinations).
+struct GateLeaf {
+    operation: &'static str,
+    authenticates: &'static str,
+    origin: Option<working_copy::OriginUrlKind>,
+    fetches_and_pushes: bool,
+}
+
+impl GateLeaf {
+    const UPDATE: Self = Self {
+        operation: "update",
+        authenticates: "the fetch authenticates",
+        origin: Some(working_copy::OriginUrlKind::Fetch),
+        fetches_and_pushes: false,
+    };
+    const COMMIT: Self = Self {
+        operation: "commit",
+        authenticates: "the push authenticates",
+        origin: None,
+        fetches_and_pushes: true,
+    };
+    const PULL: Self = Self {
+        operation: "pull",
+        authenticates: "the pull authenticates",
+        origin: Some(working_copy::OriginUrlKind::Fetch),
+        fetches_and_pushes: false,
+    };
+    const PUSH: Self = Self {
+        operation: "push",
+        authenticates: "the push authenticates",
+        origin: None,
+        fetches_and_pushes: true,
+    };
+}
+
 /// The entry gate for working-copy leaves that touch a backend:
 /// the opened checkout, the configured OBS base string, and the
 /// clients the leaf needs, resolved before any validation,
@@ -235,7 +276,10 @@ enum GiteaNeed {
 /// credential resolution, and a checkout recorded under another
 /// instance refuses on the configured base string before any
 /// client exists. The library re-validates each client against
-/// the checkout at the operation.
+/// the checkout at the operation. The gate also proves the
+/// transport credential suits the checkout's live origin — an
+/// http(s) origin needs a token — before any leaf validation
+/// runs.
 struct WorkingCopyGate<'a> {
     wc: WorkingCopy,
     obs_base: String,
@@ -250,6 +294,7 @@ fn gate_working_copy<'a>(
     live: bool,
     obs_need: ObsNeed,
     gitea_need: GiteaNeed,
+    leaf: GateLeaf,
 ) -> Result<WorkingCopyGate<'a>, GeectlError> {
     let wc = open_working_copy(live, None)?;
     let (obs_base, _) = crate::cli_build::obs_endpoint(endpoints.instance.as_deref())?;
@@ -286,6 +331,46 @@ fn gate_working_copy<'a>(
         }
         GiteaNeed::Never => None,
     };
+    // The credential must suit the checkout's live origin, not
+    // merely exist: an http(s) origin authenticates with the
+    // token header only, so a key-only credential fails closed
+    // here with MissingCredentials — before any leaf validation
+    // runs — instead of failing late on a 401. An SSH origin
+    // takes either credential. The origin is the effective URL
+    // for the leaf's transport (`git remote get-url` applies
+    // `url.*.insteadOf`), so a rewrite that turns an SSH origin
+    // into an HTTPS one — or the reverse — is judged as the
+    // transport git will use. A leaf that fetches and then
+    // pushes (`commit`, `push`) judges every effective
+    // transport URL — the fetch URL plus all push destinations
+    // — because the fetch runs before the push and needs its
+    // own credential; a leaf that only fetches judges the fetch
+    // URL. OBS-backed checkouts run no git network I/O, so the
+    // scheme never refuses them. The library re-checks the same
+    // rule at the operation.
+    if matches!(wc.backend, Backend::Git) && auth.is_some() {
+        let auth_ref = gitea_auth_ref(&auth);
+        if leaf.fetches_and_pushes {
+            working_copy::require_gitea_auth_for_fetch_and_push(
+                auth_ref.as_ref(),
+                &wc,
+                leaf.operation,
+                leaf.authenticates,
+            )?;
+        } else {
+            // A fetch-only leaf always carries its origin; a
+            // fetch-and-push leaf never reaches this branch.
+            let origin = leaf
+                .origin
+                .expect("a fetch-only leaf always carries an origin");
+            working_copy::require_gitea_auth_for_origin(
+                auth_ref.as_ref(),
+                || working_copy::live_origin_url(&wc, origin),
+                leaf.operation,
+                leaf.authenticates,
+            )?;
+        }
+    }
     Ok(WorkingCopyGate {
         wc,
         obs_base,
@@ -938,6 +1023,7 @@ pub fn update(
         live,
         ObsNeed::IfObsBackedOrPinned,
         GiteaNeed::IfGitBacked,
+        GateLeaf::UPDATE,
     )?;
     // The revision parses after the gate: a bad --rev fails as
     // InvalidInput once credentials resolve. The update itself
@@ -1368,6 +1454,7 @@ pub fn commit(
         live,
         ObsNeed::UnlessPr,
         GiteaNeed::IfGitBacked,
+        GateLeaf::COMMIT,
     )?;
     // Refused after the gate: an empty message aborts the git
     // commit and sends an empty comment on the OBS path.
@@ -1499,6 +1586,7 @@ pub fn pull(
         live,
         ObsNeed::Always,
         GiteaNeed::Never,
+        GateLeaf::PULL,
     )?;
     let client = gate.client.as_ref().expect("pull gate resolves OBS");
     let report = working_copy::pull(&mut gate.wc, client, &dry_run)?;
@@ -1676,6 +1764,7 @@ pub fn push(
         live,
         ObsNeed::UnlessPr,
         GiteaNeed::Strict,
+        GateLeaf::PUSH,
     )?;
     // The preflight refuses after the gate: an OBS-native
     // checkout or a detached HEAD. The recorded-instance check
@@ -1769,6 +1858,45 @@ mod tests {
             pr_ref: None,
             pr_head_repo: None,
             pr_head_branch: None,
+        }
+    }
+
+    #[test]
+    fn gate_leaf_judges_every_transport_for_fetch_and_push_leaves() {
+        // Plusky CR3 finding 1 at the CLI gate: `commit` and
+        // `push` fetch origin before they push, so their gate
+        // must judge the fetch URL as well as the push URLs;
+        // `update` and `pull` only fetch. The library gate
+        // itself is covered in `working_copy`; this pins the
+        // leaf mapping that selects it. The asserts are const,
+        // so a flipped leaf fails the build, not just the test.
+        const {
+            assert!(GateLeaf::COMMIT.fetches_and_pushes);
+            assert!(GateLeaf::PUSH.fetches_and_pushes);
+            assert!(!GateLeaf::UPDATE.fetches_and_pushes);
+            assert!(!GateLeaf::PULL.fetches_and_pushes);
+            // The invariant the fetch-only branch relies on: a leaf
+            // either judges every transport (no single origin) or
+            // its fetch URL — never neither, never both — so a
+            // future leaf cannot carry a `None` origin with
+            // `fetches_and_pushes` false and panic on `expect`.
+            assert!(GateLeaf::COMMIT.fetches_and_pushes == GateLeaf::COMMIT.origin.is_none());
+            assert!(GateLeaf::PUSH.fetches_and_pushes == GateLeaf::PUSH.origin.is_none());
+            assert!(GateLeaf::UPDATE.fetches_and_pushes == GateLeaf::UPDATE.origin.is_none());
+            assert!(GateLeaf::PULL.fetches_and_pushes == GateLeaf::PULL.origin.is_none());
+            // A fetch-and-push leaf judges every effective
+            // transport URL, so it carries no single origin;
+            // a fetch-only leaf judges its fetch URL.
+            assert!(GateLeaf::COMMIT.origin.is_none());
+            assert!(GateLeaf::PUSH.origin.is_none());
+            assert!(matches!(
+                GateLeaf::UPDATE.origin,
+                Some(working_copy::OriginUrlKind::Fetch)
+            ));
+            assert!(matches!(
+                GateLeaf::PULL.origin,
+                Some(working_copy::OriginUrlKind::Fetch)
+            ));
         }
     }
 

@@ -727,6 +727,637 @@ fn update_with_instance_authenticates_the_fetch_as_the_alias() {
     );
 }
 
+/// A pull-request checkout on an http(s) origin with a key-only
+/// Gitea credential for the `foo` alias: the loopback
+/// `checkout-pr` origin, plus a fake PEM key file (0600) the gate
+/// accepts as a configured key.
+fn key_only_http_checkout(dir: &TempDir) -> (PathBuf, PrOriginServer, PathBuf) {
+    let (checkout, server, _) = checkout_pr_as_alias(dir, false, "https://api.example.org", false);
+    let key = dir.0.join("id_foo");
+    fs::write(
+        &key,
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+    )
+    .expect("write key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("chmod key");
+    }
+    (checkout, server, key)
+}
+
+/// Run geectl in `checkout` with only the alias key configured:
+/// no token anywhere, so the Gitea credential is key-only.
+fn geectl_key_only(home: &Path, base: &str, key: &Path) -> Command {
+    let mut cmd = geectl_isolated(home);
+    cmd.env("GEECTL_GITEA_URL", base)
+        .env("GEECTL_GITEA_SSH_KEY_FOO", key)
+        .env_remove("GEECTL_GITEA_TOKEN_FOO");
+    cmd
+}
+
+/// Run geectl in `checkout` with only the alias token configured:
+/// the gate-clearing control for the key-only tests.
+fn geectl_token_only(home: &Path, base: &str) -> Command {
+    let mut cmd = geectl_isolated(home);
+    cmd.env("GEECTL_GITEA_URL", base)
+        .env("GEECTL_GITEA_TOKEN_FOO", ALIAS_TOKEN)
+        .env_remove("GEECTL_GITEA_SSH_KEY_FOO");
+    cmd
+}
+
+/// `update --rev` with an http(s) origin and only an SSH key
+/// fails closed with MissingCredentials (exit 51) before the
+/// revision parses, in dry-run as in live: the key is inert for
+/// an http(s) origin, so the malformed revision must not fail as
+/// InvalidInput. With the alias token the gate clears and the
+/// same revision fails as InvalidInput (exit 2).
+#[test]
+fn update_with_key_only_auth_on_http_origin_fails_before_parsing() {
+    let dir = TempDir::new();
+    let (checkout, server, key) = key_only_http_checkout(&dir);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    for live in [false, true] {
+        let mut args: Vec<&str> = vec!["--instance", "foo"];
+        if live {
+            args.push("--live");
+        }
+        args.extend(["update", "--rev", "not-a-rev"]);
+        let out = geectl_key_only(&home, &base, &key)
+            .current_dir(&checkout)
+            .args(args)
+            .output()
+            .expect("run geectl");
+        assert_eq!(
+            out.status.code(),
+            Some(51),
+            "live={live} update failed: stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("needs a Gitea token"),
+            "live={live} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Control: with the alias token the gate clears and the
+    // malformed revision fails as InvalidInput.
+    let out = geectl_token_only(&home, &base)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "update", "--rev", "not-a-rev"])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "update failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid revision specifier"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `update --rev` with a key-only credential judges the origin
+/// git resolves, not the raw configured URL: an HTTP origin
+/// rewritten to SSH by `url.*.insteadOf` clears the gate (the
+/// malformed revision fails as InvalidInput), while an SSH origin
+/// rewritten to HTTP fails closed with MissingCredentials before
+/// the revision parses — in dry-run as in live.
+#[test]
+fn update_with_key_only_auth_judges_the_effective_origin_url() {
+    let dir = TempDir::new();
+    let (checkout, server, key) = key_only_http_checkout(&dir);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    // The checkout's raw origin, e.g.
+    // `http://127.0.0.1:PORT/alice/foo`: the rewrite rules are built
+    // from its scheme-and-host prefix.
+    let origin = git_out(
+        &checkout,
+        &["config", "--local", "--get", "remote.origin.url"],
+    );
+    let scheme_end = origin
+        .find("://")
+        .map(|i| i + 3)
+        .expect("origin has a scheme");
+    let slash = origin[scheme_end..]
+        .find('/')
+        .map(|i| i + scheme_end)
+        .unwrap_or(origin.len());
+    let http_prefix = &origin[..=slash];
+    let ssh_prefix = format!("ssh://git@{}", &http_prefix[scheme_end..]);
+
+    // Raw HTTP, rewritten to SSH: the gate clears and the
+    // malformed revision fails as InvalidInput.
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            &format!("url.{ssh_prefix}.insteadOf"),
+            http_prefix,
+        ],
+    );
+    for live in [false, true] {
+        let mut args: Vec<&str> = vec!["--instance", "foo"];
+        if live {
+            args.push("--live");
+        }
+        args.extend(["update", "--rev", "not-a-rev"]);
+        let out = geectl_key_only(&home, &base, &key)
+            .current_dir(&checkout)
+            .args(args)
+            .output()
+            .expect("run geectl");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "live={live} update failed: stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Raw SSH, rewritten back to HTTP: the gate refuses before
+    // the revision parses.
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "--unset",
+            &format!("url.{ssh_prefix}.insteadOf"),
+        ],
+    );
+    let ssh_origin = format!(
+        "ssh://git@{}{}",
+        &http_prefix[scheme_end..],
+        &origin[slash + 1..]
+    );
+    git(
+        &checkout,
+        &["config", "--local", "remote.origin.url", &ssh_origin],
+    );
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            &format!("url.{http_prefix}.insteadOf"),
+            &ssh_prefix,
+        ],
+    );
+    for live in [false, true] {
+        let mut args: Vec<&str> = vec!["--instance", "foo"];
+        if live {
+            args.push("--live");
+        }
+        args.extend(["update", "--rev", "not-a-rev"]);
+        let out = geectl_key_only(&home, &base, &key)
+            .current_dir(&checkout)
+            .args(args)
+            .output()
+            .expect("run geectl");
+        assert_eq!(
+            out.status.code(),
+            Some(51),
+            "live={live} update failed: stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("needs a Gitea token"),
+            "live={live} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// `commit` with an empty message and a key-only credential on an
+/// http(s) origin fails closed with MissingCredentials (exit 51)
+/// before the message validates: the same gate as `update`.
+#[test]
+fn commit_with_key_only_auth_on_http_origin_fails_before_validation() {
+    let dir = TempDir::new();
+    let (checkout, server, key) = key_only_http_checkout(&dir);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+
+    let out = geectl_key_only(&home, &base, &key)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "commit", "--message", ""])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(51),
+        "commit failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("needs a Gitea token"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Control: with the alias token the gate clears and the empty
+    // message fails as InvalidInput.
+    let out = geectl_token_only(&home, &base)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "commit", "--message", ""])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "commit failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("commit needs a non-empty --message"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `push` from a detached HEAD with a key-only credential on an
+/// http(s) origin fails closed with MissingCredentials (exit 51)
+/// before the preflight refuses the detached HEAD: the same gate
+/// as `update`.
+#[test]
+fn push_with_key_only_auth_on_http_origin_fails_before_preflight() {
+    let dir = TempDir::new();
+    let (checkout, server, key) = key_only_http_checkout(&dir);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    git(&checkout, &["checkout", "--quiet", "--detach", "HEAD"]);
+
+    let out = geectl_key_only(&home, &base, &key)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "push"])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(51),
+        "push failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("needs a Gitea token"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Control: with the alias token the gate clears and the
+    // preflight refuses the detached HEAD as InvalidInput.
+    let out = geectl_token_only(&home, &base)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "push"])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "push failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("detached HEAD"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `commit` with a key-only credential on an HTTPS fetch URL and
+/// an SSH push URL fails closed with MissingCredentials (exit 51)
+/// before the message validates: the fetch runs first, so the
+/// gate must judge it as well as the push URL — the CR3
+/// regression at CLI level.
+#[test]
+fn commit_with_key_only_auth_on_https_fetch_and_ssh_push_fails_before_validation() {
+    let dir = TempDir::new();
+    let (checkout, server, key) = key_only_http_checkout(&dir);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "remote.origin.pushurl",
+            "git@127.0.0.1:alice/foo.git",
+        ],
+    );
+
+    let out = geectl_key_only(&home, &base, &key)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "commit", "--message", ""])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(51),
+        "commit failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("needs a Gitea token"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("the fetch authenticates with the token header"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Control: with the alias token the gate clears and the empty
+    // message fails as InvalidInput.
+    let out = geectl_token_only(&home, &base)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "commit", "--message", ""])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "commit failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("commit needs a non-empty --message"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `push` with a key-only credential on an HTTPS fetch URL and an
+/// SSH push URL fails closed with MissingCredentials (exit 51)
+/// before the preflight refuses the detached HEAD: the fetch runs
+/// first, so the gate must judge it as well as the push URL —
+/// the CR3 regression at CLI level.
+#[test]
+fn push_with_key_only_auth_on_https_fetch_and_ssh_push_fails_before_preflight() {
+    let dir = TempDir::new();
+    let (checkout, server, key) = key_only_http_checkout(&dir);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "remote.origin.pushurl",
+            "git@127.0.0.1:alice/foo.git",
+        ],
+    );
+    git(&checkout, &["checkout", "--quiet", "--detach", "HEAD"]);
+
+    let out = geectl_key_only(&home, &base, &key)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "push"])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(51),
+        "push failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("needs a Gitea token"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("the fetch authenticates with the token header"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Control: with the alias token the gate clears and the
+    // preflight refuses the detached HEAD as InvalidInput.
+    let out = geectl_token_only(&home, &base)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "push"])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "push failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("detached HEAD"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `commit` with the alias token and a push destination whose
+/// path only looks under the token scope refuses with
+/// ConfigError (exit 9) before anything is planned, in dry-run
+/// as in live: Git normalizes the path before matching the
+/// scoped token header, so the destination would push without
+/// the token. Both the literal `..` and the encoded `%2e%2e`
+/// variants refuse, and the staged change stays staged with
+/// HEAD unchanged.
+#[test]
+fn commit_with_token_on_smuggled_push_destination_refuses_before_planning() {
+    let dir = TempDir::new();
+    let (checkout, server, _) = key_only_http_checkout(&dir);
+    let home = dir.0.join("home");
+    // The token scope is the `/gitea` path on the fixture server.
+    let scope = format!("http://127.0.0.1:{}/gitea", server.port);
+    let normal = format!("http://127.0.0.1:{}/gitea/alice/foo.git", server.port);
+    write_file(&checkout, "pending.txt", "pending\n");
+    git(&checkout, &["add", "pending.txt"]);
+    let head = git_out(&checkout, &["rev-parse", "HEAD"]);
+    let status = git_out(&checkout, &["status", "--porcelain"]);
+
+    for smuggled in [
+        format!("http://127.0.0.1:{}/gitea/../other/repo.git", server.port),
+        format!(
+            "http://127.0.0.1:{}/gitea/%2e%2e/other/repo.git",
+            server.port
+        ),
+    ] {
+        git(
+            &checkout,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                &normal,
+            ],
+        );
+        git(
+            &checkout,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                &smuggled,
+            ],
+        );
+        for live in [false, true] {
+            let mut args: Vec<&str> = vec!["--instance", "foo"];
+            if live {
+                args.push("--live");
+            }
+            args.extend(["commit", "--message", "test"]);
+            let out = geectl_token_only(&home, &scope)
+                .current_dir(&checkout)
+                .args(&args)
+                .output()
+                .expect("run geectl");
+            assert_eq!(
+                out.status.code(),
+                Some(9),
+                "commit failed: stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("token scope"),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(git_out(&checkout, &["rev-parse", "HEAD"]), head);
+            assert_eq!(git_out(&checkout, &["status", "--porcelain"]), status);
+        }
+        git(
+            &checkout,
+            &["config", "--local", "--unset-all", "remote.origin.pushurl"],
+        );
+    }
+
+    // Control: both destinations normal, so the gate clears and
+    // the empty message fails as InvalidInput.
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "remote.origin.pushurl",
+            &normal,
+        ],
+    );
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "remote.origin.pushurl",
+            &format!("http://127.0.0.1:{}/gitea/alice/bar.git", server.port),
+        ],
+    );
+    let out = geectl_token_only(&home, &scope)
+        .current_dir(&checkout)
+        .args(["--instance", "foo", "commit", "--message", ""])
+        .output()
+        .expect("run geectl");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "commit failed: stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("commit needs a non-empty --message"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `push` to two destinations on different hosts refuses with
+/// ConfigError (exit 9) before anything is planned, and the
+/// refusal names the destinations by index in both output
+/// formats: a push URL can embed credentials, and the marker in
+/// the userinfo must not appear in stdout or stderr in either
+/// format.
+#[test]
+fn push_to_two_hosts_never_names_a_push_url() {
+    let dir = TempDir::new();
+    let (checkout, server, _) = key_only_http_checkout(&dir);
+    let home = dir.0.join("home");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let marker = "MARKER7Q";
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "remote.origin.pushurl",
+            &format!(
+                "https://{marker}-user:{marker}-pass@forge-a.example.org/scarabeus_iv/foo.git"
+            ),
+        ],
+    );
+    git(
+        &checkout,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "remote.origin.pushurl",
+            &format!(
+                "https://{marker}-user:{marker}-pass@forge-b.example.org/scarabeus_iv/foo.git"
+            ),
+        ],
+    );
+
+    for format in ["json", "text"] {
+        let out = geectl_token_only(&home, &base)
+            .current_dir(&checkout)
+            .args(["--format", format, "--instance", "foo", "push"])
+            .output()
+            .expect("run geectl");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(9),
+            "format={format} push failed: stdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            !stdout.contains(marker) && !stderr.contains(marker),
+            "format={format} push leaked a push URL: stdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("destination 1 and destination 2"),
+            "format={format} stderr: {stderr}"
+        );
+    }
+}
+
 /// `commit` on a pull-request checkout pushes with the alias
 /// token: the fetch and the push authenticate as the flagged
 /// alias, and the plain token set alongside it is never borrowed.
