@@ -79,6 +79,41 @@ if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
     echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
     exit 1
 fi
+# Verify the project to tear down is this checkout's stack before
+# removing anything: list its containers and require at least one
+# to mount the expected OBS_SOURCE_DIR. A wrong or stale
+# COMPOSE_PROJECT_NAME would otherwise tear down a different live
+# stack's containers and volumes. A project with no containers
+# cannot be verified, so it is refused too — remove its volumes by
+# hand once the project name is confirmed. (The database and cache
+# containers mount no checkout, so the check is at-least-one, not
+# every container.)
+compose_bin="${COMPOSE%% *}"
+project_containers="$($COMPOSE -f "$COMPOSE_FILE" ps -q)"
+if [ -z "$project_containers" ]; then
+    echo "no containers found for compose project ${COMPOSE_PROJECT_NAME:-<default>}; refusing to run down -v without a project to verify against $OBS_SOURCE_DIR" >&2
+    exit 1
+fi
+checkout_resolved="$(cd -P "$OBS_SOURCE_DIR" 2>/dev/null && pwd -P || printf '%s\n' "$OBS_SOURCE_DIR")"
+mounts_checkout=0
+# Word-splitting $project_containers is intended: container ids
+# contain no whitespace.
+# shellcheck disable=SC2086
+for container_id in $project_containers; do
+    mounts="$("$compose_bin" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\n"}}{{end}}{{end}}' "$container_id" 2>/dev/null || true)"
+    while IFS= read -r src; do
+        [ -n "$src" ] || continue
+        resolved_src="$(cd -P "$src" 2>/dev/null && pwd -P || printf '%s\n' "$src")"
+        case "$resolved_src" in
+            "$checkout_resolved"|"$checkout_resolved"/*) mounts_checkout=1 ;;
+        esac
+    done <<<"$mounts"
+done
+if [ "$mounts_checkout" -eq 0 ]; then
+    echo "no container of compose project ${COMPOSE_PROJECT_NAME:-<default>} mounts $OBS_SOURCE_DIR; refusing to tear down a stack that is not this checkout's" >&2
+
+    exit 1
+fi
 
 $COMPOSE -f "$COMPOSE_FILE" down -v
 echo "Live OBS instance torn down (containers and volumes removed)."

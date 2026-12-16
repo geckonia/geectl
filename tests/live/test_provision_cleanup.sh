@@ -24,6 +24,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PROVISION_SH="$REPO_ROOT/tests/live/provision.sh"
+# OBS_REPO here must match the constant in provision.sh; the fake
+# checkouts claim it so the reuse-branch origin check passes.
+FIXTURE_OBS_REPO="https://github.com/openSUSE/open-build-service.git"
 
 TEMP_ROOT="$(mktemp -d)"
 # shellcheck disable=SC2329
@@ -91,9 +94,11 @@ case "${1:-}" in
         fi
         ;;
     inspect)
-        # Last argument is the container id; print only its sources.
-        # An id listed in containers.inspect-fail fails the inspect
-        # (a running container the script cannot list the mounts of).
+        # Last argument is the container id; print its mount sources
+        # NUL-separated (a source may contain a newline), with volume
+        # mounts as volume:<name>. An id listed in
+        # containers.inspect-fail fails the inspect (a running
+        # container the script cannot list the mounts of).
         req=""
         for req in "$@"; do :; done
         if [ -f "$SCENARIO_DIR/containers.inspect-fail" ] && grep -qx "$req" "$SCENARIO_DIR/containers.inspect-fail" 2>/dev/null; then
@@ -102,9 +107,36 @@ case "${1:-}" in
         fi
         while read -r cid src; do
             if [ "$cid" = "$req" ]; then
-                printf '%s\n' "$src"
+                printf '%s\0' "$src"
             fi
         done < "$SCENARIO_DIR/containers.mounts" 2>/dev/null || true
+        # Raw NUL-separated records (cid + source) for sources that
+        # themselves contain a newline: containers.mounts-nul holds
+        # "<cid> <source>\0" records.
+        while IFS= read -r -d '' rec; do
+            cid="${rec%% *}"; src="${rec#* }"
+            if [ "$cid" = "$req" ]; then
+                printf '%s\0' "$src"
+            fi
+        done < "$SCENARIO_DIR/containers.mounts-nul" 2>/dev/null || true
+        while read -r cid vol; do
+            if [ "$cid" = "$req" ]; then
+                printf 'volume:%s\0' "$vol"
+            fi
+        done < "$SCENARIO_DIR/containers.volumes" 2>/dev/null || true
+        ;;
+    volume)
+        # volume inspect --format ... <name>: print the device path
+        # from containers.volume-devices, or nothing for a plain
+        # named volume.
+        shift
+        req=""
+        for req in "$@"; do :; done
+        while read -r vol dev; do
+            if [ "$vol" = "$req" ]; then
+                printf '%s\n' "$dev"
+            fi
+        done < "$SCENARIO_DIR/containers.volume-devices" 2>/dev/null || true
         ;;
     compose)
         shift
@@ -222,6 +254,7 @@ setup_scenario() {
     mkdir -p "$CHECKOUT/src/api/log" "$CHECKOUT/src/api/db/sphinx/development" \
         "$CHECKOUT/src/api/tmp/binlog/development" "$CHECKOUT/src/backend"
     git init -q "$CHECKOUT"
+    git -C "$CHECKOUT" remote add origin "$FIXTURE_OBS_REPO"
 }
 
 # The daemon state a reused checkout carries.
@@ -244,14 +277,30 @@ make_chunk_files() {
     for ext in spa spd spe sph spi spk spm spp sps; do
         printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/package_core.0.$ext"
         printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/project_core.3.$ext"
+        printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/request_core.12.$ext"
     done
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.spa"
+    # Digit-prefixed non-chunks: the penultimate component merely
+    # starts with a digit, so these are not chunk files and must
+    # survive the cleanup.
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spa"
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa"
+    printf 'x\n' > "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved"
+}
+
+# Digit-prefixed non-chunk/non-binlog files that must survive.
+non_chunk_files() {
+    printf '%s\n' \
+        "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spa" \
+        "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa" \
+        "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved"
 }
 
 chunk_files() {
     for ext in spa spd spe sph spi spk spm spp sps; do
         printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/package_core.0.$ext"
         printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/project_core.3.$ext"
+        printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/request_core.12.$ext"
     done
 }
 
@@ -261,6 +310,7 @@ make_unrelated_files() {
     printf 'log\n' > "$CHECKOUT/src/api/log/development.log"
     printf 'keep\n' > "$CHECKOUT/src/api/db/sphinx/development/keep.txt"
     printf 'notes\n' > "$CHECKOUT/src/api/tmp/binlog/development/notes.txt"
+    printf 'x\n' > "$CHECKOUT/src/api/tmp/binlog/development/binlog.abc"
 }
 
 stale_files() {
@@ -279,7 +329,8 @@ unrelated_files() {
         "$CHECKOUT/src/api/log/production.sphinx.pid" \
         "$CHECKOUT/src/api/log/development.log" \
         "$CHECKOUT/src/api/db/sphinx/development/keep.txt" \
-        "$CHECKOUT/src/api/tmp/binlog/development/notes.txt"
+        "$CHECKOUT/src/api/tmp/binlog/development/notes.txt" \
+        "$CHECKOUT/src/api/tmp/binlog/development/binlog.abc"
 }
 
 # Re-open restricted directories (same one-level-per-pass trick as
@@ -414,6 +465,7 @@ scenario_flushed_chunks() {
     expect_all_gone "$(stale_files)" || return
     expect_all_gone "$(chunk_files)" || return
     expect_all_present "$(unrelated_files)" || return
+    expect_all_present "$(non_chunk_files)" || return
     expect_present "$CHECKOUT/src/api/db/sphinx/development/notes.spa" || return
     expect_log_contains "up -d backend frontend" || return
     expect_out_contains "Removing stale sphinx daemon state" || return
@@ -458,6 +510,7 @@ scenario_unreadable_retry() {
     expect_all_gone "$(stale_files)" || return
     expect_all_gone "$(chunk_files)" || return
     expect_all_present "$(unrelated_files)" || return
+    expect_all_present "$(non_chunk_files)" || return
     expect_present "$CHECKOUT/src/api/db/sphinx/development/notes.spa" || return
     expect_log_contains "podman unshare find" || return
     expect_log_contains "podman unshare rm" || return
@@ -719,9 +772,6 @@ scenario_inaccessible_ancestor() {
     pass
 }
 
-# OBS_REPO here must match the constant in provision.sh.
-FIXTURE_OBS_REPO="https://github.com/openSUSE/open-build-service.git"
-
 scenario_partial_clone_modified() {
     setup_scenario partial-clone-modified
     # A working checkout that lost src/api but holds an uncommitted
@@ -733,7 +783,6 @@ scenario_partial_clone_modified() {
     git -C "$CHECKOUT" commit -qm "init"
     printf 'more\n' >> "$CHECKOUT/README"
     rm -rf "$CHECKOUT/src"
-    git -C "$CHECKOUT" remote add origin "$FIXTURE_OBS_REPO"
     run_provision
     expect_rc 1 || return
     expect_present "$CHECKOUT/README" || return
@@ -767,6 +816,58 @@ scenario_partial_clone_genuine() {
     pass
 }
 
+scenario_mount_source_newline() {
+    # A running container mounts the checkout through a path
+    # containing a newline: line-split inspect output would never
+    # match it, so the in-use container would be missed (fail-open).
+    setup_scenario $'mount-newline\nsource'
+    printf 'c1\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'c1 %s\0' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.mounts-nul"
+    run_provision
+    expect_rc 1 || return
+    expect_out_contains "is in use by running container c1" || return
+    pass
+}
+
+scenario_volume_device_mount() {
+    setup_scenario volume-device-mount
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 vol1\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'vol1 %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_out_contains "is in use by running container abc123" || return
+    pass
+}
+
+scenario_volume_named_no_device() {
+    setup_scenario volume-named-no-device
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 volplain\n' > "$SCENARIO_DIR/containers.volumes"
+    # No volume-devices entry: a plain named volume has no device
+    # path, so the run proceeds.
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_reuse_foreign_origin() {
+    setup_scenario reuse-foreign-origin
+    make_stale_state
+    git -C "$CHECKOUT" remote set-url origin "https://github.com/example/other.git"
+    run_provision
+    expect_rc 1 || return
+    reopen_checkout
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "not the OBS repo" || return
+    pass
+}
+
 scenario_reused_clean
 scenario_flushed_chunks
 scenario_active_same_project
@@ -789,6 +890,10 @@ scenario_newline_filename
 scenario_inaccessible_ancestor
 scenario_partial_clone_modified
 scenario_partial_clone_genuine
+scenario_mount_source_newline
+scenario_volume_device_mount
+scenario_volume_named_no_device
+scenario_reuse_foreign_origin
 
 echo "provision cleanup fixtures: $SCENARIOS scenarios, $FAILURES failures"
 if [ "$FAILURES" -gt 0 ]; then
