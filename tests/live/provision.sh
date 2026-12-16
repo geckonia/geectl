@@ -31,8 +31,8 @@
 #   OBS_SOURCE_DIR=/path/to/open-build-service bash tests/live/provision.sh
 #   (defaults to <repo>/tests/live/obs; cloned if missing)
 #   COMPOSE="podman compose" bash tests/live/provision.sh
-#   (overrides the default: `podman compose` when podman and a
-#   compose provider are present, else `docker compose`)
+#   (overrides the default: `podman compose` when podman can run
+#   it, else `docker compose`)
 #   LIVE_CACHE=1 bash tests/live/provision.sh
 #   (loads docker-compose.cache.yml, the CI-only BuildKit cache for
 #   the frontend image build; local runs leave it unset)
@@ -65,9 +65,13 @@ esac
 OBS_REPO="https://github.com/openSUSE/open-build-service.git"
 # Compose command resolution: an explicit COMPOSE wins; otherwise
 # prefer `podman compose` when podman is present, else fall back to
-# `docker compose`. `podman compose` itself needs a provider binary
-# (`docker-compose` or `podman-compose`) to parse the file, so
-# podman alone is not enough: without a provider, fall back to
+# `docker compose`. `podman compose` itself needs a provider to parse
+# the file, and the provider is not always on PATH: on a rootless
+# podman host it may live only at the plugin path
+# (/usr/lib/docker/cli-plugins/docker-compose), which `command -v`
+# never sees. Probe `podman compose` itself instead of only looking
+# for the provider binary — the probe succeeds exactly when the
+# command works. Without a working provider, fall back to
 # `docker compose` and let the check below fail loudly if that is
 # absent too. CI pins `docker compose` in live.yml, so it never
 # depends on the runner image's toolset.
@@ -75,7 +79,8 @@ if [ -z "${COMPOSE:-}" ]; then
     COMPOSE="docker compose"
     if command -v podman >/dev/null 2>&1; then
         if command -v docker-compose >/dev/null 2>&1 \
-            || command -v podman-compose >/dev/null 2>&1; then
+            || command -v podman-compose >/dev/null 2>&1 \
+            || podman compose version >/dev/null 2>&1; then
             COMPOSE="podman compose"
         fi
     fi
@@ -88,6 +93,15 @@ COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
 # Local runs leave LIVE_CACHE unset and never load the file,
 # so podman and plain docker runs are unchanged.
 COMPOSE_FILES=(-f "$COMPOSE_FILE")
+# Podman-only user mapping (see docker-compose.podman.yml): under
+# rootless podman the frontend runs with `userns_mode: keep-id`,
+# so it writes the bind-mounted OBS checkout as the checkout's
+# owner. Only when the compose command is podman: docker rejects
+# `keep-id`, and CI pins `docker compose`, so the docker path never
+# loads this file.
+if [ "${COMPOSE%% *}" = "podman" ]; then
+    COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.podman.yml")
+fi
 if [ -n "${LIVE_CACHE:-}" ]; then
     COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.cache.yml")
     echo "Frontend build cache enabled (LIVE_CACHE is set)."
