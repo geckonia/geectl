@@ -135,17 +135,57 @@ case "${1:-}" in
         done < "$SCENARIO_DIR/containers.volumes" 2>/dev/null || true
         ;;
     volume)
-        # volume inspect --format ... <name>: print the device path
-        # from containers.volume-devices, or nothing for a plain
-        # named volume.
+        # volume inspect --format ... <name>: answer per format.
+        # .Options.device prints the device from
+        # containers.volume-devices (nothing for a plain named
+        # volume). .Driver prints the driver from
+        # containers.volume-drivers, defaulting to local. The type
+        # ({{index .Options "type"}}) prints the type from
+        # containers.volume-types, defaulting to bind when the
+        # volume has a device and empty otherwise.
         shift
         req=""
-        for req in "$@"; do :; done
-        while read -r vol dev; do
-            if [ "$vol" = "$req" ]; then
-                printf '%s\n' "$dev"
+        fmt=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--format" ]; then
+                fmt="$arg"
             fi
-        done < "$SCENARIO_DIR/containers.volume-devices" 2>/dev/null || true
+            prev="$arg"
+            req="$arg"
+        done
+        case "$fmt" in
+            *".Options.device"*)
+                while read -r vol dev; do
+                    if [ "$vol" = "$req" ]; then
+                        printf '%s\n' "$dev"
+                    fi
+                done < "$SCENARIO_DIR/containers.volume-devices" 2>/dev/null || true
+                ;;
+            *".Driver"*)
+                while read -r vol drv; do
+                    if [ "$vol" = "$req" ]; then
+                        printf '%s\n' "$drv"
+                        exit 0
+                    fi
+                done < "$SCENARIO_DIR/containers.volume-drivers" 2>/dev/null || true
+                printf 'local\n'
+                ;;
+            *type*)
+                while read -r vol typ; do
+                    if [ "$vol" = "$req" ]; then
+                        printf '%s\n' "$typ"
+                        exit 0
+                    fi
+                done < "$SCENARIO_DIR/containers.volume-types" 2>/dev/null || true
+                if grep -q "^$req " "$SCENARIO_DIR/containers.volume-devices" 2>/dev/null; then
+                    printf 'bind\n'
+                else
+                    printf '\n'
+                fi
+                ;;
+            *) printf '\n' ;;
+        esac
         ;;
     compose)
         shift
@@ -301,6 +341,11 @@ make_chunk_files() {
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spa"
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa"
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spp"
+    # Dotted names with a generic suffix are not index state files
+    # and must survive: the *.meta/*.lock glob would otherwise sweep
+    # them up.
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.meta"
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.lock"
     printf 'x\n' > "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved"
     # A digit-prefixed non-binlog in the binlog directory must also
     # survive: the binlog patterns must not sweep it up.
@@ -313,6 +358,8 @@ non_chunk_files() {
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spp" \
+        "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.meta" \
+        "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.lock" \
         "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved" \
         "$CHECKOUT/src/api/tmp/binlog/development/binlog.1.saved"
 }
@@ -373,6 +420,9 @@ reopen_checkout() {
 # pre-create it there.
 lock_name() {
     printf 'geectl-live-provision-%s.lock' "$(printf '%s' "$CHECKOUT_RESOLVED" | cksum | awk '{print $1}')"
+}
+clone_marker_name() {
+    printf 'geectl-live-clone-%s.marker' "$(printf '%s' "$CHECKOUT_RESOLVED" | cksum | awk '{print $1}')"
 }
 
 # --- running provision.sh ------------------------------------------
@@ -540,7 +590,7 @@ scenario_unreadable_retry() {
     expect_all_present "$(non_chunk_files)" || return
     expect_present "$CHECKOUT/src/api/db/sphinx/development/notes.spa" || return
     expect_log_contains "podman unshare find" || return
-    expect_log_contains "podman unshare rm" || return
+    expect_log_contains "rm -f --" || return
     pass
 }
 
@@ -924,11 +974,15 @@ scenario_partial_clone_modified() {
     git -C "$CHECKOUT" commit -qm "init"
     printf 'more\n' >> "$CHECKOUT/README"
     rm -rf "$CHECKOUT/src"
+    # Staged by a previous script run, so the marker check passes
+    # and the refusal must come from the modification itself.
+    printf '%s\n' "$$" > "/tmp/$(clone_marker_name)"
     run_provision
     expect_rc 1 || return
     expect_present "$CHECKOUT/README" || return
     expect_present "$CHECKOUT/.git" || return
     expect_out_contains "local modifications" || return
+    rm -f "/tmp/$(clone_marker_name)"
     pass
 }
 
@@ -949,11 +1003,98 @@ scenario_partial_clone_genuine() {
     git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
     git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
     rm -rf "$CHECKOUT/src"
+    # A previous run of this script staged the clone: the marker
+    # proves it, so the partial clone may be removed.
+    printf '%s\n' "$$" > "/tmp/$(clone_marker_name)"
     run_provision
     expect_rc 0 || return
     expect_gone "$CHECKOUT/src/api/log/.keep" || return
     expect_present "$CHECKOUT/src/api/log" || return
     expect_out_contains "Removing partial OBS clone" || return
+    rm -f "/tmp/$(clone_marker_name)"
+    pass
+}
+
+scenario_partial_clone_no_marker() {
+    # The same interrupted clone, but no marker: nothing proves
+    # this script staged it, so it is refused as an operator
+    # checkout and left in place.
+    setup_scenario partial-clone-no-marker
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    rm -rf "$CHECKOUT/src"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/.git" || return
+    expect_out_contains "script-ownership marker" || return
+    pass
+}
+
+scenario_partial_clone_unpushed() {
+    # A shallow, deletion-only checkout that holds an unpushed
+    # commit: status alone calls it clean, but the commit is
+    # operator work the removal would destroy.
+    setup_scenario partial-clone-unpushed
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    git -C "$CHECKOUT" config user.email "fixture@example.invalid"
+    git -C "$CHECKOUT" config user.name "Fixture"
+    printf 'local\n' > "$CHECKOUT/local.txt"
+    git -C "$CHECKOUT" add local.txt
+    git -C "$CHECKOUT" commit -qm "local work"
+    rm -rf "$CHECKOUT/src"
+    printf '%s\n' "$$" > "/tmp/$(clone_marker_name)"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/local.txt" || return
+    expect_out_contains "unpushed commits" || return
+    rm -f "/tmp/$(clone_marker_name)"
+    pass
+}
+
+scenario_partial_clone_ignored() {
+    # A shallow, deletion-only checkout that holds an ignored file:
+    # status --porcelain does not list it, so status alone would
+    # call the checkout clean.
+    setup_scenario partial-clone-ignored
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    printf '*.log\n' > "$source/.gitignore"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    printf 'build output\n' > "$CHECKOUT/build.log"
+    rm -rf "$CHECKOUT/src"
+    printf '%s\n' "$$" > "/tmp/$(clone_marker_name)"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/build.log" || return
+    expect_out_contains "ignored files" || return
+    rm -f "/tmp/$(clone_marker_name)"
     pass
 }
 
@@ -991,6 +1132,38 @@ scenario_volume_named_no_device() {
     printf 'abc123 volplain\n' > "$SCENARIO_DIR/containers.volumes"
     # No volume-devices entry: a plain named volume has no device
     # path, so the run proceeds.
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_volume_network() {
+    # A volume whose type is nfs names a remote path, not a local
+    # bind: even though its device looks like a path, it cannot be
+    # the local checkout, so the run proceeds.
+    setup_scenario volume-network
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 volnfs\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volnfs server:/export\n' > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volnfs nfs\n' > "$SCENARIO_DIR/containers.volume-types"
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_volume_nonlocal_driver() {
+    # A volume whose driver is not local is a plugin volume: its
+    # device semantics are unknown, so it is skipped, not resolved
+    # as a local bind.
+    setup_scenario volume-nonlocal-driver
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 volplug\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volplug %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volplug vieux/sshfs\n' > "$SCENARIO_DIR/containers.volume-drivers"
     run_provision
     expect_rc 0 || return
     expect_all_gone "$(stale_files)" || return
@@ -1059,6 +1232,19 @@ scenario_reuse_dangling_gitlink() {
     pass
 }
 
+scenario_fresh_clone() {
+    # A missing checkout is a fresh clone, not a refusal: the
+    # in-use check is skipped and the script clones (the git stub
+    # materialises a fake checkout, no network).
+    setup_scenario fresh-clone
+    rm -rf "$CHECKOUT"
+    run_provision
+    expect_rc 0 || return
+    expect_out_contains "Cloning OBS source" || return
+    [ -d "$CHECKOUT/src/api" ] || { fail "fresh clone did not materialise src/api"; return; }
+    pass
+}
+
 # A scenario must end in pass(); a scenario that exits non-zero
 # without recording a failure (a broken helper, a bad setup step)
 # would otherwise pass uncounted, so the runner counts it here.
@@ -1095,10 +1281,16 @@ for scenario in \
     scenario_mount_source_newline \
     scenario_volume_device_mount \
     scenario_volume_named_no_device \
+    scenario_volume_network \
+    scenario_volume_nonlocal_driver \
     scenario_reuse_foreign_origin \
     scenario_lock_no_pid \
     scenario_mount_source_file_inside \
     scenario_reuse_dangling_gitlink \
+    scenario_fresh_clone \
+    scenario_partial_clone_no_marker \
+    scenario_partial_clone_unpushed \
+    scenario_partial_clone_ignored \
 ; do
     failures_before=$FAILURES
     if ! "$scenario"; then

@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# Fixtures for tests/live/teardown.sh: project ownership from first
+# startup, all /obs binds checked, partial / mixed / empty stacks.
+#
+# The compose engine and the container inspect are stubbed (no real
+# containers, no network). Each scenario lists its containers in
+# containers.ps, their /obs bind sources in containers.mounts
+# ("<cid> <source>", NUL-delimited on output) and their
+# geectl-live.checkout labels in containers.labels ("<cid> <value>").
+# The provision lock is real (per-scenario /tmp dir, released by the
+# teardown's own EXIT trap).
+#
+# Usage: bash tests/live/test_teardown.sh
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEARDOWN="$SCRIPT_DIR/teardown.sh"
+TEMP_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TEMP_ROOT"' EXIT
+SCENARIOS=0
+FAILURES=0
+CURRENT_SCENARIO=""
+FAILED=0
+
+fail() {
+    echo "FAIL: $CURRENT_SCENARIO: $*" >&2
+    FAILED=1
+}
+
+pass() {
+    echo "PASS: $CURRENT_SCENARIO"
+}
+
+# --- stubbed externals ------------------------------------------------
+write_stubs() {
+    mkdir -p "$STUBS"
+    cat > "$STUBS/podman" <<'STUB_EOF'
+#!/usr/bin/env bash
+# Stub podman: compose ps lists scenario containers, inspect answers
+# /obs bind sources (NUL-delimited) and geectl-live.checkout labels
+# from the scenario files, compose down logs the call.
+set -uo pipefail
+case "${1:-}" in
+    compose)
+        shift
+        sub=""
+        for arg in "$@"; do
+            case "$arg" in
+                ps|down) sub="$arg" ;;
+            esac
+        done
+        case "$sub" in
+            ps) cat "$SCENARIO_DIR/containers.ps" 2>/dev/null || true ;;
+            down) printf 'podman compose %s\n' "$*" >> "$CALL_LOG" ;;
+            *) echo "stub podman compose: unexpected: $*" >&2; exit 1 ;;
+        esac
+        ;;
+    inspect)
+        shift
+        fmt=""; req=""; prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--format" ]; then fmt="$arg"; fi
+            prev="$arg"; req="$arg"
+        done
+        if [ -f "$SCENARIO_DIR/containers.inspect-fail" ] && grep -qx "$req" "$SCENARIO_DIR/containers.inspect-fail" 2>/dev/null; then
+            echo "stub podman inspect: simulated failure for $req" >&2
+            exit 1
+        fi
+        case "$fmt" in
+            *".Config.Labels"*)
+                found=0
+                while read -r cid val; do
+                    if [ "$cid" = "$req" ]; then printf '%s\n' "$val"; found=1; break; fi
+                done < "$SCENARIO_DIR/containers.labels" 2>/dev/null || true
+                [ "$found" -eq 1 ] || printf '<no value>\n'
+                ;;
+            *".Mounts"*)
+                while read -r cid src; do
+                    if [ "$cid" = "$req" ]; then printf '%s\0' "$src"; fi
+                done < "$SCENARIO_DIR/containers.mounts" 2>/dev/null || true
+                ;;
+            *) echo "stub podman inspect: unexpected format: $fmt" >&2; exit 1 ;;
+        esac
+        ;;
+    *) echo "stub podman: unexpected arguments: $*" >&2; exit 1 ;;
+esac
+STUB_EOF
+    chmod +x "$STUBS/podman"
+}
+
+# --- scenario setup ---------------------------------------------------
+setup_scenario() {
+    CURRENT_SCENARIO="$1"
+    SCENARIOS=$((SCENARIOS + 1))
+    FAILED=0
+    WORK="$TEMP_ROOT/$CURRENT_SCENARIO"
+    mkdir -p "$WORK/obs" "$WORK/foreign" "$WORK/stubs" "$WORK/scenario"
+    CHECKOUT="$WORK/obs"
+    CHECKOUT_RESOLVED="$(cd "$CHECKOUT" && pwd -P)"
+    FOREIGN="$WORK/foreign"
+    FOREIGN_RESOLVED="$(cd "$FOREIGN" && pwd -P)"
+    STUBS="$WORK/stubs"
+    SCENARIO_DIR="$WORK/scenario"
+    CALL_LOG="$WORK/calls.log"
+    : > "$CALL_LOG"
+    : > "$SCENARIO_DIR/containers.ps"
+    : > "$SCENARIO_DIR/containers.mounts"
+    : > "$SCENARIO_DIR/containers.labels"
+    write_stubs
+}
+
+run_teardown() {
+    local out_file="$WORK/teardown.out"
+    env -i PATH="$STUBS:/usr/bin:/bin" HOME="$WORK" \
+        OBS_SOURCE_DIR="$CHECKOUT" COMPOSE="podman compose" \
+        SCENARIO_DIR="$SCENARIO_DIR" CALL_LOG="$CALL_LOG" \
+        bash "$TEARDOWN" >"$out_file" 2>&1
+    TEARDOWN_RC=$?
+    TEARDOWN_OUT="$(cat "$out_file")"
+}
+
+expect_rc() {
+    if [ "$TEARDOWN_RC" -ne "$1" ]; then
+        fail "exit $TEARDOWN_RC, expected $1 (output: $TEARDOWN_OUT)"
+        return 1
+    fi
+    return 0
+}
+
+expect_out_contains() {
+    case "$TEARDOWN_OUT" in
+        *"$1"*) return 0 ;;
+        *) fail "output lacks '$1' (output: $TEARDOWN_OUT)"; return 1 ;;
+    esac
+}
+
+expect_log_contains() {
+    if grep -qF "$1" "$CALL_LOG" 2>/dev/null; then return 0; fi
+    fail "call log lacks '$1'"
+    return 1
+}
+
+expect_log_absent() {
+    if grep -qF "$1" "$CALL_LOG" 2>/dev/null; then
+        fail "call log unexpectedly contains '$1'"
+        return 1
+    fi
+    return 0
+}
+
+# Containers for a scenario: ids in containers.ps, and (for the
+# labelled ones) their geectl-live.checkout label in containers.labels.
+set_containers() {
+    : > "$SCENARIO_DIR/containers.ps"
+    : > "$SCENARIO_DIR/containers.labels"
+    for cid in "$@"; do
+        printf '%s\n' "$cid" >> "$SCENARIO_DIR/containers.ps"
+        printf '%s %s\n' "$cid" "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.labels"
+    done
+}
+
+# --- scenarios --------------------------------------------------------
+scenario_full_stack() {
+    setup_scenario full-stack
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    run_teardown
+    expect_rc 0 || return
+    expect_log_contains "down -v" || return
+    pass
+}
+
+scenario_partial_db_cache() {
+    setup_scenario partial-db-cache
+    # A failed start with only db/cache: no /obs binds at all, but
+    # the labels prove the stack belongs to this checkout, so the
+    # teardown must clean it instead of refusing.
+    set_containers db cache
+    run_teardown
+    expect_rc 0 || return
+    expect_log_contains "down -v" || return
+    pass
+}
+
+scenario_partial_no_label() {
+    setup_scenario partial-no-label
+    # db/cache only and no labels (started before the label
+    # existed): nothing proves ownership, so refuse.
+    printf 'db\ncache\n' > "$SCENARIO_DIR/containers.ps"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "proves it belongs to" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_mixed_mount() {
+    setup_scenario mixed-mount
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$FOREIGN_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "binds /obs from" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_mixed_label() {
+    setup_scenario mixed-label
+    set_containers db cache backend frontend
+    # The db container's label names the foreign checkout.
+    printf 'db %s\n' "$FOREIGN_RESOLVED" > "$SCENARIO_DIR/containers.labels.tmp"
+    grep -v '^db ' "$SCENARIO_DIR/containers.labels" >> "$SCENARIO_DIR/containers.labels.tmp"
+    mv "$SCENARIO_DIR/containers.labels.tmp" "$SCENARIO_DIR/containers.labels"
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "belongs to checkout" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_empty() {
+    setup_scenario empty
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "no containers found" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_foreign_only() {
+    setup_scenario foreign-only
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$FOREIGN_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$FOREIGN_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    # Labels name the foreign checkout too.
+    : > "$SCENARIO_DIR/containers.labels"
+    for cid in db cache backend frontend; do
+        printf '%s %s\n' "$cid" "$FOREIGN_RESOLVED" >> "$SCENARIO_DIR/containers.labels"
+    done
+    run_teardown
+    expect_rc 1 || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_inspect_fail() {
+    setup_scenario inspect-fail
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'backend\n' > "$SCENARIO_DIR/containers.inspect-fail"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "cannot inspect container backend" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+# --- runner -----------------------------------------------------------
+for scenario in \
+    scenario_full_stack \
+    scenario_partial_db_cache \
+    scenario_partial_no_label \
+    scenario_mixed_mount \
+    scenario_mixed_label \
+    scenario_empty \
+    scenario_foreign_only \
+    scenario_inspect_fail \
+; do
+    "$scenario" || true
+    if [ "$FAILED" -ne 0 ]; then
+        FAILURES=$((FAILURES + 1))
+    fi
+done
+
+echo "teardown fixtures: $SCENARIOS scenarios, $FAILURES failures"
+[ "$FAILURES" -eq 0 ]
