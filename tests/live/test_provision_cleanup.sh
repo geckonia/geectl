@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regression fixtures for the sphinx-state cleanup in
-# tests/live/provision.sh (plusky CR on geckonia/geectl#1245).
+# tests/live/provision.sh.
 #
 # Runs provision.sh end to end against a fake OBS checkout with
 # stubbed externals (compose engine, curl, podman unshare) — no
@@ -17,9 +17,44 @@
 # File modes are not restored (only directory modes matter to the
 # script: unlinking and listing depend on the parent directory).
 #
+# Prerequisites, checked up front before the scenarios run:
+# - GNU `timeout` (coreutils) as /usr/bin/timeout or /bin/timeout:
+#   each run is bounded by `timeout 120` in run_provision below,
+#   which runs with PATH=$STUBS:/usr/bin:/bin, so a timeout
+#   elsewhere on PATH does not count.
+# - A non-root caller: several scenarios chmod directories 000/555
+#   to model a mapped-uid checkout the caller cannot read, and
+#   those bits deny nothing to root, so as root the scenarios
+#   would pass or fail for the wrong reason.
+#
 # Run from anywhere:
 #   bash tests/live/test_provision_cleanup.sh
 set -uo pipefail
+
+# Fixture prerequisites: fail fast with a diagnosis instead of
+# letting every scenario fail for an environmental reason. The
+# timeout check uses the PATH run_provision runs with, not the
+# caller's PATH (see the header), and verifies GNU provenance: a
+# non-coreutils timeout would not be the one the header promises.
+# `type -P` resolves an executable only, so a shell function named
+# timeout cannot stand in for it (run_provision's `env -i` would
+# strip such a function anyway).
+timeout_bin="$(PATH=/usr/bin:/bin type -P timeout 2>/dev/null)" || true
+# The version probe reads through a herestring, not a pipe: with
+# `set -o pipefail`, `grep -q` can close a pipe early and the
+# probe's exit code would race with the match.
+timeout_version=""
+if [ -n "$timeout_bin" ]; then
+    timeout_version="$(LC_ALL=C "$timeout_bin" --version 2>/dev/null)" || true
+fi
+if [ -z "$timeout_bin" ] || ! grep -q 'GNU coreutils' <<< "$timeout_version"; then
+    echo "test_provision_cleanup.sh: GNU timeout (coreutils) is required as /usr/bin/timeout or /bin/timeout, but no usable one was found" >&2
+    exit 1
+fi
+if [ "$EUID" -eq 0 ]; then
+    echo "test_provision_cleanup.sh: do not run as root: the chmod 000/555 scenarios rely on permission bits denying the caller, and root bypasses them" >&2
+    exit 1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -1904,6 +1939,18 @@ for scenario in \
     failures_before=$FAILURES
     if ! "$scenario"; then
         [ "$FAILURES" -gt "$failures_before" ] || fail "$scenario: exited non-zero without a recorded failure"
+    fi
+    # A failed scenario's provision output is the diagnosis, and
+    # the EXIT trap deletes it: print it now, while it still
+    # exists. $WORK/provision.out is the usual capture; the
+    # concurrent-waiters scenarios capture provision1.out and
+    # provision2.out instead.
+    if [ "$FAILURES" -gt "$failures_before" ]; then
+        for provision_out in "$WORK"/provision*.out; do
+            [ -s "$provision_out" ] || continue
+            printf -- '--- provision output for %s (%s) ---\n' "$scenario" "$provision_out" >&2
+            cat "$provision_out" >&2
+        done
     fi
 done
 
