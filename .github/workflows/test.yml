@@ -87,6 +87,11 @@ jobs:
       # python3, so a validation regression fails the PR.
       - name: Run the scmsync harness unit tests
         run: python3 -m unittest discover -s tests/live -p "test_*.py" -v
+      # The compose-engine selection (engine-backed probe, recorded
+      # engine, target verification) is shell logic: its tests run
+      # here with stubbed engines, no containers.
+      - name: Run the compose-engine shell tests
+        run: bash tests/live/test_compose_engine.sh
       # The generator binary is feature-gated, so the default test
       # run never builds it: its tests run here, with the feature on.
       - name: Run the generator tests

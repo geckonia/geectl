@@ -44,13 +44,20 @@ bash tests/live/teardown.sh    # removes containers and volumes
 `provision.sh` clones the OBS source to `tests/live/obs` by
 default (override with `OBS_SOURCE_DIR`). The first run is slow: the
 OBS checkout plus the frontend image build take several minutes. Later
-runs reuse both. The compose command is picked automatically:
-`podman compose` when podman can run it (a compose provider binary
-on PATH, or at podman's plugin path), else `docker compose`
-(override with `COMPOSE=...`). Under rootless podman the frontend
+runs reuse both. The compose command is picked automatically by an
+engine-backed probe (`compose ls` must answer through the engine),
+preferring podman when it answers, else docker (override with
+`COMPOSE=...`). Under rootless podman the frontend
 runs with `userns_mode: keep-id` (`docker-compose.podman.yml`), so
 it writes the bind-mounted OBS checkout as its owner instead of
-failing with EACCES.
+failing with EACCES. The provisioned engine is recorded per project
+(`tests/live/.compose-engine-<project>`), and teardown and the
+local-build fixture reuse it instead of re-selecting one — so a
+stack provisioned under one engine is never torn down or
+fixture-loaded under the other. A stack provisioned before the
+record existed (or under an explicit engine) is pinned the same
+way it was provisioned: `COMPOSE="docker compose"` for a
+Docker-provisioned stack.
 
 ## Two instances (cross-instance copy)
 
