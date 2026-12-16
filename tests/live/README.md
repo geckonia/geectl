@@ -45,7 +45,7 @@ bash tests/live/teardown.sh    # removes containers and volumes
 default (override with `OBS_SOURCE_DIR`). The first run is slow: the
 OBS checkout plus the frontend image build take several minutes. Later
 runs reuse both. The compose command is picked automatically by an
-engine-backed probe (`compose ls` must answer through the engine),
+engine-backed probe (`compose ps` must answer through the engine),
 preferring podman when it answers, else docker (override with
 `COMPOSE=...`). Any podman spelling counts — `podman compose`,
 `/usr/bin/podman compose`, and the standalone `podman-compose` — and
