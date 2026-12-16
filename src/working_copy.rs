@@ -186,7 +186,11 @@ pub fn fork_repo(wc: &WorkingCopy, instance_url: &str) -> Result<(String, String
 }
 
 /// The `owner/repo` a named remote points at: the shared read
-/// behind `origin_repo` and `fork_repo`. The remote is an
+/// behind `origin_repo` and `fork_repo`. The remote is read as
+/// git resolves it for the fetch (see `live_remote_url`), not
+/// the raw configured value — unless the resolved URL is a
+/// local path, which carries no forge identity: then the
+/// configured URL names the repo. The remote is an
 /// `http(s)://` URL — or an SSH remote, scp-like
 /// (`git@host:owner/repo`) or `ssh://` — with the owner and repo
 /// as its last two path segments (a trailing `.git` is stripped),
@@ -203,19 +207,32 @@ fn named_remote_repo(
     short_remedy: &str,
     long_remedy: &str,
 ) -> Result<(String, String), GeectlError> {
-    let key = format!("remote.{remote}.url");
-    let (success, code, stdout, stderr) =
-        git_status(&wc.root, "config", &["--local", "--get", key.as_str()], &[])?;
-    if !success {
-        if code == Some(1) {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!("the checkout has no {remote} remote: {short_remedy}"),
-            ));
-        }
-        return Err(git_error("config", stderr.as_bytes()));
-    }
-    let url = stdout.trim();
+    // The remote as git resolves it for the fetch, not the raw
+    // configured value: `git remote get-url` applies
+    // `url.*.insteadOf`, so a rewrite that moves the remote
+    // across hosts is judged by where the fetch actually goes —
+    // a configured foreign URL rewritten onto the instance files
+    // here, and a configured instance URL rewritten away from it
+    // refuses, like the update gate (see `live_remote_url`).
+    // The fetch URL names the repo: the head was fetched from
+    // it, and a push rewrite must not move the filing target.
+    // A hostless effective URL is a local transport instead —
+    // an insteadOf rewrite onto a local bare repo or mirror, so
+    // the pre-filing fetch stays offline — and a local path
+    // carries no forge identity: the repo is then still named
+    // by the configured URL, the one the rewrite stands in for.
+    let Some(effective) = live_remote_url(wc, remote, OriginUrlKind::Fetch)? else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("the checkout has no {remote} remote: {short_remedy}"),
+        ));
+    };
+    let url = if is_local_path_url(&effective) {
+        configured_remote_url(wc, remote)?.unwrap_or(effective)
+    } else {
+        effective
+    };
+    let url = url.as_str();
     // Error messages name the remote without its userinfo: a remote
     // URL can embed credentials (`https://user:token@host/...`), and
     // those must never land in stderr or a pasted log.
@@ -1360,39 +1377,51 @@ pub(crate) enum OriginUrlKind {
 }
 
 /// The checkout's live `origin` remote URL, as git resolves it
-/// for the transport: `git remote get-url` applies
-/// `url.*.insteadOf` (and `remote.origin.pushurl` / `pushInsteadOf`
-/// for the push URL), so the URL judged here is the one the fetch
-/// or push will actually use — not the raw configured value a
-/// later `git remote set-url` or an insteadOf rewrite leaves
-/// behind. The recorded scmsync URL is written once at checkout
-/// and goes stale the same way, so it is never judged. A checkout
-/// that records no scmsync URL (a PR checkout records none) still
-/// has a live origin to judge. `Ok(None)` when the checkout has
-/// no `origin` remote; the caller then withholds the key. A stderr
-/// on failure means the config itself is broken, and that is an
-/// error, like `named_remote_repo`.
+/// for the transport — see `live_remote_url`.
 pub(crate) fn live_origin_url(
     wc: &WorkingCopy,
+    kind: OriginUrlKind,
+) -> Result<Option<String>, GeectlError> {
+    live_remote_url(wc, "origin", kind)
+}
+
+/// The checkout's live URL for a named remote, as git resolves
+/// it for the transport: `git remote get-url` applies
+/// `url.*.insteadOf` (and `remote.<name>.pushurl` /
+/// `pushInsteadOf` for the push URL), so the URL judged here is
+/// the one the fetch or push will actually use — not the raw
+/// configured value a later `git remote set-url` or an insteadOf
+/// rewrite leaves behind. The recorded scmsync URL is written
+/// once at checkout and goes stale the same way, so it is never
+/// judged. A checkout that records no scmsync URL (a PR checkout
+/// records none) still has a live remote to judge. `Ok(None)`
+/// when the checkout has no such remote; the caller decides what
+/// that means (the update gate withholds the key, the filing
+/// path names `--repo`). A stderr on failure means the config
+/// itself is broken, and that is an error, like
+/// `named_remote_repo`.
+pub(crate) fn live_remote_url(
+    wc: &WorkingCopy,
+    remote: &str,
     kind: OriginUrlKind,
 ) -> Result<Option<String>, GeectlError> {
     let mut args: Vec<&str> = vec!["get-url"];
     if matches!(kind, OriginUrlKind::Push) {
         args.push("--push");
     }
-    args.push("origin");
+    args.push(remote);
     let (success, _code, stdout, stderr) = git_status(&wc.root, "remote", &args, &[])?;
     if success {
         let url = stdout.trim().to_string();
         // A remote with no url key makes `git remote get-url`
         // exit 0 printing the remote name, not a URL: that is no
-        // origin, not an origin named "origin".
-        Ok(if url.is_empty() || url == "origin" {
+        // remote, not a remote named after itself.
+        Ok(if url.is_empty() || url == remote {
             None
         } else {
             Some(url)
         })
-    } else if stderr.contains("No such remote 'origin'") || stderr.trim().is_empty() {
+    } else if stderr.contains(&format!("No such remote '{remote}'")) || stderr.trim().is_empty() {
         Ok(None)
     } else {
         Err(git_error("remote", stderr.as_bytes()))
@@ -1749,6 +1778,38 @@ fn pr_base_fetch_url(
             pr_base_origin_key(origin, owner, repo)?
         )),
     }
+}
+
+/// The raw configured URL for a named remote, as `git config`
+/// reads it — no `url.*.insteadOf` applied. The FIRST configured
+/// URL: `remote.<name>.url` is multi-valued, and git fetches
+/// from the first one — `git config --get` returns the last, so
+/// with two URLs the fallback would name the second repository.
+/// `Ok(None)` when the remote has no URL configured; a stderr on
+/// failure means the config itself is broken, and that is an
+/// error.
+fn configured_remote_url(wc: &WorkingCopy, remote: &str) -> Result<Option<String>, GeectlError> {
+    let key = format!("remote.{remote}.url");
+    let (success, _code, stdout, stderr) = git_status(
+        &wc.root,
+        "config",
+        &["--local", "--get-all", key.as_str()],
+        &[],
+    )?;
+    if success {
+        Ok(stdout.lines().next().map(|line| line.trim().to_string()))
+    } else if stderr.trim().is_empty() {
+        Ok(None)
+    } else {
+        Err(git_error("config", stderr.as_bytes()))
+    }
+}
+
+/// Whether a URL names a local path: no scheme, and not
+/// scp-like (`host:path`). A local transport carries no forge
+/// identity to judge — see `named_remote_repo`.
+fn is_local_path_url(url: &str) -> bool {
+    !url.contains("://") && split_scp_like(url).is_none()
 }
 
 /// The configured SSH key for a network operation against the
@@ -34828,6 +34889,294 @@ mod tests {
             "message: {message}"
         );
         assert!(message.contains("pass --repo"), "message: {message}");
+        let _ = origin;
+    }
+
+    #[test]
+    fn origin_repo_follows_instead_of_onto_the_instance() {
+        // Configured foreign, rewritten onto the instance: the
+        // old raw read false-refused here, because the configured
+        // host is not the instance. The fetch actually goes to
+        // the instance, so the repo reads from the effective URL.
+        let dir = TempDirGuard::new("submit-origin-rewrite-in");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://example.com/owner/repo",
+            ],
+        );
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "url.https://src.opensuse.org/.insteadOf",
+                "https://example.com/",
+            ],
+        );
+        assert_eq!(
+            origin_repo(&wc, "https://src.opensuse.org").unwrap(),
+            ("owner".to_string(), "repo".to_string())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn origin_repo_follows_instead_of_away_from_the_instance() {
+        // Configured on the instance, rewritten away from it:
+        // the old raw read false-accepted here, because the
+        // configured host matches. The fetch actually goes
+        // elsewhere, so the effective host refuses.
+        let dir = TempDirGuard::new("submit-origin-rewrite-out");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/owner/repo",
+            ],
+        );
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "url.https://example.com/.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        let err = origin_repo(&wc, "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("not the configured Gitea instance"),
+            "message: {message}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn origin_repo_ignores_push_instead_of() {
+        // Only the fetch URL names the repo: a push rewrite onto
+        // a foreign host must not move the filing target.
+        let dir = TempDirGuard::new("submit-origin-push-rewrite");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/owner/repo",
+            ],
+        );
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "url.https://example.com/.pushInsteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            origin_repo(&wc, "https://src.opensuse.org").unwrap(),
+            ("owner".to_string(), "repo".to_string())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn fork_repo_follows_instead_of_onto_the_instance() {
+        // The fork remote shares the read: a configured foreign
+        // fork rewritten onto the instance files under it.
+        let dir = TempDirGuard::new("submit-fork-rewrite-in");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.fork.url",
+                "https://example.com/scarabeus_iv/foo",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.https://src.opensuse.org/.insteadOf",
+                "https://example.com/",
+            ],
+        );
+        assert_eq!(
+            fork_repo(&wc, "https://src.opensuse.org").unwrap(),
+            ("scarabeus_iv".to_string(), "foo".to_string())
+        );
+    }
+
+    #[test]
+    fn fork_repo_with_two_urls_files_against_the_first() {
+        // The fork remote shares the read — and the multi-value
+        // rule: with the first URL rewritten onto a local mirror
+        // and a second URL naming another repo on the same forge,
+        // the filing target is the first repo, not the second.
+        let dir = TempDirGuard::new("submit-fork-two-urls");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.fork.url",
+                "https://src.opensuse.org/scarabeus_iv/foo",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.fork.url",
+                "https://src.opensuse.org/other/other-repo",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url./tmp/mirror/.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            fork_repo(&wc, "https://src.opensuse.org").unwrap(),
+            ("scarabeus_iv".to_string(), "foo".to_string())
+        );
+    }
+
+    #[test]
+    fn origin_repo_falls_back_to_the_configured_url_for_a_local_rewrite() {
+        // The effective URL is a local path — an insteadOf
+        // rewrite onto a bare mirror so the fetch stays offline —
+        // and a path carries no forge identity: the repo is
+        // still named by the configured URL it stands in for.
+        let dir = TempDirGuard::new("submit-origin-local-rewrite");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/owner/repo",
+            ],
+        );
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "url./tmp/mirror/.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            origin_repo(&wc, "https://src.opensuse.org").unwrap(),
+            ("owner".to_string(), "repo".to_string())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn origin_repo_with_two_urls_files_against_the_first() {
+        // `remote.origin.url` is multi-valued, and git fetches
+        // from the first one: with the first URL rewritten onto
+        // a local mirror and a second URL naming another repo on
+        // the same forge, the filing target is the first repo,
+        // not the second — `git config --get` returns the last
+        // value, so the fallback must read the first.
+        let dir = TempDirGuard::new("submit-origin-two-urls");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/owner/repo",
+            ],
+        );
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.url",
+                "https://src.opensuse.org/other/other-repo",
+            ],
+        );
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "url./tmp/mirror/.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            origin_repo(&wc, "https://src.opensuse.org").unwrap(),
+            ("owner".to_string(), "repo".to_string())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn origin_repo_refuses_a_local_path_remote() {
+        // A local path with no rewrite carries no host at all:
+        // the fallback reads the same path back, so the refusal
+        // stands — nothing names the instance.
+        let dir = TempDirGuard::new("submit-origin-local-path");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "/tmp/somewhere/bare",
+            ],
+        );
+        let err = origin_repo(&wc, "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("cannot read a host"),
+            "message: {}",
+            err
+        );
         let _ = origin;
     }
 
