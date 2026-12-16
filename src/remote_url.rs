@@ -312,8 +312,23 @@ mod tests {
     fn windows_drive_path_is_not_a_remote() {
         assert_eq!(parse_remote_url("C:\\repo"), None);
         assert_eq!(parse_remote_url("c:\\Users\\repo"), None);
-        // A one-letter host with a plain relative path still parses.
+        // A one-letter host with a plain relative path still parses —
+        // except on Windows, where `c:repo` is a drive-relative local
+        // path (git agrees): the library reads it as a file path, so
+        // the parse yields a Local remote with no host, not None —
+        // local paths return Some(Local) in this module.
+        #[cfg(not(windows))]
         assert_eq!(parsed("c:repo").host.as_deref(), Some("c"));
+        #[cfg(windows)]
+        assert_eq!(
+            parsed("c:repo"),
+            ParsedRemote {
+                scheme: RemoteScheme::Local,
+                host: None,
+                port: None,
+                path: "c:repo".to_string(),
+            }
+        );
     }
 
     #[test]

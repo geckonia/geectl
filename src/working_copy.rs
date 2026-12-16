@@ -31403,10 +31403,16 @@ mod tests {
         // plain relative path still parses.
         assert_eq!(split_scp_like("C:\\repo"), None);
         assert_eq!(split_scp_like("c:\\Users\\repo"), None);
+        // On Windows `c:repo` is a drive-relative local path, not
+        // an scp-like remote with a one-letter host (see the
+        // remote_url test); elsewhere it still parses.
+        #[cfg(not(windows))]
         assert_eq!(
             split_scp_like("c:repo"),
             Some(("c".to_string(), "repo".to_string()))
         );
+        #[cfg(windows)]
+        assert_eq!(split_scp_like("c:repo"), None);
     }
 
     #[test]
