@@ -21,8 +21,8 @@
 # subuid range, so a second stack provisioned with --userns=auto
 # (the podman default on some hosts) fails with "not enough unused
 # IDs in user namespace". keep-id:size=1024 keeps the frontend uid
-# (1001) mapped 1:1 - the bound must exceed it - and leaves the rest
-# of the range for auto containers.
+# (CONTAINER_USERID, the host uid) mapped 1:1 - the bound must exceed it -
+# and leaves the rest of the range for auto containers.
 services:
   frontend:
     userns_mode: keep-id:size=1024

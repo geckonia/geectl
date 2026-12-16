@@ -70,18 +70,17 @@ POLL_TIMEOUT_SECONDS="${FIXTURE_POLL_TIMEOUT_SECONDS:-900}"
 # so the two scripts pick the same engine.
 # shellcheck source=../live/compose-engine.sh
 . "$REPO_ROOT/tests/live/compose-engine.sh"
+compose_file="$REPO_ROOT/tests/live/docker-compose.yml"
 if [ -z "${COMPOSE:-}" ]; then
     recorded="$(recorded_compose_engine "$REPO_ROOT/tests/live" || true)"
     if [ -n "$recorded" ]; then
         COMPOSE="$recorded"
     else
-        COMPOSE="$(resolve_compose_command)"
+        COMPOSE="$(resolve_compose_command "$compose_file")"
     fi
 fi
 
 auth=(-u "$ADMIN_USER:$ADMIN_PASS")
-
-compose_file="$REPO_ROOT/tests/live/docker-compose.yml"
 dod_cookie="/srv/obs/build/$PROJECT/$REPO/$ARCH/:full/doddata.cookie"
 # The recheck marker is taken from the backend clock, the same
 # clock that writes the cookie: the host clock can skew against

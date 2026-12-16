@@ -12,14 +12,17 @@
 #   1. An explicit COMPOSE wins untouched. CI pins `docker compose`,
 #      and an operator pins an engine for a stack provisioned under
 #      it — the probe never overrides that.
-#   2. The automatic probe is ENGINE-BACKED: `compose ls` lists
-#      projects through the engine API, so it proves the engine
-#      answers. `compose version` only prints the provider version,
-#      and a provider binary on PATH proves nothing about the
-#      engine, so neither selects an engine. Prefer podman when it
-#      answers, else docker; when neither answers, fall back to
-#      `docker compose` and let the caller's prerequisite check fail
-#      loudly.
+#   2. The automatic probe is ENGINE-BACKED: `compose -f <file> ps`
+#      lists the project's containers through the engine API, so it
+#      proves the engine answers. `compose version` only prints the
+#      provider version, and a provider binary on PATH proves nothing
+#      about the engine, so neither selects an engine. `compose ls`
+#      is NOT the probe: the standalone providers (`podman-compose`,
+#      `docker-compose`) have no `ls` subcommand, so it fails on a
+#      live engine. Plain `ps` (no flags) is the probe every provider
+#      implements. Prefer podman when it answers, else docker; when
+#      neither answers, fall back to `docker compose` and let the
+#      caller's prerequisite check fail loudly.
 #   3. provision records the resolved engine for the project
 #      (tests/live/.compose-engine-<project>); teardown and the
 #      fixture reuse the record instead of re-selecting. When there
@@ -32,15 +35,32 @@
 # It is sourced with an absolute path (each script's SCRIPT_DIR or
 # REPO_ROOT), never from PATH.
 
-# resolve_compose_command — print the compose command to use.
+# compose_engine_probe — true when a compose command reaches its
+# engine: `compose -f <file> ps` lists the project's containers
+# through the engine API, so it fails when the engine is down even
+# though the binary exists. $1 is the compose command (a word list,
+# split on purpose, as in compose_project_containers); $2 is a
+# compose file that exists. Plain `ps` (no flags) is used because
+# it is the probe every provider implements: the standalone
+# providers have no `ls` subcommand, and `-q`/`-a` flags are not
+# assumed for all of them.
+compose_engine_probe() {
+    local compose="$1" compose_file="$2"
+    # shellcheck disable=SC2086
+    $compose -f "$compose_file" ps >/dev/null 2>&1
+}
+
+# resolve_compose_command — print the compose command to use. $1 is
+# a compose file that exists (the probe target).
 resolve_compose_command() {
+    local compose_file="$1"
     if [ -n "${COMPOSE:-}" ]; then
         printf '%s\n' "$COMPOSE"
         return 0
     fi
-    if podman compose ls >/dev/null 2>&1; then
+    if compose_engine_probe "podman compose" "$compose_file"; then
         printf '%s\n' "podman compose"
-    elif docker compose ls >/dev/null 2>&1; then
+    elif compose_engine_probe "docker compose" "$compose_file"; then
         printf '%s\n' "docker compose"
     else
         printf '%s\n' "docker compose"
@@ -48,15 +68,17 @@ resolve_compose_command() {
 }
 
 # compose_engine_answers — true when a compose command reaches its
-# engine: `compose ls` lists projects through the engine API, so it
-# fails when the engine is down even though the binary exists. $1 is
-# the compose command (a word list, split on purpose, as in
-# compose_project_containers). Used by provision.sh's fail-fast
-# check: an explicit COMPOSE naming a dead engine must fail before
-# the clone, not at the first `up`.
+# engine. $1 is the compose command (a word list, split on purpose,
+# as in compose_project_containers); $2 is a compose file that
+# exists. The probe is `compose -f <file> ps` (see
+# compose_engine_probe): it fails when the engine is down even
+# though the binary exists, and every provider implements it,
+# including the standalone `podman-compose`/`docker-compose`
+# binaries that have no `ls` subcommand. Used by provision.sh's
+# fail-fast check: an explicit COMPOSE naming a dead engine must
+# fail before the clone, not at the first `up`.
 compose_engine_answers() {
-    # shellcheck disable=SC2086
-    $1 ls >/dev/null 2>&1
+    compose_engine_probe "$1" "$2"
 }
 
 # compose_engine — print `podman` or `docker` for a compose command.
@@ -127,12 +149,17 @@ other_engine_command() {
     fi
 }
 
-# compose_project_containers — print the container ids of a project
-# on an engine (empty when the engine has no such project, or when
-# the engine is unavailable). $1 is the compose command, $2 the
-# compose file, $3 an optional service: with a service, only its
-# RUNNING containers (exec needs a running container); without one,
-# ALL containers of the project (teardown removes stopped ones too).
+# compose_project_containers — print the ids of a project's RUNNING
+# containers on an engine (empty when the engine has no running
+# container for the project, or when the engine is unavailable).
+# $1 is the compose command, $2 the compose file, $3 an optional
+# service: with a service, only that service's running containers
+# (exec needs a running container); without one, the project's
+# running containers. Only running containers are listed: a stopped
+# leftover must not mask a running stack on the other engine
+# (teardown checks the other engine unconditionally), and plain
+# `ps -q` is the running-only listing every provider implements —
+# `-q -a` (all containers) is not assumed for all of them.
 compose_project_containers() {
     local compose="$1" compose_file="$2" service="${3:-}"
     # The compose command is a word list (e.g. `podman compose`),
@@ -142,6 +169,6 @@ compose_project_containers() {
         $compose -f "$compose_file" ps -q "$service" 2>/dev/null || true
     else
         # shellcheck disable=SC2086
-        $compose -f "$compose_file" ps -q -a 2>/dev/null || true
+        $compose -f "$compose_file" ps -q 2>/dev/null || true
     fi
 }

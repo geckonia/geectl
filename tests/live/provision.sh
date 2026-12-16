@@ -74,17 +74,10 @@ OBS_REPO="https://github.com/openSUSE/open-build-service.git"
 # image's toolset.
 # shellcheck source=compose-engine.sh
 . "$SCRIPT_DIR/compose-engine.sh"
-if [ -z "${COMPOSE:-}" ]; then
-    COMPOSE="$(resolve_compose_command)"
-fi
-# Record the engine this provision resolved, so teardown.sh and
-# provision-fixture.sh reuse it instead of re-selecting one: a
-# stack provisioned under Docker must not be torn down by a Podman
-# `down -v` that succeeds on an empty project, and the fixture
-# must exec into the backend that serves the API it curls.
-# Best-effort: a failed write warns and provisioning continues.
-record_compose_engine "$SCRIPT_DIR" "$COMPOSE"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
+if [ -z "${COMPOSE:-}" ]; then
+    COMPOSE="$(resolve_compose_command "$COMPOSE_FILE")"
+fi
 # CI-only frontend build cache (see docker-compose.cache.yml): when
 # LIVE_CACHE is set, the cache override file is added to every
 # compose invocation. It only affects the frontend build
@@ -160,10 +153,19 @@ fi
 # engine whose socket is dead, and the failure would only surface at
 # the first `up`, after the clone. Probe the resolved command the
 # same way the selection probe does and fail fast.
-if ! compose_engine_answers "$COMPOSE"; then
+if ! compose_engine_answers "$COMPOSE" "$COMPOSE_FILE"; then
     echo "compose command '$COMPOSE' does not reach its engine (is the podman/docker socket up?)" >&2
     exit 1
 fi
+# Record the engine this provision resolved, so teardown.sh and
+# provision-fixture.sh reuse it instead of re-selecting one: a
+# stack provisioned under Docker must not be torn down by a Podman
+# `down -v` that succeeds on an empty project, and the fixture
+# must exec into the backend that serves the API it curls. Recorded
+# only after the fail-fast above: a failed re-provision must not
+# overwrite a good record with a dead engine's command.
+# Best-effort: a failed write warns and provisioning continues.
+record_compose_engine "$SCRIPT_DIR" "$COMPOSE"
 
 # The OBS source checkout. A depth-1 clone is enough: the backend runs
 # from the checkout and the frontend builds from it; history is never
