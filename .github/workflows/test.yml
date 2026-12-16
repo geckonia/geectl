@@ -92,6 +92,11 @@ jobs:
       # here with stubbed engines, no containers.
       - name: Run the compose-engine shell tests
         run: bash tests/live/test_compose_engine.sh
+      # The provision cleanup is shell, not Rust: its regression
+      # fixtures run here, against a fake checkout with stubbed
+      # externals (no containers, no network).
+      - name: Run the provision cleanup fixtures
+        run: bash tests/live/test_provision_cleanup.sh
       # The generator binary is feature-gated, so the default test
       # run never builds it: its tests run here, with the feature on.
       - name: Run the generator tests

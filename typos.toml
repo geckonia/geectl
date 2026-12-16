@@ -8,6 +8,9 @@
 # `fo` is the schtasks /fo (output format) flag value, not a typo.
 fo = "fo"
 
+# `searchd` is the Sphinx search daemon's binary name, not a typo.
+searchd = "searchd"
+
 # Verbatim upstream files are excluded: their text is not ours to fix.
 [files]
 extend-exclude = ["tests/local_build_e2e/tumbleweed.conf"]
