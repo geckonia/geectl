@@ -47,6 +47,18 @@ resolve_compose_command() {
     fi
 }
 
+# compose_engine_answers — true when a compose command reaches its
+# engine: `compose ls` lists projects through the engine API, so it
+# fails when the engine is down even though the binary exists. $1 is
+# the compose command (a word list, split on purpose, as in
+# compose_project_containers). Used by provision.sh's fail-fast
+# check: an explicit COMPOSE naming a dead engine must fail before
+# the clone, not at the first `up`.
+compose_engine_answers() {
+    # shellcheck disable=SC2086
+    $1 ls >/dev/null 2>&1
+}
+
 # compose_engine — print `podman` or `docker` for a compose command.
 # Matches the executable BASENAME of the first word, so
 # `/usr/bin/podman compose` and the standalone `podman-compose`

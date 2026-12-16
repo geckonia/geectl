@@ -156,6 +156,14 @@ if ! command -v "$compose_bin" >/dev/null 2>&1; then
     echo "required command not found: $compose_bin (COMPOSE=$COMPOSE)" >&2
     exit 1
 fi
+# The binary existing is not enough: an explicit COMPOSE can name an
+# engine whose socket is dead, and the failure would only surface at
+# the first `up`, after the clone. Probe the resolved command the
+# same way the selection probe does and fail fast.
+if ! compose_engine_answers "$COMPOSE"; then
+    echo "compose command '$COMPOSE' does not reach its engine (is the podman/docker socket up?)" >&2
+    exit 1
+fi
 
 # The OBS source checkout. A depth-1 clone is enough: the backend runs
 # from the checkout and the frontend builds from it; history is never
