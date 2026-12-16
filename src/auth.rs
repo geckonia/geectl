@@ -1149,9 +1149,9 @@ pub fn resolve_obs_for_url(
     )
 }
 
-/// One mode-independent credential resolver for a call: the single
-/// rule every command group resolves through, so a dry run and a
-/// live run resolve the same environment the same way.
+/// Resolve OBS credentials for one call: the single rule every
+/// command group resolves OBS credentials through, so a dry run and
+/// a live run resolve the same environment the same way.
 ///
 /// With `--instance`, strictly the flagged alias's own variables
 /// (see [`resolve_obs_for_instance`]): a missing credential fails
@@ -1159,13 +1159,13 @@ pub fn resolve_obs_for_url(
 /// [`resolve_obs_for_url`]): the matching alias's variables when
 /// one matches, else the plain variables for the call's URL —
 /// `url` is both the call URL and its own default here, so the
-/// plain variables belong to it. Absent credentials resolve to
-/// [`Credentials::None`]; half-configured or malformed
-/// credentials are a `ConfigError` — in every mode, so no group
-/// needs its own dry-run leniency branch — unless a token is set
-/// for the same scope, in which case a half-configured Basic pair
-/// is ignored. A token and a Basic pair set for one scope resolve
-/// to the token (see `resolve_obs_scope`).
+/// plain variables belong to it. Absent credentials on the
+/// per-URL path resolve to [`Credentials::None`]; half-configured
+/// or malformed credentials are a `ConfigError` — in both modes,
+/// so no group needs its own dry-run leniency branch — unless a
+/// token is set for the same scope, in which case a half-configured
+/// Basic pair is ignored. A token and a Basic pair set for one scope
+/// resolve to the token (see `resolve_obs_scope`).
 pub fn resolve_for_call(
     url: &str,
     instance: Option<&str>,
@@ -1173,9 +1173,31 @@ pub fn resolve_for_call(
     vars: VarLookup<'_>,
     read_file: FileReader<'_>,
 ) -> Result<Credentials, GeectlError> {
+    dispatch_for_call(
+        instance,
+        |alias| resolve_obs_for_instance(alias, instances, vars, read_file),
+        || resolve_obs_for_url(url, url, instances, vars, read_file),
+    )
+}
+
+/// One mode-independent credential dispatch for a call: the single
+/// rule every command group resolves through, so a dry run and a
+/// live run resolve the same environment the same way.
+///
+/// With `--instance`, strictly the flagged alias's own variables
+/// (the `for_instance` arm); without it, the per-URL resolution
+/// for the call's URL (the `for_url` arm). The dispatch itself
+/// resolves nothing and adds no leniency: the arms are the
+/// caller's, and a rule change here changes every call site, so
+/// no group needs its own copy of the match.
+pub fn dispatch_for_call<T>(
+    instance: Option<&str>,
+    for_instance: impl FnOnce(&str) -> Result<T, GeectlError>,
+    for_url: impl FnOnce() -> Result<T, GeectlError>,
+) -> Result<T, GeectlError> {
     match instance {
-        Some(alias) => resolve_obs_for_instance(alias, instances, vars, read_file),
-        None => resolve_obs_for_url(url, url, instances, vars, read_file),
+        Some(alias) => for_instance(alias),
+        None => for_url(),
     }
 }
 
@@ -2111,7 +2133,7 @@ impl EnvObsAuth {
 
     /// OBS credentials for one call from the process environment:
     /// the one mode-independent resolver (see
-    /// [`resolve_for_call`]). With `--instance`, strictly the
+    /// [`dispatch_for_call`]). With `--instance`, strictly the
     /// flagged alias's own variables; without it, the per-URL
     /// resolution for the call's URL. The alias variables for the
     /// matching alias are snapshotted alongside the plain ones, so
@@ -2121,10 +2143,11 @@ impl EnvObsAuth {
         instance: Option<&str>,
         instances: &[(String, String)],
     ) -> Result<Credentials, GeectlError> {
-        match instance {
-            Some(alias) => Self::credentials_for_instance(alias, instances),
-            None => Self::credentials_for_url(url, url, instances),
-        }
+        dispatch_for_call(
+            instance,
+            |alias| Self::credentials_for_instance(alias, instances),
+            || Self::credentials_for_url(url, url, instances),
+        )
     }
 }
 
@@ -2151,11 +2174,15 @@ impl EnvGiteaAuth {
     /// file's `[instances]` table: the alias variables for the
     /// matching alias are snapshotted alongside the plain ones,
     /// so resolution sees one consistent view of the environment.
-    pub fn credentials_for_url(
+    /// The environment variable names a Gitea URL resolution reads:
+    /// the plain token variables, plus the alias token variables
+    /// when an alias matches the URL. Shared by
+    /// [`credentials_for_url`] and the scmsync client, so the
+    /// snapshot covers the same names in both.
+    pub(crate) fn snapshot_names_for_url(
         url: &str,
-        default_url: &str,
         instances: &[(String, String)],
-    ) -> Result<Credentials, GeectlError> {
+    ) -> Result<Vec<String>, GeectlError> {
         let mut names: Vec<String> = vec![
             GITEA_TOKEN_VAR.to_string(),
             GITEA_TOKEN_FILE_VAR.to_string(),
@@ -2165,6 +2192,15 @@ impl EnvGiteaAuth {
             names.push(token_var);
             names.push(token_file_var);
         }
+        Ok(names)
+    }
+
+    pub fn credentials_for_url(
+        url: &str,
+        default_url: &str,
+        instances: &[(String, String)],
+    ) -> Result<Credentials, GeectlError> {
+        let names = Self::snapshot_names_for_url(url, instances)?;
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let env = snapshot_env(&refs)?;
         resolve_gitea_bearer_for_url(
@@ -2177,7 +2213,7 @@ impl EnvGiteaAuth {
     }
 
     /// Gitea credentials for one call, from the one mode-independent
-    /// resolver (see [`resolve_for_call`]). With `--instance`,
+    /// resolver (see [`dispatch_for_call`]). With `--instance`,
     /// strictly the flagged alias's own variables; without it, the
     /// per-URL resolution for the call's URL. The alias variables
     /// for the matching alias are snapshotted alongside the plain
@@ -2188,10 +2224,11 @@ impl EnvGiteaAuth {
         instance: Option<&str>,
         instances: &[(String, String)],
     ) -> Result<Credentials, GeectlError> {
-        match instance {
-            Some(alias) => Self::credentials_for_instance(alias, instances),
-            None => Self::credentials_for_url(url, url, instances),
-        }
+        dispatch_for_call(
+            instance,
+            |alias| Self::credentials_for_instance(alias, instances),
+            || Self::credentials_for_url(url, url, instances),
+        )
     }
 
     /// Gitea credentials strictly for one named instance from the

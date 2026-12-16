@@ -81,9 +81,8 @@
 //! The JSON payload remains the complete record in every case.
 
 use crate::auth::{
-    alias_for_url, gitea_alias_vars, read_secret_file_production, resolve_scm_token, snapshot_env,
-    Credentials, EnvGiteaAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
-    OBS_CREDENTIALS_HINT, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
+    dispatch_for_call, read_secret_file_production, resolve_scm_token, snapshot_env, Credentials,
+    EnvGiteaAuth, FileReader, VarLookup, OBS_CREDENTIALS_HINT, SCM_TOKEN_FILE_VAR, SCM_TOKEN_VAR,
 };
 use crate::branch_marker::validate_git_branch_name;
 use crate::cli_gitea;
@@ -2924,24 +2923,17 @@ fn gitea_client_for_scmsync<'a>(
             )
         })?;
     let base = format!("{scheme}://{}", parsed.authority);
-    let client = match instance {
-        Some(alias) => {
+    let client = dispatch_for_call(
+        instance,
+        |alias| {
             let credentials = EnvGiteaAuth::credentials_for_instance(alias, instances)?;
-            GiteaClient::with_base(http, &base, credentials)?
-        }
-        None => {
+            GiteaClient::with_base(http, &base, credentials)
+        },
+        || {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
             let default_url = config::gitea_base_url(&file_config)?;
-            let mut names: Vec<String> = vec![
-                GITEA_TOKEN_VAR.to_string(),
-                GITEA_TOKEN_FILE_VAR.to_string(),
-            ];
-            if let Some(alias) = alias_for_url(&base, instances)? {
-                let (token_var, token_file_var) = gitea_alias_vars(alias);
-                names.push(token_var);
-                names.push(token_file_var);
-            }
+            let names = EnvGiteaAuth::snapshot_names_for_url(&base, instances)?;
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             let env = snapshot_env(&refs)?;
             GiteaClient::with_base_resolved(
@@ -2951,9 +2943,9 @@ fn gitea_client_for_scmsync<'a>(
                 instances,
                 &|name| env.get(name).cloned(),
                 &read_secret_file_production,
-            )?
-        }
-    };
+            )
+        },
+    )?;
     Ok((client.with_debug(debug.clone()), parsed))
 }
 
@@ -8458,6 +8450,7 @@ fn render_project_diff(packages: &[PackageDiff]) -> Result<String, GeectlError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR};
     use crate::changelog::spec::extract_spec_version;
     use crate::cli::{Cli, Command};
     use crate::obs::test_support::{

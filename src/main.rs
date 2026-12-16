@@ -9,8 +9,8 @@
 
 use clap::Parser;
 use geectl::auth::{
-    load_dotenv, obs_alias_vars, same_api_url, AuthProvider, Credentials, EnvGiteaAuth, EnvObsAuth,
-    GiteaSshKey,
+    dispatch_for_call, load_dotenv, obs_alias_vars, same_api_url, AuthProvider, Credentials,
+    EnvGiteaAuth, EnvObsAuth, GiteaSshKey,
 };
 use geectl::cli::{Cli, Command, CommandOutput, ConfigCommand, Format};
 use geectl::config;
@@ -334,11 +334,14 @@ fn obs_auth_kind(
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> &'static str {
-    let resolved = match instance {
-        Some(alias) => EnvObsAuth::credentials_for_instance_optional(alias, instances)
-            .map(|creds| creds.unwrap_or(Credentials::None)),
-        None => EnvObsAuth::credentials_for_url(url, url, instances),
-    };
+    let resolved = dispatch_for_call(
+        instance,
+        |alias| {
+            EnvObsAuth::credentials_for_instance_optional(alias, instances)
+                .map(|creds| creds.unwrap_or(Credentials::None))
+        },
+        || EnvObsAuth::credentials_for_url(url, url, instances),
+    );
     match resolved {
         Ok(Credentials::None) => "none",
         Ok(Credentials::Basic { .. }) => "basic",
@@ -365,15 +368,19 @@ fn gitea_auth_kind(
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> &'static str {
-    let bearer = match instance {
-        Some(alias) => EnvGiteaAuth::credentials_for_instance_optional(alias, instances)
-            .map(|creds| creds.unwrap_or(Credentials::None)),
-        None => EnvGiteaAuth::credentials_for_url(gitea_url, gitea_url, instances),
-    };
-    let key = match instance {
-        Some(alias) => GiteaSshKey::credentials_for_instance(alias, instances),
-        None => GiteaSshKey.credentials(),
-    };
+    let bearer = dispatch_for_call(
+        instance,
+        |alias| {
+            EnvGiteaAuth::credentials_for_instance_optional(alias, instances)
+                .map(|creds| creds.unwrap_or(Credentials::None))
+        },
+        || EnvGiteaAuth::credentials_for_url(gitea_url, gitea_url, instances),
+    );
+    let key = dispatch_for_call(
+        instance,
+        |alias| GiteaSshKey::credentials_for_instance(alias, instances),
+        || GiteaSshKey.credentials(),
+    );
     if matches!(bearer, Ok(Credentials::Bearer { .. })) {
         "bearer"
     } else if matches!(key, Ok(Credentials::SshKey { .. })) {
@@ -501,17 +508,14 @@ fn config_show_payload(
     // With `--instance`, strictly the flagged alias's variables
     // (see `resolve_gitea_for_instance_optional`): an alias with
     // no token reads as not configured.
-    let gitea_auth = match instance {
-        Some(alias) => credentials_status(
+    let gitea_auth = credentials_status(dispatch_for_call(
+        instance,
+        |alias| {
             EnvGiteaAuth::credentials_for_instance_optional(alias, &effective.config.instances)
-                .map(|creds| creds.unwrap_or(Credentials::None)),
-        ),
-        None => credentials_status(EnvGiteaAuth::credentials_for_url(
-            &gitea_url,
-            &gitea_url,
-            &effective.config.instances,
-        )),
-    };
+                .map(|creds| creds.unwrap_or(Credentials::None))
+        },
+        || EnvGiteaAuth::credentials_for_url(&gitea_url, &gitea_url, &effective.config.instances),
+    ));
     // The resolved identity and its source, from the same funnel
     // as `changelog generate` — the local levels without the
     // network, the OBS account too with `--resolve-identity`.
@@ -547,12 +551,11 @@ fn config_show_payload(
         // when set, else the plain key — the key is a
         // git-transport credential, so the alias form overrides
         // rather than strictly replacing.
-        "gitea_ssh_key": credentials_status(match instance {
-            Some(alias) => {
-                GiteaSshKey::credentials_for_instance(alias, &effective.config.instances)
-            }
-            None => GiteaSshKey.credentials(),
-        }),
+        "gitea_ssh_key": credentials_status(dispatch_for_call(
+            instance,
+            |alias| GiteaSshKey::credentials_for_instance(alias, &effective.config.instances),
+            || GiteaSshKey.credentials(),
+        )),
     }))
 }
 
@@ -568,11 +571,14 @@ fn obs_auth_status(
     instances: &[(String, String)],
     instance: Option<&str>,
 ) -> serde_json::Value {
-    credentials_status(match instance {
-        Some(alias) => EnvObsAuth::credentials_for_instance_optional(alias, instances)
-            .map(|creds| creds.unwrap_or(Credentials::None)),
-        None => EnvObsAuth::credentials_for_url(url, url, instances),
-    })
+    credentials_status(dispatch_for_call(
+        instance,
+        |alias| {
+            EnvObsAuth::credentials_for_instance_optional(alias, instances)
+                .map(|creds| creds.unwrap_or(Credentials::None))
+        },
+        || EnvObsAuth::credentials_for_url(url, url, instances),
+    ))
 }
 
 /// The credential status as JSON for an already-resolved result:

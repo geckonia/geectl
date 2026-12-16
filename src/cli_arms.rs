@@ -40,7 +40,7 @@ pub use crate::backend::{parse_backend, unknown_value, Arm};
 /// base: the resolution itself, unjudged — the caller decides
 /// what a failure means. `Ok(Credentials::None)` is "nothing
 /// configured", not an error. The resolution is the one
-/// mode-independent rule (see `auth::resolve_for_call`). The
+/// mode-independent rule (see `auth::dispatch_for_call`). The
 /// instances ride along so the caller can tell a flagged alias's
 /// absence from a misconfiguration before running the strict
 /// resolution.

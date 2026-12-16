@@ -43,7 +43,7 @@
 //! title (long free text) and no review detail — those are a
 //! `show` call away.
 
-use crate::auth::{Credentials, EnvGiteaAuth};
+use crate::auth::{dispatch_for_call, Credentials, EnvGiteaAuth};
 use crate::cli::CommandOutput;
 use crate::config;
 use crate::debug::{
@@ -1436,10 +1436,11 @@ fn gitea_token_for(
     if let Some(alias) = instance {
         let _ = crate::auth::url_for_alias(instances, alias)?;
     }
-    let credentials = match instance {
-        Some(alias) => EnvGiteaAuth::credentials_for_instance(alias, instances)?,
-        None => EnvGiteaAuth::credentials_for_url(base, base, instances)?,
-    };
+    let credentials = dispatch_for_call(
+        instance,
+        |alias| EnvGiteaAuth::credentials_for_instance(alias, instances),
+        || EnvGiteaAuth::credentials_for_url(base, base, instances),
+    )?;
     match credentials {
         Credentials::Bearer { token } => Ok(token),
         _ => Err(GeectlError::new(

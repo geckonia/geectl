@@ -21,7 +21,7 @@
 //! coordinate header, then `dry_run:`, then the result line and the
 //! plan.
 
-use crate::auth::{AuthProvider, Credentials, EnvGiteaAuth, GiteaSshKey};
+use crate::auth::{dispatch_for_call, AuthProvider, Credentials, EnvGiteaAuth, GiteaSshKey};
 use crate::config::{self, DEFAULT_GITEA_URL};
 use crate::debug::Debug;
 use crate::error::{ErrorKind, GeectlError};
@@ -122,18 +122,18 @@ fn gitea_auth(
         .gitea_url
         .clone()
         .unwrap_or_else(|| DEFAULT_GITEA_URL.to_string());
-    let token = match instance {
-        Some(alias) => {
-            match EnvGiteaAuth::credentials_for_instance_optional(alias, &endpoints.instances)? {
-                Some(Credentials::Bearer { token }) => Some(token),
-                _ => None,
-            }
-        }
-        None => match EnvGiteaAuth::credentials_for_url(&url, &url, &endpoints.instances)? {
-            Credentials::Bearer { token } => Some(token),
-            _ => None,
+    let token = dispatch_for_call(
+        instance,
+        |alias| match EnvGiteaAuth::credentials_for_instance_optional(alias, &endpoints.instances)?
+        {
+            Some(Credentials::Bearer { token }) => Ok(Some(token)),
+            _ => Ok(None),
         },
-    };
+        || match EnvGiteaAuth::credentials_for_url(&url, &url, &endpoints.instances)? {
+            Credentials::Bearer { token } => Ok(Some(token)),
+            _ => Ok(None),
+        },
+    )?;
     let ssh_key = gitea_ssh_key_path(instance, &endpoints.instances)?;
     if token.is_none() && ssh_key.is_none() {
         return Ok(None);
@@ -155,10 +155,11 @@ pub(crate) fn gitea_ssh_key_path(
     instance: Option<&str>,
     instances: &[(String, String)],
 ) -> Result<Option<PathBuf>, GeectlError> {
-    let credentials = match instance {
-        Some(alias) => GiteaSshKey::credentials_for_instance(alias, instances)?,
-        None => GiteaSshKey.credentials()?,
-    };
+    let credentials = dispatch_for_call(
+        instance,
+        |alias| GiteaSshKey::credentials_for_instance(alias, instances),
+        || GiteaSshKey.credentials(),
+    )?;
     Ok(match credentials {
         Credentials::SshKey { path } => Some(path),
         _ => None,

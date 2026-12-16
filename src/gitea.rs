@@ -34,8 +34,8 @@
 //! silently authenticate as someone else.
 
 use crate::auth::{
-    alias_for_url, gitea_alias_vars, resolve_gitea_bearer_for_url, same_api_url, Credentials,
-    EnvGiteaAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
+    alias_for_url, dispatch_for_call, gitea_alias_vars, resolve_gitea_bearer_for_url, same_api_url,
+    Credentials, EnvGiteaAuth, FileReader, VarLookup, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
 };
 use crate::branch_marker::format_branch_marker;
 use crate::branch_marker::parse_branch_marker;
@@ -2014,22 +2014,16 @@ impl<'a> GiteaClient<'a> {
         let path = config::config_path()?;
         let file_config = config::load_config_at(&path)?;
         let base = config::gitea_base_url(&file_config)?;
-        let credentials = match instance {
-            Some(alias) => {
-                match EnvGiteaAuth::credentials_for_instance_optional(
-                    alias,
-                    &file_config.instances,
-                )? {
-                    Some(credentials) => credentials,
-                    None => {
-                        debug.emit(
-                            "decision: no Gitea token configured; the filing-path freshness check is off",
-                        );
-                        return Ok(None);
-                    }
-                }
-            }
-            None => EnvGiteaAuth::credentials_for_call(&base, None, &file_config.instances)?,
+        let credentials = dispatch_for_call(
+            instance,
+            |alias| EnvGiteaAuth::credentials_for_instance_optional(alias, &file_config.instances),
+            || EnvGiteaAuth::credentials_for_call(&base, None, &file_config.instances).map(Some),
+        )?;
+        let Some(credentials) = credentials else {
+            debug.emit(
+                "decision: no Gitea token configured; the filing-path freshness check is off",
+            );
+            return Ok(None);
         };
         if matches!(credentials, Credentials::None) {
             debug.emit(

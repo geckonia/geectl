@@ -405,7 +405,7 @@ pub fn run_local_build(
     let effective = config::effective_config(&file_config)?;
     let obs_url = config::obs_base_url(instance, &file_config)?;
     // Credentials resolve strictly and eagerly for the leaves
-    // that read from the server (see `auth::resolve_for_call`):
+    // that read from the server (see `auth::dispatch_for_call`):
     // a half-configured, conflicting, or malformed set fails fast
     // here, in dry-run too, and a missing credential fails closed
     // before any backend is contacted. A live build uses them for

@@ -1399,20 +1399,21 @@ fn obs_username_available(instance: Option<&str>) -> Result<bool, GeectlError> {
     if !crate::auth::EnvObsAuth::obs_has_any_credential(&instances)? {
         return Ok(false);
     }
-    let resolved = match instance {
-        Some(alias) => {
+    let resolved = crate::auth::dispatch_for_call(
+        instance,
+        |alias| {
             match crate::auth::EnvObsAuth::credentials_for_instance_optional(alias, &instances)? {
-                Some(creds) => creds,
+                Some(creds) => Ok(creds),
                 // The anywhere gate above already ran, so
                 // something is configured somewhere: an alias
                 // with no token is a misconfiguration here, not
                 // an absence. Resolve strictly so the error names
                 // the alias variables, like `generate` does.
-                None => crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances)?,
+                None => crate::auth::EnvObsAuth::credentials_for_call(&base, instance, &instances),
             }
-        }
-        None => crate::auth::EnvObsAuth::credentials_for_call(&base, None, &instances)?,
-    };
+        },
+        || crate::auth::EnvObsAuth::credentials_for_url(&base, &base, &instances),
+    )?;
     Ok(resolved.username().is_some())
 }
 
