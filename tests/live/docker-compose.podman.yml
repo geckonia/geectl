@@ -16,6 +16,13 @@
 # (its daemons write under /srv/obs inside the container), and db
 # and cache write to their own container filesystems, not the bind
 # mount.
+#
+# The mapping is bounded: an unbounded keep-id consumes the whole
+# subuid range, so a second stack provisioned with --userns=auto
+# (the podman default on some hosts) fails with "not enough unused
+# IDs in user namespace". keep-id:size=1024 keeps the frontend uid
+# (1001) mapped 1:1 - the bound must exceed it - and leaves the rest
+# of the range for auto containers.
 services:
   frontend:
-    userns_mode: keep-id
+    userns_mode: keep-id:size=1024
