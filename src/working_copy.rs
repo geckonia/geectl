@@ -2095,7 +2095,7 @@ fn ls_files_raw_entries(wc: &WorkingCopy) -> Result<Vec<RawIndexEntry>, GeectlEr
 /// in both the candidate and the snapshot, so the drift checks agree
 /// on an unresolved file and the first OBS file-list request can
 /// commit that side when the server already has the blobs.
-/// (#1225 fix round 3) An intent-to-add entry is not in the map at all:
+/// An intent-to-add entry is not in the map at all:
 /// it is a placeholder git never stages — `git diff --cached` and
 /// `git write-tree` both exclude it — so the candidate built from
 /// this map cannot send it as a staged empty file. A genuinely
@@ -2106,13 +2106,13 @@ fn ls_files_index(
     let mut entries = std::collections::HashMap::new();
     let mut conflicted: Vec<String> = Vec::new();
     for entry in ls_files_raw_entries(wc)? {
-        if entry.intent_to_add {
-            continue;
-        }
         if entry.stage != "0" {
             if !conflicted.contains(&entry.name) {
                 conflicted.push(entry.name.clone());
             }
+            continue;
+        }
+        if entry.intent_to_add {
             continue;
         }
         entries.insert(entry.name, (entry.mode, entry.sha));
@@ -2128,17 +2128,6 @@ fn ls_files_index(
         ));
     }
     Ok(entries)
-}
-
-/// The index's `name -> blob SHA` map: one `ls-files` for the
-/// whole index, so a per-file md5 never re-resolves the base.
-fn ls_files_entries(
-    wc: &WorkingCopy,
-) -> Result<std::collections::HashMap<String, String>, GeectlError> {
-    Ok(ls_files_index(wc)?
-        .into_iter()
-        .map(|(name, (_, sha))| (name, sha))
-        .collect())
 }
 
 /// The names whose index entry differs from a tree: added, deleted,
@@ -5999,8 +5988,14 @@ enum LinkSection {
 
 /// A failure here is `InvalidInput`: the staged file is local content, not a server `_link`.
 fn parse_staged_link(wc: &WorkingCopy) -> Result<LinkRef, GeectlError> {
-    let link_content = index_content(wc, "_link")?;
-    let link_text = String::from_utf8_lossy(&link_content);
+    parse_link_bytes(&index_content(wc, "_link")?, wc)
+}
+
+/// The `_link` in `bytes`: the same parse as the staged link,
+/// for a caller that already holds the bytes — the snapshot's
+/// captured blob, never a fresh live read.
+fn parse_link_bytes(bytes: &[u8], wc: &WorkingCopy) -> Result<LinkRef, GeectlError> {
+    let link_text = String::from_utf8_lossy(bytes);
     parse_link(&link_text, &wc.project, &wc.package).map_err(|mut err| {
         err.kind = ErrorKind::InvalidInput;
         err.with_status_opt(None)
@@ -6362,7 +6357,6 @@ fn stage_gate_changes(wc: &WorkingCopy, before: &GateSnapshot) -> Result<Vec<Str
         // candidate capture after this would send the markers as
         // a clean stage-0 file. The capture refusal cannot see
         // it: by capture time the index is resolved.
-        // (#1225 fix round 3)
         refuse_unmerged(wc, "resolve them and run the commit again")?;
         let mut args = vec!["--"];
         args.extend(changed.iter().map(String::as_str));
@@ -6390,7 +6384,7 @@ fn snapshot_commit_inputs(
     wc: &WorkingCopy,
     files: &[String],
 ) -> Result<CommitSnapshot, GeectlError> {
-    let index = ls_files_entries(wc)?;
+    let index = ls_files_index(wc)?;
     let mut worktree = Vec::new();
     for path in files {
         worktree.push((path.clone(), hash_worktree_file(&wc.root, path)));
@@ -6436,7 +6430,7 @@ fn refuse_when_commit_inputs_moved(
     wc: &WorkingCopy,
     before: &CommitSnapshot,
 ) -> Result<(), GeectlError> {
-    let now_index = ls_files_entries(wc)?;
+    let now_index = ls_files_index(wc)?;
     let mut moved = index_moved_paths(&before.index, &now_index);
     for (path, hash) in &before.worktree {
         if hash_worktree_file(&wc.root, path).as_deref() != hash.as_deref() && !moved.contains(path)
@@ -6468,7 +6462,7 @@ fn snapshot_content(
     snapshot: &CommitSnapshot,
     name: &str,
 ) -> Result<Vec<u8>, GeectlError> {
-    let Some(sha) = snapshot.index.get(name) else {
+    let Some((_, sha)) = snapshot.index.get(name) else {
         return Err(GeectlError::new(
             ErrorKind::CommitInputsChanged,
             format!("{name} left the index during the commit; run the commit again"),
@@ -6489,35 +6483,15 @@ fn refuse_when_candidate_index_drifted(
     candidate_index: &std::collections::HashMap<String, (String, String)>,
     snapshot: &CommitSnapshot,
 ) -> Result<(), GeectlError> {
-    // The comparison is on blob SHAs only: the snapshot's index
-    // map carries no modes, so a mode-only drift is #1226's to
-    // compare (PR #1231), not this check's.
-    // Name what changed: files in the candidate's index whose blob
-    // moved or vanished, plus files staged since.
-    let mut moved: Vec<String> = Vec::new();
-    for (name, (_, sha)) in candidate_index {
-        if snapshot.index.get(name).map(String::as_str) != Some(sha.as_str()) {
-            moved.push(name.clone());
-        }
-    }
-    for name in snapshot.index.keys() {
-        if !candidate_index.contains_key(name) {
-            moved.push(name.clone());
-        }
-    }
+    let moved = index_moved_paths(candidate_index, &snapshot.index);
     if moved.is_empty() {
         return Ok(());
     }
-    moved.sort();
-    let named = if moved.len() > 10 {
-        format!("{} and {} more", moved[..10].join(", "), moved.len() - 10)
-    } else {
-        moved.join(", ")
-    };
     Err(GeectlError::new(
         ErrorKind::CommitInputsChanged,
         format!(
-            "the index changed between candidate construction and snapshot capture: {named}; run the commit again"
+            "the index changed between candidate construction and snapshot capture: {}; run the commit again",
+            named_files(&moved)
         ),
     ))
 }
@@ -6576,7 +6550,7 @@ fn run_changelog_gate(
     // this gate can neither be missed by the gate nor validated
     // from a stale list, and the content is read by the captured
     // blob SHA, never by a live `:path` — the gate sees exactly
-    // what the candidate sends. (#1225, #1225 fix round 2)
+    // what the candidate sends. (#1225)
     let base = wc.base_commit()?;
     let base_entries = ls_tree_entries(&wc.root, &base)?;
     let changed = index_diff_names(index, &base_entries);
@@ -6796,6 +6770,12 @@ fn run_commit_gates<T>(
     // which is already the drifted one. Refuse here instead of
     // sending the stale candidate.
     refuse_when_candidate_index_drifted(&candidate_index, &commit_snapshot)?;
+    // The link refusals before the gates read the live index: a
+    // `_link` restaged between them and candidate construction is
+    // in the candidate and the snapshot alike, so the drift check
+    // above cannot see it. Re-validate against the snapshot — the
+    // `_link` the commit sends — before anything is filed.
+    refuse_link_from_snapshot(wc, &commit_snapshot)?;
     Ok(GateOutputs {
         candidate,
         staged_files,
@@ -8010,24 +7990,52 @@ fn refuse_link_to_other_project(wc: &WorkingCopy) -> Result<(), GeectlError> {
     }
     let (link_project, link_package) = read_link_target(wc)?;
     if link_project != wc.project && !link_is_branch(wc)? && !is_pinned_ptf_link(wc)? {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "refusing to commit a link to a different project: _link points at {link_project}/{link_package}; branch it first (branch_package {link_project}/{link_package} into {}/{})",
-                wc.project, wc.package
-            ),
+        return Err(link_to_other_project_error(
+            wc,
+            &link_project,
+            &link_package,
         ));
     }
     Ok(())
 }
 
+/// The refusal for a `_link` pointing at another project: the
+/// same error from the live check and the snapshot check, so the
+/// two never disagree about what the refusal says.
+fn link_to_other_project_error(
+    wc: &WorkingCopy,
+    link_project: &str,
+    link_package: &str,
+) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "refusing to commit a link to a different project: _link points at {link_project}/{link_package}; branch it first (branch_package {link_project}/{link_package} into {}/{})",
+            wc.project, wc.package
+        ),
+    )
+}
+
 fn is_pinned_ptf_link(wc: &WorkingCopy) -> Result<bool, GeectlError> {
+    is_pinned_ptf_link_bytes(wc, &index_content(wc, "_link")?, &parse_staged_link(wc)?)
+}
+
+/// Whether a `_link` with these bytes is a pinned PTF copy link:
+/// `cicount="copy"` with a `rev` — the only cross-project link a
+/// PTF package may commit. The bytes come from the caller, so the
+/// live check and the snapshot check judge the same shape; the
+/// project itself is still the live checkout's, so a copy link in
+/// a non-PTF project never counts.
+fn is_pinned_ptf_link_bytes(
+    wc: &WorkingCopy,
+    link_bytes: &[u8],
+    link: &LinkRef,
+) -> Result<bool, GeectlError> {
     if !crate::obs_name::is_ptf_project(&wc.project) {
         return Ok(false);
     }
-    let link = index_content(wc, "_link")?;
-    let doc = XmlDoc::parse(&String::from_utf8_lossy(&link))?;
-    Ok(doc.root_attr("cicount").as_deref() == Some("copy") && parse_staged_link(wc)?.rev.is_some())
+    let doc = XmlDoc::parse(&String::from_utf8_lossy(link_bytes))?;
+    Ok(doc.root_attr("cicount").as_deref() == Some("copy") && link.rev.is_some())
 }
 
 /// True when the indexed `_link` carries a `<branch/>` entry
@@ -8044,9 +8052,47 @@ fn link_is_branch(wc: &WorkingCopy) -> Result<bool, GeectlError> {
 /// `_link`, or check the package out OBS-native to follow the link.
 fn refuse_git_link(wc: &WorkingCopy) -> Result<(), GeectlError> {
     if wc.backend == Backend::Git && index_has(wc, "_link")? {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "refusing a git-backed checkout carrying _link: scmsync never syncs a _link at HEAD to OBS, so the link is honoured nowhere — remove _link, or check the package out OBS-native to follow the link",
+        return Err(git_link_error());
+    }
+    Ok(())
+}
+
+/// The refusal for a git-backed checkout carrying a `_link`:
+/// the same error from the live check and the snapshot check.
+fn git_link_error() -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        "refusing a git-backed checkout carrying _link: scmsync never syncs a _link at HEAD to OBS, so the link is honoured nowhere — remove _link, or check the package out OBS-native to follow the link",
+    )
+}
+
+/// Re-validate the `_link` safety refusals against the captured
+/// commit snapshot: the live refusals (`refuse_link_to_other_project`,
+/// `refuse_git_link`) run before the gates, and a `_link` restaged
+/// between them and candidate construction lands in both the
+/// candidate and the snapshot, so neither drift check sees it —
+/// the candidate-to-snapshot comparison and the pre-send check
+/// both compare against the snapshot, which is already the drifted
+/// one. The snapshot's captured blob is the `_link` the commit
+/// sends, so the refusal judges that one, with the same exemptions
+/// (branch link, pinned PTF copy link) as the live check. (#1225)
+fn refuse_link_from_snapshot(
+    wc: &WorkingCopy,
+    snapshot: &CommitSnapshot,
+) -> Result<(), GeectlError> {
+    let Some((_, sha)) = snapshot.index.get("_link") else {
+        return Ok(());
+    };
+    if wc.backend == Backend::Git {
+        return Err(git_link_error());
+    }
+    let bytes = index_blob(wc, sha)?;
+    let link = parse_link_bytes(&bytes, wc)?;
+    if link.project != wc.project && !link.branch && !is_pinned_ptf_link_bytes(wc, &bytes, &link)? {
+        return Err(link_to_other_project_error(
+            wc,
+            &link.project,
+            &link.package,
         ));
     }
     Ok(())
@@ -8232,7 +8278,12 @@ fn commit_obs(
     let committed_files = gates.staged_files;
     let mut entries = gates.candidate;
     let snapshot = gates.commit_snapshot;
-    let keeplink = index_has(wc, "_link")?;
+    // The link the commit sends is the snapshot's: a `_link`
+    // added after capture changes nothing the commit sends, so it
+    // must not flip keeplink — and an intent-to-add placeholder,
+    // which the snapshot excludes, is not a sent link either.
+    // (#1233)
+    let keeplink = snapshot.index.contains_key("_link");
     // One validate pass: learn what the server lacks and any sha256
     // challenges. A validate pass with a complete file list commits
     // — the server commits whenever nothing is missing, and
@@ -16312,6 +16363,38 @@ mod tests {
     }
 
     #[test]
+    fn commit_snapshot_keeplink_follows_the_captured_index_not_the_live_one() {
+        // #1233: keeplink is derived from the verified commit
+        // snapshot, never from a live read. A `_link` added after
+        // capture changes nothing the commit sends, so it must not
+        // flip keeplink — and a `_link` the snapshot holds is a
+        // sent link even when the live index has since dropped it.
+        let http = checkout_http();
+        let (dir, wc, committed_files) = staged_spec_checkout(&http);
+        let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
+        assert!(!snapshot.index.contains_key("_link"));
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\"/>",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        // Setup check: the live read sees the addition.
+        assert!(index_has(&wc, "_link").unwrap());
+        assert!(!snapshot.index.contains_key("_link"));
+        // The other direction: a snapshot taken with the link
+        // staged keeps it even after the live index drops it.
+        let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
+        assert!(snapshot.index.contains_key("_link"));
+        git_ok(&wc.root, &["rm", "-q", "--cached", "_link"]);
+        assert!(!index_has(&wc, "_link").unwrap());
+        assert!(snapshot.index.contains_key("_link"));
+        let _ = dir;
+    }
+
+    #[test]
     fn commit_snapshot_detects_a_newly_staged_file() {
         let http = checkout_http();
         let (dir, wc, committed_files) = staged_spec_checkout(&http);
@@ -18349,6 +18432,111 @@ mod tests {
     }
 
     #[test]
+    fn refuse_link_from_snapshot_judges_the_captured_blob_not_the_live_index() {
+        // #1225: the snapshot check judges the `_link` the commit
+        // sends, not the live index. A link retargeted at another
+        // project after the live check passed is refused even when
+        // the live index is restored to the own-project link
+        // before the check runs — and the reverse (a clean snapshot
+        // with a retargeted live index) passes.
+        let http = checkout_http();
+        let (dir, wc, committed_files) = staged_spec_checkout(&http);
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"openSUSE:Factory\" package=\"foo\"/>",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
+        // The live index is restored: the live check passes now.
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\"/>",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(refuse_link_to_other_project(&wc).is_ok());
+        let err = refuse_link_from_snapshot(&wc, &snapshot).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("branch_package openSUSE:Factory/foo into home:alice/foo"),
+            "message: {message}"
+        );
+        // The reverse: a clean snapshot passes with a retargeted
+        // live index — the live check would refuse it.
+        let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"openSUSE:Factory\" package=\"foo\"/>",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        assert!(refuse_link_to_other_project(&wc).is_err());
+        assert!(refuse_link_from_snapshot(&wc, &snapshot).is_ok());
+        let _ = dir;
+    }
+
+    #[test]
+    fn refuse_link_from_snapshot_keeps_the_live_check_exemptions() {
+        // The snapshot check carries the live check's exemptions:
+        // a branch link to another project and a pinned PTF copy
+        // link both pass from the captured blob.
+        let http = checkout_http();
+        let (dir, wc, committed_files) = staged_spec_checkout(&http);
+        write_file(
+            &wc.root,
+            "_link",
+            "<link project=\"openSUSE:Factory\" baserev=\"dddddddddddddddddddddddddddddddd\"><patches><branch/></patches></link>",
+        );
+        add(&wc, &["_link".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
+        assert!(refuse_link_from_snapshot(&wc, &snapshot).is_ok());
+        let _ = dir;
+    }
+
+    #[test]
+    fn refuse_link_from_snapshot_keeps_the_pinned_ptf_exemption() {
+        // A PTF package may commit a copy link pinned with a rev;
+        // any other cross-project link refuses from the snapshot.
+        let dir = TempDirGuard::new("ptf-snapshot-link");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, "1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let mut wc = open_read(&dir.path).unwrap();
+        wc.project = "PTF:100".into();
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        git_ok(&wc.root, &["add", "foo.spec"]);
+        let (_, committed_files, _) = build_commit_entries(&wc).unwrap();
+        for (attributes, allowed) in [
+            ("rev=\"5\" cicount=\"copy\"", true),
+            ("rev=\"5\" cicount=\"add\"", false),
+            ("cicount=\"copy\"", false),
+        ] {
+            write_file(
+                &wc.root,
+                "_link",
+                &format!("<link project=\"Updates\" package=\"foo\" {attributes}/>"),
+            );
+            git_ok(&wc.root, &["add", "_link"]);
+            let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
+            assert_eq!(
+                refuse_link_from_snapshot(&wc, &snapshot).is_ok(),
+                allowed,
+                "attributes: {attributes}"
+            );
+        }
+        let _ = dir;
+    }
+
+    #[test]
     fn commit_obs_refuses_when_the_service_gate_fails() {
         let http = checkout_http();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18534,7 +18722,12 @@ mod tests {
         // captured. The validate answer lists foo.spec missing, so
         // the commit stages it and the final pass lands — and the
         // PUT holds the staged "Name: bar\n", the validated
-        // candidate's bytes.
+        // candidate's bytes. No restage is staged mid-commit here:
+        // a restage past snapshot capture is refused by the
+        // pre-send check before the PUT, so live and snapshot
+        // reads cannot differ at the PUT — the snapshot read
+        // itself is pinned by
+        // `snapshot_content_reads_the_captured_blob_after_a_restage`.
         let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
         let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&noservice=1";
         let http = checkout_http()
@@ -18588,7 +18781,12 @@ mod tests {
         // too. The validate answer challenges foo.spec, so the
         // commit attaches the sha256 of the staged "Name: bar\n"
         // and the final pass carries it — not the sha256 of
-        // whatever the live index holds by then.
+        // whatever the live index holds by then. As in the
+        // missing-file test above, no restage is staged mid-commit:
+        // the pre-send check refuses any restage past snapshot
+        // capture before the answer is attached, so the snapshot
+        // read is pinned by
+        // `snapshot_content_reads_the_captured_blob_after_a_restage`.
         let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
         let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&noservice=1";
         let http = checkout_http()
@@ -19603,7 +19801,7 @@ mod tests {
 
     #[test]
     fn commit_gates_validate_the_candidates_captured_changes_not_the_live_index() {
-        // #1225 fix round 2, plusky's sequence: stage a violating
+        // Stage a violating
         // `.changes`, restore the base version in the index for the
         // gate, then restage the original change before snapshot
         // capture. The gate must refuse on the candidate's captured
@@ -19643,6 +19841,121 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains("commit refused") && message.contains("foo.changes:2: entry-sequence"),
+            "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_gates_refuse_a_link_retargeted_between_the_check_and_candidate_construction() {
+        // #1225: the live link refusal runs before the gates, so a
+        // `_link` retargeted at another project between that check
+        // and candidate construction lands in both the candidate
+        // and the snapshot — neither drift check sees it. The
+        // snapshot check refuses on the captured blob instead.
+        let dir = TempDirGuard::new("gate-link-retarget");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        write_file(&dir.path, "foo.spec", "Name: bar\n");
+        git_ok(&dir.path, &["add", "foo.spec"]);
+        write_file(
+            &dir.path,
+            "_link",
+            "<link project=\"home:alice\" package=\"bar\"/>",
+        );
+        git_ok(&dir.path, &["add", "_link"]);
+        // Setup check: the live refusal passes on the staged link.
+        assert!(refuse_link_to_other_project(&wc).is_ok());
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = run_commit_gates(
+            &wc,
+            Some(&client),
+            &Config::default(),
+            ServiceSkips::all(),
+            false,
+            |wc| {
+                // A concurrent retarget lands before candidate
+                // construction: the candidate and the snapshot
+                // both carry the other-project link.
+                write_file(
+                    &dir.path,
+                    "_link",
+                    "<link project=\"openSUSE:Factory\" package=\"foo\"/>",
+                );
+                git(&dir.path, "add", &["_link"], &[]).unwrap();
+                build_commit_entries(wc)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("branch_package openSUSE:Factory/foo into home:alice/foo"),
+            "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_gates_refuse_a_link_staged_between_the_check_and_candidate_construction() {
+        // The git path's live refusal (`refuse_git_link`) runs
+        // before the gates too, so a `_link` staged between that
+        // check and candidate construction is in the candidate and
+        // the snapshot alike. The snapshot check refuses it.
+        let dir = TempDirGuard::new("gate-git-link");
+        init_repo(&dir.path);
+        write_file(&dir.path, "foo.spec", "Name: foo\n");
+        git_ok(&dir.path, &["add", "-A"]);
+        git_ok(&dir.path, &["commit", "--quiet", "-m", "base"]);
+        let head = git(&dir.path, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        write_record(
+            &dir.path,
+            "https://api.opensuse.org",
+            "home:alice",
+            "foo",
+            &Base::Git { head },
+            None,
+            None,
+        )
+        .unwrap();
+        let wc = open(&dir.path).unwrap();
+        assert_eq!(wc.backend, Backend::Git);
+        // Setup check: the live refusal passes with no link staged.
+        assert!(refuse_git_link(&wc).is_ok());
+        write_file(&dir.path, "foo.spec", "Name: bar\n");
+        git_ok(&dir.path, &["add", "foo.spec"]);
+        let err = run_commit_gates(
+            &wc,
+            None,
+            &Config::default(),
+            ServiceSkips::all(),
+            false,
+            |wc| {
+                // A concurrent staging lands before candidate
+                // construction: the candidate and the snapshot
+                // both carry the link.
+                write_file(
+                    &dir.path,
+                    "_link",
+                    "<link project=\"home:alice\" package=\"bar\"/>",
+                );
+                git(&dir.path, "add", &["_link"], &[]).unwrap();
+                let index = ls_files_index(wc)?;
+                let head_entries = ls_tree_entries(&wc.root, "HEAD")?;
+                let staged = index_diff_names(&index, &head_entries);
+                Ok(((), staged, index))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(
+            message.contains("refusing a git-backed checkout carrying _link"),
             "message: {message}"
         );
         let _ = dir;
@@ -19690,6 +20003,50 @@ mod tests {
         let message = err.to_string();
         assert!(
             message.contains("bar.spec")
+                && message.contains("candidate construction and snapshot capture"),
+            "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_gates_refuse_a_mode_only_edit_between_candidate_and_snapshot() {
+        // #1226: a mode-only edit between candidate construction
+        // and snapshot capture changes the staged tree without
+        // changing the blob, so a SHA-only comparison passes it.
+        // The candidate comparison reads (mode, blob SHA) through
+        // the shared diagnostic, and the refusal names the file.
+        let dir = TempDirGuard::new("gate-index-drift-mode");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        // The base already holds foo.spec with "Name: foo": the
+        // staged change must differ from the base, or the staged
+        // set is empty.
+        write_file(&dir.path, "foo.spec", "Name: foo changed\n");
+        git_ok(&dir.path, &["add", "foo.spec"]);
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = run_commit_gates(
+            &wc,
+            Some(&client),
+            &Config::default(),
+            ServiceSkips::all(),
+            false,
+            |wc| {
+                let index = ls_files_index(wc)?;
+                let staged = sent_files(wc);
+                // A concurrent edit lands after the candidate is
+                // built: flip the staged mode, same blob.
+                git_ok(&dir.path, &["update-index", "--chmod=+x", "foo.spec"]);
+                Ok(((), staged, index))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
+        let message = err.to_string();
+        assert!(
+            message.contains("foo.spec")
                 && message.contains("candidate construction and snapshot capture"),
             "message: {message}"
         );
@@ -19765,7 +20122,7 @@ mod tests {
 
     #[test]
     fn commit_gates_refuse_a_conflict_introduced_after_the_initial_check() {
-        // #1225 fix round 3, plusky's repro: a three-stage foo.spec
+        // plusky's repro: a three-stage foo.spec
         // appears after `refuse_on_conflicts` but before candidate
         // capture, with a staged changelog the gate would accept on
         // the "theirs" side. The captured index must refuse the
@@ -19790,6 +20147,10 @@ mod tests {
             ServiceSkips::all(),
             false,
             |wc| {
+                // The staged set is read before the conflict
+                // appears: the candidate capture below refuses,
+                // so a read after it is unreachable.
+                let staged = sent_files(wc);
                 // The conflict appears after the initial check but
                 // before candidate capture.
                 introduce_three_stage_conflict(
@@ -19800,7 +20161,6 @@ mod tests {
                     &theirs_spec,
                 );
                 let index = ls_files_index(wc)?;
-                let staged = sent_files(wc);
                 Ok(((), staged, index))
             },
         )
@@ -19811,12 +20171,17 @@ mod tests {
             message.contains("foo.spec") && message.contains("unresolved conflicts"),
             "message: {message}"
         );
+        assert!(
+            http.mutation_calls().is_empty(),
+            "no OBS calls before the gates refuse: {:?}",
+            http.mutation_calls()
+        );
         let _ = dir;
     }
 
     #[test]
     fn stage_gate_changes_refuses_a_conflict_before_staging_it() {
-        // #1225 fix round 3: a conflict that appears while the
+        // A conflict that appears while the
         // service gate runs — after the snapshot, before staging —
         // must refuse instead of being staged whole: `git add` on
         // an unmerged path stages the worktree content, markers
