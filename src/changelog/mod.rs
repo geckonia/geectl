@@ -38,4 +38,6 @@ pub mod validate;
 pub use crate::version;
 
 pub use upstream::{Release, UpstreamReleases, UpstreamSource};
-pub use validate::{Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationReport};
+pub use validate::{
+    ExpectedRefs, Finding, PackageSnapshot, Rule, Skipped, ValidateOptions, ValidationReport,
+};

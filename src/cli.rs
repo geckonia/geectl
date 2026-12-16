@@ -397,11 +397,14 @@ pub enum ConfigCommand {
 }
 
 /// The clap `Command` for the shipped binary, shared with the `geectl-gen`
-/// generator: the derive tree plus the leaf-scoped `--reviewer-group` on
-/// `request search`. The flag is parsed apart from the public
-/// `RequestCommand::Search` variant — the variant keeps its exact shape —
-/// and rides the parse layer instead: [`try_parse_cli`] reads it back out
-/// of the matches for dispatch.
+/// generator: the derive tree plus leaf-scoped flags parsed apart from the
+/// public variants, so the variants keep their exact shape: `--reviewer-group`
+/// on `request search`, and `--expect-cve` / `--expect-bug` on `changelog
+/// validate`. Each rides the parse layer instead: [`try_parse_cli`] reads the
+/// reviewer group back out of the matches for dispatch, and
+/// [`try_parse_cli_with_flags`] reads the expect flags. The expect flags are leaf-scoped
+/// (not group globals) so the generator's leaf man page for `changelog
+/// validate` lists them: clap propagates globals only at parse/help time.
 pub fn cli_command() -> clap::Command {
     // `mut_subcommand` removes and re-pushes the subcommand, which
     // would move `request` and `search` to the end of their lists in
@@ -421,6 +424,27 @@ pub fn cli_command() -> clap::Command {
             )
         });
         restore_subcommand_order(request, &request_order)
+    });
+    let cmd = cmd.mut_subcommand("changelog", |changelog| {
+        let changelog_order = subcommand_names(&changelog);
+        let changelog = changelog.mut_subcommand("validate", |validate| {
+            validate
+                .arg(
+                    Arg::new("expect-cve")
+                        .long("expect-cve")
+                        .help("CVE ids the new entries must mention (`CVE-YYYY-NNNNN`): one `--expect-cve` per id. Repeatable. Without any `--expect-cve` / `--expect-bug` the completeness half of bug-references does not run; the format half still does")
+                        .action(ArgAction::Append)
+                        .value_name("EXPECT_CVE"),
+                )
+                .arg(
+                    Arg::new("expect-bug")
+                        .long("expect-bug")
+                        .help("Bug references the new entries must mention (`boo#N`, `bsc#N`, `gh#N`): one `--expect-bug` per reference. Repeatable")
+                        .action(ArgAction::Append)
+                        .value_name("EXPECT_BUG"),
+                )
+        });
+        restore_subcommand_order(changelog, &changelog_order)
     });
     restore_subcommand_order(cmd, &top_order)
 }
@@ -443,13 +467,58 @@ fn restore_subcommand_order(mut cmd: clap::Command, order: &[String]) -> clap::C
     cmd
 }
 
+/// Flags parsed apart from the derive tree, returned alongside the
+/// parsed [`Cli`] for dispatch: `--reviewer-group` for `request search`
+/// and `--expect-cve` / `--expect-bug` for `changelog validate`. Each
+/// lives in the tree, not on the public command variant, so the variant
+/// keeps its exact shape. Each list is empty unless its leaf carries
+/// the flag.
+#[derive(Debug, Default)]
+pub struct ParsedFlags {
+    /// Groups for `request search`.
+    pub reviewer_group: Vec<String>,
+    /// CVE ids the new entries must mention, for `changelog validate`.
+    pub expect_cve: Vec<String>,
+    /// Bug references the new entries must mention, for `changelog validate`.
+    pub expect_bug: Vec<String>,
+}
+
 /// Parse the CLI the way the shipped binary does: the shared command
 /// tree ([`cli_command`]) plus the separately-parsed `--reviewer-group`
 /// filter for `request search`. The flag lives in the tree, not on the
 /// public `RequestCommand::Search` variant, so it is returned apart from
 /// the parsed [`Cli`] for dispatch; it is empty unless the command is
-/// `request search` carrying the flag.
+/// `request search` carrying the flag. The expanded leaf flags
+/// (`--expect-cve` / `--expect-bug` for `changelog validate`) are
+/// parsed by [`try_parse_cli_with_flags`] instead: this signature
+/// keeps the pre-existing `(Cli, Vec<String>)` result, so a
+/// downstream caller binding that tuple keeps compiling.
 pub fn try_parse_cli<I, T>(args: I) -> Result<(Cli, Vec<String>), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let (cli, flags) = parse_cli(args)?;
+    Ok((cli, flags.reviewer_group))
+}
+
+/// Parse the CLI the way the shipped binary does, with the expanded
+/// leaf flags: the shared command tree ([`cli_command`]) plus the
+/// separately-parsed leaf flags — the `--reviewer-group` filter for
+/// `request search` and `--expect-cve` / `--expect-bug` for
+/// `changelog validate`. The flags live in the tree, not on the
+/// public command variants, so they are returned apart from the
+/// parsed [`Cli`] for dispatch; each is empty unless its leaf
+/// carries the flag.
+pub fn try_parse_cli_with_flags<I, T>(args: I) -> Result<(Cli, ParsedFlags), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    parse_cli(args)
+}
+
+fn parse_cli<I, T>(args: I) -> Result<(Cli, ParsedFlags), clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -462,7 +531,30 @@ where
         .and_then(|search| search.get_many::<String>("reviewer-group"))
         .map(|groups| groups.cloned().collect())
         .unwrap_or_default();
-    Ok((cli, reviewer_group))
+    let (expect_cve, expect_bug) = matches
+        .subcommand_matches("changelog")
+        .and_then(|changelog| changelog.subcommand_matches("validate"))
+        .map(|validate| {
+            (
+                validate
+                    .get_many::<String>("expect-cve")
+                    .map(|ids| ids.cloned().collect())
+                    .unwrap_or_default(),
+                validate
+                    .get_many::<String>("expect-bug")
+                    .map(|ids| ids.cloned().collect())
+                    .unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    Ok((
+        cli,
+        ParsedFlags {
+            reviewer_group,
+            expect_cve,
+            expect_bug,
+        },
+    ))
 }
 
 #[cfg(test)]

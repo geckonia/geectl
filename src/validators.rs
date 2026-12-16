@@ -28,7 +28,8 @@ use crate::changelog::spec::{
     source_value_matches_expanded, TARBALL_SUFFIXES,
 };
 use crate::changelog::validate::{
-    validate_prepared, PackageSnapshot, PreparedValidation, Rule, ValidateOptions, ValidationReport,
+    validate_prepared, ExpectedRefs, PackageSnapshot, PreparedValidation, Rule, ValidateOptions,
+    ValidationReport,
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::local_build::{ServiceUrlOutcome, UrlDownloader};
@@ -563,6 +564,7 @@ impl ChangelogValidator {
         validate_prepared(
             PreparedValidation::new(&local, target.as_ref()),
             &options,
+            &ExpectedRefs::default(),
             true,
         )
     }

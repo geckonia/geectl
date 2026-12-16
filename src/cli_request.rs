@@ -5284,7 +5284,7 @@ mod tests {
         // variant keeps its exact shape while repeated groups
         // still parse on the search leaf, through the top-level
         // parser — never a global the deeper match could shadow.
-        let (cli, reviewer_group) = crate::cli::try_parse_cli([
+        let (cli, flags) = crate::cli::try_parse_cli_with_flags([
             "geectl",
             "request",
             "search",
@@ -5302,7 +5302,7 @@ mod tests {
         ])
         .expect("search parses");
         assert_eq!(
-            reviewer_group,
+            flags.reviewer_group,
             vec!["factory-maintainers", "python-maintainers"]
         );
         match cli.command {

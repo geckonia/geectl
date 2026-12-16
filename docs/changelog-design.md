@@ -138,7 +138,29 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
 - bug-references — bug references: a `bnc#` reference (use `boo#`/`bsc#`),
   incomplete CVE ids, a bare `CVE(s)` or
   security claim with no full id, and a CVE named as not fixed /
-  not affected with no fix statement elsewhere in the entry.
+  not affected with no fix statement elsewhere in the entry. When
+  the caller supplies expected ids (`--expect-cve` / `--expect-bug`,
+  or `validate_with_expected_refs` with `ExpectedRefs`), every
+  expected CVE and bug reference must be mentioned in the new
+  entries, across all `.changes` files — one finding per missing id,
+  on the newest entry's header line of the first file that
+  contributes new entries. A new entry is one the submission
+  demonstrably adds: an entry above the first local entry whose
+  header matches a target entry's header, so a citation in edited
+  old history never satisfies the check. When no local entry header
+  matches any target header, every local entry is a candidate and
+  the set is reconciled against the net growth (local count minus
+  target count): while the candidates exceed the growth, the
+  bottom-most entry whose body matches a target entry's body is
+  dropped, so a re-headed old entry cannot supply a citation while
+  a genuinely new entry past the growth still counts. Two entries
+  sharing one header can hide an added entry behind the boundary;
+  the finding then lands at the fallback location instead of
+  passing. In local-only mode the searched set is the newest
+  `--entries` entries of each file. With no new entry at all
+  the finding sits at line 0 (file level) of the first `.changes`
+  file, one per missing id. Without expected ids the completeness
+  half does not run.
 - upstream-releases — upstream-release coverage (target only): every upstream
   release strictly between the target and the checkout `Version:`
   is named in the new entries; a prerelease between them counts

@@ -17509,6 +17509,20 @@ fn config_show_reports_error_source_when_default_cache_dir_unresolvable() {
 /// tarball for the 2.0 version). `changes_entry` is the body of the
 /// newest entry.
 fn changelog_fixture(dir: &TempDir, changes_entry: &str, with_news: bool) -> PathBuf {
+    changelog_fixture_dated(
+        dir,
+        changes_entry,
+        with_news,
+        "Wed May 27 16:31:48 UTC 2026",
+    )
+}
+
+fn changelog_fixture_dated(
+    dir: &TempDir,
+    changes_entry: &str,
+    with_news: bool,
+    newest_header: &str,
+) -> PathBuf {
     let pkg = dir.0.join("foo");
     fs::create_dir_all(&pkg).unwrap();
     fs::write(
@@ -17520,7 +17534,7 @@ fn changelog_fixture(dir: &TempDir, changes_entry: &str, with_news: bool) -> Pat
     fs::write(
         pkg.join("foo.changes"),
         format!(
-            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n{changes_entry}\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+            "{sep}\n{newest_header} - Jane Packager <jane@example.com>\n\n{changes_entry}\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
         ),
     )
     .unwrap();
@@ -17638,6 +17652,248 @@ fn changelog_validate_author_mismatch_exits_24() {
         "context: {context}"
     );
     assert!(context.contains("foo.changes:2:"), "context: {context}");
+}
+
+#[test]
+fn changelog_validate_expect_cve_passes_when_mentioned() {
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345, boo#1234567)",
+        false,
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "changelog",
+            "validate",
+            "--expect-cve",
+            "CVE-2026-12345",
+            "--expect-bug",
+            "boo#1234567",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["verdict"], "pass");
+}
+
+#[test]
+fn changelog_validate_expect_cve_missing_exits_24() {
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345, boo#1234567)",
+        false,
+    );
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--expect-cve", "CVE-2026-99999"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(24));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "validation_failed");
+    let context = value["error"]["context"].as_str().unwrap();
+    assert!(context.contains("bug-references"), "context: {context}");
+    assert!(context.contains("CVE-2026-99999"), "context: {context}");
+    assert!(context.contains("foo.changes:2:"), "context: {context}");
+}
+
+#[test]
+fn changelog_validate_expect_bug_missing_exits_24() {
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345, boo#1234567)",
+        false,
+    );
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--expect-bug", "gh#123"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(24));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "validation_failed");
+    let context = value["error"]["context"].as_str().unwrap();
+    assert!(context.contains("bug-references"), "context: {context}");
+    assert!(context.contains("gh#123"), "context: {context}");
+}
+
+#[test]
+fn changelog_validate_expect_ref_invalid_exits_2() {
+    // A malformed expected id fails as invalid input — never as a
+    // validation failure, and never as a silent non-match.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345, boo#1234567)",
+        false,
+    );
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--expect-cve", "CVE-2026-12"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--expect-bug", "bnc#1234567"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn changelog_validate_submission_ignores_a_cve_in_frozen_history() {
+    // The CVE lives in the target's newest entry; the local
+    // submission adds an entry that never mentions it. With
+    // --entries 2 the frozen entry must not satisfy the check. The
+    // local newest header differs from the target's, so the added
+    // entry is demonstrably new and the finding must sit on its
+    // header line (line 2), not at the fallback location.
+    let target_dir = TempDir::new();
+    let target = changelog_fixture(
+        &target_dir,
+        "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)",
+        false,
+    );
+    let local_dir = TempDir::new();
+    let local = changelog_fixture_dated(
+        &local_dir,
+        "- Update to 2.1",
+        false,
+        "Tue Jun  2 16:31:48 UTC 2026",
+    );
+    let out = geectl_isolated(&local_dir)
+        .args(["changelog", "validate", "--submission", "--target-dir"])
+        .arg(&target)
+        .args(["--entries", "2", "--expect-cve", "CVE-2026-12345"])
+        .arg(&local)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(24));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "validation_failed");
+    let context = value["error"]["context"].as_str().unwrap();
+    assert!(context.contains("bug-references"), "context: {context}");
+    assert!(context.contains("CVE-2026-12345"), "context: {context}");
+    assert!(
+        context.contains("foo.changes:2: bug-references:"),
+        "context: {context}"
+    );
+}
+
+#[test]
+fn changelog_validate_expect_leading_zero_ids_canonicalize() {
+    // CVE-2026-012345 is CVE-2026-12345; boo#001234567 is
+    // boo#1234567 — leading zeros canonicalize at the boundary.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345, boo#1234567)",
+        false,
+    );
+    let out = geectl_isolated(&dir)
+        .args([
+            "changelog",
+            "validate",
+            "--expect-cve",
+            "CVE-2026-012345",
+            "--expect-bug",
+            "boo#001234567",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["verdict"], "pass");
+}
+
+#[test]
+fn changelog_validate_expect_all_zero_ids_exit_2() {
+    // An all-zero number is not an id: refuse it instead of
+    // canonicalizing to the unmatchable CVE-YYYY-0 / boo#0.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345, boo#1234567)",
+        false,
+    );
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--expect-cve", "CVE-2026-0000"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+    let out = geectl_isolated(&dir)
+        .args(["changelog", "validate", "--expect-bug", "boo#0000"])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_input");
+}
+
+#[test]
+fn changelog_validate_expect_cve_in_any_changes_file_passes() {
+    // Two .changes files: foo's new entry cites the CVE, bar's does
+    // not. The expected set is per package, so one citation
+    // satisfies it — no finding on either file.
+    let dir = TempDir::new();
+    let pkg = changelog_fixture(
+        &dir,
+        "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345, boo#1234567)",
+        false,
+    );
+    fs::write(
+        pkg.join("bar.spec"),
+        "Name:           bar\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        bar-2.0.tar.gz\nPatch0:         new.patch\nBuildRequires:  pkgconfig\n\n%changelog\n",
+    )
+    .unwrap();
+    let sep = "-".repeat(67);
+    fs::write(
+        pkg.join("bar.changes"),
+        format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Rebuild with the new compiler flags\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        ),
+    )
+    .unwrap();
+    let out = geectl_isolated(&dir)
+        .args([
+            "changelog",
+            "validate",
+            "--expect-cve",
+            "CVE-2026-12345",
+            "--expect-bug",
+            "boo#1234567",
+        ])
+        .arg(&pkg)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["verdict"], "pass");
 }
 
 #[test]

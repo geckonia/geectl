@@ -4,6 +4,7 @@ use super::tag_attr;
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::ErrorKind;
 use crate::error::GeectlError;
+use crate::text::mentions_standalone_id;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -91,27 +92,7 @@ impl std::fmt::Display for CveId {
 /// the match is part of a longer token (`XCVE-2026-12345` does not
 /// match `CVE-2026-12345`). Returns false for an empty changelog.
 pub fn changelog_names_cve(changelog: &str, cve: &CveId) -> bool {
-    let haystack = changelog.to_ascii_lowercase();
-    let needle = cve.as_str().to_ascii_lowercase();
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(&needle) {
-        let match_start = start + pos;
-        let after = match_start + needle.len();
-        // Leading boundary: the char before must not be alphanumeric.
-        let leading_ok =
-            match_start == 0 || !haystack.as_bytes()[match_start - 1].is_ascii_alphanumeric();
-        // Trailing boundary: an alphanumeric right after means the
-        // changelog names a longer token that merely starts with this
-        // id (`CVE-2026-123456` and `CVE-2026-12345a` do not name
-        // `CVE-2026-12345`).
-        let trailing_ok =
-            after >= haystack.len() || !haystack.as_bytes()[after].is_ascii_alphanumeric();
-        if leading_ok && trailing_ok {
-            return true;
-        }
-        start = after;
-    }
-    false
+    mentions_standalone_id(changelog, cve.as_str())
 }
 
 /// Dry-run mode: the "say what you would do, do nothing" switch.
