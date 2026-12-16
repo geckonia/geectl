@@ -12736,6 +12736,16 @@ mod tests {
     const REV1: &str = "1";
     const SRCMD5_1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const SRCMD5_2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const FOO_SPEC_PUT_URL: &str =
+        "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository";
+    const BAR_SPEC_PUT_URL: &str =
+        "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=repository";
+    const BAR_TXT_PUT_URL: &str =
+        "https://api.opensuse.org/source/home:alice/foo/bar.txt?rev=repository";
+    const LINK_PUT_URL: &str =
+        "https://api.opensuse.org/source/home:alice/foo/_link?rev=repository";
+    const SERVICE_PUT_URL: &str =
+        "https://api.opensuse.org/source/home:alice/foo/_service?rev=repository";
 
     fn listing_rev1() -> String {
         format!(
@@ -15719,7 +15729,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/bar.txt?rev=repository",
+                BAR_TXT_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -15799,10 +15809,7 @@ mod tests {
         // the index content and the credentials.
         let puts = http.put_bytes_calls();
         assert_eq!(puts.len(), 1);
-        assert_eq!(
-            puts[0].0,
-            "https://api.opensuse.org/source/home:alice/foo/bar.txt?rev=repository"
-        );
+        assert_eq!(puts[0].0, BAR_TXT_PUT_URL);
         assert_eq!(puts[0].1, b"new file\n".to_vec());
         assert!(puts[0].2);
         let _ = dir;
@@ -16585,7 +16592,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/bar.txt?rev=repository",
+                BAR_TXT_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -16766,7 +16773,7 @@ mod tests {
                 ],
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/bar.txt?rev=repository",
+                BAR_TXT_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18244,7 +18251,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/bar.txt?rev=repository",
+                BAR_TXT_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18313,7 +18320,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+                FOO_SPEC_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18369,7 +18376,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/_link?rev=repository",
+                LINK_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18581,7 +18588,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/bar.txt?rev=repository",
+                BAR_TXT_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18643,7 +18650,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/_service?rev=repository",
+                SERVICE_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18688,7 +18695,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/_service?rev=repository",
+                SERVICE_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18739,7 +18746,7 @@ mod tests {
             .with_post(validate_url, missing)
             .with_post_sequence(final_url, &[missing, &final_ok])
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+                FOO_SPEC_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18782,15 +18789,9 @@ mod tests {
         // restaged live ones.
         let puts = http.put_bytes_calls();
         assert_eq!(puts.len(), 2);
-        assert_eq!(
-            puts[0].0,
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
-        );
+        assert_eq!(puts[0].0, FOO_SPEC_PUT_URL);
         assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
-        assert_eq!(
-            puts[1].0,
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
-        );
+        assert_eq!(puts[1].0, FOO_SPEC_PUT_URL);
         assert_eq!(puts[1].1, b"Name: bar\n".to_vec());
         // Setup check: the live read really sees the restage — the
         // retry PUT's bytes came from the snapshot, not from here.
@@ -18828,7 +18829,7 @@ mod tests {
             )
             .with_post_sequence(final_url, &[missing, &final_ok])
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+                FOO_SPEC_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18871,15 +18872,9 @@ mod tests {
         // restaged live ones.
         let puts = http.put_bytes_calls();
         assert_eq!(puts.len(), 2);
-        assert_eq!(
-            puts[0].0,
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
-        );
+        assert_eq!(puts[0].0, FOO_SPEC_PUT_URL);
         assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
-        assert_eq!(
-            puts[1].0,
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
-        );
+        assert_eq!(puts[1].0, FOO_SPEC_PUT_URL);
         assert_eq!(puts[1].1, b"Name: bar\n".to_vec());
         // The first final pass still carries the sha256 of the
         // staged bytes, attached before the restage.
@@ -18923,11 +18918,11 @@ mod tests {
         let http = checkout_http()
             .with_post(validate_url, missing)
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+                FOO_SPEC_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=repository",
+                BAR_SPEC_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -18947,7 +18942,7 @@ mod tests {
         // borrow the working copy.
         let root = wc.root.clone();
         http.add_put_hook(
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+            FOO_SPEC_PUT_URL,
             Box::new(move || {
                 write_file(&root, "bar.spec", "Name: baz\n");
                 git_ok(&root, &["add", "bar.spec"]);
@@ -18975,15 +18970,9 @@ mod tests {
         // pre-send check refused first.
         let puts = http.put_bytes_calls();
         assert_eq!(puts.len(), 2);
-        assert_eq!(
-            puts[0].0,
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
-        );
+        assert_eq!(puts[0].0, FOO_SPEC_PUT_URL);
         assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
-        assert_eq!(
-            puts[1].0,
-            "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=repository"
-        );
+        assert_eq!(puts[1].0, BAR_SPEC_PUT_URL);
         assert_eq!(puts[1].1, b"Name: qux\n".to_vec());
         assert_eq!(http.post_calls().len(), 1);
         // Setup check: the live read really sees the restage — the
@@ -26283,11 +26272,11 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=repository",
+                BAR_SPEC_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/_link?rev=repository",
+                LINK_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             )
     }
@@ -26447,16 +26436,10 @@ mod tests {
         // the edited spec and the rewritten link.
         let puts = http.put_bytes_calls();
         assert_eq!(puts.len(), 2);
-        assert_eq!(
-            puts[0].0,
-            "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=repository"
-        );
+        assert_eq!(puts[0].0, BAR_SPEC_PUT_URL);
         assert_eq!(puts[0].1, b"Name: bar2\n".to_vec());
         assert!(puts[0].2);
-        assert_eq!(
-            puts[1].0,
-            "https://api.opensuse.org/source/home:alice/foo/_link?rev=repository"
-        );
+        assert_eq!(puts[1].0, LINK_PUT_URL);
         assert_eq!(puts[1].1, link_xml(TARGET_SRCMD5).into_bytes());
         assert!(puts[1].2);
     }
@@ -27348,7 +27331,7 @@ mod tests {
                 &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
             )
             .with_put_bytes(
-                "https://api.opensuse.org/source/home:alice/foo/bar.spec?rev=repository",
+                BAR_SPEC_PUT_URL,
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();

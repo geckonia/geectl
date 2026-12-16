@@ -7712,6 +7712,10 @@ mod tests {
         FakeHttp,
     };
     use crate::obs::TokenOperation;
+    const FOO_SPEC_PUT_URL: &str =
+        "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository";
+    const BLOB_TAR_GZ_PUT_URL: &str =
+        "https://api.opensuse.org/source/home:alice/foo/blob.tar.gz?rev=repository";
 
     #[test]
     fn devel_project_extracted() {
@@ -12838,7 +12842,7 @@ mod tests {
         // ?rev=repository and the server answers <revision
         // rev="repository">.
         let http = FakeHttp::new().with_put(
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+            FOO_SPEC_PUT_URL,
             "<revision rev=\"repository\">\n  <srcmd5>empty</srcmd5>\n</revision>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12856,10 +12860,7 @@ mod tests {
         );
         let puts = http.put_calls();
         assert_eq!(puts.len(), 1);
-        assert_eq!(
-            puts[0].0,
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
-        );
+        assert_eq!(puts[0].0, FOO_SPEC_PUT_URL);
         assert_eq!(puts[0].1, "Name: foo\n");
         assert!(puts[0].2);
     }
@@ -12870,7 +12871,7 @@ mod tests {
         // the stage did not stage. That is a server error, never
         // success.
         let http = FakeHttp::new().with_put(
-            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+            FOO_SPEC_PUT_URL,
             "<revision rev=\"1\" vrev=\"1\" srcmd5=\"abc\" />",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12889,7 +12890,7 @@ mod tests {
     #[test]
     fn put_file_staged_bytes_stages_binary_content() {
         let http = FakeHttp::new().with_put_bytes(
-            "https://api.opensuse.org/source/home:alice/foo/blob.tar.gz?rev=repository",
+            BLOB_TAR_GZ_PUT_URL,
             "<revision rev=\"repository\">\n  <srcmd5>empty</srcmd5>\n</revision>",
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
@@ -12907,10 +12908,7 @@ mod tests {
         );
         let puts = http.put_bytes_calls();
         assert_eq!(puts.len(), 1);
-        assert_eq!(
-            puts[0].0,
-            "https://api.opensuse.org/source/home:alice/foo/blob.tar.gz?rev=repository"
-        );
+        assert_eq!(puts[0].0, BLOB_TAR_GZ_PUT_URL);
         assert_eq!(puts[0].1, vec![0, 1, 2, 3]);
         assert!(puts[0].2);
     }
