@@ -6457,6 +6457,26 @@ fn refuse_when_commit_inputs_moved(
     ))
 }
 
+/// The upload bytes for `name` from the verified index snapshot:
+/// the blob SHA the snapshot captured, read by that SHA — never the
+/// live `:path`, which a restage between verification and upload
+/// could retarget at different bytes. A name the snapshot never
+/// held left the index during the commit: refuse instead of falling
+/// back to a live read, which would send unvalidated bytes. (#1232)
+fn snapshot_content(
+    wc: &WorkingCopy,
+    snapshot: &CommitSnapshot,
+    name: &str,
+) -> Result<Vec<u8>, GeectlError> {
+    let Some(sha) = snapshot.index.get(name) else {
+        return Err(GeectlError::new(
+            ErrorKind::CommitInputsChanged,
+            format!("{name} left the index during the commit; run the commit again"),
+        ));
+    };
+    index_blob(wc, sha)
+}
+
 /// Refuse when the index moved between candidate construction and
 /// snapshot capture: the candidate was built from one index state
 /// and the snapshot describes another, so the candidate is stale.
@@ -8247,17 +8267,18 @@ fn commit_obs(
             (rev, srcmd5, answer.service_running)
         }
         None => {
-            // The staged PUTs send index content: the inputs must
-            // still be the snapshotted ones before any byte goes out.
+            // The staged PUTs send the snapshot's bytes, never the
+            // live index: a restage past the check above cannot
+            // change what goes out. (#1232)
             refuse_when_commit_inputs_moved(wc, &snapshot)?;
             for name in &answer.hash_challenge {
-                let content = index_content(wc, name)?;
+                let content = snapshot_content(wc, &snapshot, name)?;
                 attach_sha256(&mut entries, name, &content);
             }
             // A staged PUT buffers one whole file in memory:
             // streaming PUTs need an `ObsClient` API change.
             for name in &answer.missing {
-                let content = index_content(wc, name)?;
+                let content = snapshot_content(wc, &snapshot, name)?;
                 client.put_file_staged_bytes(&wc.project, &wc.package, name, &content, dry_run)?;
             }
             // The final pass: no validation flag, the sha256 answers
@@ -8308,7 +8329,7 @@ fn commit_obs(
                     ));
                 }
                 for name in &answer.missing {
-                    let content = index_content(wc, name)?;
+                    let content = snapshot_content(wc, &snapshot, name)?;
                     client.put_file_staged_bytes(
                         &wc.project,
                         &wc.package,
@@ -16253,6 +16274,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_content_reads_the_captured_blob_after_a_restage() {
+        // #1232: the upload bytes come from the verified snapshot,
+        // not the live index. Verification passes on the captured
+        // state, a restage retargets the live `:path` at different
+        // bytes, and the snapshot read still returns the validated
+        // candidate — the bytes the commit sends.
+        let http = checkout_http();
+        let (dir, wc, committed_files) = staged_spec_checkout(&http);
+        let snapshot = snapshot_commit_inputs(&wc, &committed_files).unwrap();
+        refuse_when_commit_inputs_moved(&wc, &snapshot).unwrap();
+        write_file(&wc.root, "foo.spec", "Name: baz\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        // Setup check: the live read really sees the restage.
+        assert_eq!(
+            String::from_utf8(index_content(&wc, "foo.spec").unwrap()).unwrap(),
+            "Name: baz\n"
+        );
+        assert_eq!(
+            String::from_utf8(snapshot_content(&wc, &snapshot, "foo.spec").unwrap()).unwrap(),
+            "Name: bar\n"
+        );
+        // A name the snapshot never held refuses instead of
+        // falling back to a live read.
+        let err = snapshot_content(&wc, &snapshot, "no-such-file").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
+        // Restoring the index brings verification back to green:
+        // the restage was temporary, as in the issue.
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        refuse_when_commit_inputs_moved(&wc, &snapshot).unwrap();
+        let _ = dir;
+    }
+
+    #[test]
     fn commit_snapshot_detects_a_newly_staged_file() {
         let http = checkout_http();
         let (dir, wc, committed_files) = staged_spec_checkout(&http);
@@ -18466,6 +18525,119 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_obs_uploads_the_snapshot_bytes_for_a_missing_file() {
+        // #1232: the staged PUT carries the bytes the snapshot
+        // captured. The validate answer lists foo.spec missing, so
+        // the commit stages it and the final pass lands — and the
+        // PUT holds the staged "Name: bar\n", the validated
+        // candidate's bytes.
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&noservice=1";
+        let http = checkout_http()
+            .with_post(
+                validate_url,
+                "<directory error=\"missing\" name=\"foo\"><entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" name=\"foo.spec\" /></directory>",
+            )
+            .with_post(
+                final_url,
+                &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
+            )
+            .with_put_bytes(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+                "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let report = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            true,
+            false,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
+        let puts = http.put_bytes_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
+        );
+        assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_obs_answers_a_hash_challenge_from_the_snapshot() {
+        // #1232: the sha256 answer comes from the snapshot's bytes
+        // too. The validate answer challenges foo.spec, so the
+        // commit attaches the sha256 of the staged "Name: bar\n"
+        // and the final pass carries it — not the sha256 of
+        // whatever the live index holds by then.
+        let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
+        let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&noservice=1";
+        let http = checkout_http()
+            .with_post(
+                validate_url,
+                "<directory error=\"missing\" name=\"foo\"><entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" name=\"foo.spec\" hash=\"new\" /></directory>",
+            )
+            .with_post(
+                final_url,
+                &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
+            )
+            .with_put_bytes(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
+                "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
+            );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let (dir, mut wc) = do_checkout(&http);
+        write_file(&wc.root, "foo.spec", "Name: bar\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        let report = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::all(),
+            true,
+            false,
+            None,
+            &DryRun::new(false),
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
+        let puts = http.put_bytes_calls();
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
+        let posts = http.post_calls();
+        assert_eq!(posts.len(), 2);
+        assert!(
+            posts[1].1.contains(
+                "hash=\"sha256:7ab81544975cc1bb4841ecf814a41513e77e9bf58c958f5d63a1c6cefc5cb58e\""
+            ),
+            "final pass body: {}",
+            posts[1].1
+        );
         let _ = dir;
     }
 
