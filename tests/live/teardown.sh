@@ -57,6 +57,12 @@ fi
 
 export OBS_SOURCE_DIR
 
+# The provision lock is shared with provision.sh (same file, same
+# protocol): acquiring it here serializes this teardown against a
+# provision on the same checkout, through lifecycle completion
+# (the lock is released by the EXIT trap when down -v finishes).
+source "$SCRIPT_DIR/provision-lock.sh"
+
 # The second stack's project name (see provision.sh): it selects
 # that stack's containers and volumes for `down -v`.
 if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
@@ -81,14 +87,20 @@ if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
 fi
 # Verify the project to tear down is this checkout's stack before
 # removing anything: list its containers (running or stopped — a
-# stopped service still mounts the checkout) and require at least one
-# to mount the expected OBS_SOURCE_DIR. A wrong or stale
-# COMPOSE_PROJECT_NAME would otherwise tear down a different live
-# stack's containers and volumes. A project with no containers
-# cannot be verified, so it is refused too — remove its volumes by
-# hand once the project name is confirmed. (The database and cache
-# containers mount no checkout, so the check is at-least-one, not
-# every container.)
+# stopped service still mounts the checkout). Ownership is proved
+# from first startup, not from a single matching bind: every
+# container carries a geectl-live.checkout label with the checkout
+# it was started from, and every /obs bind is checked. A container
+# whose label names another checkout, or whose /obs bind resolves
+# elsewhere, makes the project mixed and refuses the teardown — a
+# single matching bind must not authorize a project-wide down -v
+# over other containers. A db/cache-only failed start (no /obs
+# binds at all) is still cleaned: its labels prove ownership. A
+# project with no containers cannot be verified, so it is refused
+# too — remove its volumes by hand once the project name is
+# confirmed.
+acquire_provision_lock
+
 compose_bin="${COMPOSE%% *}"
 project_containers="$($COMPOSE -f "$COMPOSE_FILE" ps -a -q)"
 if [ -z "$project_containers" ]; then
@@ -96,32 +108,52 @@ if [ -z "$project_containers" ]; then
     exit 1
 fi
 checkout_resolved="$(cd -P "$OBS_SOURCE_DIR" 2>/dev/null && pwd -P || printf '%s\n' "$OBS_SOURCE_DIR")"
-mounts_checkout=0
+owned=0
 # Word-splitting $project_containers is intended: container ids
 # contain no whitespace.
 # shellcheck disable=SC2086
 for container_id in $project_containers; do
-    # The inspect is line-delimited and bind-only. A mount source
-    # containing a newline splits into fragments; a fragment that
-    # matches the checkout is treated as a mount of it, and a
-    # source no fragment matches leaves mounts_checkout at 0 and
-    # the run refuses. That is fail-closed for every real mount
-    # source — only a directory literally named with an embedded
-    # newline could produce a fragment that matches without being
-    # the checkout. Sharing provision.sh's NUL-delimited inspect
-    # with volume resolution would duplicate that logic into this
-    # standalone script.
-    mounts="$("$compose_bin" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\n"}}{{end}}{{end}}' "$container_id" 2>/dev/null || true)"
-    while IFS= read -r src; do
+    # The label is the absolute checkout the container was started
+    # from (provision exports an absolute OBS_SOURCE_DIR). A label
+    # naming another checkout refuses; an absent label (a container
+    # started before the label existed, or by hand) is skipped and
+    # the /obs binds below decide.
+    label="$("$compose_bin" inspect --format '{{index .Config.Labels "geectl-live.checkout"}}' "$container_id" 2>/dev/null || true)"
+    if [ -n "$label" ] && [ "$label" != "<no value>" ]; then
+        resolved_label="$(cd -P "$label" 2>/dev/null && pwd -P || printf '%s\n' "$label")"
+        if [ "$resolved_label" != "$checkout_resolved" ]; then
+            echo "container $container_id belongs to checkout $label, not $OBS_SOURCE_DIR; refusing to tear down a mixed project" >&2
+            exit 1
+        fi
+        owned=1
+    fi
+    # NUL-delimited /obs bind sources: a source may contain a
+    # newline, so a line-delimited inspect would split it into
+    # fragments. The inspect writes to a file (a shell variable
+    # cannot hold NUL bytes) so a failed inspect refuses instead of
+    # silently contributing no binds.
+    mounts_tmp="$(mktemp)"
+    if ! "$compose_bin" inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/obs")}}{{.Source}}{{printf "\\x00"}}{{end}}{{end}}' "$container_id" >"$mounts_tmp" 2>/dev/null; then
+        echo "cannot inspect container $container_id; refusing to tear down a project that cannot be verified" >&2
+        rm -f "$mounts_tmp"
+        exit 1
+    fi
+    while IFS= read -r -d '' src; do
         [ -n "$src" ] || continue
         resolved_src="$(cd -P "$src" 2>/dev/null && pwd -P || printf '%s\n' "$src")"
         case "$resolved_src" in
-            "$checkout_resolved"|"$checkout_resolved"/*) mounts_checkout=1 ;;
+            "$checkout_resolved"|"$checkout_resolved"/*) owned=1 ;;
+            *)
+                echo "container $container_id binds /obs from $src, not $OBS_SOURCE_DIR; refusing to tear down a mixed project" >&2
+                rm -f "$mounts_tmp"
+                exit 1
+                ;;
         esac
-    done <<<"$mounts"
+    done <"$mounts_tmp"
+    rm -f "$mounts_tmp"
 done
-if [ "$mounts_checkout" -eq 0 ]; then
-    echo "no container of compose project ${COMPOSE_PROJECT_NAME:-<default>} mounts $OBS_SOURCE_DIR; refusing to tear down a stack that is not this checkout's" >&2
+if [ "$owned" -eq 0 ]; then
+    echo "no container of compose project ${COMPOSE_PROJECT_NAME:-<default>} proves it belongs to $OBS_SOURCE_DIR; refusing to tear down a stack that is not this checkout's" >&2
 
     exit 1
 fi

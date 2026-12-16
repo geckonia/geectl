@@ -40,11 +40,17 @@ services:
   db:
     image: registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/mariadb:latest
     command: /usr/libexec/mysql/mysql-systemd-helper start
+    labels:
+      - geectl-live.checkout=${OBS_SOURCE_DIR:-./obs}
   cache:
     image: registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/memcached:latest
     command: /usr/bin/memcached -u memcached
+    labels:
+      - geectl-live.checkout=${OBS_SOURCE_DIR:-./obs}
   backend:
     image: registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend:latest
+    labels:
+      - geectl-live.checkout=${OBS_SOURCE_DIR:-./obs}
     volumes:
       - ${OBS_SOURCE_DIR:-./obs}:/obs:z
     command: /obs/contrib/start_development_backend -d /obs
@@ -53,6 +59,8 @@ services:
       - cache
   frontend:
     image: geectl-live-frontend
+    labels:
+      - geectl-live.checkout=${OBS_SOURCE_DIR:-./obs}
     build:
       dockerfile: docker-files/Dockerfile
       context: ${OBS_SOURCE_DIR:-./obs}/src/api
