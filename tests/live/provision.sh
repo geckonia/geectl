@@ -450,7 +450,7 @@ docker_context_is_local() {
 check_checkout_not_in_use() {
     local engine candidate
     local engines=()
-    local ids mounts container_id src resolved_src checkout_resolved
+    local ids inspect_out entry device vol container_id src resolved_src checkout_resolved
     local ps_out still_running
     local -a ps_cmd
     engines=("$compose_bin")
@@ -496,7 +496,8 @@ check_checkout_not_in_use() {
         # whitespace.
         # shellcheck disable=SC2086
         for container_id in $ids; do
-            if ! mounts="$("$engine" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\n"}}{{end}}{{end}}' "$container_id" 2>/dev/null)"; then
+            inspect_out="$provision_lock_dir/inspect.out"
+            if ! "$engine" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\x00"}}{{else if eq .Type "volume"}}volume:{{.Name}}{{printf "\x00"}}{{end}}{{end}}' "$container_id" >"$inspect_out" 2>/dev/null; then
                 if ! still_running="$("${ps_cmd[@]}" 2>/dev/null)"; then
                     echo "cannot inspect container $container_id ($engine) and cannot re-list containers; refusing to clean $OBS_SOURCE_DIR without knowing whether it is in use" >&2
                     exit 1
@@ -508,14 +509,53 @@ check_checkout_not_in_use() {
                 echo "container $container_id ($engine) stopped during the in-use check; skipping it" >&2
                 continue
             fi
-            while IFS= read -r src; do
-                [ -n "$src" ] || continue
-                resolved_src="$(resolve_dir "$src")"
+            # NUL-separated entries: a mount source containing a
+            # newline would split into two operands under a
+            # line-delimited read, so the checkout would never match
+            # and the in-use container would be missed. The output
+            # goes to a file in the provision lock directory (removed
+            # with the lock on release) because a bash variable
+            # cannot hold NUL bytes.
+            while IFS= read -r -d '' entry; do
+                [ -n "$entry" ] || continue
+                case "$entry" in
+                    volume:*)
+                        # A volume mount can be a bind in disguise:
+                        # a volume created with driver_opts
+                        # device=<path>, o=bind mounts that host
+                        # path. Resolve the device the same way as a
+                        # bind source; a volume with no device (a
+                        # plain named volume) mounts nothing
+                        # host-side. A failed volume inspect refuses
+                        # the run: the device is then unknown.
+                        vol="${entry#volume:}"
+                        if ! device="$("$engine" volume inspect --format '{{.Options.device}}' "$vol" 2>/dev/null)"; then
+                            echo "cannot inspect volume $vol of running container $container_id ($engine); refusing to clean $OBS_SOURCE_DIR without knowing whether it mounts it" >&2
+                            exit 1
+                        fi
+                        case "$device" in
+                            /*) src="$device" ;;
+                            *) continue ;;
+                        esac
+                        ;;
+                    *) src="$entry" ;;
+                esac
+                # Resolve strictly: resolve_dir falls back to the raw
+                # spelling when a source cannot be resolved, which
+                # would miss a live mount below an unreadable
+                # ancestor — the mapped-uid scenario this PR is
+                # about. An unresolvable mount source of a live
+                # container refuses the run.
+                if ! resolved_src="$(resolve_dir_or_fail "$src")"; then
+                    echo "cannot resolve mount source $src of running container $container_id ($engine); refusing to clean $OBS_SOURCE_DIR without knowing whether it mounts it" >&2
+                    exit 1
+                fi
                 if path_mounts_checkout "$resolved_src" "$checkout_resolved" || path_mounts_checkout "$src" "$OBS_SOURCE_DIR"; then
                     echo "checkout $OBS_SOURCE_DIR is in use by running container $container_id ($engine), which mounts $src; stop it first (tests/live/teardown.sh with the same COMPOSE_PROJECT_NAME and OBS_SOURCE_DIR) and retry" >&2
                     exit 1
                 fi
-            done <<<"$mounts"
+            done <"$inspect_out"
+            rm -f -- "$inspect_out"
         done
     done
 }
@@ -666,6 +706,54 @@ verify_within_checkout() {
     fi
 }
 
+# True when the filename is a Sphinx RT chunk file:
+# <index>.<chunk-id>.<ext>, where the chunk id is entirely digits.
+# A glob like *.[0-9]*.spa also matches notes.2draft.spa and
+# notes.1.saved.spa, whose penultimate component merely starts with
+# a digit — those are not chunks and must survive the cleanup.
+is_chunk_file() {
+    local base="${1##*/}" without_ext chunk_id
+    without_ext="${base%.*}"
+    chunk_id="${without_ext##*.}"
+    case "$chunk_id" in
+        *[!0-9]*|"") return 1 ;;
+    esac
+    return 0
+}
+
+# True when the filename is a binlog file: binlog.<number>, where the
+# number is entirely digits. binlog.[0-9]* still matches
+# binlog.1.saved, whose numbered component merely starts with a
+# digit — that is not a binlog file.
+is_binlog_file() {
+    local base="${1##*/}" num
+    case "$base" in
+        binlog.*) num="${base#binlog.}" ;;
+        *) return 1 ;;
+    esac
+    case "$num" in
+        *[!0-9]*|"") return 1 ;;
+    esac
+    return 0
+}
+
+# True when a discovered candidate may be removed. Chunk- and
+# binlog-shaped names are accepted only when their numeric component
+# is entirely digits; every other name passes through unchanged.
+# Both discovery paths (host glob and namespace find) share this
+# gate so a digit-prefixed non-chunk cannot slip through either.
+accept_discovered_file() {
+    local base="${1##*/}"
+    case "$base" in
+        *.spa|*.spd|*.spe|*.sph|*.spi|*.spk|*.spm|*.sps)
+            is_chunk_file "$1" ;;
+        binlog.*)
+            is_binlog_file "$1" ;;
+        *)
+            return 0 ;;
+    esac
+}
+
 # List the daemon-state files in one state directory into the
 # global stale_sphinx array. Readable directories are globbed on
 # the host; unreadable ones are listed through podman unshare,
@@ -692,7 +780,7 @@ discover_state_in_dir() {
             # file exists or not, so only add it when it is there.
             # shellcheck disable=SC2086
             for match in "$dir"/$pattern; do
-                if [ -e "$match" ] || [ -L "$match" ]; then
+                if { [ -e "$match" ] || [ -L "$match" ]; } && accept_discovered_file "$match"; then
                     stale_sphinx+=("$match")
                 fi
             done
@@ -734,7 +822,9 @@ discover_state_in_dir() {
     fi
     while IFS= read -r -d '' match; do
         [ -n "$match" ] || continue
-        stale_sphinx+=("$match")
+        if accept_discovered_file "$match"; then
+            stale_sphinx+=("$match")
+        fi
     done <"$find_out"
     rm -f -- "$find_out"
 }
@@ -899,6 +989,19 @@ if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
             ;;
     esac
 else
+    # A reused checkout is trusted on src/api alone; verify it is
+    # the OBS repo when it is a git checkout, the same origin check
+    # the partial-clone branch applies. A foreign tree with src/api
+    # would otherwise get its sphinx state deleted, BSConfig.pm
+    # appended, and submodule update run. A non-git directory (an
+    # extracted tarball) is still accepted.
+    if git -C "$OBS_SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+        origin="$(git -C "$OBS_SOURCE_DIR" remote get-url origin 2>/dev/null || true)"
+        if [ "$origin" != "$OBS_REPO" ]; then
+            echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR is a git checkout of ${origin:-<no origin remote>}, not the OBS repo ($OBS_REPO); remove it or point OBS_SOURCE_DIR elsewhere" >&2
+            exit 1
+        fi
+    fi
     echo "Using existing OBS source at $OBS_SOURCE_DIR"
 fi
 # The backend runs its Perl daemons from the checkout, and they need
@@ -971,10 +1074,10 @@ stale_sphinx=()
 remaining=()
 DIR_STATUS=""
 discover_state_in_dir "$sphinx_log_dir" "src/api/log" "development.sphinx.pid"
-discover_state_in_dir "$sphinx_index_dir" "src/api/db/sphinx/development" "*.lock" "*.kill" "*.ram" "*.meta" "binlog.*" \
+discover_state_in_dir "$sphinx_index_dir" "src/api/db/sphinx/development" "*.lock" "*.kill" "*.ram" "*.meta" "binlog.[0-9]*" \
     "*.[0-9]*.spa" "*.[0-9]*.spd" "*.[0-9]*.spe" "*.[0-9]*.sph" "*.[0-9]*.spi" \
     "*.[0-9]*.spk" "*.[0-9]*.spm" "*.[0-9]*.spp" "*.[0-9]*.sps"
-discover_state_in_dir "$sphinx_binlog_dir" "src/api/tmp/binlog/development" "binlog.*"
+discover_state_in_dir "$sphinx_binlog_dir" "src/api/tmp/binlog/development" "binlog.[0-9]*"
 if [ "${#stale_sphinx[@]}" -gt 0 ]; then
     # Recheck immediately before removing: the checkout was prepared
     # (clone, submodules) after the first in-use check, and a stack
