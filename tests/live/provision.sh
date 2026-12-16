@@ -198,6 +198,11 @@ source "$SCRIPT_DIR/provision-lock.sh"
 # checkout. A partial clone is only ever removed when this marker is
 # present — without it the directory is an operator checkout, not
 # script-owned staging, however shallow or clean it looks. The
+# marker holds a token that `git clone -c` also stores in the
+# checkout's .git/config, so a stale marker from an interrupted
+# clone cannot authorise removing a later operator checkout at the
+# same path: the token proves the directory is the one this script's
+# clone created, not merely that a clone was once staged here. The
 # marker lives in /tmp next to the lock (same path hash), never in
 # the checkout or the repo, so it cannot pollute either; if /tmp
 # loses it, the safe direction is to refuse and let the operator
@@ -392,17 +397,29 @@ check_checkout_not_in_use() {
         fi
     done
     if [ ! -e "$OBS_SOURCE_DIR" ]; then
-        # No checkout yet: there is no state to clean, and no
-        # container can mount a directory that does not exist — a
-        # bind mount either creates its host path or fails to
-        # start, so a running container implies the checkout
-        # exists. The clone below creates it, so there is nothing
-        # to check here. (A checkout that exists as a file, or an
-        # unresolvable directory, still falls through to the strict
-        # resolve below and is refused. A dangling symlink also
-        # takes this branch, but the clone into its path fails
-        # loudly before any state is touched.)
-        return 0
+        # Distinguish a missing destination from an inaccessible
+        # one: [ ! -e ] is true for both, and an inaccessible
+        # checkout (an unreadable ancestor) may exist and hold a
+        # container's mount, so it must not be treated as absent.
+        # Only a path whose parent is searchable is proven missing;
+        # an unsearchable parent refuses.
+        local parent_dir
+        parent_dir="$(dirname "$OBS_SOURCE_DIR")"
+        if [ -e "$parent_dir" ] && [ -x "$parent_dir" ]; then
+            # No checkout yet: there is no state to clean, and no
+            # container can mount a directory that does not exist — a
+            # bind mount either creates its host path or fails to
+            # start, so a running container implies the checkout
+            # exists. The clone below creates it, so there is nothing
+            # to check here. (A checkout that exists as a file, or an
+            # unresolvable directory, still falls through to the strict
+            # resolve below and is refused. A dangling symlink also
+            # takes this branch, but the clone into its path fails
+            # loudly before any state is touched.)
+            return 0
+        fi
+        echo "cannot tell whether OBS_SOURCE_DIR $OBS_SOURCE_DIR exists (its parent $parent_dir is not searchable); refusing to provision a checkout whose state cannot be told" >&2
+        exit 1
     fi
     if ! checkout_resolved="$(resolve_dir_or_fail "$OBS_SOURCE_DIR")"; then
         echo "cannot resolve OBS checkout $OBS_SOURCE_DIR; refusing to clean state in a directory with no proven location" >&2
@@ -948,7 +965,7 @@ collect_remaining() {
 # one of the known state directories refuses the run instead of
 # being removed by pathname.
 remove_stale_anchored() {
-    local state_dir expected_rel verified_dir
+    local state_dir expected_rel verified_dir resolved_state_dir
     local stale_file parent
     local -a basenames
     local found=0
@@ -959,10 +976,22 @@ remove_stale_anchored() {
             "$sphinx_binlog_dir") expected_rel="src/api/tmp/binlog/development" ;;
             *) echo "unknown state directory $state_dir" >&2; exit 1 ;;
         esac
+        # The discovery may yield the resolved spelling (the
+        # unshare discovery resolves symlinks), while the state dir
+        # is spelled unresolved: compare the parent against both,
+        # so a symlinked checkout with unreadable state dirs does
+        # not refuse after removing the readable ones.
+        # resolve_dir_or_fail handles unreadable dirs via unshare;
+        # a failure here just means no resolved spelling to match
+        # (the verification below still refuses before removal).
+        resolved_state_dir="$(resolve_dir_or_fail "$state_dir" 2>/dev/null || true)"
         basenames=()
         for stale_file in "$@"; do
             parent="$(dirname "$stale_file")"
             if [ "$parent" = "$state_dir" ]; then
+                basenames+=("$(basename "$stale_file")")
+                found=$((found + 1))
+            elif [ -n "$resolved_state_dir" ] && [ "$parent" = "$resolved_state_dir" ]; then
                 basenames+=("$(basename "$stale_file")")
                 found=$((found + 1))
             fi
@@ -984,7 +1013,7 @@ remove_stale_anchored() {
 # the remaining arguments (shifted off inside the namespace shell,
 # which is POSIX sh, so no bash ${@:2}).
 remove_stale_anchored_unshare() {
-    local state_dir expected_rel verified_dir
+    local state_dir expected_rel verified_dir resolved_state_dir
     local stale_file parent
     local -a basenames
     local found=0
@@ -995,10 +1024,22 @@ remove_stale_anchored_unshare() {
             "$sphinx_binlog_dir") expected_rel="src/api/tmp/binlog/development" ;;
             *) echo "unknown state directory $state_dir" >&2; exit 1 ;;
         esac
+        # The discovery may yield the resolved spelling (the
+        # unshare discovery resolves symlinks), while the state dir
+        # is spelled unresolved: compare the parent against both,
+        # so a symlinked checkout with unreadable state dirs does
+        # not refuse after removing the readable ones.
+        # resolve_dir_or_fail handles unreadable dirs via unshare;
+        # a failure here just means no resolved spelling to match
+        # (the verification below still refuses before removal).
+        resolved_state_dir="$(resolve_dir_or_fail "$state_dir" 2>/dev/null || true)"
         basenames=()
         for stale_file in "$@"; do
             parent="$(dirname "$stale_file")"
             if [ "$parent" = "$state_dir" ]; then
+                basenames+=("$(basename "$stale_file")")
+                found=$((found + 1))
+            elif [ -n "$resolved_state_dir" ] && [ "$parent" = "$resolved_state_dir" ]; then
                 basenames+=("$(basename "$stale_file")")
                 found=$((found + 1))
             fi
@@ -1053,6 +1094,22 @@ verify_partial_clone_removable() {
     # and clean and still hold work the removal would destroy.
     if [ ! -f "$clone_marker" ]; then
         echo "OBS_SOURCE_DIR $dir has no script-ownership marker; refusing to remove a checkout this script did not stage (only a partial clone left by this script's own clone may be removed)" >&2
+        exit 1
+    fi
+    # The marker must name the directory it staged: the token in
+    # the marker and the token `git clone -c` stored in the
+    # checkout's .git/config must agree. A stale marker from an
+    # interrupted clone at this path does not prove a later
+    # checkout here is script-owned staging — an operator checkout
+    # (shallow, OBS origin, clean, no unpushed commits, no ignored
+    # files, no stash) passes every other gate, so the token is the
+    # only thing distinguishing it. A missing or mismatched token
+    # refuses.
+    local marker_token config_token
+    marker_token="$(cat "$clone_marker" 2>/dev/null || true)"
+    config_token="$(git -C "$dir" config --get geectl.live.clone-token 2>/dev/null || true)"
+    if [ -z "$marker_token" ] || [ -z "$config_token" ] || [ "$marker_token" != "$config_token" ]; then
+        echo "OBS_SOURCE_DIR $dir has no matching script-ownership token (marker and checkout disagree); refusing to remove a checkout this script cannot prove it staged" >&2
         exit 1
     fi
     # Re-read the origin immediately before the removal: it is what
@@ -1144,9 +1201,14 @@ if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
     # Mark this clone as script-owned staging before starting it:
     # if the clone is interrupted, the marker is what lets a later
     # run remove the partial clone instead of refusing it as an
-    # operator checkout. A marker that cannot be written fails the
-    # run — without it a later retry could never clean up.
-    if ! printf '%s\n' "$$" > "$clone_marker"; then
+    # operator checkout. The marker holds a token that `git clone
+    # -c` also stores in the checkout's .git/config, binding the
+    # marker to the directory this clone creates — a stale marker
+    # cannot authorise removing a later operator checkout at the
+    # same path. A marker that cannot be written fails the run —
+    # without it a later retry could never clean up.
+    clone_token="$$-$(date +%s)-$RANDOM"
+    if ! printf '%s\n' "$clone_token" > "$clone_marker"; then
         echo "cannot write clone marker $clone_marker; refusing to clone without script-ownership proof" >&2
         exit 1
     fi
@@ -1173,12 +1235,12 @@ if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
             # 260-character limit, and the server never reads
             # them. Long paths are enabled as well, so a long path
             # anywhere else does not fail the checkout.
-            git -c core.longpaths=true clone --depth 1 --single-branch --no-checkout "$OBS_REPO" "$OBS_SOURCE_DIR"
+            git -c core.longpaths=true clone -c geectl.live.clone-token="$clone_token" --depth 1 --single-branch --no-checkout "$OBS_REPO" "$OBS_SOURCE_DIR"
             git -c core.longpaths=true -C "$OBS_SOURCE_DIR" checkout HEAD -- . \
                 ':!src/api/test' ':!src/backend/t' ':!dist' ':!src/api/spec'
             ;;
         *)
-            git clone --depth 1 --single-branch "$OBS_REPO" "$OBS_SOURCE_DIR"
+            git clone -c geectl.live.clone-token="$clone_token" --depth 1 --single-branch "$OBS_REPO" "$OBS_SOURCE_DIR"
             ;;
     esac
     # The clone produced a checkout (set -e already aborted on a

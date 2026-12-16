@@ -66,6 +66,18 @@ case "${1:-}" in
             echo "stub podman inspect: simulated failure for $req" >&2
             exit 1
         fi
+        # A label-only failure: the mounts inspect for the same
+        # container still succeeds, so only a label-inspect
+        # failure that refuses (rather than treating the container
+        # as unlabeled) is caught.
+        case "$fmt" in
+            *".Config.Labels"*)
+                if [ -f "$SCENARIO_DIR/containers.inspect-fail-label" ] && grep -qx "$req" "$SCENARIO_DIR/containers.inspect-fail-label" 2>/dev/null; then
+                    echo "stub podman inspect: simulated label failure for $req" >&2
+                    exit 1
+                fi
+                ;;
+        esac
         case "$fmt" in
             *".Config.Labels"*)
                 found=0
@@ -261,6 +273,23 @@ scenario_inspect_fail() {
     pass
 }
 
+scenario_label_inspect_fail() {
+    # The label inspect fails but the mounts inspect succeeds: the
+    # container must still refuse, not be treated as unlabeled and
+    # torn down on its binds alone (a bind-less foreign container
+    # in an otherwise-proven project would slip through).
+    setup_scenario label-inspect-fail
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'backend\n' > "$SCENARIO_DIR/containers.inspect-fail-label"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "cannot inspect container backend" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
 # --- runner -----------------------------------------------------------
 for scenario in \
     scenario_full_stack \
@@ -271,6 +300,7 @@ for scenario in \
     scenario_empty \
     scenario_foreign_only \
     scenario_inspect_fail \
+    scenario_label_inspect_fail \
 ; do
     "$scenario" || true
     if [ "$FAILED" -ne 0 ]; then

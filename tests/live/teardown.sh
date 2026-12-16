@@ -101,7 +101,13 @@ fi
 # confirmed.
 acquire_provision_lock
 
-compose_bin="${COMPOSE%% *}"
+# The engine command is $COMPOSE without its trailing "compose"
+# word, so flags on the engine (e.g. --context) are preserved:
+# inspect is an engine command, not a compose subcommand, and must
+# hit the same endpoint ps/down use.
+# shellcheck disable=SC2086
+read -ra compose_words <<<"$COMPOSE"
+engine_cmd=("${compose_words[@]:0:$((${#compose_words[@]} - 1))}")
 project_containers="$($COMPOSE -f "$COMPOSE_FILE" ps -a -q)"
 if [ -z "$project_containers" ]; then
     echo "no containers found for compose project ${COMPOSE_PROJECT_NAME:-<default>}; refusing to run down -v without a project to verify against $OBS_SOURCE_DIR" >&2
@@ -118,7 +124,14 @@ for container_id in $project_containers; do
     # naming another checkout refuses; an absent label (a container
     # started before the label existed, or by hand) is skipped and
     # the /obs binds below decide.
-    label="$("$compose_bin" inspect --format '{{index .Config.Labels "geectl-live.checkout"}}' "$container_id" 2>/dev/null || true)"
+    # A failed label inspect refuses like a failed mounts inspect:
+    # swallowing it would treat the container as unlabeled and let
+    # a bind-less foreign container in an otherwise-proven project
+    # slip through.
+    if ! label="$("${engine_cmd[@]}" inspect --format '{{index .Config.Labels "geectl-live.checkout"}}' "$container_id" 2>/dev/null)"; then
+        echo "cannot inspect container $container_id; refusing to tear down a project that cannot be verified" >&2
+        exit 1
+    fi
     if [ -n "$label" ] && [ "$label" != "<no value>" ]; then
         resolved_label="$(cd -P "$label" 2>/dev/null && pwd -P || printf '%s\n' "$label")"
         if [ "$resolved_label" != "$checkout_resolved" ]; then
@@ -133,7 +146,7 @@ for container_id in $project_containers; do
     # cannot hold NUL bytes) so a failed inspect refuses instead of
     # silently contributing no binds.
     mounts_tmp="$(mktemp)"
-    if ! "$compose_bin" inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/obs")}}{{.Source}}{{printf "\\x00"}}{{end}}{{end}}' "$container_id" >"$mounts_tmp" 2>/dev/null; then
+    if ! "${engine_cmd[@]}" inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/obs")}}{{.Source}}{{printf "\\x00"}}{{end}}{{end}}' "$container_id" >"$mounts_tmp" 2>/dev/null; then
         echo "cannot inspect container $container_id; refusing to tear down a project that cannot be verified" >&2
         rm -f "$mounts_tmp"
         exit 1
