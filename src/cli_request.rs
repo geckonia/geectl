@@ -24,7 +24,7 @@
 //! request that does not exist is `not_found`.
 //!
 //! Credentials resolve once per call (see
-//! `auth::resolve_for_call`), strictly: a missing credential fails
+//! `auth::dispatch_for_call`), strictly: a missing credential fails
 //! closed with `MissingCredentials` (exit 51) before any work, in
 //! dry-run as in live, while a half-configured, conflicting, or
 //! malformed set fails fast with a `ConfigError` in both modes.
@@ -3009,7 +3009,7 @@ pub(crate) fn forward_action_text(action: &ForwardActionResult, dry_run: &DryRun
 /// Build the OBS client from the effective config and the
 /// environment credentials for the configured base URL (resolved
 /// for the URL from its instance alias — see
-/// `auth::resolve_for_call`), wiring the debug sink through. The
+/// `auth::dispatch_for_call`), wiring the debug sink through. The
 /// client borrows the transport, so both live in this scope and
 /// the caller runs inside it.
 ///

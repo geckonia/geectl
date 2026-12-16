@@ -47,7 +47,7 @@
 //! performs them, and the text opens with the coordinate header, then
 //! `dry_run:`, then the result line and the plan.
 
-use crate::auth::{alias_for_url, same_api_url, EnvObsAuth};
+use crate::auth::{alias_for_url, dispatch_for_call, same_api_url, EnvObsAuth};
 use crate::config;
 use crate::debug::{strip_terminal_controls, strip_terminal_controls_marked, Debug};
 use crate::download::{contained_dest, is_safe_download_name};
@@ -675,7 +675,7 @@ fn refuse_existing_download_output(output: &Path) -> Result<(), GeectlError> {
 /// them (the library's `require_build_credentials`); a dry-run
 /// control preview fails closed without them, like a live run.
 /// Credentials resolve once, the same in dry-run and live (see
-/// `auth::resolve_for_call`); the command decides only whether
+/// `auth::dispatch_for_call`); the command decides only whether
 /// the resolved credentials are used. `list-repositories` is an
 /// authenticated read of the project meta, not a public one; every
 /// credential-requiring command except `results --all-instances`
@@ -741,7 +741,7 @@ pub fn run_build(
         );
     }
     // Credentials resolve once, before the command runs (see
-    // `auth::resolve_for_call`): a half-configured, conflicting, or
+    // `auth::dispatch_for_call`): a half-configured, conflicting, or
     // malformed set fails fast here, and a missing credential fails
     // closed before any backend is contacted — in dry-run as in
     // live runs.
@@ -2359,7 +2359,7 @@ fn write_downloaded(output: &PathBuf, bytes: &[u8]) -> Result<(), GeectlError> {
 /// environment.
 /// The configured OBS base URL and the config file's `[instances]`
 /// table, for credential resolution (see
-/// [`auth::resolve_for_call`]). Credentials are NOT resolved here:
+/// [`auth::dispatch_for_call`]). Credentials are NOT resolved here:
 /// they resolve once in `run_build`, the same in dry-run and live.
 pub(crate) fn obs_endpoint(
     instance: Option<&str>,
@@ -2715,12 +2715,14 @@ pub(crate) fn read_results_across_instances(
         // closed either way — and the strict resolve fails with
         // the alias-specific guidance, which the generic read
         // error would not name.
-        let credentials = match instance {
-            Some(alias) if same_api_url(url, base).unwrap_or(false) => {
-                EnvObsAuth::credentials_for_instance(alias, instances)?
-            }
-            _ => EnvObsAuth::credentials_for_url(url, base, instances)?,
-        };
+        // Only the flagged endpoint resolves strictly from the
+        // alias's own variables: the filter keeps the per-endpoint
+        // guard — any other endpoint resolves per URL as before.
+        let credentials = dispatch_for_call(
+            instance.filter(|_| same_api_url(url, base).unwrap_or(false)),
+            |alias| EnvObsAuth::credentials_for_instance(alias, instances),
+            || EnvObsAuth::credentials_for_url(url, base, instances),
+        )?;
         let client =
             ObsClient::with_base_and_credentials(http, url, credentials)?.with_debug(debug.clone());
         client.results(project, query)

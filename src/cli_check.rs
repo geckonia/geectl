@@ -129,7 +129,7 @@ pub enum CheckCommand {
 /// rendering. The group has no mutations, so `live` is ignored:
 /// the reads are the whole command.
 ///
-/// Credentials resolve once (see `auth::resolve_for_call`); the
+/// Credentials resolve once (see `auth::dispatch_for_call`); the
 /// read uses them — listing and downloading built binaries require
 /// build credentials, and the library fails closed without them.
 pub fn run_check(
