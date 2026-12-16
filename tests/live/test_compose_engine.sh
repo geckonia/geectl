@@ -1,0 +1,478 @@
+#!/usr/bin/env bash
+# Stubbed-command tests for the shared compose-engine helper and for
+# the engine selection / recording / verification in the live scripts.
+#
+# What this covers (plusky CR on geectl #1251):
+#   - the engine probe is engine-backed (`compose ls` through the
+#     engine API): a provider that prints its version without
+#     reaching the engine does NOT select that engine;
+#   - a provider binary on PATH (docker-compose / podman-compose)
+#     does NOT select an engine either;
+#   - an explicit COMPOSE wins untouched;
+#   - the podman keep-id override is loaded for every podman
+#     spelling (`podman compose`, `/usr/bin/podman compose`,
+#     `podman-compose`) and never for a Docker override;
+#   - provision records the resolved engine per project, teardown
+#     reuses the record, and both teardown and the fixture refuse
+#     when the stack lives on the other engine instead of acting on
+#     an empty project.
+#
+# Run from anywhere: bash tests/live/test_compose_engine.sh
+# No real podman/docker/curl is invoked: stub engines answer
+# `ls`/`version`/`ps`/`up`/`down`/`exec` from STUB_* env vars, and a
+# stub curl answers the fixture's PUTs and buildinfo/buildconfig
+# reads. The fake OBS checkout is a bare git repo with src/api so
+# provision.sh never clones.
+#
+# The end-to-end scenarios run the real provision.sh / teardown.sh /
+# provision-fixture.sh, so they write the real per-project record
+# files under tests/live/.compose-engine-<project> for the test
+# projects (COMPOSE_PROJECT_NAME is always geectl-live-test-*, never
+# a real stack name); the trap removes them again.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+LIVE_DIR="$REPO_ROOT/tests/live"
+HELPER="$LIVE_DIR/compose-engine.sh"
+PROVISION_SH="$LIVE_DIR/provision.sh"
+TEARDOWN_SH="$LIVE_DIR/teardown.sh"
+FIXTURE_SH="$REPO_ROOT/tests/local_build_e2e/provision-fixture.sh"
+
+TEMP_ROOT="$(mktemp -d)"
+STUBS="$TEMP_ROOT/stubs"
+SCENARIO_DIR="$TEMP_ROOT/scenario"
+mkdir -p "$STUBS" "$SCENARIO_DIR"
+CALL_LOG="$SCENARIO_DIR/call.log"
+: > "$CALL_LOG"
+
+FAILURES=0
+SCENARIOS=0
+
+cleanup() {
+    # Remove the test projects' record files from the real tests/live.
+    rm -f "$LIVE_DIR"/.compose-engine-geectl-live-test-*
+    chmod -R u+w "$TEMP_ROOT" 2>/dev/null || true
+    rm -rf "$TEMP_ROOT"
+}
+trap cleanup EXIT
+
+scenario() {
+    SCENARIOS=$((SCENARIOS + 1))
+    echo "--- scenario: $1"
+}
+
+fail() {
+    FAILURES=$((FAILURES + 1))
+    echo "FAIL: $1" >&2
+}
+
+expect_eq() {
+    local got="$1" want="$2" label="$3"
+    if [ "$got" != "$want" ]; then
+        fail "$label: got '$got', want '$want'"
+    fi
+}
+
+expect_contains() {
+    local haystack="$1" needle="$2" label="$3"
+    case "$haystack" in
+        *"$needle"*) ;;
+        *) fail "$label: '$haystack' does not contain '$needle'" ;;
+    esac
+}
+
+expect_not_contains() {
+    local haystack="$1" needle="$2" label="$3"
+    case "$haystack" in
+        *"$needle"*) fail "$label: '$haystack' contains '$needle'" ;;
+    esac
+}
+
+# Reset every per-scenario knob to a fail-closed default, then the
+# scenario sets the ones it needs. Call at the start of each scenario.
+reset_scenario_env() {
+    unset COMPOSE
+    export STUB_PODMAN_LS=1 STUB_PODMAN_VERSION=1
+    export STUB_DOCKER_LS=1 STUB_DOCKER_VERSION=1
+    export STUB_PODMAN_PS="$SCENARIO_DIR/podman.ps"
+    export STUB_DOCKER_PS="$SCENARIO_DIR/docker.ps"
+    : > "$STUB_PODMAN_PS"; : > "$STUB_DOCKER_PS"
+    : > "$CALL_LOG"
+    rm -f "$SCENARIO_DIR/cookie.count"
+    rm -f "$LIVE_DIR"/.compose-engine-geectl-live-test-*
+    rm -f "$STUBS/docker-compose" "$STUBS/podman-compose"
+    export SCENARIO_DIR CALL_LOG
+}
+
+# --- Stub engines -----------------------------------------------------
+# One stub per engine; behaviour is driven by STUB_* env vars so each
+# scenario can dial the exact failure it wants to prove.
+#   STUB_<ENGINE>_LS / _VERSION: exit code of `compose ls` / `version`
+#   STUB_<ENGINE>_PS: file whose contents `compose ps` prints
+# `compose exec -T <service> <cmd>` answers the commands the live
+# scripts use: `date +%s` returns a fixed epoch, the doddata cookie
+# advances on the second read (so a recheck lands), everything else
+# (mysqladmin ping, ruby probe, tee) exits 0. All other compose
+# subcommands log and exit 0.
+write_stub_engine() {
+    local engine="$1" upper="$2"
+    cat > "$STUBS/$engine" <<EOF
+#!/usr/bin/env bash
+# Stub $engine for test_compose_engine.sh; see the test header.
+set -uo pipefail
+log() { printf '%s compose %s\n' "$engine" "\$*" >> "\${CALL_LOG:-/dev/null}"; }
+case "\${1:-}" in
+    compose)
+        shift
+        log "\$*"
+        while [ "\${1:-}" = "-f" ] && [ \$# -ge 2 ]; do shift 2; done
+        case "\${1:-}" in
+            ls) exit "\${STUB_${upper}_LS:-1}" ;;
+            version)
+                printf 'Docker Compose version 5.8.1\n'
+                exit "\${STUB_${upper}_VERSION:-0}"
+                ;;
+            ps)
+                cat "\${STUB_${upper}_PS:-/dev/null}" 2>/dev/null || true
+                ;;
+            exec)
+                shift
+                args=("\$@")
+                cmd="\${args[*]:2}"
+                case "\$cmd" in
+                    "date +%s") printf '1000\n' ;;
+                    *doddata.cookie*)
+                        count_file="\${SCENARIO_DIR:-/tmp}/cookie.count"
+                        n="\$(cat "\$count_file" 2>/dev/null || echo 0)"
+                        n=\$((n + 1))
+                        printf '%s\n' "\$n" > "\$count_file"
+                        if [ "\$n" -le 1 ]; then printf '1000\n'; else printf '1001\n'; fi
+                        ;;
+                    *) : ;;
+                esac
+                ;;
+            *) : ;;
+        esac
+        ;;
+    *)
+        echo "stub $engine: unexpected arguments: \$*" >&2
+        exit 1
+        ;;
+esac
+EOF
+    chmod +x "$STUBS/$engine"
+}
+write_stub_engine podman PODMAN
+write_stub_engine docker DOCKER
+
+# Stub provider binaries: their mere presence on PATH must not select
+# an engine. Created per scenario by make_provider; absent by default.
+make_provider() {
+    cat > "$STUBS/$1" <<'EOF'
+#!/usr/bin/env bash
+printf 'Docker Compose version 5.8.1\n'
+EOF
+    chmod +x "$STUBS/$1"
+}
+
+# Stub curl: PUTs consume stdin and succeed; a buildinfo read returns
+# a resolved <bdep> body; a buildconfig read succeeds; -w prints 200.
+cat > "$STUBS/curl" <<'EOF'
+#!/usr/bin/env bash
+# Stub curl for test_compose_engine.sh; see the test header.
+set -uo pipefail
+body=""
+outfile=""
+want_code=0
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        -o) outfile="$arg"; prev="" ;;
+        -w) want_code=1; prev="" ;;
+        *) case "$arg" in
+            -o|-w) prev="$arg" ;;
+            *_buildinfo*) body='<buildinfo><bdep name="x"/></buildinfo>' ;;
+        esac ;;
+    esac
+done
+case "$*" in
+    *"@-"*) [ -t 0 ] || cat >/dev/null ;;
+esac
+if [ -n "$outfile" ]; then
+    printf '%s' "$body" > "$outfile"
+fi
+if [ "$want_code" -eq 1 ]; then
+    printf '200'
+fi
+exit 0
+EOF
+chmod +x "$STUBS/curl"
+
+# Stubs first on PATH: every compose/curl call in the scenarios below
+# hits the stubs, never a real engine.
+export PATH="$STUBS:$PATH"
+
+# The helper under test.
+# shellcheck source=compose-engine.sh
+. "$HELPER"
+
+# --- Part A: helper unit tests ----------------------------------------
+
+scenario "A1 podman probe answers, docker answers -> podman"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+expect_eq "$(resolve_compose_command)" "podman compose" "A1 resolve"
+
+scenario "A2 podman version ok but probe fails, docker answers -> docker"
+# The exact case plusky named: a plugin-only provider prints its
+# version without reaching the Podman socket, so `version` must not
+# select podman; the failed `ls` must fall through to docker.
+reset_scenario_env
+export STUB_PODMAN_LS=1 STUB_PODMAN_VERSION=0 STUB_DOCKER_LS=0
+expect_eq "$(resolve_compose_command)" "docker compose" "A2 resolve"
+
+scenario "A3 docker-compose on PATH, podman probe fails -> docker"
+# A provider binary on PATH proves nothing about the engine: with
+# podman's probe failing it must not short-circuit to podman.
+reset_scenario_env
+make_provider docker-compose
+export STUB_PODMAN_LS=1 STUB_DOCKER_LS=0
+expect_eq "$(resolve_compose_command)" "docker compose" "A3 resolve"
+
+scenario "A4 podman-compose on PATH, no engine answers -> docker fallback"
+reset_scenario_env
+make_provider podman-compose
+export STUB_PODMAN_LS=1 STUB_DOCKER_LS=1
+expect_eq "$(resolve_compose_command)" "docker compose" "A4 resolve"
+
+scenario "A5 no engine answers, no provider on PATH -> docker fallback"
+reset_scenario_env
+export STUB_PODMAN_LS=1 STUB_DOCKER_LS=1
+expect_eq "$(resolve_compose_command)" "docker compose" "A5 resolve"
+
+scenario "A6 explicit COMPOSE wins untouched"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+COMPOSE="docker compose"
+expect_eq "$(resolve_compose_command)" "docker compose" "A6a explicit docker"
+COMPOSE="/usr/bin/podman compose"
+expect_eq "$(resolve_compose_command)" "/usr/bin/podman compose" "A6b explicit podman path"
+
+scenario "A7 keep-id decision matches the executable basename"
+# podman spellings get the override; docker spellings do not.
+for cmd in "podman compose" "/usr/bin/podman compose" "podman-compose"; do
+    compose_is_podman "$cmd" || fail "A7 '$cmd' should count as podman"
+done
+for cmd in "docker compose" "/usr/bin/docker compose" "docker-compose"; do
+    if compose_is_podman "$cmd"; then
+        fail "A7 '$cmd' should not count as podman"
+    fi
+done
+expect_eq "$(compose_engine "podman compose")" "podman" "A7a engine podman"
+expect_eq "$(compose_engine "/usr/bin/podman compose")" "podman" "A7b engine podman path"
+expect_eq "$(compose_engine "podman-compose")" "podman" "A7c engine podman-compose"
+expect_eq "$(compose_engine "docker compose")" "docker" "A7d engine docker"
+expect_eq "$(compose_engine "/usr/bin/docker compose")" "docker" "A7e engine docker path"
+expect_eq "$(compose_engine "docker-compose")" "docker" "A7f engine docker-compose"
+
+scenario "A8 record and read back per project"
+reset_scenario_env
+export COMPOSE_PROJECT_NAME=geectl-live-test-a8
+record_compose_engine "$LIVE_DIR" "podman compose"
+expect_eq "$(recorded_compose_engine "$LIVE_DIR")" "podman compose" "A8a read back"
+export COMPOSE_PROJECT_NAME=geectl-live-test-other
+if recorded_compose_engine "$LIVE_DIR" >/dev/null 2>&1; then
+    fail "A8b other project must have no record"
+fi
+export COMPOSE_PROJECT_NAME=geectl-live-test-a8
+record_compose_engine "$LIVE_DIR" "docker compose"
+expect_eq "$(recorded_compose_engine "$LIVE_DIR")" "docker compose" "A8c overwrite"
+: > "$(compose_engine_state_file "$LIVE_DIR")"
+if recorded_compose_engine "$LIVE_DIR" >/dev/null 2>&1; then
+    fail "A8d empty record must not read back"
+fi
+
+scenario "A9 other-engine command"
+expect_eq "$(other_engine_command "podman compose")" "docker compose" "A9a podman->docker"
+expect_eq "$(other_engine_command "docker compose")" "podman compose" "A9b docker->podman"
+expect_eq "$(other_engine_command "/usr/bin/podman compose")" "docker compose" "A9c podman path->docker"
+expect_eq "$(other_engine_command "podman-compose")" "docker compose" "A9d podman-compose->docker"
+
+scenario "A10 project container listing"
+reset_scenario_env
+printf 'abc123\n' > "$STUB_PODMAN_PS"
+expect_eq "$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml")" "abc123" "A10a podman lists"
+expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml")" "" "A10b docker empty"
+printf 'def456\n' > "$STUB_DOCKER_PS"
+expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" backend)" "def456" "A10c docker service"
+expect_eq "$(compose_project_containers "no-such-engine compose" "$LIVE_DIR/docker-compose.yml")" "" "A10d missing engine is empty, not fatal"
+
+scenario "A11 podman override bounds keep-id (gh-1252)"
+# An unbounded keep-id consumes the whole subuid range, so a second
+# --userns=auto stack fails; the bound must exceed the frontend uid
+# 1001 and is pinned here so a later edit cannot silently drop it.
+grep -q 'userns_mode: keep-id:size=1024' "$LIVE_DIR/docker-compose.podman.yml" \
+    || fail "A11 override must carry keep-id:size=1024"
+
+# --- Part B: end-to-end provision / teardown / fixture -------------
+
+make_fake_checkout() {
+    local dir="$1"
+    mkdir -p "$dir/src/api" "$dir/src/backend"
+    git -C "$dir" init -q
+}
+
+# A stub podman reachable by an absolute path, so the
+# COMPOSE="/usr/bin/podman compose" spelling can be exercised
+# end-to-end without touching the real /usr/bin/podman.
+mkdir -p "$TEMP_ROOT/usrbin"
+cp "$STUBS/podman" "$TEMP_ROOT/usrbin/podman"
+chmod +x "$TEMP_ROOT/usrbin/podman"
+
+run_provision() {
+    # $1 = project name; env COMPOSE (optional) and STUB_* already set.
+    env OBS_SOURCE_DIR="$SCENARIO_DIR/checkout" \
+        COMPOSE_PROJECT_NAME="$1" \
+        ${COMPOSE+COMPOSE="$COMPOSE"} \
+        bash "$PROVISION_SH" >"$SCENARIO_DIR/prov.out" 2>"$SCENARIO_DIR/prov.err"
+}
+
+provision_record() {
+    # $1 = project name; reads the record the provision just wrote.
+    COMPOSE_PROJECT_NAME="$1" recorded_compose_engine "$LIVE_DIR" 2>/dev/null || echo ""
+}
+
+scenario "B1 provision under podman records podman, loads keep-id"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+make_fake_checkout "$SCENARIO_DIR/checkout"
+run_provision geectl-live-test-b1
+prov_status=$?
+if [ "$prov_status" -ne 0 ]; then
+    fail "B1 provision exited $prov_status: $(cat "$SCENARIO_DIR/prov.err")"
+fi
+expect_eq "$(provision_record geectl-live-test-b1)" "podman compose" "B1 record"
+expect_contains "$(cat "$CALL_LOG")" "docker-compose.podman.yml" "B1 keep-id override loaded"
+
+scenario "B2 explicit docker override records docker, never loads keep-id"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+export COMPOSE="docker compose"
+make_fake_checkout "$SCENARIO_DIR/checkout"
+run_provision geectl-live-test-b2
+prov_status=$?
+if [ "$prov_status" -ne 0 ]; then
+    fail "B2 provision exited $prov_status: $(cat "$SCENARIO_DIR/prov.err")"
+fi
+expect_eq "$(provision_record geectl-live-test-b2)" "docker compose" "B2 record"
+expect_not_contains "$(cat "$CALL_LOG")" "docker-compose.podman.yml" "B2 keep-id override must not load"
+
+scenario "B3 /usr/bin/podman compose records the path, loads keep-id"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+export COMPOSE="$TEMP_ROOT/usrbin/podman compose"
+make_fake_checkout "$SCENARIO_DIR/checkout"
+run_provision geectl-live-test-b3
+prov_status=$?
+if [ "$prov_status" -ne 0 ]; then
+    fail "B3 provision exited $prov_status: $(cat "$SCENARIO_DIR/prov.err")"
+fi
+expect_eq "$(provision_record geectl-live-test-b3)" "$TEMP_ROOT/usrbin/podman compose" "B3 record"
+expect_contains "$(cat "$CALL_LOG")" "docker-compose.podman.yml" "B3 keep-id override loaded"
+
+scenario "B4 podman version ok but probe fails -> docker provision"
+reset_scenario_env
+export STUB_PODMAN_LS=1 STUB_PODMAN_VERSION=0 STUB_DOCKER_LS=0
+make_fake_checkout "$SCENARIO_DIR/checkout"
+run_provision geectl-live-test-b4
+prov_status=$?
+if [ "$prov_status" -ne 0 ]; then
+    fail "B4 provision exited $prov_status: $(cat "$SCENARIO_DIR/prov.err")"
+fi
+expect_eq "$(provision_record geectl-live-test-b4)" "docker compose" "B4 record"
+expect_not_contains "$(cat "$CALL_LOG")" "docker-compose.podman.yml" "B4 keep-id override must not load"
+
+run_teardown() {
+    # $1 = project name; env COMPOSE (optional) and STUB_* already set.
+    env OBS_SOURCE_DIR="$SCENARIO_DIR/checkout" \
+        COMPOSE_PROJECT_NAME="$1" \
+        ${COMPOSE+COMPOSE="$COMPOSE"} \
+        bash "$TEARDOWN_SH" >"$SCENARIO_DIR/down.out" 2>"$SCENARIO_DIR/down.err"
+}
+
+scenario "B5 teardown reuses the recorded engine"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+printf 'abc123\n' > "$STUB_PODMAN_PS"
+printf 'podman compose\n' > "$LIVE_DIR/.compose-engine-geectl-live-test-b5"
+run_teardown geectl-live-test-b5
+down_status=$?
+if [ "$down_status" -ne 0 ]; then
+    fail "B5 teardown exited $down_status: $(cat "$SCENARIO_DIR/down.err")"
+fi
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml down -v" "B5 down ran on podman"
+expect_contains "$(cat "$SCENARIO_DIR/down.out")" "recorded at provision" "B5 recorded engine announced"
+
+scenario "B6 teardown refuses when the other engine holds the project"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+printf 'def456\n' > "$STUB_DOCKER_PS"
+run_teardown geectl-live-test-b6
+down_status=$?
+if [ "$down_status" -eq 0 ]; then
+    fail "B6 teardown must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "docker compose" "B6 refusal names docker"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B6 down must not run"
+
+scenario "B7 teardown with no containers anywhere is idempotent"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+run_teardown geectl-live-test-b7
+down_status=$?
+if [ "$down_status" -ne 0 ]; then
+    fail "B7 teardown exited $down_status: $(cat "$SCENARIO_DIR/down.err")"
+fi
+expect_contains "$(cat "$CALL_LOG")" "down -v" "B7 down ran"
+
+run_fixture() {
+    # $1 = project name; env COMPOSE (optional) and STUB_* already set.
+    env GEECTL_LIVE_URL=http://127.0.0.1:3000 \
+        COMPOSE_PROJECT_NAME="$1" \
+        ${COMPOSE+COMPOSE="$COMPOSE"} \
+        bash "$FIXTURE_SH" >"$SCENARIO_DIR/fix.out" 2>"$SCENARIO_DIR/fix.err"
+}
+
+scenario "B8 fixture reuses the recorded engine and completes"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+printf 'abc123\n' > "$STUB_PODMAN_PS"
+printf 'podman compose\n' > "$LIVE_DIR/.compose-engine-geectl-live-test-b8"
+run_fixture geectl-live-test-b8
+fix_status=$?
+if [ "$fix_status" -ne 0 ]; then
+    fail "B8 fixture exited $fix_status: $(cat "$SCENARIO_DIR/fix.err")"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/fix.out")" "is ready" "B8 fixture ready"
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml exec -T backend date" "B8 exec went through podman"
+
+scenario "B9 fixture refuses when the backend lives on the other engine"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0
+printf 'def456\n' > "$STUB_DOCKER_PS"
+run_fixture geectl-live-test-b9
+fix_status=$?
+if [ "$fix_status" -eq 0 ]; then
+    fail "B9 fixture must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/fix.err")" "docker compose" "B9 refusal names docker"
+expect_not_contains "$(cat "$CALL_LOG")" "exec -T backend date" "B9 no exec before the refusal"
+
+# --- Summary ----------------------------------------------------------
+echo "---"
+echo "$SCENARIOS scenarios, $FAILURES failures"
+if [ "$FAILURES" -ne 0 ]; then
+    exit 1
+fi
+echo "test_compose_engine: ok"

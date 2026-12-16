@@ -10,6 +10,10 @@
 # repository, never part of geectl.
 tests/live/obs/
 tests/live/obs-*/
+# The compose engine recorded per provisioned live project
+# (tests/live/.compose-engine-<project>, written by
+# tests/live/provision.sh). Throwaway, never part of geectl.
+tests/live/.compose-engine-*
 # The download-on-demand cache provisioned by
 # tests/live/provision.sh (default DOD_CACHE_DIR).
 # Throwaway, never part of geectl.

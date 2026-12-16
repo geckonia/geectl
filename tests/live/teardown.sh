@@ -30,29 +30,27 @@ case "$OBS_SOURCE_DIR" in
     /*|[A-Za-z]:[\/]*) ;;
     *) OBS_SOURCE_DIR="$PWD/$OBS_SOURCE_DIR" ;;
 esac
-# Compose command resolution (same as provision.sh): an explicit
-# COMPOSE wins; otherwise prefer `podman compose` when podman is
-# present, else fall back to `docker compose`. `podman compose`
-# itself needs a provider to parse the file, and the provider is
-# not always on PATH: on a rootless podman host it may live only at
-# the plugin path (/usr/lib/docker/cli-plugins/docker-compose),
-# which `command -v` never sees. Probe `podman compose` itself
-# instead of only looking for the provider binary — the probe
-# succeeds exactly when the command works. Without a working
-# provider, fall back to `docker compose` and let the invocation
-# fail loudly if that is absent too. CI pins `docker compose` in
-# live.yml, so it never depends on the runner image's toolset.
+# Compose command resolution (see tests/live/compose-engine.sh):
+# an explicit COMPOSE wins; otherwise reuse the engine provision
+# recorded for this project, so teardown runs against the engine
+# that provisioned the stack; only with no record does the probe
+# run (engine-backed, preferring podman when it answers). CI pins
+# `docker compose` in live.yml, so it never depends on the runner
+# image's toolset. A stack provisioned under a different engine
+# (e.g. Docker, before the record existed) is pinned explicitly:
+# COMPOSE="docker compose" bash tests/live/teardown.sh.
 # No podman override file is loaded here: `down` creates no
 # containers, so the `userns_mode` in docker-compose.podman.yml
 # plays no role in teardown.
+# shellcheck source=compose-engine.sh
+. "$SCRIPT_DIR/compose-engine.sh"
 if [ -z "${COMPOSE:-}" ]; then
-    COMPOSE="docker compose"
-    if command -v podman >/dev/null 2>&1; then
-        if command -v docker-compose >/dev/null 2>&1 \
-            || command -v podman-compose >/dev/null 2>&1 \
-            || podman compose version >/dev/null 2>&1; then
-            COMPOSE="podman compose"
-        fi
+    recorded="$(recorded_compose_engine "$SCRIPT_DIR" || true)"
+    if [ -n "$recorded" ]; then
+        COMPOSE="$recorded"
+        echo "Compose command (recorded at provision): $COMPOSE"
+    else
+        COMPOSE="$(resolve_compose_command)"
     fi
 fi
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
@@ -64,6 +62,21 @@ export OBS_SOURCE_DIR
 if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
     export COMPOSE_PROJECT_NAME
     echo "Compose project: $COMPOSE_PROJECT_NAME"
+fi
+
+# Verify the target before acting: `down -v` on an engine with no
+# such project succeeds vacuously, so a stack provisioned under the
+# other engine would be left running while teardown reports
+# success. If this engine holds no containers for the project but
+# the other engine does, refuse and say how to pin the right one.
+# (No containers on either engine is fine: teardown is idempotent
+# and `down -v` still removes the project's volumes.)
+if [ -z "$(compose_project_containers "$COMPOSE" "$COMPOSE_FILE")" ]; then
+    other="$(other_engine_command "$COMPOSE")"
+    if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
+        echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other but none on $COMPOSE; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
+        exit 1
+    fi
 fi
 
 $COMPOSE -f "$COMPOSE_FILE" down -v

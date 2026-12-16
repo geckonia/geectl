@@ -31,8 +31,9 @@
 #   OBS_SOURCE_DIR=/path/to/open-build-service bash tests/live/provision.sh
 #   (defaults to <repo>/tests/live/obs; cloned if missing)
 #   COMPOSE="podman compose" bash tests/live/provision.sh
-#   (overrides the default: `podman compose` when podman can run
-#   it, else `docker compose`)
+#   (overrides the default: `podman compose` when podman answers
+#   through its own compose provider, else `docker compose`;
+#   see tests/live/compose-engine.sh)
 #   LIVE_CACHE=1 bash tests/live/provision.sh
 #   (loads docker-compose.cache.yml, the CI-only BuildKit cache for
 #   the frontend image build; local runs leave it unset)
@@ -63,28 +64,26 @@ case "$OBS_SOURCE_DIR" in
     *) OBS_SOURCE_DIR="$PWD/$OBS_SOURCE_DIR" ;;
 esac
 OBS_REPO="https://github.com/openSUSE/open-build-service.git"
-# Compose command resolution: an explicit COMPOSE wins; otherwise
-# prefer `podman compose` when podman is present, else fall back to
-# `docker compose`. `podman compose` itself needs a provider to parse
-# the file, and the provider is not always on PATH: on a rootless
-# podman host it may live only at the plugin path
-# (/usr/lib/docker/cli-plugins/docker-compose), which `command -v`
-# never sees. Probe `podman compose` itself instead of only looking
-# for the provider binary — the probe succeeds exactly when the
-# command works. Without a working provider, fall back to
-# `docker compose` and let the check below fail loudly if that is
-# absent too. CI pins `docker compose` in live.yml, so it never
-# depends on the runner image's toolset.
+# Compose command resolution (see tests/live/compose-engine.sh):
+# an explicit COMPOSE wins; otherwise the probe is engine-backed
+# (`compose ls` lists projects through the engine API), preferring
+# podman when it answers, else docker. `compose version` only
+# prints the provider version and a provider binary on PATH proves
+# nothing about the engine, so neither selects an engine. CI pins
+# `docker compose` in live.yml, so it never depends on the runner
+# image's toolset.
+# shellcheck source=compose-engine.sh
+. "$SCRIPT_DIR/compose-engine.sh"
 if [ -z "${COMPOSE:-}" ]; then
-    COMPOSE="docker compose"
-    if command -v podman >/dev/null 2>&1; then
-        if command -v docker-compose >/dev/null 2>&1 \
-            || command -v podman-compose >/dev/null 2>&1 \
-            || podman compose version >/dev/null 2>&1; then
-            COMPOSE="podman compose"
-        fi
-    fi
+    COMPOSE="$(resolve_compose_command)"
 fi
+# Record the engine this provision resolved, so teardown.sh and
+# provision-fixture.sh reuse it instead of re-selecting one: a
+# stack provisioned under Docker must not be torn down by a Podman
+# `down -v` that succeeds on an empty project, and the fixture
+# must exec into the backend that serves the API it curls.
+# Best-effort: a failed write warns and provisioning continues.
+record_compose_engine "$SCRIPT_DIR" "$COMPOSE"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
 # CI-only frontend build cache (see docker-compose.cache.yml): when
 # LIVE_CACHE is set, the cache override file is added to every
@@ -96,10 +95,12 @@ COMPOSE_FILES=(-f "$COMPOSE_FILE")
 # Podman-only user mapping (see docker-compose.podman.yml): under
 # rootless podman the frontend runs with `userns_mode: keep-id`,
 # so it writes the bind-mounted OBS checkout as the checkout's
-# owner. Only when the compose command is podman: docker rejects
-# `keep-id`, and CI pins `docker compose`, so the docker path never
-# loads this file.
-if [ "${COMPOSE%% *}" = "podman" ]; then
+# owner. Only when the compose command runs on podman: docker
+# rejects `keep-id`, and CI pins `docker compose`, so the docker
+# path never loads this file. The check matches the executable
+# basename, so `/usr/bin/podman compose` and the standalone
+# `podman-compose` count as podman too.
+if compose_is_podman "$COMPOSE"; then
     COMPOSE_FILES+=(-f "$SCRIPT_DIR/docker-compose.podman.yml")
 fi
 if [ -n "${LIVE_CACHE:-}" ]; then

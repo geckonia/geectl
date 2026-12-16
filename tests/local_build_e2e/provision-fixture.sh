@@ -60,25 +60,22 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # The download-on-demand daemon retries a failed repository fetch
 # after 600s, so the poll outlasts one failed fetch plus its retry.
 POLL_TIMEOUT_SECONDS="${FIXTURE_POLL_TIMEOUT_SECONDS:-900}"
-# Compose command resolution: an explicit COMPOSE wins; otherwise
-# prefer `podman compose` when podman is present, else fall back to
-# `docker compose`. `podman compose` itself needs a provider to parse
-# the file, and the provider is not always on PATH: on a rootless
-# podman host it may live only at the plugin path
-# (/usr/lib/docker/cli-plugins/docker-compose), which `command -v`
-# never sees. Probe `podman compose` itself instead of only looking
-# for the provider binary — the probe succeeds exactly when the
-# command works. CI pins `docker compose` in local-build-e2e.yml, so
-# it never depends on the runner image's toolset. This mirrors
-# tests/live/provision.sh, so the two scripts pick the same engine.
+# Compose command resolution (see tests/live/compose-engine.sh):
+# an explicit COMPOSE wins; otherwise reuse the engine provision
+# recorded for this project, so the fixture execs into the backend
+# that serves the API it curls; only with no record does the probe
+# run (engine-backed, preferring podman when it answers). CI pins
+# `docker compose` in local-build-e2e.yml, so it never depends on
+# the runner image's toolset. This mirrors tests/live/provision.sh,
+# so the two scripts pick the same engine.
+# shellcheck source=../live/compose-engine.sh
+. "$REPO_ROOT/tests/live/compose-engine.sh"
 if [ -z "${COMPOSE:-}" ]; then
-    COMPOSE="docker compose"
-    if command -v podman >/dev/null 2>&1; then
-        if command -v docker-compose >/dev/null 2>&1 \
-            || command -v podman-compose >/dev/null 2>&1 \
-            || podman compose version >/dev/null 2>&1; then
-            COMPOSE="podman compose"
-        fi
+    recorded="$(recorded_compose_engine "$REPO_ROOT/tests/live" || true)"
+    if [ -n "$recorded" ]; then
+        COMPOSE="$recorded"
+    else
+        COMPOSE="$(resolve_compose_command)"
     fi
 fi
 
@@ -99,6 +96,24 @@ dod_cookie="/srv/obs/build/$PROJECT/$REPO/$ARCH/:full/doddata.cookie"
 # exists is captured alongside it: a recheck proves itself by
 # advancing that value, which also covers a recheck landing in
 # the same second as the marker.
+# Verify the target before acting: the fixture curls the API at
+# $BASE_URL but execs into the backend through $COMPOSE, so the
+# backend container must be the one serving that API. If it is not
+# on this engine, check the other one: a backend there means the
+# stack was provisioned under a different engine, and writing
+# recheck markers into it while curling this API would corrupt the
+# wrong stack's state. Refuse loudly either way instead of timing
+# out on a marker that never lands.
+if [ -z "$(compose_project_containers "$COMPOSE" "$compose_file" backend)" ]; then
+    other="$(other_engine_command "$COMPOSE")"
+    if [ -n "$(compose_project_containers "$other" "$compose_file" backend)" ]; then
+        echo "backend container for project ${COMPOSE_PROJECT_NAME:-live} runs on $other, not on $COMPOSE; the stack was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\")" >&2
+        exit 1
+    fi
+    echo "backend container for project ${COMPOSE_PROJECT_NAME:-live} is not running on $COMPOSE; provision the stack first" >&2
+    exit 1
+fi
+
 created_at="$($COMPOSE -f "$compose_file" exec -T backend date +%s)"
 cookie_before="$($COMPOSE -f "$compose_file" exec -T backend cat "$dod_cookie" 2>/dev/null | awk '{print $1}' || true)"
 
