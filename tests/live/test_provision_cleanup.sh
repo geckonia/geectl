@@ -183,6 +183,26 @@ make_stale_state() {
     printf 'x' > "$CHECKOUT/src/api/tmp/binlog/development/binlog.001"
 }
 
+# Flushed RT disk chunks, exactly as Sphinx 2.2.11 in the frontend
+# image writes them after a RAM chunk overflows rt_mem_limit:
+# <index>.<chunk-id> with one file per chunk extension. Chunk 3 on
+# project_core pins that the id is not always 0; notes.spa pins that
+# a non-chunk file with a chunk extension is left alone.
+make_chunk_files() {
+    for ext in spa spd spe sph spi spk spm spp sps; do
+        printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/package_core.0.$ext"
+        printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/project_core.3.$ext"
+    done
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.spa"
+}
+
+chunk_files() {
+    for ext in spa spd spe sph spi spk spm spp sps; do
+        printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/package_core.0.$ext"
+        printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/project_core.3.$ext"
+    done
+}
+
 # Files the cleanup must never touch.
 make_unrelated_files() {
     printf '99999\n' > "$CHECKOUT/src/api/log/production.sphinx.pid"
@@ -328,6 +348,22 @@ scenario_reused_clean() {
     pass
 }
 
+scenario_flushed_chunks() {
+    setup_scenario flushed-chunks
+    make_stale_state
+    make_unrelated_files
+    make_chunk_files
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    expect_all_gone "$(chunk_files)" || return
+    expect_all_present "$(unrelated_files)" || return
+    expect_present "$CHECKOUT/src/api/db/sphinx/development/notes.spa" || return
+    expect_log_contains "up -d backend frontend" || return
+    expect_out_contains "Removing stale sphinx daemon state" || return
+    pass
+}
+
 scenario_active_same_project() {
     setup_scenario active-same-project
     make_stale_state
@@ -358,12 +394,15 @@ scenario_unreadable_retry() {
     setup_scenario unreadable-retry
     make_stale_state
     make_unrelated_files
+    make_chunk_files
     chmod 000 "$CHECKOUT/src/api/log" "$CHECKOUT/src/api/db/sphinx/development"
     run_provision
     expect_rc 0 || return
     reopen_checkout
     expect_all_gone "$(stale_files)" || return
+    expect_all_gone "$(chunk_files)" || return
     expect_all_present "$(unrelated_files)" || return
+    expect_present "$CHECKOUT/src/api/db/sphinx/development/notes.spa" || return
     expect_log_contains "podman unshare find" || return
     expect_log_contains "podman unshare rm" || return
     pass
@@ -498,6 +537,7 @@ scenario_dangling_log_dir() {
 }
 
 scenario_reused_clean
+scenario_flushed_chunks
 scenario_active_same_project
 scenario_active_other_project
 scenario_unreadable_retry
