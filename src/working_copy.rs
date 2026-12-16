@@ -10412,6 +10412,12 @@ fn record_update_plan(
             };
             refuse_on_rebase(wc)?;
             refuse_unmerged(wc, "resolve them before updating")?;
+            // A recorded pull request names the plan's target, and
+            // the plan names it without reading Gitea: the caller
+            // preflights the reader's token before planning, so the
+            // plan never promises a rebase the live run would
+            // refuse — and a caller with an independently
+            // authenticated reader plans without one.
             // A recorded pull request names the plan's target
             // without a network read: the base of the pull request
             // this checkout filed, if it is still open.
@@ -11126,6 +11132,47 @@ enum GitUpdateTarget {
     Upstream,
 }
 
+/// Preflight the token a pull-request reader authenticates with:
+/// a recorded Gitea pull request with no `--rev` pin takes the PR
+/// path, and reading it live needs a Gitea API token — the SSH key
+/// authenticates the git transport only, never the API. A presence
+/// read only, never a Gitea call. Callers whose reader is built
+/// from this credential run this before planning or clearing
+/// pending state, so a token-less refusal leaves both exactly as
+/// they were; callers with an independently authenticated reader
+/// skip it and let the reader decide. A checkout with no recorded
+/// pull request, or an explicit `--rev` pin, takes no PR path and
+/// needs no token: key-only updates without a PR keep working.
+/// A non-Gitea record is the reading path's inconsistency error,
+/// not a missing token: leave it to that path.
+pub fn require_pr_token(
+    wc: &WorkingCopy,
+    pin: Option<&str>,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+) -> Result<(), GeectlError> {
+    if pin.is_some() {
+        return Ok(());
+    }
+    let Some(reference) = submitted_pull_request(&wc.root)? else {
+        return Ok(());
+    };
+    let PullRequestRef::Gitea { .. } = reference else {
+        return Ok(());
+    };
+    if gitea_auth.and_then(|auth| auth.token).is_some() {
+        return Ok(());
+    }
+    // The message matches the CLI's `update_needs_gitea_credentials`:
+    // the library must not name the CLI layer (see the
+    // `library_modules_do_not_import_cli_outside_tests` scan).
+    Err(GeectlError::new(
+        ErrorKind::MissingCredentials,
+        format!(
+            "updating a checkout backed by {reference} needs Gitea credentials (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
+        ),
+    ))
+}
+
 /// Resolve the update target from the record, before any fetch:
 /// the base of the pull request this checkout filed (a Gitea
 /// read, no fetch), the revision the package's scmsync pins
@@ -11251,6 +11298,12 @@ fn update_git(
     // unresolved conflicts is stale: the rebase it waited out was
     // finished or abandoned outside geectl, and a fresh update
     // re-resolves the target from the record anyway.
+    // A recorded pull request names the update target, and the
+    // reader below resolves it. The caller preflights the
+    // reader's token before this runs, so a token-less refusal
+    // never reaches the clear: the pending records — and the
+    // refs — stay exactly as they were. A caller with an
+    // independently authenticated reader reaches the read.
     clear_pending_base_rev(&wc.root)?;
     clear_pending_scmsync_url(&wc.root)?;
     let mut header = String::new();
@@ -21921,6 +21974,17 @@ mod tests {
             token: Some("token"),
             url: "https://src.opensuse.org",
             ssh_key: None,
+        }
+    }
+
+    /// The Gitea auth for tests: an SSH key but no token, the
+    /// #1242 scenario — the key authenticates the git transport
+    /// only, never the Gitea API.
+    fn key_only_auth() -> GiteaAuth<'static> {
+        GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(std::path::Path::new("/home/user/.ssh/id_example")),
         }
     }
 
@@ -36630,6 +36694,45 @@ mod tests {
     }
 
     #[test]
+    fn require_pr_token_refuses_a_recorded_pr_without_a_token() {
+        // #1242, preflighted for the CLI reader: with a key but no
+        // token, and a recorded Gitea PR, the preflight refuses
+        // like the live update would — without contacting Gitea:
+        // no pull-request stub is registered, and the recorded HTTP
+        // calls stay empty. It runs before the plan names the PR
+        // base and before live clears pending state; the library
+        // update itself takes no such gate, so a caller with an
+        // independently authenticated reader plans and updates
+        // without one.
+        let dir = TempDirGuard::new("git-pr-token-preflight");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let auth = key_only_auth();
+        let calls_before = http.get_calls().len();
+        let err = require_pr_token(&wc, None, Some(&auth)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(err.to_string().contains("gitea:alice/foo#7"), "err: {err}");
+        // No credential at all refuses the same way, still without
+        // contacting Gitea.
+        let err = require_pr_token(&wc, None, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(err.to_string().contains("gitea:alice/foo#7"), "err: {err}");
+        // An explicit `--rev` takes no PR path: the plan names the
+        // SHA even with no token.
+        require_pr_token(&wc, Some(first_head.as_str()), Some(&auth)).unwrap();
+        assert_eq!(
+            http.get_calls().len(),
+            calls_before,
+            "no request reached Gitea"
+        );
+        let _ = origin;
+    }
+
+    #[test]
     fn update_git_pr_base_fetch_needs_a_token_not_just_a_key() {
         // Carried OCR low (a27deef verdict L1): the pull-request
         // base fetch is always an HTTPS fetch under the configured
@@ -36696,6 +36799,198 @@ mod tests {
             err.context.contains("needs a Gitea token"),
             "{}",
             err.context
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn require_pr_token_passes_without_a_recorded_pr() {
+        // No recorded pull request takes no PR path and needs no
+        // token, with or without one configured.
+        let dir = TempDirGuard::new("git-pr-token-preflight-no-pr");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        require_pr_token(&wc, None, Some(&key_only_auth())).unwrap();
+        require_pr_token(&wc, None, None).unwrap();
+        let _ = origin;
+    }
+
+    #[test]
+    fn pr_token_preflight_keeps_pending_state() {
+        // #1242: the preflight runs before live `update_git`
+        // clears pending state, so a token-less refusal leaves
+        // the pending records — and the refs — exactly as they
+        // were.
+        let dir = TempDirGuard::new("git-pr-token-preflight-keeps-pending");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        // The remote moves after the checkout, so a fetch would
+        // move the tracking ref.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let auth = key_only_auth();
+        let err = require_pr_token(&wc, None, Some(&auth)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(err.to_string().contains("gitea:alice/foo#7"), "err: {err}");
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap().as_deref(),
+            Some(parked_base)
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap().as_deref(),
+            Some(parked_url)
+        );
+        let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_after, first_head, "origin was never fetched");
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_separate_reader_merged_pr_falls_back_to_upstream() {
+        // A caller with an SSH origin, an SSH key, and an
+        // independently authenticated pull-request reader is not
+        // gated on the reader's credential: a reader reporting the
+        // recorded PR merged clears the record and the update falls
+        // back to the upstream, like before the token preflight.
+        let dir = TempDirGuard::new("git-update-separate-reader-merged-pr");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = key_only_auth();
+        let merged = |_: &PullRequestRef| {
+            Ok(PullRequestTarget {
+                status: PullRequestStatus::Merged,
+                target: Default::default(),
+            })
+        };
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &merged,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git().unwrap(), new_head);
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: remote\n");
+        assert_eq!(submitted_pull_request(&wc.root).unwrap(), None);
+        let _ = origin;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn update_git_key_only_ssh_origin_still_updates() {
+        // #1242 preserves key-only updates without a PR — and the
+        // key must actually carry the fetch: the origin is SSH on
+        // the Gitea host, so the key is scoped to it, and the
+        // transport is a stub `ssh` on PATH that runs
+        // `git-upload-pack` against the origin directory. The stub
+        // records its argv, so the test pins the key riding along;
+        // anything but the test's remote command delegates to the
+        // real ssh, so other tests sharing the process see no
+        // difference.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("git-update-key-only-ssh-origin");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        // The live origin is SSH on the Gitea host: the key is
+        // scoped to it. The recorded scmsync URL stays HTTP — the
+        // key decision judges the live remote, not the record.
+        let ssh_url = format!("ssh://git@src.opensuse.org{}", origin.path.display());
+        git_ok(&wc.root, &["remote", "set-url", "origin", &ssh_url]);
+        let real_ssh = std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths).find_map(|d| {
+                    let p = d.join("ssh");
+                    if p.is_file() {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .expect("ssh must be on PATH for the stub to delegate");
+        let bin = dir.path.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let record = dir.path.join("ssh-argv.log");
+        let origin_path = origin.path.display().to_string();
+        let stub = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{record}'\nhost=\"\"\ncmd=\"\"\nskip_next=0\nfor arg in \"$@\"; do\n  if [ \"$skip_next\" = 1 ]; then skip_next=0; continue; fi\n  case \"$arg\" in\n    -o) skip_next=1 ;;\n    -*) ;;\n    *) if [ -z \"$host\" ]; then host=\"$arg\"; else cmd=\"$arg\"; fi ;;\n  esac\ndone\ncase \"$cmd\" in\n  *'{origin_path}'*) eval \"$cmd\" ;;\n  *) exec '{real_ssh}' \"$host\" \"$cmd\" ;;\nesac\n",
+            record = record.display(),
+            origin_path = origin_path,
+            real_ssh = real_ssh.display(),
+        );
+        let stub_path = bin.join("ssh");
+        std::fs::write(&stub_path, stub).unwrap();
+        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", bin.display(), old_path.to_string_lossy());
+        let _restore_path = RestoreVar::set("PATH", &new_path);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = key_only_auth();
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git().unwrap(), new_head);
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: remote\n");
+        let argv = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            argv.contains("IdentityFile=/home/user/.ssh/id_example"),
+            "the fetch must ride with the key; argv: {argv}"
+        );
+        assert!(
+            argv.contains("IdentitiesOnly=yes"),
+            "the key must be the only identity; argv: {argv}"
         );
         let _ = origin;
     }

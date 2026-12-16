@@ -1036,6 +1036,16 @@ pub fn update(
         RevisionSpec::parse(rev)?;
     }
     let auth = gitea_auth_ref(&gate.auth);
+    // A recorded pull request names the update target, and the
+    // reader below reads it with the gate-resolved token — the SSH
+    // key authenticates the git transport only, never the API.
+    // Prove the token before the plan names the PR base or live
+    // clears pending state, so a token-less refusal leaves both
+    // exactly as they were. A caller with an independently
+    // authenticated reader preflights its own credential instead.
+    if matches!(gate.wc.backend, Backend::Git) {
+        working_copy::require_pr_token(&gate.wc, rev, auth.as_ref())?;
+    }
     // The pull-request target read for the update: built from the
     // gate-resolved Gitea credentials, and read only when the
     // checkout backs a recorded pull request — a checkout without
