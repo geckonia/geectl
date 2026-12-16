@@ -10764,7 +10764,15 @@ pub(crate) fn update_checked(
         "update working copy {}/{}",
         wc.project, wc.package
     )) {
-        record_update_plan(wc, client, instance_base, rev, dry_run, checked_submitted)?;
+        record_update_plan(
+            wc,
+            client,
+            instance_base,
+            rev,
+            gitea_auth,
+            dry_run,
+            checked_submitted,
+        )?;
         return Ok(None);
     }
     match wc.backend {
@@ -10854,6 +10862,7 @@ fn record_update_plan(
     client: Option<&ObsClient>,
     instance_base: &str,
     rev: Option<&str>,
+    gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
     checked_submitted: Option<Option<SubmittedRecord>>,
 ) -> Result<(), GeectlError> {
@@ -11868,6 +11877,16 @@ fn update_git(
     if scmsync_pinned_sha(wc).is_some() {
         require_matched_obs_client(client, instance_base)?;
     }
+    // The origin fetch below needs the transport credential, like
+    // the commit and push fetches: prove it before the pending
+    // state is cleared or origin is fetched, so a refused update
+    // leaves both intact.
+    let auth = require_gitea_auth_for_origin(
+        gitea_auth,
+        || live_origin_url(wc, OriginUrlKind::Fetch),
+        "update",
+        "the fetch authenticates",
+    )?;
     // A pending base or pin with no rebase in progress and no
     // unresolved conflicts is stale: the rebase it waited out was
     // finished or abandoned outside geectl, and a fresh update
@@ -11882,10 +11901,7 @@ fn update_git(
     clear_pending_scmsync_url(&wc.root)?;
     let mut header = String::new();
     let mut key = String::new();
-    let env: Vec<(&str, &str)> = match gitea_auth {
-        Some(auth) => token_env(auth, &mut header, &mut key),
-        None => Vec::new(),
-    };
+    let env: Vec<(&str, &str)> = token_env(auth, &mut header, &mut key);
     // The SSH key is scoped to the live `origin` remote, like the
     // commit and submit fetches: the recorded scmsync URL is stale
     // once the remote is re-pointed, and a PR checkout records none.
@@ -28543,7 +28559,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -28622,7 +28638,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -28710,7 +28726,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -28770,7 +28786,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -28821,7 +28837,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -28868,7 +28884,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -28914,7 +28930,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -28961,7 +28977,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29001,7 +29017,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29048,7 +29064,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29144,7 +29160,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29198,7 +29214,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29242,7 +29258,7 @@ mod tests {
                 Some(&client),
                 &client.base,
                 Some(rev),
-                None,
+                Some(&test_auth()),
                 &DryRun::new(false),
                 &no_pr_target,
                 None,
@@ -29264,7 +29280,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some("2"),
-            None,
+            Some(&test_auth()),
             &dry_run,
             &no_pr_target,
             None,
@@ -29301,7 +29317,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29316,7 +29332,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some("2"),
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29351,7 +29367,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29371,7 +29387,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some(first.as_str()),
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29411,7 +29427,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some(other.as_str()),
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29435,7 +29451,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some(&"f".repeat(40)),
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -29464,7 +29480,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some(first.as_str()),
-            None,
+            Some(&test_auth()),
             &dry_run,
             &no_pr_target,
             None,
@@ -29508,7 +29524,7 @@ mod tests {
             Some(&pin_client),
             &pin_client.base,
             None,
-            None,
+            Some(&test_auth()),
             &pin_dry_run,
             &no_pr_target,
             None,
@@ -29540,7 +29556,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &dry_run,
             &no_pr_target,
             None,
@@ -30383,7 +30399,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &dry_run,
             &no_pr_target,
             None,
@@ -30448,7 +30464,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some(main_head.as_str()),
-            None,
+            Some(&test_auth()),
             &dry_run,
             &no_pr_target,
             None,
@@ -30517,7 +30533,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some(main_head.as_str()),
-            None,
+            Some(&test_auth()),
             &dry_run,
             &no_pr_target,
             None,
@@ -30578,7 +30594,7 @@ mod tests {
             Some(&client),
             &client.base,
             Some(main_head.as_str()),
-            None,
+            Some(&test_auth()),
             &dry_run,
             &no_pr_target,
             None,
@@ -37083,6 +37099,39 @@ mod tests {
     }
 
     #[test]
+    fn push_dry_run_refuses_key_only_auth_for_http_origin() {
+        // The origin the fixture clones is an http(s) URL, so a
+        // key-only credential cannot authenticate the push: the
+        // dry-run plan refuses it like the live push does.
+        let dir = TempDirGuard::new("git-push-dry-run-key-only-http");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let dry_run = DryRun::new(true);
+        let err = push(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            Some(&key_only),
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let _ = dir;
+    }
+
+    #[test]
     fn push_live_without_obs_client_leaves_the_remote_unchanged() {
         // A live push from a non-PR checkout polls the OBS sync
         // after the push lands: the client it polls through must
@@ -37503,7 +37552,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -37633,7 +37682,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -37674,7 +37723,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -37727,7 +37776,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -37783,7 +37832,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -37939,7 +37988,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -38017,7 +38066,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -38125,7 +38174,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -38147,7 +38196,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -38306,7 +38355,7 @@ mod tests {
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &dry_run,
             &no_pr_target,
             None,
@@ -39475,7 +39524,7 @@ esac
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -39526,7 +39575,7 @@ esac
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -39617,7 +39666,7 @@ esac
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -39664,7 +39713,7 @@ esac
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -39700,7 +39749,7 @@ esac
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -39753,7 +39802,7 @@ esac
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
@@ -39817,7 +39866,7 @@ esac
             Some(&client),
             &client.base,
             None,
-            None,
+            Some(&test_auth()),
             &DryRun::new(false),
             &no_pr_target,
             None,
