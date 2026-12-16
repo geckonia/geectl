@@ -65,7 +65,16 @@ stat_mode() {
     stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null
 }
 walk_dirs() {
-    local dir="$1" mode entry
+    local dir="$1" mode entry rel
+    # Directories listed in unshare-keep-closed stay closed: the
+    # namespace shell can stat them but not traverse them, which is
+    # the case the existence probe must report as unknown, not
+    # absent. Paths are relative to the fixture checkout.
+    rel="${dir#$FIXTURE_CHECKOUT}"
+    rel="${rel#/}"
+    if [ -n "$rel" ] && [ -f "$SCENARIO_DIR/unshare-keep-closed" ] && grep -qx "$rel" "$SCENARIO_DIR/unshare-keep-closed" 2>/dev/null; then
+        return 0
+    fi
     mode="$(stat_mode "$dir")" || return 0
     printf '%s %s\n' "$mode" "$dir" >> "$modes_file"
     chmod u+rwx "$dir" 2>/dev/null || true
@@ -285,6 +294,7 @@ make_chunk_files() {
     # survive the cleanup.
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spa"
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa"
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spp"
     printf 'x\n' > "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved"
 }
 
@@ -293,6 +303,7 @@ non_chunk_files() {
     printf '%s\n' \
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa" \
+        "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spp" \
         "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved"
 }
 
@@ -647,6 +658,120 @@ scenario_dangling_log_dir() {
     pass
 }
 
+scenario_mount_source_deleted() {
+    # A running container whose bind source was deleted mounts
+    # nothing that exists, so it cannot mount the checkout: the run
+    # proceeds instead of refusing on an unresolvable source.
+    setup_scenario mount-source-deleted
+    make_stale_state
+    printf 'c1\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'c1 %s\n' "$WORK/gone" > "$SCENARIO_DIR/containers.mounts"
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_mount_source_file() {
+    # A running container bind-mounting a single file (like the
+    # freshcrab-m8 config mounts) is resolved through the file's
+    # parent directory and does not block the cleanup.
+    setup_scenario mount-source-file
+    make_stale_state
+    printf 'some config\n' > "$WORK/somefile"
+    printf 'c1\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'c1 %s\n' "$WORK/somefile" > "$SCENARIO_DIR/containers.mounts"
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_probe_parent_untraversable() {
+    # The immediate parent of the state directory exists but is not
+    # traversable in the namespace: the probe must answer unknown
+    # (refuse), not absent (proceed). The stub keeps the parent
+    # closed; without that the harness cannot model the case.
+    setup_scenario probe-parent-untraversable
+    make_stale_state
+    chmod 000 "$CHECKOUT/src/api/db/sphinx"
+    printf 'src/api/db/sphinx\n' > "$SCENARIO_DIR/unshare-keep-closed"
+    run_provision
+    expect_rc 1 || return
+    reopen_checkout
+    expect_present "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.lock" || return
+    expect_out_contains "cannot tell whether state directory" || return
+    pass
+}
+
+scenario_reuse_ssh_origin() {
+    # A reused checkout whose origin is the OBS repo in SSH spelling
+    # is the same repo as the HTTPS spelling and must be accepted.
+    setup_scenario reuse-ssh-origin
+    make_stale_state
+    git -C "$CHECKOUT" remote set-url origin "git@github.com:openSUSE/open-build-service.git"
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_concurrent_waiters_tmpdirs() {
+    # Like concurrent-waiters, but the two runs use different
+    # TMPDIRs: the old TMPDIR-derived lock let them proceed
+    # independently (overlapping starts), while the /tmp lock
+    # serializes them. This discriminates the relocation; the plain
+    # concurrent-waiters scenario cannot (both runs share TMPDIR).
+    setup_scenario concurrent-waiters-tmpdirs
+    make_stale_state
+    LOCK_TIMEOUT=30
+    STUB_UP_DELAY=2
+    mkdir -p "$WORK/tmp1" "$WORK/tmp2"
+    mkdir -p "/tmp/$(lock_name)"
+    sleep 1 &
+    dead_pid=$!
+    wait "$dead_pid" 2>/dev/null || true
+    printf '%s\n' "$dead_pid" > "/tmp/$(lock_name)/pid"
+    (PROVISION_OUT="$WORK/provision1.out"; run_provision TMPDIR="$WORK/tmp1"; printf '%s' "$PROVISION_RC" > "$WORK/rc1") &
+    p1=$!
+    (PROVISION_OUT="$WORK/provision2.out"; run_provision TMPDIR="$WORK/tmp2"; printf '%s' "$PROVISION_RC" > "$WORK/rc2") &
+    p2=$!
+    wait "$p1"; wait "$p2"
+    rc1="$(cat "$WORK/rc1")"
+    rc2="$(cat "$WORK/rc2")"
+    rm -rf "/tmp/$(lock_name)"
+    if [ "$rc1" != 0 ]; then
+        fail "$SCENARIO_NAME: first run exited $rc1, expected 0 (see $WORK/provision1.out)"
+        return
+    fi
+    if [ "$rc2" != 0 ]; then
+        fail "$SCENARIO_NAME: second run exited $rc2, expected 0 (see $WORK/provision2.out)"
+        return
+    fi
+    # The two backend/frontend starts must not overlap: the second
+    # run waited for the first to release the lock.
+    starts=()
+    ends=()
+    while IFS= read -r line; do
+        case "$line" in
+            compose-up-start*) starts+=("${line#compose-up-start }") ;;
+            compose-up-end*) ends+=("${line#compose-up-end }") ;;
+        esac
+    done < "$CALL_LOG"
+    if [ "${#starts[@]}" -ne 2 ] || [ "${#ends[@]}" -ne 2 ]; then
+        fail "$SCENARIO_NAME: expected 2 up windows in the call log, got ${#starts[@]} starts and ${#ends[@]} ends"
+        return
+    fi
+    if [ "${ends[0]}" -le "${starts[1]}" ] || [ "${ends[1]}" -le "${starts[0]}" ]; then
+        reopen_checkout
+        expect_all_gone "$(stale_files)" || return
+        pass
+    else
+        fail "$SCENARIO_NAME: backend/frontend starts overlapped (${starts[0]}-${ends[0]} vs ${starts[1]}-${ends[1]}): the second run did not wait for the lock"
+        return
+    fi
+}
+
 scenario_concurrent_waiters() {
     setup_scenario concurrent-waiters
     make_stale_state
@@ -868,32 +993,49 @@ scenario_reuse_foreign_origin() {
     pass
 }
 
-scenario_reused_clean
-scenario_flushed_chunks
-scenario_active_same_project
-scenario_active_other_project
-scenario_unreadable_retry
-scenario_unreadable_no_unshare
-scenario_unresolvable_no_unshare
-scenario_unshare_exists_fails
-scenario_symlink_escape
-scenario_dangling_remains
-scenario_stale_lock
-scenario_live_lock
-scenario_no_state
-scenario_dangling_log_dir
-scenario_concurrent_waiters
-scenario_inspect_fails_running
-scenario_inspect_fails_stopped
-scenario_production_sentinel_symlink
-scenario_newline_filename
-scenario_inaccessible_ancestor
-scenario_partial_clone_modified
-scenario_partial_clone_genuine
-scenario_mount_source_newline
-scenario_volume_device_mount
-scenario_volume_named_no_device
-scenario_reuse_foreign_origin
+# A scenario must end in pass(); a scenario that exits non-zero
+# without recording a failure (a broken helper, a bad setup step)
+# would otherwise pass uncounted, so the runner counts it here.
+# A scenario that already recorded failures (expect_* calls fail())
+# is not counted twice.
+for scenario in \
+    scenario_reused_clean \
+    scenario_flushed_chunks \
+    scenario_active_same_project \
+    scenario_active_other_project \
+    scenario_unreadable_retry \
+    scenario_unreadable_no_unshare \
+    scenario_unresolvable_no_unshare \
+    scenario_unshare_exists_fails \
+    scenario_symlink_escape \
+    scenario_dangling_remains \
+    scenario_stale_lock \
+    scenario_live_lock \
+    scenario_no_state \
+    scenario_dangling_log_dir \
+    scenario_concurrent_waiters \
+    scenario_mount_source_deleted \
+    scenario_mount_source_file \
+    scenario_probe_parent_untraversable \
+    scenario_reuse_ssh_origin \
+    scenario_concurrent_waiters_tmpdirs \
+    scenario_inspect_fails_running \
+    scenario_inspect_fails_stopped \
+    scenario_production_sentinel_symlink \
+    scenario_newline_filename \
+    scenario_inaccessible_ancestor \
+    scenario_partial_clone_modified \
+    scenario_partial_clone_genuine \
+    scenario_mount_source_newline \
+    scenario_volume_device_mount \
+    scenario_volume_named_no_device \
+    scenario_reuse_foreign_origin \
+; do
+    failures_before=$FAILURES
+    if ! "$scenario"; then
+        [ "$FAILURES" -gt "$failures_before" ] || fail "$scenario: exited non-zero without a recorded failure"
+    fi
+done
 
 echo "provision cleanup fixtures: $SCENARIOS scenarios, $FAILURES failures"
 if [ "$FAILURES" -gt 0 ]; then
