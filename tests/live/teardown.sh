@@ -44,16 +44,16 @@ esac
 # plays no role in teardown.
 # shellcheck source=compose-engine.sh
 . "$SCRIPT_DIR/compose-engine.sh"
+COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
 if [ -z "${COMPOSE:-}" ]; then
     recorded="$(recorded_compose_engine "$SCRIPT_DIR" || true)"
     if [ -n "$recorded" ]; then
         COMPOSE="$recorded"
         echo "Compose command (recorded at provision): $COMPOSE"
     else
-        COMPOSE="$(resolve_compose_command)"
+        COMPOSE="$(resolve_compose_command "$COMPOSE_FILE")"
     fi
 fi
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
 
 export OBS_SOURCE_DIR
 
@@ -67,16 +67,17 @@ fi
 # Verify the target before acting: `down -v` on an engine with no
 # such project succeeds vacuously, so a stack provisioned under the
 # other engine would be left running while teardown reports
-# success. If this engine holds no containers for the project but
-# the other engine does, refuse and say how to pin the right one.
-# (No containers on either engine is fine: teardown is idempotent
-# and `down -v` still removes the project's volumes.)
-if [ -z "$(compose_project_containers "$COMPOSE" "$COMPOSE_FILE")" ]; then
-    other="$(other_engine_command "$COMPOSE")"
-    if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
-        echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other but none on $COMPOSE; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
-        exit 1
-    fi
+# success. Check the other engine for RUNNING containers
+# unconditionally: a stopped leftover on this engine must not mask
+# a running stack on the other one. (Stopped leftovers on this
+# engine are removed by `down -v` below; only a running stack on
+# the other engine refuses. No containers on either engine is fine:
+# teardown is idempotent and `down -v` still removes the project's
+# volumes.)
+other="$(other_engine_command "$COMPOSE")"
+if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
+    echo "project ${COMPOSE_PROJECT_NAME:-live} has running containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
+    exit 1
 fi
 
 $COMPOSE -f "$COMPOSE_FILE" down -v

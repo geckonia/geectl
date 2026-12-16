@@ -70,7 +70,7 @@ if [ -z "${CONTAINER:-}" ] && [ -n "${GITEA_NETWORK:-}" ]; then
     if [ -n "$recorded" ]; then
         CONTAINER="$(compose_engine "$recorded")"
     else
-        CONTAINER="$(compose_engine "$(resolve_compose_command)")"
+        CONTAINER="$(compose_engine "$(resolve_compose_command "$SCRIPT_DIR/../live/docker-compose.yml")")"
     fi
 fi
 CONTAINER="${CONTAINER:-docker}"
@@ -107,6 +107,30 @@ TOKEN_FILE="$SCRIPT_DIR/.gitea-token"
 rm -f "$TOKEN_FILE"
 READINESS_TIMEOUT_SECONDS="${READINESS_TIMEOUT_SECONDS:-120}"
 
+# Validate the network to join before any $CONTAINER side effect:
+# a bad network name or a missing network must fail before the
+# stale-instance cleanup and the image pull below, not after them.
+# (Attach to an existing container network when asked: the scmsync
+# harness's OBS backend reaches Gitea by container name on the OBS
+# compose network, which needs the shared network. Unset by default.
+# A network name is one token ([A-Za-z0-9_.-]): anything else would
+# split the `--network` argument below.
+if [ -n "${GITEA_NETWORK:-}" ]; then
+    case "$GITEA_NETWORK" in
+        *[!A-Za-z0-9_.-]*)
+            echo "GITEA_NETWORK must match ^[A-Za-z0-9_.-]+\$: got '$GITEA_NETWORK'" >&2
+            exit 1
+            ;;
+    esac
+fi
+# Fail fast when the network to join does not exist on this runtime.
+if [ -n "${GITEA_NETWORK:-}" ]; then
+    if ! "$CONTAINER" network inspect "$GITEA_NETWORK" >/dev/null 2>&1; then
+        echo "network $GITEA_NETWORK does not exist on $CONTAINER; provision the OBS stack first" >&2
+        exit 1
+    fi
+fi
+
 # A stale instance (previous run, no teardown) would make user/token
 # creation fail, so start from a fresh volume every time.
 $CONTAINER stop "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -128,27 +152,6 @@ for attempt in 1 2 3; do
     fi
     sleep 10
 done
-# Attach to an existing container network when asked: the scmsync
-# harness's OBS backend reaches Gitea by container name on the OBS
-# compose network, which needs the shared network. Unset by default.
-# A network name is one token ([A-Za-z0-9_.-]): anything else would
-# split the `--network` argument below.
-if [ -n "${GITEA_NETWORK:-}" ]; then
-    case "$GITEA_NETWORK" in
-        *[!A-Za-z0-9_.-]*)
-            echo "GITEA_NETWORK must match ^[A-Za-z0-9_.-]+\$: got '$GITEA_NETWORK'" >&2
-            exit 1
-            ;;
-    esac
-fi
-# Fail fast when the network to join does not exist on this runtime:
-# the `run` below would fail late, after the image pull.
-if [ -n "${GITEA_NETWORK:-}" ]; then
-    if ! "$CONTAINER" network inspect "$GITEA_NETWORK" >/dev/null 2>&1; then
-        echo "network $GITEA_NETWORK does not exist on $CONTAINER; provision the OBS stack first" >&2
-        exit 1
-    fi
-fi
 $CONTAINER run -d --name "$CONTAINER_NAME" --rm \
     ${GITEA_NETWORK:+--network} ${GITEA_NETWORK:+$GITEA_NETWORK} \
     -p "127.0.0.1:${GITEA_PORT}:3000" \
