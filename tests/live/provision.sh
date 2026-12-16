@@ -258,7 +258,7 @@ release_provision_lock() {
 steal_provision_lock() {
     local expected_pid="$1"
     local stale_dir="$provision_lock_dir.stale.$$"
-    local actual_pid=""
+    local actual_pid="" attempt=0
     if ! mv "$provision_lock_dir" "$stale_dir" 2>/dev/null; then
         return 1
     fi
@@ -268,18 +268,20 @@ steal_provision_lock() {
         return 0
     fi
     # The lock changed hands between inspection and rename (a new
-    # holder wrote its pid in the window): put it back. If the move
-    # back fails because a fresh lock already exists at the
-    # destination, the renamed directory is the old stale lock and
-    # may be removed; if no lock exists there, leave the renamed
-    # directory alone — the caller's next mkdir wins and the stale
-    # directory is inert garbage under /tmp.
-    if mv "$stale_dir" "$provision_lock_dir" 2>/dev/null; then
-        return 1
-    fi
-    if [ -d "$provision_lock_dir" ]; then
-        rm -rf -- "$stale_dir"
-    fi
+    # holder wrote its pid in the window): put it back. The renamed
+    # directory is that holder's live lock now, never the stale lock
+    # inspected above, so it is never removed — deleting it would
+    # unblock waiters while the holder still runs. Retry the move
+    # back a few times (a transient failure leaves the holder's lock
+    # displaced); only a persistent failure leaves the renamed
+    # directory behind as inert garbage under /tmp.
+    while [ "$attempt" -lt 3 ]; do
+        if mv "$stale_dir" "$provision_lock_dir" 2>/dev/null; then
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
     return 1
 }
 
@@ -298,7 +300,15 @@ acquire_provision_lock() {
             # The lock vanished between the failed mkdir and this
             # check: another waiter just stole it. Retry instead of
             # failing — the next mkdir either wins or sees the new
-            # holder.
+            # holder. Sleep and bound the retries by the overall
+            # deadline: a persistent mkdir failure (a full /tmp, a
+            # permissions error) would otherwise spin this loop
+            # forever without ever sleeping.
+            if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "cannot acquire the provision lock for $OBS_SOURCE_DIR after ${PROVISION_LOCK_TIMEOUT_SECONDS}s; giving up" >&2
+                exit 1
+            fi
+            sleep 1
             continue
         fi
         if lock_pid="$(cat "$provision_lock_dir/pid" 2>/dev/null)" && [ -n "$lock_pid" ]; then
@@ -436,6 +446,15 @@ docker_context_is_local() {
     # whose endpoint cannot be read (old docker, no contexts) is
     # treated as local: the listing then runs as before.
     local host
+    if [ -z "${1:-}" ] && [ -n "${DOCKER_HOST:-}" ]; then
+        # DOCKER_HOST overrides the current context: a remote
+        # endpoint means ambient docker is not local, whatever the
+        # context says, while a local socket means it is.
+        case "$DOCKER_HOST" in
+            unix://*|npipe://*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
     if [ -n "${1:-}" ]; then
         host="$(docker --context "$1" context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
     else
@@ -447,10 +466,39 @@ docker_context_is_local() {
     esac
 }
 
+# Resolve a live container's mount source for the in-use check.
+# Prints the physical path and returns 0; returns 1 when the source
+# exists but cannot be resolved (refuse: it may mount the checkout);
+# returns 2 when the source does not exist at all. A deleted bind
+# source cannot be the checkout, which exists, nor contain it, so it
+# is skipped rather than refused. cd -P cannot resolve a file, so a
+# file source (a container bind-mounting a single file) resolves
+# through its parent directory with the final component kept.
+resolve_mount_source() {
+    local src="$1" parent base resolved resolved_parent
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+        return 2
+    fi
+    if [ -d "$src" ]; then
+        if ! resolved="$(resolve_dir_or_fail "$src")"; then
+            return 1
+        fi
+        printf '%s\n' "$resolved"
+        return 0
+    fi
+    parent="$(dirname "$src")"
+    base="$(basename "$src")"
+    if ! resolved_parent="$(resolve_dir_or_fail "$parent")"; then
+        return 1
+    fi
+    printf '%s\n' "$resolved_parent/$base"
+    return 0
+}
+
 check_checkout_not_in_use() {
     local engine candidate
     local engines=()
-    local ids inspect_out entry device vol container_id src resolved_src checkout_resolved
+    local ids inspect_out entry device vol container_id src resolved_src checkout_resolved mount_rc
     local ps_out still_running
     local -a ps_cmd
     engines=("$compose_bin")
@@ -535,7 +583,11 @@ check_checkout_not_in_use() {
                         fi
                         case "$device" in
                             /*) src="$device" ;;
-                            *) continue ;;
+                            ""|"<no value>") continue ;;
+                            *)
+                                echo "volume $vol of running container $container_id ($engine) has a relative device path ($device); refusing to clean $OBS_SOURCE_DIR without knowing whether it mounts it" >&2
+                                exit 1
+                                ;;
                         esac
                         ;;
                     *) src="$entry" ;;
@@ -544,9 +596,16 @@ check_checkout_not_in_use() {
                 # spelling when a source cannot be resolved, which
                 # would miss a live mount below an unreadable
                 # ancestor — the mapped-uid scenario this PR is
-                # about. An unresolvable mount source of a live
-                # container refuses the run.
-                if ! resolved_src="$(resolve_dir_or_fail "$src")"; then
+                # about. An existing but unresolvable mount source
+                # of a live container refuses the run; a deleted
+                # bind source cannot be the checkout, and a file
+                # bind resolves through its parent directory.
+                mount_rc=0
+                resolved_src="$(resolve_mount_source "$src")" || mount_rc=$?
+                if [ "$mount_rc" -eq 2 ]; then
+                    continue
+                fi
+                if [ "$mount_rc" -ne 0 ]; then
                     echo "cannot resolve mount source $src of running container $container_id ($engine); refusing to clean $OBS_SOURCE_DIR without knowing whether it mounts it" >&2
                     exit 1
                 fi
@@ -598,14 +657,17 @@ path_ancestors_searchable() {
 # something unrecognised. Absence is reported only when the parent
 # is provably present: a namespace shell that cannot traverse an
 # ancestor reports [ -e ] false for a path that exists, so that case
-# is unknown, not absent. Both existence probes in this script (the
+# is unknown, not absent: the parent must be present AND traversable
+# — [ -e ] alone is true for a directory the shell cannot search, so
+# a path below an untraversable parent would be misreported absent.
+# Both existence probes in this script (the
 # state-directory probe and the leftover-file probe) share this
 # helper so the traversal-failure distinction cannot drift between
 # them.
 probe_path_in_namespace() {
     local path="$1"
     local answer
-    if ! answer="$(podman unshare sh -c 'if [ -e "$1" ] || [ -L "$1" ]; then printf present; elif d=$(dirname "$1"); [ -e "$d" ]; then printf absent; else printf unknown; fi' _ "$path" 2>/dev/null)"; then
+    if ! answer="$(podman unshare sh -c 'if [ -e "$1" ] || [ -L "$1" ]; then printf present; elif d=$(dirname "$1"); [ -e "$d" ] && [ -x "$d" ]; then printf absent; else printf unknown; fi' _ "$path" 2>/dev/null)"; then
         return 1
     fi
     case "$answer" in
@@ -745,7 +807,7 @@ is_binlog_file() {
 accept_discovered_file() {
     local base="${1##*/}"
     case "$base" in
-        *.spa|*.spd|*.spe|*.sph|*.spi|*.spk|*.spm|*.sps)
+        *.spa|*.spd|*.spe|*.sph|*.spi|*.spk|*.spm|*.spp|*.sps)
             is_chunk_file "$1" ;;
         binlog.*)
             is_binlog_file "$1" ;;
@@ -900,6 +962,18 @@ check_checkout_not_in_use
 # before the removal and refuses anything that holds operator work.
 # A directory that is neither a checkout nor a clone is left alone
 # and fails loudly instead of being deleted.
+# True when a git remote URL names the OBS repo, in any of the
+# spellings a clone can carry: HTTPS with or without the .git suffix,
+# and the SSH form. The origin check compares spellings otherwise,
+# so an SSH clone of the same repo would be refused as foreign.
+is_obs_origin() {
+    local url="${1%.git}"
+    case "$url" in
+        https://github.com/openSUSE/open-build-service|git@github.com:openSUSE/open-build-service) return 0 ;;
+    esac
+    return 1
+}
+
 verify_partial_clone_removable() {
     local dir="$1"
     local origin status
@@ -908,7 +982,7 @@ verify_partial_clone_removable() {
     # must describe the directory as it is now, not as it was when
     # checkout preparation started.
     origin="$(git -C "$dir" remote get-url origin 2>/dev/null || true)"
-    if [ "$origin" != "$OBS_REPO" ]; then
+    if ! is_obs_origin "$origin"; then
         echo "OBS_SOURCE_DIR $dir is a git checkout of ${origin:-<no origin remote>}, not the OBS repo ($OBS_REPO); remove it or point OBS_SOURCE_DIR elsewhere" >&2
         exit 1
     fi
@@ -997,7 +1071,7 @@ else
     # extracted tarball) is still accepted.
     if git -C "$OBS_SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1; then
         origin="$(git -C "$OBS_SOURCE_DIR" remote get-url origin 2>/dev/null || true)"
-        if [ "$origin" != "$OBS_REPO" ]; then
+        if ! is_obs_origin "$origin"; then
             echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR is a git checkout of ${origin:-<no origin remote>}, not the OBS repo ($OBS_REPO); remove it or point OBS_SOURCE_DIR elsewhere" >&2
             exit 1
         fi
@@ -1066,7 +1140,10 @@ fi
 # file that still exists afterwards — including a dangling symlink,
 # which -e alone misses — fails the provision here instead of
 # killing the frontend later on a recycled pid.
-resolved_checkout="$(resolve_dir "$OBS_SOURCE_DIR")"
+if ! resolved_checkout="$(resolve_dir_or_fail "$OBS_SOURCE_DIR")"; then
+    echo "cannot resolve OBS checkout $OBS_SOURCE_DIR; refusing to clean state in a directory with no proven location" >&2
+    exit 1
+fi
 sphinx_log_dir="$OBS_SOURCE_DIR/src/api/log"
 sphinx_index_dir="$OBS_SOURCE_DIR/src/api/db/sphinx/development"
 sphinx_binlog_dir="$OBS_SOURCE_DIR/src/api/tmp/binlog/development"

@@ -80,7 +80,8 @@ if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
     exit 1
 fi
 # Verify the project to tear down is this checkout's stack before
-# removing anything: list its containers and require at least one
+# removing anything: list its containers (running or stopped — a
+# stopped service still mounts the checkout) and require at least one
 # to mount the expected OBS_SOURCE_DIR. A wrong or stale
 # COMPOSE_PROJECT_NAME would otherwise tear down a different live
 # stack's containers and volumes. A project with no containers
@@ -89,7 +90,7 @@ fi
 # containers mount no checkout, so the check is at-least-one, not
 # every container.)
 compose_bin="${COMPOSE%% *}"
-project_containers="$($COMPOSE -f "$COMPOSE_FILE" ps -q)"
+project_containers="$($COMPOSE -f "$COMPOSE_FILE" ps -a -q)"
 if [ -z "$project_containers" ]; then
     echo "no containers found for compose project ${COMPOSE_PROJECT_NAME:-<default>}; refusing to run down -v without a project to verify against $OBS_SOURCE_DIR" >&2
     exit 1
@@ -100,6 +101,14 @@ mounts_checkout=0
 # contain no whitespace.
 # shellcheck disable=SC2086
 for container_id in $project_containers; do
+    # The inspect is line-delimited and bind-only, and that is
+    # fail-closed here: a mount source containing a newline splits
+    # into fragments that cannot match the checkout, and a checkout
+    # mounted only through a volume is not listed at all, so either
+    # case leaves mounts_checkout at 0 and the run refuses instead
+    # of tearing down a stack it cannot verify. Sharing
+    # provision.sh's NUL-delimited inspect with volume resolution
+    # would duplicate that logic into this standalone script.
     mounts="$("$compose_bin" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\n"}}{{end}}{{end}}' "$container_id" 2>/dev/null || true)"
     while IFS= read -r src; do
         [ -n "$src" ] || continue
