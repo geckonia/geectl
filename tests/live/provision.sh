@@ -680,9 +680,17 @@ fi
 # start fall through to Process.wait(nil) and kill the frontend
 # before the API comes up. The index files describe the previous
 # run's database, which teardown removed with the volumes, so they
-# are stale too. Remove only the daemon state
-# (pid/lock/kill/ram/meta/binlog); the running daemon rebuilds what
-# it needs, and nothing else in the checkout is touched. A fresh
+# are stale too. That includes flushed disk chunks: a FLUSH RTINDEX
+# only saves the RAM chunk (.ram/.meta), while numbered disk chunks
+# (<index>.<chunk-id>.spa and siblings) appear when the RAM chunk
+# grows past rt_mem_limit, and they survive teardown in the checkout
+# like every other file there. Remove only the daemon state
+# (pid/lock/kill/ram/meta/binlog/chunks); the running daemon rebuilds
+# what it needs, and nothing else in the checkout is touched. Only
+# numbered chunk files are removed: the patterns below require the
+# numeric chunk id, so a non-chunk file with a chunk extension is
+# left alone. The chunk extensions are the set Sphinx 2.2.11 in the
+# frontend image writes (spa spd spe sph spi spk spm spp sps). A fresh
 # clone has none of these files, so this is a no-op there. The stack
 # is down at this point only when teardown ran: a failed provision
 # leaves its containers running, so the lock and the in-use check
@@ -707,7 +715,9 @@ stale_sphinx=()
 remaining=()
 DIR_STATUS=""
 discover_state_in_dir "$sphinx_log_dir" "development.sphinx.pid"
-discover_state_in_dir "$sphinx_index_dir" "*.lock" "*.kill" "*.ram" "*.meta" "binlog.*"
+discover_state_in_dir "$sphinx_index_dir" "*.lock" "*.kill" "*.ram" "*.meta" "binlog.*" \
+    "*.[0-9]*.spa" "*.[0-9]*.spd" "*.[0-9]*.spe" "*.[0-9]*.sph" "*.[0-9]*.spi" \
+    "*.[0-9]*.spk" "*.[0-9]*.spm" "*.[0-9]*.spp" "*.[0-9]*.sps"
 discover_state_in_dir "$sphinx_binlog_dir" "binlog.*"
 if [ "${#stale_sphinx[@]}" -gt 0 ]; then
     echo "Removing stale sphinx daemon state ..."
