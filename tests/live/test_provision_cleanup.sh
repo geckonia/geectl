@@ -274,7 +274,13 @@ make_stale_state() {
     printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.ram"
     printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.meta"
     printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/binlog.001"
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/binlog.123"
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/binlog.meta"
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/binlog.lock"
     printf 'x' > "$CHECKOUT/src/api/tmp/binlog/development/binlog.001"
+    printf 'x' > "$CHECKOUT/src/api/tmp/binlog/development/binlog.123"
+    printf 'x' > "$CHECKOUT/src/api/tmp/binlog/development/binlog.meta"
+    printf 'x' > "$CHECKOUT/src/api/tmp/binlog/development/binlog.lock"
 }
 
 # Flushed RT disk chunks, exactly as Sphinx 2.2.11 in the frontend
@@ -296,6 +302,9 @@ make_chunk_files() {
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa"
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spp"
     printf 'x\n' > "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved"
+    # A digit-prefixed non-binlog in the binlog directory must also
+    # survive: the binlog patterns must not sweep it up.
+    printf 'x\n' > "$CHECKOUT/src/api/tmp/binlog/development/binlog.1.saved"
 }
 
 # Digit-prefixed non-chunk/non-binlog files that must survive.
@@ -304,7 +313,8 @@ non_chunk_files() {
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spp" \
-        "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved"
+        "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved" \
+        "$CHECKOUT/src/api/tmp/binlog/development/binlog.1.saved"
 }
 
 chunk_files() {
@@ -332,7 +342,13 @@ stale_files() {
         "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.ram" \
         "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.meta" \
         "$CHECKOUT/src/api/db/sphinx/development/binlog.001" \
-        "$CHECKOUT/src/api/tmp/binlog/development/binlog.001"
+        "$CHECKOUT/src/api/db/sphinx/development/binlog.123" \
+        "$CHECKOUT/src/api/db/sphinx/development/binlog.meta" \
+        "$CHECKOUT/src/api/db/sphinx/development/binlog.lock" \
+        "$CHECKOUT/src/api/tmp/binlog/development/binlog.001" \
+        "$CHECKOUT/src/api/tmp/binlog/development/binlog.123" \
+        "$CHECKOUT/src/api/tmp/binlog/development/binlog.meta" \
+        "$CHECKOUT/src/api/tmp/binlog/development/binlog.lock"
 }
 
 unrelated_files() {
@@ -993,6 +1009,40 @@ scenario_reuse_foreign_origin() {
     pass
 }
 
+scenario_lock_no_pid() {
+    # A lock directory with no pid file: the holder is between
+    # mkdir and writing its pid, or died in that window. The run
+    # waits for the pid to appear (bounded by the configured
+    # deadline), then treats the lock as stale, steals it, and
+    # proceeds.
+    setup_scenario lock-no-pid
+    make_stale_state
+    LOCK_TIMEOUT=10
+    mkdir -p "/tmp/$(lock_name)"
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    rm -rf "/tmp/$(lock_name)"
+    pass
+}
+
+scenario_mount_source_file_inside() {
+    # A running container bind-mounting a file INSIDE the checkout
+    # mounts the checkout: the run refuses instead of cleaning.
+    # (The positive direction of resolve_mount_source's file branch;
+    # mount-source-file only tests a file outside the checkout.)
+    setup_scenario mount-source-file-inside
+    make_stale_state
+    printf 'inside\n' > "$CHECKOUT/inner-file"
+    printf 'c1\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'c1 %s\n' "$CHECKOUT/inner-file" > "$SCENARIO_DIR/containers.mounts"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "is in use by running container c1" || return
+    pass
+}
+
 # A scenario must end in pass(); a scenario that exits non-zero
 # without recording a failure (a broken helper, a bad setup step)
 # would otherwise pass uncounted, so the runner counts it here.
@@ -1030,6 +1080,8 @@ for scenario in \
     scenario_volume_device_mount \
     scenario_volume_named_no_device \
     scenario_reuse_foreign_origin \
+    scenario_lock_no_pid \
+    scenario_mount_source_file_inside \
 ; do
     failures_before=$FAILURES
     if ! "$scenario"; then

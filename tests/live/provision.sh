@@ -329,9 +329,14 @@ acquire_provision_lock() {
         # its pid, or it died in that window. Wait a bounded time
         # for the pid to appear, then treat the lock as stale. The
         # deadline is absolute (SECONDS-based), not a counter a
-        # flapping pid file could reset forever.
+        # flapping pid file could reset forever. It is capped at
+        # the overall acquire deadline, so a short configured
+        # timeout is honoured.
         if [ "$missing_pid_deadline" -eq 0 ]; then
             missing_pid_deadline=$((SECONDS + 60))
+            if [ "$missing_pid_deadline" -gt "$deadline" ]; then
+                missing_pid_deadline=$deadline
+            fi
         fi
         if [ "$SECONDS" -ge "$missing_pid_deadline" ]; then
             echo "Removing provision lock with no holder pid ..."
@@ -451,7 +456,7 @@ docker_context_is_local() {
         # endpoint means ambient docker is not local, whatever the
         # context says, while a local socket means it is.
         case "$DOCKER_HOST" in
-            unix://*|npipe://*) return 0 ;;
+            unix://*|npipe://*|tcp://localhost|tcp://localhost:*|tcp://127.0.0.1|tcp://127.0.0.1:*) return 0 ;;
             *) return 1 ;;
         esac
     fi
@@ -461,7 +466,7 @@ docker_context_is_local() {
         host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
     fi
     case "$host" in
-        unix://*|npipe://*|"") return 0 ;;
+        unix://*|npipe://*|tcp://localhost|tcp://localhost:*|tcp://127.0.0.1|tcp://127.0.0.1:*|"") return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -473,11 +478,22 @@ docker_context_is_local() {
 # source cannot be the checkout, which exists, nor contain it, so it
 # is skipped rather than refused. cd -P cannot resolve a file, so a
 # file source (a container bind-mounting a single file) resolves
-# through its parent directory with the final component kept.
+# through its parent directory with the final component kept. A
+# symlink source is canonicalised first, so a link to a file inside
+# the checkout is followed instead of missed.
 resolve_mount_source() {
     local src="$1" parent base resolved resolved_parent
     if [ ! -e "$src" ] && [ ! -L "$src" ]; then
         return 2
+    fi
+    # A symlink resolves to its target: a symlink outside the
+    # checkout pointing at a file inside it must be followed, or
+    # the mount is missed. A dangling link has no target, so it
+    # cannot be the checkout and is skipped like a deleted source.
+    if [ -L "$src" ]; then
+        if ! src="$(readlink -f "$src" 2>/dev/null)" || [ -z "$src" ]; then
+            return 2
+        fi
     fi
     if [ -d "$src" ]; then
         if ! resolved="$(resolve_dir_or_fail "$src")"; then
@@ -507,7 +523,10 @@ check_checkout_not_in_use() {
             engines+=("$candidate")
         fi
     done
-    checkout_resolved="$(resolve_dir "$OBS_SOURCE_DIR")"
+    if ! checkout_resolved="$(resolve_dir_or_fail "$OBS_SOURCE_DIR")"; then
+        echo "cannot resolve OBS checkout $OBS_SOURCE_DIR; refusing to clean state in a directory with no proven location" >&2
+        exit 1
+    fi
     for engine in "${engines[@]}"; do
         command -v "$engine" >/dev/null 2>&1 || continue
         ps_cmd=("$engine" ps -q)
@@ -784,12 +803,15 @@ is_chunk_file() {
 }
 
 # True when the filename is a binlog file: binlog.<number>, where the
-# number is entirely digits. binlog.[0-9]* still matches
-# binlog.1.saved, whose numbered component merely starts with a
-# digit — that is not a binlog file.
+# number is entirely digits, or one of the known non-numeric binlog
+# names (binlog.meta, binlog.lock — Sphinx keeps its binlog metadata
+# and lock alongside the numbered segments). binlog.[0-9]* still
+# matches binlog.1.saved, whose numbered component merely starts
+# with a digit — that is not a binlog file.
 is_binlog_file() {
     local base="${1##*/}" num
     case "$base" in
+        binlog.meta|binlog.lock) return 0 ;;
         binlog.*) num="${base#binlog.}" ;;
         *) return 1 ;;
     esac
@@ -801,7 +823,9 @@ is_binlog_file() {
 
 # True when a discovered candidate may be removed. Chunk- and
 # binlog-shaped names are accepted only when their numeric component
-# is entirely digits; every other name passes through unchanged.
+# is entirely digits (or the name is a known binlog file,
+# binlog.meta or binlog.lock); every other name passes through
+# unchanged.
 # Both discovery paths (host glob and namespace find) share this
 # gate so a digit-prefixed non-chunk cannot slip through either.
 accept_discovered_file() {
@@ -995,8 +1019,19 @@ verify_partial_clone_removable() {
         # No HEAD: the clone died before writing refs. Refuse when
         # the index already holds entries or the directory holds
         # anything but .git — that is not an untouched interrupted
-        # clone.
-        if [ -n "$(git -C "$dir" ls-files 2>/dev/null)" ] || [ -n "$(find "$dir" -mindepth 1 -maxdepth 1 ! -name '.git' -print -quit 2>/dev/null)" ]; then
+        # clone. A listing failure is a refusal, not an empty
+        # result: an unlistable root or unreadable index must not
+        # read as "holds nothing".
+        local ls_files others
+        if ! ls_files="$(git -C "$dir" ls-files 2>/dev/null)"; then
+            echo "cannot list the index of OBS_SOURCE_DIR $dir; refusing to remove a checkout whose state cannot be told; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
+            exit 1
+        fi
+        if ! others="$(find "$dir" -mindepth 1 -maxdepth 1 ! -name '.git' -print -quit 2>/dev/null)"; then
+            echo "cannot list OBS_SOURCE_DIR $dir; refusing to remove a checkout whose state cannot be told; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
+            exit 1
+        fi
+        if [ -n "$ls_files" ] || [ -n "$others" ]; then
             echo "OBS_SOURCE_DIR $dir has no HEAD but holds files; refusing to remove a checkout whose state cannot be told; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
             exit 1
         fi
@@ -1068,8 +1103,13 @@ else
     # the partial-clone branch applies. A foreign tree with src/api
     # would otherwise get its sphinx state deleted, BSConfig.pm
     # appended, and submodule update run. A non-git directory (an
-    # extracted tarball) is still accepted.
-    if git -C "$OBS_SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+    # extracted tarball) is still accepted. A .git entry that is not
+    # a readable checkout is refused, not treated as a tarball.
+    if [ -e "$OBS_SOURCE_DIR/.git" ]; then
+        if ! git -C "$OBS_SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+            echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR has a .git entry but it is not a readable git checkout; remove it or point OBS_SOURCE_DIR elsewhere" >&2
+            exit 1
+        fi
         origin="$(git -C "$OBS_SOURCE_DIR" remote get-url origin 2>/dev/null || true)"
         if ! is_obs_origin "$origin"; then
             echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR is a git checkout of ${origin:-<no origin remote>}, not the OBS repo ($OBS_REPO); remove it or point OBS_SOURCE_DIR elsewhere" >&2
@@ -1154,7 +1194,7 @@ discover_state_in_dir "$sphinx_log_dir" "src/api/log" "development.sphinx.pid"
 discover_state_in_dir "$sphinx_index_dir" "src/api/db/sphinx/development" "*.lock" "*.kill" "*.ram" "*.meta" "binlog.[0-9]*" \
     "*.[0-9]*.spa" "*.[0-9]*.spd" "*.[0-9]*.spe" "*.[0-9]*.sph" "*.[0-9]*.spi" \
     "*.[0-9]*.spk" "*.[0-9]*.spm" "*.[0-9]*.spp" "*.[0-9]*.sps"
-discover_state_in_dir "$sphinx_binlog_dir" "src/api/tmp/binlog/development" "binlog.[0-9]*"
+discover_state_in_dir "$sphinx_binlog_dir" "src/api/tmp/binlog/development" "binlog.[0-9]*" "binlog.meta" "binlog.lock"
 if [ "${#stale_sphinx[@]}" -gt 0 ]; then
     # Recheck immediately before removing: the checkout was prepared
     # (clone, submodules) after the first in-use check, and a stack

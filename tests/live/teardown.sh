@@ -103,12 +103,14 @@ mounts_checkout=0
 for container_id in $project_containers; do
     # The inspect is line-delimited and bind-only, and that is
     # fail-closed here: a mount source containing a newline splits
-    # into fragments that cannot match the checkout, and a checkout
-    # mounted only through a volume is not listed at all, so either
-    # case leaves mounts_checkout at 0 and the run refuses instead
-    # of tearing down a stack it cannot verify. Sharing
-    # provision.sh's NUL-delimited inspect with volume resolution
-    # would duplicate that logic into this standalone script.
+    # into fragments, so the check misses that mount and refuses,
+    # and a checkout mounted only through a volume is not listed
+    # at all — either way the run refuses instead of tearing down
+    # a stack it cannot verify. (Only a directory literally named
+    # with an embedded newline starting with the checkout path
+    # could produce a matching fragment.) Sharing provision.sh's
+    # NUL-delimited inspect with volume resolution would duplicate
+    # that logic into this standalone script.
     mounts="$("$compose_bin" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\n"}}{{end}}{{end}}' "$container_id" 2>/dev/null || true)"
     while IFS= read -r src; do
         [ -n "$src" ] || continue
