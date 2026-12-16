@@ -61,7 +61,9 @@ use crate::pull_request_handle::{
     PullRequestRef, PullRequestStatus, PullRequestTarget, SubmittedProvenance,
 };
 use crate::text::has_suffix_ci;
-use crate::url::{build_url, normalize_repo_url, percent_decode};
+use crate::url::{
+    build_url, normalize_authority, normalize_repo_url, percent_decode, sanitize_url_for_error,
+};
 use crate::xml::XmlDoc;
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
@@ -775,6 +777,96 @@ fn same_host_and_port(a: &str, b: &str) -> bool {
     host_a == host_b && (port_a.is_none() || port_b.is_none() || port_a == port_b)
 }
 
+/// Whether a `url_host` key names a loopback host: the local
+/// machine. A loopback origin is a local server — the user runs
+/// it, and its credential is git's own ambient resolution, not a
+/// token for a remote instance — so the token-host check does not
+/// refuse it. Covers `localhost`, the `127/8` range, and `::1`.
+fn is_loopback_host(key: &str) -> bool {
+    let (host, _) = host_and_port(key);
+    let host = host.trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" {
+        return true;
+    }
+    let octets: Vec<&str> = host.split('.').collect();
+    octets.len() == 4 && octets[0] == "127" && octets.iter().all(|o| o.parse::<u8>().is_ok())
+}
+
+/// Whether a token issued for `token_url` (the Gitea instance base)
+/// authenticates requests to `origin_url`: git scopes the
+/// `http.<url>.extraHeader` carrying the token to the configured
+/// URL by prefix (see `token_env`), so the header reaches the
+/// origin only when the instance URL is a prefix of the origin URL
+/// at a path boundary. A forge under a subpath
+/// (`https://forge.example/gitea`) covers origins under `/gitea/`
+/// but not `/other/` on the same host — the host alone is not the
+/// scope. Userinfo matches the way git matches it: a config URL
+/// carrying userinfo matches only a request URL carrying the same
+/// userinfo, while a bare config URL matches regardless of request
+/// userinfo. The scheme and authority compare the way git matches
+/// them (lowercased scheme, the scheme's default port stripped); a
+/// query or fragment names a branch, not the instance, and is
+/// ignored; a trailing slash on the token URL is ignored.
+/// Non-http(s) URLs never match: the caller only applies this to
+/// http(s) origins.
+fn token_url_covers_origin(token_url: &str, origin_url: &str) -> bool {
+    /// Split an http(s) URL into (scheme, userinfo, authority,
+    /// path), normalizing the way git matches config URLs.
+    fn split(url: &str) -> Option<(String, Option<String>, String, String)> {
+        let (scheme, rest) = url.split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        let (authority, path) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, format!("/{path}")),
+            None => (rest, String::new()),
+        };
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((user, host)) => (Some(user.to_string()), host),
+            None => (None, authority),
+        };
+        let hostport = normalize_authority(hostport, &scheme).to_ascii_lowercase();
+        // A query or fragment names a branch, not the instance:
+        // it cannot carry the token scope.
+        let path = path
+            .split_once('?')
+            .map(|(before, _)| before)
+            .unwrap_or(&path);
+        let path = path
+            .split_once('#')
+            .map(|(before, _)| before)
+            .unwrap_or(path);
+        Some((
+            scheme,
+            userinfo,
+            hostport,
+            path.trim_end_matches('/').to_string(),
+        ))
+    }
+    let Some((token_scheme, token_user, token_host, token_path)) = split(token_url) else {
+        return false;
+    };
+    let Some((origin_scheme, origin_user, origin_host, origin_path)) = split(origin_url) else {
+        return false;
+    };
+    if token_scheme != origin_scheme || token_host != origin_host {
+        return false;
+    }
+    // Userinfo: a token URL carrying userinfo matches only an
+    // origin carrying the same userinfo; a bare token URL matches
+    // regardless of origin userinfo.
+    match (&token_user, &origin_user) {
+        (Some(token_user), Some(origin_user)) if token_user != origin_user => return false,
+        (Some(_), None) => return false,
+        _ => {}
+    }
+    let Some(rest) = origin_path.strip_prefix(token_path.as_str()) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('/')
+}
+
 /// Split a remote URL into its owner and repo: an `http(s)://` or
 /// `ssh://` URL contributes its last two path segments, an scp-like
 /// remote (`git@host:owner/repo`) its path after the `:`. `None`
@@ -1292,7 +1384,14 @@ pub(crate) fn live_origin_url(
     let (success, _code, stdout, stderr) = git_status(&wc.root, "remote", &args, &[])?;
     if success {
         let url = stdout.trim().to_string();
-        Ok(if url.is_empty() { None } else { Some(url) })
+        // A remote with no url key makes `git remote get-url`
+        // exit 0 printing the remote name, not a URL: that is no
+        // origin, not an origin named "origin".
+        Ok(if url.is_empty() || url == "origin" {
+            None
+        } else {
+            Some(url)
+        })
     } else if stderr.contains("No such remote 'origin'") || stderr.trim().is_empty() {
         Ok(None)
     } else {
@@ -9695,13 +9794,66 @@ pub(crate) fn require_gitea_auth_for_origin<'a, 'b>(
             return Err(refuse_normalized_scope_escape(operation));
         }
     }
-    if is_http_origin(origin.as_deref()) && auth.token.is_none() {
-        return Err(GeectlError::new(
-            ErrorKind::MissingCredentials,
-            format!(
-                "a git-backed {operation} against an http(s) origin needs a Gitea token: the configured SSH key cannot authenticate it — {authenticates} with the token header, not the key"
-            ),
-        ));
+    // The scheme comes from the canonical `url_host` key, whose
+    // scheme is lowercased: an origin recorded as `HTTPS://...`
+    // is an `https` origin, like git treats it.
+    let origin_key = origin.as_deref().and_then(url_host);
+    let http_origin = origin_key
+        .as_ref()
+        .is_some_and(|key| key.starts_with("http://") || key.starts_with("https://"));
+    if http_origin {
+        let Some(_) = auth.token else {
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "a git-backed {operation} against an http(s) origin needs a Gitea token: the configured SSH key cannot authenticate it — {authenticates} with the token header, not the key"
+                ),
+            ));
+        };
+        // A token authenticates only the host it was issued for.
+        // After repointing origin to a different private host, a
+        // token for the old host is not a credential for the new
+        // one — and the header stays scoped to `auth.url` (see
+        // `token_env`), so the fetch would go to the new host
+        // without it and fail. Refuse here, before any pending
+        // cleanup, instead of clearing the pending state and
+        // failing on the fetch. A loopback origin is the
+        // exception: a local server's credential is git's own
+        // ambient resolution, not a token for a remote instance.
+        // Git's own credential resolution is not a fallback for a
+        // remote host: the gate proves the configured credential,
+        // and an uncovered origin is a refusal — the caller
+        // configures a token for the origin's host, or repoints
+        // the origin back. (A clone is the exception: it takes
+        // optional auth and lets git resolve, and it clears no
+        // pending state.)
+        // The header carrying the token is scoped to the token's
+        // URL by prefix (see `token_env`): the gate proves the
+        // header actually reaches the origin, not just that the
+        // hosts match. A forge under a subpath covers only origins
+        // under that subpath.
+        let covers = match &origin_key {
+            Some(origin_key) => {
+                is_loopback_host(origin_key)
+                    || origin
+                        .as_deref()
+                        .is_some_and(|origin| token_url_covers_origin(auth.url, origin))
+            }
+            None => false,
+        };
+        if !covers {
+            // The URLs are sanitized: an origin URL may carry
+            // embedded credentials, and the error context is
+            // emitted verbatim in text and JSON output.
+            return Err(GeectlError::new(
+                ErrorKind::MissingCredentials,
+                format!(
+                    "a git-backed {operation} against an http(s) origin needs a Gitea token scoped to that origin: the configured token is for {}, but the origin is {} — {authenticates} with a token scoped to the origin",
+                    sanitize_url_for_error(auth.url),
+                    sanitize_url_for_error(origin.as_deref().unwrap_or_default()),
+                ),
+            ));
+        }
     }
     Ok(auth)
 }
@@ -10721,7 +10873,22 @@ fn preflight_git_update<'a, 'b>(
     client: Option<&'a ObsClient<'b>>,
     instance_base: &str,
     gitea_auth: Option<&'a GiteaAuth<'b>>,
+    rev: Option<&str>,
 ) -> Result<&'a GiteaAuth<'b>, GeectlError> {
+    // The revision shape is validated before any other check: a
+    // checkout mid-rebase reports the bad revision, not the
+    // rebase, and a dry run refuses it with an empty plan.
+    if let Some(rev) = rev {
+        match RevisionSpec::parse(rev)? {
+            RevisionSpec::Sha(_) => {}
+            _ => {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "update --rev for a git-backed package must be a git SHA",
+                ));
+            }
+        }
+    }
     refuse_on_rebase(wc)?;
     refuse_unmerged(wc, "resolve them before updating")?;
     if scmsync_pinned_sha(wc).is_some() {
@@ -10790,7 +10957,7 @@ pub(crate) fn update_checked(
     // refusing after. The live and dry-run paths below carry the
     // same preflight of their own.
     if matches!(wc.backend, Backend::Git) {
-        preflight_git_update(wc, client, instance_base, gitea_auth)?;
+        preflight_git_update(wc, client, instance_base, gitea_auth, rev)?;
     }
     if !dry_run.allow(&format!(
         "update working copy {}/{}",
@@ -10965,7 +11132,7 @@ fn record_update_plan(
             // before the plan records anything, so the plan names
             // no target the live path would refuse, and a refused
             // plan stays empty.
-            preflight_git_update(wc, client, instance_base, gitea_auth)?;
+            preflight_git_update(wc, client, instance_base, gitea_auth, rev)?;
             // A recorded pull request names the plan's target
             // without a network read: the base of the pull request
             // this checkout filed, if it is still open.
@@ -11895,19 +12062,7 @@ fn update_git(
     // The shared preflight: the same checks `update` runs before
     // the dry-run plan, so a refused update leaves the pending
     // state and the refs intact here too.
-    let auth = preflight_git_update(wc, client, instance_base, gitea_auth)?;
-    // A pending base or pin with no rebase in progress and no
-    // unresolved conflicts is stale: the rebase it waited out was
-    // finished or abandoned outside geectl, and a fresh update
-    // re-resolves the target from the record anyway.
-    // A recorded pull request names the update target, and the
-    // reader below resolves it. The caller preflights the
-    // reader's token before this runs, so a token-less refusal
-    // never reaches the clear: the pending records — and the
-    // refs — stay exactly as they were. A caller with an
-    // independently authenticated reader reaches the read.
-    clear_pending_base_rev(&wc.root)?;
-    clear_pending_scmsync_url(&wc.root)?;
+    let auth = preflight_git_update(wc, client, instance_base, gitea_auth, rev)?;
     let mut header = String::new();
     let mut key = String::new();
     let env: Vec<(&str, &str)> = token_env(auth, &mut header, &mut key);
@@ -12078,6 +12233,17 @@ fn update_git(
             }
         }
     };
+    // A pending base or pin with no rebase in progress and no
+    // unresolved conflicts is stale: the rebase it waited out was
+    // finished or abandoned outside geectl, and a fresh update
+    // re-resolves the target from the record anyway. It clears
+    // only once the fetch has proven the credential and the
+    // target is resolved: a fetch that fails — a repointed
+    // origin the token does not cover, an expired token, a
+    // network error — leaves the pending state for a later
+    // resolve instead of clearing it and then failing.
+    clear_pending_base_rev(&wc.root)?;
+    clear_pending_scmsync_url(&wc.root)?;
     if wc.base.as_git() == Some(target.as_str()) {
         // The pin did not move, but its URL may have (a repo
         // move): the record still converges on the re-pointed URL.
@@ -39585,6 +39751,18 @@ esac
                 .as_deref(),
             Some("git@github.com:bob/foo.git")
         );
+        // A remote with a fetch refspec but no url key: `git
+        // remote get-url` exits 0 printing the remote name, which
+        // reads as no origin. Same for an empty url.
+        git_ok(
+            &dir.path,
+            &["config", "--local", "--unset", "remote.origin.url"],
+        );
+        assert_eq!(live_origin_url(&wc, OriginUrlKind::Fetch).unwrap(), None);
+        assert_eq!(live_origin_url(&wc, OriginUrlKind::Push).unwrap(), None);
+        git_ok(&dir.path, &["config", "--local", "remote.origin.url", ""]);
+        assert_eq!(live_origin_url(&wc, OriginUrlKind::Fetch).unwrap(), None);
+        assert_eq!(live_origin_url(&wc, OriginUrlKind::Push).unwrap(), None);
         // No origin remote at all: both kinds read as missing,
         // not as a config error.
         git_ok(&dir.path, &["remote", "remove", "origin"]);
@@ -39892,6 +40070,414 @@ esac
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         let _ = origin;
+    }
+
+    #[test]
+    fn update_git_plan_and_live_refuse_token_for_a_repointed_origin() {
+        // A token authenticates only the host it was issued for:
+        // after repointing origin to a different private host, the
+        // token for the old host is not a credential for the new
+        // one. The gate refuses in both modes before any pending
+        // cleanup, so the pending state and the refs stay exactly
+        // as they were. The header stays scoped to the token's
+        // host (see `token_env`), so the fetch would go to the
+        // new host without it and fail — the refusal names the
+        // mismatch instead.
+        let dir = TempDirGuard::new("git-update-repointed-origin");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://git.example.com/alice/foo.git",
+            ],
+        );
+        // The remote moves after the checkout, so a fetch would
+        // move the tracking ref.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let tracking_before = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_before, first_head);
+        let head_before = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let dry_run = DryRun::new(true);
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.to_string().contains("git.example.com"),
+            "mismatch names the origin host: {err}"
+        );
+        assert!(
+            err.to_string().contains("https://src.opensuse.org"),
+            "mismatch names the token host: {err}"
+        );
+        assert!(dry_run.plan().is_empty());
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        // Neither refusal cleared the pending state, fetched
+        // origin, or moved the local HEAD.
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap().as_deref(),
+            Some(parked_base)
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap().as_deref(),
+            Some(parked_url)
+        );
+        let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_after, first_head, "origin was never fetched");
+        let head_after = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_plan_accepts_token_for_the_origins_host() {
+        // The token-host check is scoped, not blanket: a token
+        // for the origin's own host clears the gate, so the plan
+        // is still recorded for it. (Live is not covered here:
+        // the origin names the real instance, which no test
+        // server stands in for.)
+        let dir = TempDirGuard::new("git-update-token-matching-host");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/alice/foo.git",
+            ],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let dry_run = DryRun::new(true);
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(dry_run
+            .plan()
+            .iter()
+            .any(|note| note.contains("would fetch origin and rebase onto the upstream head")));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_plan_refuses_token_scoped_to_another_path_on_the_same_host() {
+        // The token header is scoped to the token's URL by prefix
+        // (see `token_env`): a token for a forge under `/gitea/`
+        // does not authenticate an origin under `/other/` on the
+        // same host, so the gate refuses before any pending
+        // cleanup and the plan stays empty.
+        let dir = TempDirGuard::new("git-update-token-wrong-path");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/other/alice/foo.git",
+            ],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let mut auth = test_auth();
+        auth.url = "https://src.opensuse.org/gitea";
+        let dry_run = DryRun::new(true);
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(dry_run.plan().is_empty());
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_plan_accepts_token_scoped_to_the_origins_path() {
+        // The same-host path scope is a prefix, not just the host:
+        // a token for a forge under `/gitea/` authenticates an
+        // origin under `/gitea/`, so the plan is recorded.
+        let dir = TempDirGuard::new("git-update-token-matching-path");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/gitea/alice/foo.git",
+            ],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let mut auth = test_auth();
+        auth.url = "https://src.opensuse.org/gitea";
+        let dry_run = DryRun::new(true);
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(dry_run
+            .plan()
+            .iter()
+            .any(|note| note.contains("would fetch origin and rebase onto the upstream head")));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_failed_fetch_keeps_pending_state() {
+        // The pending state clears only once the fetch has proven
+        // the credential: a fetch that fails — here a loopback
+        // origin on a closed port, which the gate accepts — leaves
+        // the pending state and the refs exactly as they were.
+        let dir = TempDirGuard::new("git-update-failed-fetch-keeps-pending");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://127.0.0.1:1/alice/foo.git",
+            ],
+        );
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let tracking_before = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_before, first_head);
+        let head_before = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        // The fetch failed, not the credential gate: the gate
+        // accepted the loopback origin, and the closed port
+        // refused the connection.
+        assert_ne!(err.kind(), ErrorKind::MissingCredentials);
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap().as_deref(),
+            Some(parked_base)
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap().as_deref(),
+            Some(parked_url)
+        );
+        let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_after, first_head, "origin was never fetched");
+        let head_after = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before);
+        let _ = origin;
+    }
+
+    #[test]
+    fn is_loopback_host_cases() {
+        for key in [
+            "http://localhost",
+            "https://localhost:8080",
+            "http://localhost.",
+            "http://127.0.0.1",
+            "https://127.0.0.1:8443",
+            "http://127.255.255.255",
+            "ssh://::1",
+            "https://::1:8443",
+            "http://foo.localhost",
+        ] {
+            assert!(is_loopback_host(key), "{key}");
+        }
+        for key in [
+            "https://src.opensuse.org",
+            "https://git.example.com",
+            "http://192.168.1.1",
+            "http://10.0.0.1",
+            "https://example.com",
+            "ssh://src.opensuse.org",
+        ] {
+            assert!(!is_loopback_host(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn token_url_covers_origin_cases() {
+        // The instance base covers origins under it; a subpath
+        // forge covers only its own subtree, at a path boundary.
+        for (token, origin) in [
+            (
+                "https://src.opensuse.org",
+                "https://src.opensuse.org/alice/foo.git",
+            ),
+            (
+                "https://src.opensuse.org/",
+                "https://src.opensuse.org/alice/foo.git",
+            ),
+            (
+                "https://forge.example/gitea",
+                "https://forge.example/gitea/alice/foo.git",
+            ),
+            (
+                "https://forge.example/gitea/",
+                "https://forge.example/gitea/alice/foo.git",
+            ),
+            ("https://forge.example/gitea", "https://forge.example/gitea"),
+            (
+                "HTTPS://SRC.OPENSUSE.ORG",
+                "https://src.opensuse.org/alice/foo.git",
+            ),
+            (
+                "https://forge.example:443",
+                "https://forge.example/alice/foo.git",
+            ),
+            (
+                "https://user:secret@forge.example",
+                "https://user:secret@forge.example/alice/foo.git",
+            ),
+            (
+                "https://forge.example",
+                "https://user:secret@forge.example/alice/foo.git",
+            ),
+        ] {
+            assert!(
+                token_url_covers_origin(token, origin),
+                "{token} covers {origin}"
+            );
+        }
+        for (token, origin) in [
+            (
+                "https://forge.example/gitea",
+                "https://forge.example/other/repo.git",
+            ),
+            (
+                "https://forge.example/gitea",
+                "https://forge.example/gitea2/repo.git",
+            ),
+            (
+                "https://git.example.com",
+                "https://src.opensuse.org/alice/foo.git",
+            ),
+            (
+                "https://src.opensuse.org",
+                "https://git.example.com/alice/foo.git",
+            ),
+            (
+                "https://forge.example:8443",
+                "https://forge.example/alice/foo.git",
+            ),
+            (
+                "ssh://git@forge.example",
+                "https://forge.example/alice/foo.git",
+            ),
+            (
+                "https://forge.example",
+                "ssh://git@forge.example/alice/foo.git",
+            ),
+            (
+                "https://user:secret@forge.example",
+                "https://forge.example/alice/foo.git",
+            ),
+            (
+                "https://user:secret@forge.example",
+                "https://other:secret@forge.example/alice/foo.git",
+            ),
+        ] {
+            assert!(
+                !token_url_covers_origin(token, origin),
+                "{token} must not cover {origin}"
+            );
+        }
     }
 
     #[test]
