@@ -150,6 +150,12 @@ pub(crate) struct FakeHttp {
     event_stream_opens: AtomicUsize,
     posts: Mutex<HashMap<String, String>>,
     post_sequences: Mutex<HashMap<String, VecDeque<String>>>,
+    /// Hooks run after recording each POST of a URL, before
+    /// answering it: a test can mutate the fixture mid-exchange
+    /// — restage a file between the validate pass and the retry
+    /// PUT, for instance — so the test can tell a snapshot read
+    /// from a live read. A hook must not call back into the fake.
+    post_hooks: Mutex<HashMap<String, std::sync::Arc<dyn Fn() + Send + Sync>>>,
     post_errors: Mutex<HashMap<String, VecDeque<ErrorKind>>>,
     post_error_statuses: Mutex<HashMap<String, VecDeque<(ErrorKind, u16)>>>,
     post_error_texts: Mutex<HashMap<String, (ErrorKind, String)>>,
@@ -211,6 +217,7 @@ impl FakeHttp {
             event_stream_opens: AtomicUsize::new(0),
             posts: Mutex::new(HashMap::new()),
             post_sequences: Mutex::new(HashMap::new()),
+            post_hooks: Mutex::new(HashMap::new()),
             post_errors: Mutex::new(HashMap::new()),
             post_error_statuses: Mutex::new(HashMap::new()),
             post_error_texts: Mutex::new(HashMap::new()),
@@ -623,6 +630,21 @@ impl FakeHttp {
             bodies.iter().map(|body| body.to_string()).collect(),
         );
         self
+    }
+
+    /// Run `hook` after recording each POST of `url`, before
+    /// answering it. The hook mutates the fixture mid-exchange —
+    /// a restage between the validate pass and the retry PUT, for
+    /// instance — so the test can tell a snapshot read from a
+    /// live read at the PUT. The hook runs on the calling thread
+    /// with no fake lock held; it must not call back into the
+    /// fake. Registration takes `&self` so a test can register
+    /// after the checkout exists, when the fixture path is known.
+    pub(crate) fn add_post_hook(&self, url: &str, hook: Box<dyn Fn() + Send + Sync>) {
+        self.post_hooks
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), std::sync::Arc::from(hook));
     }
 
     pub(crate) fn with_patch(self, url: &str, body: &str) -> Self {
@@ -1317,6 +1339,13 @@ impl HttpClient for FakeHttp {
             .lock()
             .unwrap()
             .push(("POST".to_string(), url.to_string()));
+        // A registered hook mutates the fixture mid-exchange; it
+        // runs with no fake lock held (the Arc is cloned out
+        // first), so it cannot deadlock on the fake's mutexes.
+        let hook = self.post_hooks.lock().unwrap().get(url).cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
         if let Some((kind, message)) = self.post_error_texts.lock().unwrap().get(url).cloned() {
             return Err(GeectlError::new(kind, message));
         }

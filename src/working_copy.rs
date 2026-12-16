@@ -18720,25 +18720,24 @@ mod tests {
     fn commit_obs_uploads_the_snapshot_bytes_for_a_missing_file() {
         // #1232: the staged PUT carries the bytes the snapshot
         // captured. The validate answer lists foo.spec missing, so
-        // the commit stages it and the final pass lands — and the
-        // PUT holds the staged "Name: bar\n", the validated
-        // candidate's bytes. No restage is staged mid-commit here:
-        // a restage past snapshot capture is refused by the
-        // pre-send check before the PUT, so live and snapshot
-        // reads cannot differ at the PUT — the snapshot read
-        // itself is pinned by
-        // `snapshot_content_reads_the_captured_blob_after_a_restage`.
+        // the commit stages it — and a restage lands mid-commit:
+        // the fake restages foo.spec at different bytes while the
+        // first final pass is served, after the pre-send check
+        // passed and the first PUT went out. That final pass
+        // reports the file still missing, so the retry PUT must
+        // still carry the captured "Name: bar\n": a live read
+        // would send the restaged "Name: baz\n". The next
+        // pre-send check then refuses the moved index, as
+        // designed, so the commit ends in CommitInputsChanged
+        // after the retry PUT proved the snapshot read.
         let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
         let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&noservice=1";
+        let missing = "<directory error=\"missing\" name=\"foo\"><entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" name=\"foo.spec\" /></directory>";
+        let final_ok =
+            format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />");
         let http = checkout_http()
-            .with_post(
-                validate_url,
-                "<directory error=\"missing\" name=\"foo\"><entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" name=\"foo.spec\" /></directory>",
-            )
-            .with_post(
-                final_url,
-                &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
-            )
+            .with_post(validate_url, missing)
+            .with_post_sequence(final_url, &[missing, &final_ok])
             .with_put_bytes(
                 "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
@@ -18749,7 +18748,20 @@ mod tests {
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
             .unwrap()
             .unwrap();
-        let report = commit(
+        // The restage lands mid-commit: the hook runs while the
+        // first final pass is served — after the pre-send check
+        // passed and the first PUT went out, before the retry PUT.
+        // A raw `git add` stages it, as the production `add`
+        // would; the hook cannot borrow the working copy.
+        let root = wc.root.clone();
+        http.add_post_hook(
+            final_url,
+            Box::new(move || {
+                write_file(&root, "foo.spec", "Name: baz\n");
+                git_ok(&root, &["add", "foo.spec"]);
+            }),
+        );
+        let err = commit(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18762,16 +18774,26 @@ mod tests {
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
         )
-        .unwrap()
-        .unwrap();
-        assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
+        let message = err.to_string();
+        assert!(message.contains("foo.spec"), "{message}");
+        // The retry PUT still carried the captured bytes, not the
+        // restaged live ones.
         let puts = http.put_bytes_calls();
-        assert_eq!(puts.len(), 1);
+        assert_eq!(puts.len(), 2);
         assert_eq!(
             puts[0].0,
             "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
         );
         assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
+        assert_eq!(puts[1].1, b"Name: bar\n".to_vec());
+        // Setup check: the live read really sees the restage — the
+        // retry PUT's bytes came from the snapshot, not from here.
+        assert_eq!(
+            String::from_utf8(index_content(&wc, "foo.spec").unwrap()).unwrap(),
+            "Name: baz\n"
+        );
         let _ = dir;
     }
 
@@ -18780,24 +18802,27 @@ mod tests {
         // #1232: the sha256 answer comes from the snapshot's bytes
         // too. The validate answer challenges foo.spec, so the
         // commit attaches the sha256 of the staged "Name: bar\n"
-        // and the final pass carries it — not the sha256 of
-        // whatever the live index holds by then. As in the
-        // missing-file test above, no restage is staged mid-commit:
-        // the pre-send check refuses any restage past snapshot
-        // capture before the answer is attached, so the snapshot
-        // read is pinned by
-        // `snapshot_content_reads_the_captured_blob_after_a_restage`.
+        // and the first final pass carries it. A restage lands
+        // mid-commit, as in the missing-file test above: the fake
+        // restages foo.spec while the first final pass is served,
+        // that pass reports the file still missing, and the retry
+        // PUT must still carry the captured bytes — a live read
+        // would send the restaged "Name: baz\n". The hash pins
+        // the pre-restage value; the retry PUT pins the snapshot
+        // read at the PUT. The next pre-send check then refuses
+        // the moved index, so the commit ends in
+        // CommitInputsChanged.
         let validate_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&withvalidate=1&noservice=1";
         let final_url = "https://api.opensuse.org/source/home:alice/foo?cmd=commitfilelist&comment=test&user=scarabeus_iv&noservice=1";
+        let missing = "<directory error=\"missing\" name=\"foo\"><entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" name=\"foo.spec\" /></directory>";
+        let final_ok =
+            format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />");
         let http = checkout_http()
             .with_post(
                 validate_url,
                 "<directory error=\"missing\" name=\"foo\"><entry md5=\"cf0d04a286833ebd00a5f5b2d54474a9\" name=\"foo.spec\" hash=\"new\" /></directory>",
             )
-            .with_post(
-                final_url,
-                &format!("<directory name=\"foo\" rev=\"2\" srcmd5=\"{SRCMD5_2}\" vrev=\"2\" />"),
-            )
+            .with_post_sequence(final_url, &[missing, &final_ok])
             .with_put_bytes(
                 "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository",
                 "<revision rev=\"repository\"><srcmd5>empty</srcmd5></revision>",
@@ -18808,7 +18833,20 @@ mod tests {
         add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
             .unwrap()
             .unwrap();
-        let report = commit(
+        // The restage lands mid-commit: the hook runs while the
+        // first final pass is served — after the pre-send check
+        // passed and the first PUT went out, before the retry PUT.
+        // A raw `git add` stages it, as the production `add`
+        // would; the hook cannot borrow the working copy.
+        let root = wc.root.clone();
+        http.add_post_hook(
+            final_url,
+            Box::new(move || {
+                write_file(&root, "foo.spec", "Name: baz\n");
+                git_ok(&root, &["add", "foo.spec"]);
+            }),
+        );
+        let err = commit(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18821,12 +18859,18 @@ mod tests {
             &DryRun::new(false),
             DevelGuardBypass::Enforce,
         )
-        .unwrap()
-        .unwrap();
-        assert_eq!(report.landed.as_obs().map(|(rev, _)| rev), Some("2"));
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CommitInputsChanged);
+        let message = err.to_string();
+        assert!(message.contains("foo.spec"), "{message}");
+        // The retry PUT still carried the captured bytes, not the
+        // restaged live ones.
         let puts = http.put_bytes_calls();
-        assert_eq!(puts.len(), 1);
+        assert_eq!(puts.len(), 2);
         assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
+        assert_eq!(puts[1].1, b"Name: bar\n".to_vec());
+        // The first final pass still carries the sha256 of the
+        // staged bytes, attached before the restage.
         let posts = http.post_calls();
         assert_eq!(posts.len(), 2);
         assert!(
@@ -18835,6 +18879,12 @@ mod tests {
             ),
             "final pass body: {}",
             posts[1].1
+        );
+        // Setup check: the live read really sees the restage — the
+        // retry PUT's bytes came from the snapshot, not from here.
+        assert_eq!(
+            String::from_utf8(index_content(&wc, "foo.spec").unwrap()).unwrap(),
+            "Name: baz\n"
         );
         let _ = dir;
     }
