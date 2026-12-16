@@ -29,8 +29,13 @@ fn run(
     debug: &Debug,
     format: Format,
     format_source: &'static str,
-    reviewer_group: Vec<String>,
+    flags: geectl::cli::ParsedFlags,
 ) -> Result<(String, u8), GeectlError> {
+    let geectl::cli::ParsedFlags {
+        reviewer_group,
+        expect_cve,
+        expect_bug,
+    } = flags;
     let instance = cli.instance.as_deref();
     let output = match cli.command {
         Some(Command::Version) | None => {
@@ -123,10 +128,10 @@ fn run(
             geectl::cli_meta::run_meta(command, debug, cli.live, instance)
                 .map(CommandOutput::from)?
         }
-        Some(Command::Changelog { command }) => {
-            geectl::cli_changelog::run_changelog(command, debug, cli.live, instance)
-                .map(CommandOutput::from)?
-        }
+        Some(Command::Changelog { command }) => geectl::cli_changelog::run_changelog_with_expected(
+            command, expect_cve, expect_bug, debug, cli.live, instance,
+        )
+        .map(CommandOutput::from)?,
         Some(Command::Checkout {
             project,
             package,
@@ -1064,7 +1069,7 @@ fn real_main() -> ExitCode {
     // non-UTF-8 argument still gets clap's invalid-UTF-8 error instead
     // of being silently replaced by U+FFFD and sent on as a value.
     let argv = lossy_argv(std::env::args_os());
-    let (cli, reviewer_group) = match geectl::cli::try_parse_cli(std::env::args_os()) {
+    let (cli, flags) = match geectl::cli::try_parse_cli_with_flags(std::env::args_os()) {
         Ok(cli) => cli,
         Err(e) => {
             use clap::error::ErrorKind as ClapErrorKind;
@@ -1176,7 +1181,7 @@ fn real_main() -> ExitCode {
             }
         }
     };
-    let code = match run(cli, &debug, format, format_source, reviewer_group) {
+    let code = match run(cli, &debug, format, format_source, flags) {
         Ok((payload, exit_code)) => match write_payload(&payload) {
             Ok(()) => ExitCode::from(exit_code),
             Err(err) => {
@@ -1378,7 +1383,13 @@ fn run_osc_step(debug: &Debug, argv: &[OsString]) -> ExitCode {
         Ok(cli) => cli,
         Err(code) => return code,
     };
-    match run(cli, debug, Format::Text, "osc-shim", Vec::new()) {
+    match run(
+        cli,
+        debug,
+        Format::Text,
+        "osc-shim",
+        geectl::cli::ParsedFlags::default(),
+    ) {
         Ok((payload, exit_code)) => match write_payload(&payload) {
             Ok(()) => ExitCode::from(exit_code),
             Err(err) => {
@@ -1411,7 +1422,13 @@ fn run_branch_checkout(
     // `maintenance maintenance-branch`, which exits 0 or errors
     // (only the request leaf carries outcome codes), so there is
     // no code to propagate past the checkout.
-    let text = match run(cli, debug, Format::Text, "osc-shim", Vec::new()) {
+    let text = match run(
+        cli,
+        debug,
+        Format::Text,
+        "osc-shim",
+        geectl::cli::ParsedFlags::default(),
+    ) {
         Ok((text, _)) => text,
         Err(err) => {
             write_error(&err, Format::Text);
@@ -1484,8 +1501,14 @@ mod tests {
     #[test]
     fn version_payload_is_json_with_name_and_version() {
         let cli = Cli::parse_from(["geectl", "version"]);
-        let (payload, _) =
-            run(cli, &Debug::disabled(), Format::Json, "default", Vec::new()).unwrap();
+        let (payload, _) = run(
+            cli,
+            &Debug::disabled(),
+            Format::Json,
+            "default",
+            geectl::cli::ParsedFlags::default(),
+        )
+        .unwrap();
         let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(value["name"], "geectl");
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
@@ -1528,7 +1551,7 @@ mod tests {
         // Repeated groups parse on the request search leaf,
         // through the actual top-level parser — and apart from
         // the public `Search` variant, which keeps its shape.
-        let (cli, reviewer_group) = geectl::cli::try_parse_cli([
+        let (cli, flags) = geectl::cli::try_parse_cli_with_flags([
             "geectl",
             "request",
             "search",
@@ -1539,7 +1562,7 @@ mod tests {
         ])
         .expect("repeated groups on the request search parse");
         assert_eq!(
-            reviewer_group,
+            flags.reviewer_group,
             vec!["factory-maintainers", "python-maintainers"]
         );
         match cli.command {
@@ -1552,9 +1575,89 @@ mod tests {
     }
 
     #[test]
+    fn expect_flags_on_the_changelog_validate_leaf_parse() {
+        // Repeated flags parse on the changelog validate leaf,
+        // through the actual top-level parser — and apart from
+        // the public `Validate` variant, which keeps its shape.
+        let (cli, flags) = geectl::cli::try_parse_cli_with_flags([
+            "geectl",
+            "changelog",
+            "validate",
+            "--expect-cve",
+            "CVE-2026-12345",
+            "--expect-cve",
+            "CVE-2026-67890",
+            "--expect-bug",
+            "boo#1234567",
+        ])
+        .expect("repeated expect flags on the validate leaf parse");
+        assert_eq!(flags.expect_cve, vec!["CVE-2026-12345", "CVE-2026-67890"]);
+        assert_eq!(flags.expect_bug, vec!["boo#1234567"]);
+        match cli.command {
+            Some(Command::Changelog { command }) => match command {
+                geectl::cli_changelog::ChangelogCommand::Validate { .. } => {}
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn try_parse_cli_keeps_the_old_tuple_result() {
+        // Downstream fixture: the pre-existing `try_parse_cli`
+        // returns `(Cli, Vec<String>)` — the reviewer groups — and
+        // a caller binding that tuple type keeps compiling. The
+        // expanded leaf flags live on `try_parse_cli_with_flags`
+        // instead.
+        let (_cli, reviewer_group): (Cli, Vec<String>) = geectl::cli::try_parse_cli([
+            "geectl",
+            "request",
+            "search",
+            "--reviewer-group",
+            "factory-maintainers",
+        ])
+        .expect("request search parses through the old entry point");
+        assert_eq!(reviewer_group, vec!["factory-maintainers"]);
+    }
+
+    #[test]
+    fn expect_flags_split_across_levels_are_rejected_at_parse() {
+        // The flags are not in the derive tree outside the validate
+        // leaf: a flag given at the root, or on another leaf,
+        // is a parse error, never a silent loss.
+        assert!(geectl::cli::try_parse_cli([
+            "geectl",
+            "--expect-cve",
+            "CVE-2026-12345",
+            "changelog",
+            "validate",
+        ])
+        .is_err());
+        assert!(geectl::cli::try_parse_cli([
+            "geectl",
+            "changelog",
+            "generate",
+            "--expect-cve",
+            "CVE-2026-12345",
+        ])
+        .is_err());
+        assert!(
+            geectl::cli::try_parse_cli(["geectl", "version", "--expect-bug", "boo#1234567",])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn no_subcommand_prints_version_payload() {
         let cli = Cli::parse_from(["geectl"]);
-        assert!(run(cli, &Debug::disabled(), Format::Json, "default", Vec::new()).is_ok());
+        assert!(run(
+            cli,
+            &Debug::disabled(),
+            Format::Json,
+            "default",
+            geectl::cli::ParsedFlags::default()
+        )
+        .is_ok());
     }
 
     #[test]

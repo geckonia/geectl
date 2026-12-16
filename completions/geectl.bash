@@ -4050,7 +4050,7 @@ _geectl() {
             return 0
             ;;
         geectl__subcmd__changelog__subcmd__validate)
-            opts="-h --target-project --target-package --target-git-ref --target-dir --entries --git-ref --submission --format --debug --debug-body --live --instance --help"
+            opts="-h --target-project --target-package --target-git-ref --target-dir --entries --git-ref --submission --expect-cve --expect-bug --format --debug --debug-body --live --instance --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -4077,6 +4077,14 @@ _geectl() {
                     return 0
                     ;;
                 --git-ref)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --expect-cve)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --expect-bug)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

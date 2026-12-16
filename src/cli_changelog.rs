@@ -28,18 +28,19 @@ use crate::changelog::target::{
 };
 use crate::changelog::upstream::{detect_source, list_releases, UpstreamReleases, UpstreamSource};
 use crate::changelog::validate::{
-    validate_prepared, PackageSnapshot, PreparedValidation, Rule, ValidateOptions,
+    parse_expected_bug_ref, validate_prepared, ExpectedRefs, PackageSnapshot, PreparedValidation,
+    Rule, ValidateOptions,
 };
 use crate::config::{Config, Identity, VC_MAILADDR_VAR, VC_REALNAME_VAR};
 use crate::debug::{strip_terminal_controls, Debug};
 use crate::error::{ErrorKind, GeectlError};
 use crate::git_runner::run_git;
 use crate::http::{HttpClient, Timeout, UreqClient};
-use crate::obs::{ExpandedLinkLevel, ObsClient, Person, RevisionSpec};
+use crate::obs::{CveId, ExpandedLinkLevel, ObsClient, Person, RevisionSpec};
 use crate::text::has_suffix_ci;
 use clap::Subcommand;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -61,7 +62,10 @@ pub enum ChangelogCommand {
     /// reason instead of failing the validate. entry-author-matches-submitter compares the
     /// newest entry's author with the resolved submitter identity
     /// (the `changelog identity` chain); with no identity resolved
-    /// the rule is skipped with a reason. spec-change-coverage checks spec-only
+    /// the rule is skipped with a reason. bug-references also checks
+    /// completeness when the caller supplies expected ids: every
+    /// `--expect-cve` / `--expect-bug` must be mentioned in the new
+    /// entries. spec-change-coverage checks spec-only
     /// changes are covered by the new entries (target only); entry-claims-match-diff
     /// checks the new entries' claims against the diff (target
     /// only). Exits non-zero naming the failing rule.
@@ -208,8 +212,27 @@ pub enum ChangelogCommand {
     },
 }
 
+/// Run a `changelog` subcommand with no expected ids: `validate`
+/// runs without the completeness half of bug-references, exactly as
+/// before the expected-id flags existed. The expanded entry point is
+/// [`run_changelog_with_expected`]: this signature keeps the
+/// pre-existing four-argument form, so a downstream caller keeps
+/// compiling.
 pub fn run_changelog(
     command: ChangelogCommand,
+    debug: &Debug,
+    live: bool,
+    instance: Option<&str>,
+) -> Result<(Value, String), GeectlError> {
+    run_changelog_with_expected(command, Vec::new(), Vec::new(), debug, live, instance)
+}
+
+/// Run a `changelog` subcommand, requiring the new entries to mention
+/// the expected CVE ids / bug references on `validate`.
+pub fn run_changelog_with_expected(
+    command: ChangelogCommand,
+    expect_cve: Vec<String>,
+    expect_bug: Vec<String>,
     debug: &Debug,
     live: bool,
     instance: Option<&str>,
@@ -217,6 +240,10 @@ pub fn run_changelog(
     // `changelog` performs no OBS mutation. `--write` is the
     // explicit local-write flag for `generate`; `--live` counts as
     // `--write` there, so the global confirmation works too.
+    // The expected-id flags belong to `validate` only: they are
+    // parsed on the `validate` leaf (see `cli_command`), so the
+    // `ChangelogCommand` enum keeps its shape, and clap refuses
+    // them on any other subcommand at parse time.
     match command {
         ChangelogCommand::Validate {
             dir,
@@ -236,6 +263,8 @@ pub fn run_changelog(
             entries,
             git_ref,
             submission,
+            expect_cve,
+            expect_bug,
             debug,
             instance,
         ),
@@ -946,6 +975,28 @@ fn resolve_validate_identity(debug: &Debug, instance: Option<&str>, dir: &Path) 
     }
 }
 
+/// Canonical CVE string for an expected id: `CveId::parse`
+/// uppercases but keeps leading zeros (`CVE-2026-012345`),
+/// which no changelog ever cites — strip them so the id can match.
+/// An all-zero number is not a CVE id at all — refuse it instead
+/// of canonicalizing to the unmatchable `CVE-YYYY-0`.
+fn canonical_expected_cve(cve: &CveId) -> Result<String, GeectlError> {
+    let s = cve.as_str();
+    match s.rfind('-') {
+        Some(at) => {
+            let number = s[at + 1..].trim_start_matches('0');
+            if number.is_empty() {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid CVE id: {s:?}: number must not be zero"),
+                ));
+            }
+            Ok(format!("{}-{number}", &s[..at]))
+        }
+        None => Ok(s.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_validate(
     dir: &Path,
@@ -956,6 +1007,8 @@ fn run_validate(
     entries: usize,
     git_ref: Option<String>,
     submission: bool,
+    expect_cve: Vec<String>,
+    expect_bug: Vec<String>,
     debug: &Debug,
     instance: Option<&str>,
 ) -> Result<(Value, String), GeectlError> {
@@ -978,6 +1031,18 @@ fn run_validate(
             ErrorKind::InvalidInput,
             "--submission needs a target; pass --target-project and --target-package, --target-git-ref, or --target-dir",
         ));
+    }
+    // The expected refs are local fields: parse them after the
+    // client resolves (auth precedes validation) and before any
+    // file is read, so a misspelled id fails as InvalidInput
+    // instead of never matching.
+    let mut expected_cves = BTreeSet::new();
+    for value in &expect_cve {
+        expected_cves.insert(canonical_expected_cve(&CveId::parse(value)?)?);
+    }
+    let mut expected_bugs = BTreeSet::new();
+    for value in &expect_bug {
+        expected_bugs.insert(parse_expected_bug_ref(value)?);
     }
     let (local, service_text) = match &git_ref {
         Some(git_ref) => load_git_ref_snapshot(dir, git_ref)?,
@@ -1031,7 +1096,19 @@ fn run_validate(
         expected_author: expected_author.as_deref(),
         ..Default::default()
     };
-    let report = validate_prepared(prepared, &options, submission);
+    let expected = ExpectedRefs {
+        cves: if expected_cves.is_empty() {
+            None
+        } else {
+            Some(&expected_cves)
+        },
+        bugs: if expected_bugs.is_empty() {
+            None
+        } else {
+            Some(&expected_bugs)
+        },
+    };
+    let report = validate_prepared(prepared, &options, &expected, submission);
     let skipped = report.skipped.clone();
     let target_text = match &target {
         Some(target) => format!(" {}", target_text_line(target)),
@@ -1820,6 +1897,99 @@ mod tests {
     }
 
     #[test]
+    fn validate_variant_keeps_its_pre_expect_flags_shape() {
+        // Downstream fixture: `ChangelogCommand::Validate` keeps the
+        // construction and match surface it had before the expected
+        // ids arrived — the `--expect-cve` / `--expect-bug` flags
+        // are parsed on the `validate` leaf, not on the
+        // variant. This literal and exhaustive match must keep
+        // compiling unchanged.
+        let command = ChangelogCommand::Validate {
+            dir: PathBuf::from("."),
+            target_project: None,
+            target_package: None,
+            target_git_ref: None,
+            target_dir: None,
+            entries: 1,
+            git_ref: None,
+            submission: false,
+        };
+        match command {
+            ChangelogCommand::Validate {
+                dir,
+                target_project,
+                target_package,
+                target_git_ref,
+                target_dir,
+                entries,
+                git_ref,
+                submission,
+            } => {
+                assert_eq!(dir, PathBuf::from("."));
+                assert!(target_project.is_none());
+                assert!(target_package.is_none());
+                assert!(target_git_ref.is_none());
+                assert!(target_dir.is_none());
+                assert_eq!(entries, 1);
+                assert!(git_ref.is_none());
+                assert!(!submission);
+            }
+            ChangelogCommand::Generate { .. }
+            | ChangelogCommand::Identity { .. }
+            | ChangelogCommand::ResolveTarget { .. } => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn run_changelog_keeps_the_four_argument_runner() {
+        // Downstream fixture: the pre-existing four-argument
+        // `run_changelog` stays a working entry point — a caller
+        // compiled against it keeps working, with no expected ids
+        // required. The expanded flags live on
+        // `run_changelog_with_expected` instead.
+        let sep = "-".repeat(67);
+        let dir = tempfile::tempdir().unwrap();
+        let (debug, _) = Debug::captured(true, false);
+        // The newest entry is author-checked against the resolved
+        // submitter identity: file it under that identity when one
+        // resolves, under Jane when none does, so the test passes
+        // on a configured machine as well as in CI.
+        let author = resolve_validate_identity(&debug, None, dir.path())
+            .unwrap_or_else(|| "Jane Packager <jane@example.com>".to_string());
+        std::fs::write(
+            dir.path().join("foo.spec"),
+            "Name:           foo\nVersion:        2.0\nLicense:        GPL-3.0-only\nSource0:        foo-2.0.tar.gz\nPatch0:         foo-fix.patch\n\n%changelog\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("foo.changes"),
+            format!(
+                "{sep}\nTue Jun  2 10:00:00 UTC 2026 - {author}\n\n- Fix a crash (boo#1234567)\n- Add foo-fix.patch\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("foo-fix.patch"), "--- a/foo.c\n").unwrap();
+        let (payload, text) = run_changelog(
+            ChangelogCommand::Validate {
+                dir: dir.path().to_path_buf(),
+                target_project: None,
+                target_package: None,
+                target_git_ref: None,
+                target_dir: None,
+                entries: 1,
+                git_ref: None,
+                submission: false,
+            },
+            &Debug::disabled(),
+            false,
+            None,
+        )
+        .expect("the four-argument runner validates a clean package");
+        assert_eq!(payload["verdict"], "pass");
+        assert!(text.contains("OK: clean"), "{text}");
+    }
+
+    #[test]
     fn resolve_identity_config_wins_and_obs_never_runs() {
         let dir = tempfile::tempdir().unwrap();
         let obs_called = std::cell::Cell::new(false);
@@ -2457,6 +2627,8 @@ mod tests {
             1,
             None,
             false,
+            Vec::new(),
+            Vec::new(),
             &debug,
             None,
         )
@@ -3364,6 +3536,8 @@ mod tests {
             1,
             None,
             true,
+            Vec::new(),
+            Vec::new(),
             &debug,
             None,
         )
@@ -4267,6 +4441,8 @@ mod tests {
             1,
             None,
             false,
+            Vec::new(),
+            Vec::new(),
             &debug,
             None,
         )
@@ -4286,6 +4462,8 @@ mod tests {
             1,
             None,
             false,
+            Vec::new(),
+            Vec::new(),
             &debug,
             None,
         )
@@ -4327,6 +4505,8 @@ mod tests {
             1,
             None,
             false,
+            Vec::new(),
+            Vec::new(),
             &debug,
             None,
         )
@@ -4345,6 +4525,8 @@ mod tests {
             1,
             None,
             false,
+            Vec::new(),
+            Vec::new(),
             &debug,
             None,
         )
@@ -4369,6 +4551,8 @@ mod tests {
             1,
             None,
             false,
+            Vec::new(),
+            Vec::new(),
             &debug,
             None,
         )

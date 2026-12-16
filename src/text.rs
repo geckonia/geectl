@@ -250,9 +250,137 @@ pub(crate) fn has_suffix_ci(file: &str, suffix: &str) -> bool {
         .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
+/// Whether `text` mentions `id` as a standalone reference:
+/// case-insensitive, with a non-alphanumeric char (or the start)
+/// before it and a non-alphanumeric char (or the end) after it. A
+/// longer id merely starting with this one (`CVE-2026-123456` for
+/// `CVE-2026-12345`, `boo#1234` for `boo#123`) does not count, and
+/// neither does the id inside a longer token (`XCVE-2026-12345`) —
+/// a trailing letter is a longer token too (`CVE-2026-12345a`,
+/// `boo#123a`). A zero-padded citation names the same id
+/// (`CVE-2026-012345` is `CVE-2026-12345`): leading zeros are
+/// stripped from both sides before matching. Shared by the
+/// changelog completeness check and `changelog_names_cve`, so the
+/// library check and the SR-filing gate agree on what counts as a
+/// mention.
+/// The digit run of a CVE/bug id starting at `rest`, if any:
+/// (bytes of the id's prefix up to the digits, number of digits).
+/// `cve-YYYY-N...` needs a four-digit year; `boo#`/`bsc#`/`gh#`
+/// need only the prefix. This is the same token shape
+/// `full_cve_ids` scans for, not a new parser.
+fn ref_digit_run(rest: &[u8]) -> Option<(usize, usize)> {
+    if rest.len() > 9 && rest.starts_with(b"cve-") {
+        let year = &rest[4..8];
+        if year.iter().all(|b| b.is_ascii_digit()) && rest[8] == b'-' {
+            let run = rest[9..].iter().take_while(|b| b.is_ascii_digit()).count();
+            if run > 0 {
+                return Some((9, run));
+            }
+        }
+        return None;
+    }
+    for prefix in [b"boo#".as_slice(), b"bsc#", b"gh#"] {
+        if rest.len() > prefix.len()
+            && rest.starts_with(prefix)
+            && rest[prefix.len()].is_ascii_digit()
+        {
+            let run = rest[prefix.len()..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            return Some((prefix.len(), run));
+        }
+    }
+    None
+}
+
+/// Strip leading zeros from CVE/bug ids in lowercased text, so a
+/// zero-padded citation (`CVE-2026-012345`, `boo#00123`) names the
+/// canonical id. Only digit runs directly after a `cve-YYYY-` or
+/// `boo#`/`bsc#`/`gh#` prefix are rewritten; anything else passes
+/// through untouched, so the boundary rule is unchanged. The scan
+/// only copies or drops ASCII bytes, so the output is valid UTF-8
+/// whenever the input is.
+fn canonicalize_ref_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match ref_digit_run(&bytes[i..]) {
+            Some((prefix, run)) => {
+                out.extend_from_slice(&bytes[i..i + prefix]);
+                let mut digits = &bytes[i + prefix..i + prefix + run];
+                while digits.len() > 1 && digits[0] == b'0' {
+                    digits = &digits[1..];
+                }
+                out.extend_from_slice(digits);
+                i += prefix + run;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+pub(crate) fn mentions_standalone_id(text: &str, id: &str) -> bool {
+    // An empty id matches at every position without advancing the
+    // scan, so refuse it instead of looping forever: an empty
+    // expected id is a caller error, never a mention.
+    if id.is_empty() {
+        return false;
+    }
+    let haystack = canonicalize_ref_tokens(&text.to_ascii_lowercase());
+    let needle = canonicalize_ref_tokens(&id.to_ascii_lowercase());
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(&needle) {
+        let match_start = start + pos;
+        let after = match_start + needle.len();
+        let leading_ok =
+            match_start == 0 || !haystack.as_bytes()[match_start - 1].is_ascii_alphanumeric();
+        let trailing_ok =
+            after >= haystack.len() || !haystack.as_bytes()[after].is_ascii_alphanumeric();
+        if leading_ok && trailing_ok {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mentions_standalone_id_refuses_an_empty_id_without_hanging() {
+        assert!(!mentions_standalone_id("abc", ""));
+        assert!(!mentions_standalone_id("", ""));
+        assert!(mentions_standalone_id(
+            "Fix CVE-2026-12345.",
+            "CVE-2026-12345"
+        ));
+        assert!(!mentions_standalone_id(
+            "Fix CVE-2026-12345a.",
+            "CVE-2026-12345"
+        ));
+        // A zero-padded citation names the canonical id, on either side.
+        assert!(mentions_standalone_id(
+            "Fix CVE-2026-012345.",
+            "CVE-2026-12345"
+        ));
+        assert!(mentions_standalone_id(
+            "Fix CVE-2026-12345.",
+            "CVE-2026-012345"
+        ));
+        assert!(mentions_standalone_id("Fix boo#001234567.", "boo#1234567"));
+        assert!(!mentions_standalone_id(
+            "Fix CVE-2026-012345a.",
+            "CVE-2026-12345"
+        ));
+    }
 
     #[test]
     fn visible_content_refuses_empty_and_whitespace_only() {

@@ -30,7 +30,8 @@ use crate::changelog::changes::{
 };
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
-use crate::text::has_suffix_ci;
+use crate::error::{ErrorKind, GeectlError};
+use crate::text::{has_suffix_ci, mentions_standalone_id};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One validation rule.
@@ -691,6 +692,36 @@ impl Default for ValidateOptions<'_> {
     }
 }
 
+/// Expected CVE and bug references the submission's new entries
+/// must mention, as canonical strings — CVE ids uppercase
+/// `CVE-YYYY-NNNNN` with no leading zeros, bug references
+/// lowercase `boo#N` / `bsc#N` / `gh#N` (see
+/// [`parse_expected_bug_ref`]). Separate from [`ValidateOptions`]
+/// so adding expectations never changes the options struct's
+/// construction surface: existing `ValidateOptions` literals keep
+/// compiling, and callers that never pass expectations call
+/// [`validate`] unchanged. The match is a standalone id,
+/// case-insensitive — a longer id merely starting with an expected
+/// one does not count, and neither does the id inside a longer
+/// token.
+#[derive(Debug, Default)]
+pub struct ExpectedRefs<'a> {
+    /// CVE ids the submission's new entries must mention. `None`
+    /// (the default) means the caller supplies no expected CVEs:
+    /// the completeness half of bug-references does not run, and
+    /// no skip is recorded — the rule still runs its format half,
+    /// so nothing is passed silently, and a caller that did not ask
+    /// for the check (the precommit gate, which has no CVE input)
+    /// does not read Note for it. A caller that knows the CVEs a
+    /// security fix claims (the review queue entry, the
+    /// `--expect-cve` flags) passes them here; the check then
+    /// refuses a new entry that mentions none of them.
+    pub cves: Option<&'a BTreeSet<String>>,
+    /// Bug references the submission's new entries must mention.
+    /// Same opt-in shape as `cves`, same standalone match.
+    pub bugs: Option<&'a BTreeSet<String>>,
+}
+
 struct Parsed<'a> {
     specs: BTreeMap<String, SpecInfo>,
     changes: BTreeMap<String, ParsedChanges<'a>>,
@@ -885,12 +916,36 @@ pub fn validate(
     target: Option<&PackageSnapshot>,
     options: &ValidateOptions,
 ) -> ValidationReport {
-    validate_prepared(PreparedValidation::new(local, target), options, false)
+    validate_prepared(
+        PreparedValidation::new(local, target),
+        options,
+        &ExpectedRefs::default(),
+        false,
+    )
+}
+
+/// Validate a local package snapshot, optionally against the
+/// target snapshot, requiring the new entries to mention the
+/// expected CVE and bug references. Same as [`validate`] with the
+/// completeness half of bug-references enabled for `expected`.
+pub fn validate_with_expected_refs(
+    local: &PackageSnapshot,
+    target: Option<&PackageSnapshot>,
+    options: &ValidateOptions,
+    expected: &ExpectedRefs,
+) -> ValidationReport {
+    validate_prepared(
+        PreparedValidation::new(local, target),
+        options,
+        expected,
+        false,
+    )
 }
 
 pub(crate) fn validate_prepared(
     prepared: PreparedValidation<'_>,
     options: &ValidateOptions,
+    expected: &ExpectedRefs,
     submission: bool,
 ) -> ValidationReport {
     let PreparedValidation {
@@ -1142,11 +1197,40 @@ pub(crate) fn validate_prepared(
         }
     }
 
-    if submission {
+    // bug-references, completeness half: once, over the union of
+    // the new entries across all `.changes` files — the expected
+    // set is per package, not per file.
+    let empty_missing = check_expected_refs(
+        &parsed,
+        entries,
+        target_parsed.as_ref(),
+        submission,
+        expected,
+        &mut report,
+    );
+
+    let mut report = if submission {
         scope_parsed(report, local, target, &parsed, target_parsed.as_ref())
     } else {
         report
+    };
+    // With no searched entry there is no entry for a missing-id
+    // finding to sit on. These findings are submission-level — the
+    // submission carries no entry that could mention the id — so
+    // they are placed after report scoping, at line 0 (file level)
+    // of the first `.changes` file, one per missing id.
+    if let Some((file, missing)) = empty_missing {
+        for id in missing {
+            report.findings.push(Finding {
+                rule: Rule::BugReferences,
+                file: file.clone(),
+                line: 0,
+                upper_line: None,
+                message: format!("new entries do not mention expected {id} — cite it in the entry"),
+            });
+        }
     }
+    report
 }
 
 /// entry-sequence: headers parse as `Day Mon DD HH:MM:SS UTC YYYY` and are
@@ -3745,6 +3829,254 @@ fn check_bug_refs(changes_name: &str, entry: &Entry, report: &mut ValidationRepo
     }
 }
 
+/// Parse one expected bug reference into its canonical lowercase
+/// form: `boo#N`, `bsc#N` or `gh#N` (prefix case-insensitive,
+/// number digits only). `bnc#` is refused — use `boo#` (openSUSE)
+/// or `bsc#` (SUSE) instead. Anything else is refused as invalid
+/// input, so a misspelled `--expect-bug` fails at the boundary
+/// instead of never matching.
+pub fn parse_expected_bug_ref(value: &str) -> Result<String, GeectlError> {
+    let (prefix, number) = value.split_once('#').unwrap_or(("", ""));
+    let prefix = prefix.to_ascii_lowercase();
+    if !matches!(prefix.as_str(), "boo" | "bsc" | "gh") {
+        if prefix == "bnc" {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "invalid bug reference {value:?}: bnc# is the old abbreviation — use boo# or bsc#"
+                ),
+            ));
+        }
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid bug reference {value:?}: expected boo#N, bsc#N or gh#N"),
+        ));
+    }
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid bug reference {value:?}: expected boo#N, bsc#N or gh#N"),
+        ));
+    }
+    // Canonical ids never carry leading zeros: boo#00123 is boo#123.
+    // An all-zero number is not a bug id at all — refuse it instead
+    // of canonicalizing to the unmatchable boo#0.
+    let number = number.trim_start_matches('0');
+    if number.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("invalid bug reference {value:?}: bug number must not be zero"),
+        ));
+    }
+    Ok(format!("{prefix}#{number}"))
+}
+
+/// bug-references, completeness half: every expected CVE and bug
+/// reference must be mentioned in the submission's new entries.
+/// The expected set is per package, so the check runs once over
+/// the union of the new entries across all `.changes` files: one
+/// finding per missing ref, on the newest entry's header line of
+/// the first file that contributes searched entries. Which entries
+/// those are depends on the mode: in submission mode the entries
+/// the submission demonstrably adds over the target (see
+/// [`added_entries`]) — a mention in frozen history never
+/// satisfies it, not even in an edited old entry. Local-only, the
+/// newest `entries` entries of each file. The searched text joins
+/// the entries' bullet groups — the same text `check_bug_refs` reads,
+/// so an id sitting whole on a bullet's continuation line still
+/// counts (an id split mid-token across lines does not — neither
+/// half sees it). With no expected refs supplied the half does not
+/// run:
+/// the caller did not ask for it, and the rule's format half still
+/// runs, so no skip is recorded (a skip here would read Note in
+/// every consumer that never passes expected refs).
+/// With no searched entry at all — zero added entries, or no
+/// parsable entry in any file — there is no entry for a finding to
+/// sit on: the missing ids are returned for the caller to place one
+/// finding per missing id at the fallback location, line 0 of the
+/// first `.changes` file, after report scoping.
+fn check_expected_refs(
+    parsed: &Parsed<'_>,
+    entries: usize,
+    target_parsed: Option<&Parsed<'_>>,
+    submission: bool,
+    expected: &ExpectedRefs,
+    report: &mut ValidationReport,
+) -> Option<(String, Vec<String>)> {
+    let no_cves = expected.cves.is_none_or(BTreeSet::is_empty);
+    let no_bugs = expected.bugs.is_none_or(BTreeSet::is_empty);
+    if no_cves && no_bugs {
+        return None;
+    }
+    // One check over the union of the new entries across files
+    // (`parsed.changes` is a BTreeMap, so the first contributing
+    // file is deterministic). The finding sits on that file's
+    // newest entry — in submission mode an added entry, so the
+    // submission scoping keeps it.
+    let mut groups: Vec<String> = Vec::new();
+    let mut location: Option<(String, usize)> = None;
+    for (changes_name, file) in &parsed.changes {
+        let searched: Vec<&Entry> = if submission {
+            match target_parsed.and_then(|target| target.changes.get(changes_name)) {
+                Some(base) => added_entries(file, base),
+                None => file.entries.iter().collect(),
+            }
+        } else {
+            file.entries.iter().take(entries).collect()
+        };
+        if searched.is_empty() {
+            continue;
+        }
+        if location.is_none() {
+            location = searched
+                .first()
+                .map(|newest| (changes_name.clone(), newest.header_line));
+        }
+        groups.extend(
+            searched
+                .iter()
+                .flat_map(|entry| entry.groups())
+                .map(|(_, group)| group),
+        );
+    }
+    let text = groups.join("\n");
+    let mut missing: Vec<String> = Vec::new();
+    if let Some(cves) = expected.cves {
+        for cve in cves {
+            if !mentions_standalone_id(&text, cve.as_str()) {
+                missing.push(cve.as_str().to_string());
+            }
+        }
+    }
+    if let Some(bugs) = expected.bugs {
+        for bug in bugs {
+            if !mentions_standalone_id(&text, bug) {
+                missing.push(bug.clone());
+            }
+        }
+    }
+    let Some((file, line)) = location else {
+        // Nothing was searched, so every expected id is missing
+        // and none has an entry to sit on. The caller places one
+        // finding per missing id at the fallback location; without
+        // a `.changes` file there is no fallback location and the
+        // submission is already refused by spec-has-changes-file.
+        let fallback = parsed.changes.keys().next().cloned();
+        return fallback.map(|file| (file, missing));
+    };
+    for id in missing {
+        report.findings.push(Finding {
+            rule: Rule::BugReferences,
+            file: file.clone(),
+            line,
+            upper_line: None,
+            message: format!("new entries do not mention expected {id} — cite it in the entry"),
+        });
+    }
+    None
+}
+
+/// The entries of `file` the submission demonstrably adds over
+/// `base`: the entries strictly newer than the newest target
+/// entry, located in the local file by header. An entry counts
+/// only when it sits above the first local entry whose header
+/// matches a target entry's header — a bullet edit to old history
+/// keeps its header, so the edited entry still bounds the added
+/// set instead of widening it to the whole file. When no local
+/// entry's header matches any target header, nothing bounds the
+/// set, so every local entry is a candidate: the net growth alone
+/// cannot bound it, because a removed target entry hides an
+/// addition behind it — with target [old] and local [new1, new2]
+/// the growth is one but both entries are new. The candidates are
+/// then reconciled against that growth: while they exceed the
+/// growth, the bottom-most entry whose body matches a target
+/// entry's body is dropped. A header edit to an old entry must not
+/// widen the set, or the edited entry would supply an old
+/// citation — a corrected header on the entry carrying the expected
+/// CVE would satisfy the expected-refs check with zero additions.
+/// What remains past the growth is explained by removed target
+/// entries, which hide no addition: both added entries count when
+/// one is removed. The edit itself is policed by
+/// older-entries-unchanged, and a header the source validator
+/// rejects is a sanctioned fix. Known limit: two entries sharing
+/// one header (same timestamp and author) can hide an added entry
+/// behind the boundary — the finding then lands at the fallback
+/// location instead of passing.
+fn added_entries<'a>(file: &'a ParsedChanges<'a>, base: &ParsedChanges<'_>) -> Vec<&'a Entry> {
+    // The net growth bounds the prefix only through
+    // reconciliation below: the prefix can legitimately exceed it
+    // when the submission also removes a target entry.
+    let growth = file.entries.len().saturating_sub(base.entries.len());
+    let mut prefix: Option<Vec<&'a Entry>> = None;
+    for (index, entry) in file.entries.iter().enumerate() {
+        let Some(header) = &entry.header else {
+            continue;
+        };
+        if base
+            .entries
+            .iter()
+            .any(|other| other.header.as_ref() == Some(header))
+        {
+            prefix = Some(file.entries.iter().take(index).collect());
+            break;
+        }
+    }
+    let mut added = match prefix {
+        Some(prefix) => prefix,
+        // No header survives: every local entry is a candidate.
+        // The net growth alone would discard a real addition
+        // whenever a target entry was removed — with target [old]
+        // and local [new1, new2] it keeps only new1 — while an
+        // unchanged older entry appended to both files would keep
+        // both. Reconciliation below drops the re-headed old
+        // entries instead, so the verdict no longer depends on
+        // unrelated older history.
+        None => file.entries.iter().collect(),
+    };
+    // Reconcile the candidates against the demonstrated growth:
+    // while they exceed the growth, drop the bottom-most entry
+    // whose body matches a target entry's body — a header-corrected
+    // old entry, not an addition. Entries nearest the boundary are
+    // the edited old ones, so the drop scans from the bottom. What
+    // remains past the growth is explained by removed target
+    // entries. In the no-header case the candidates start as the
+    // whole file, so this is what keeps a re-headed old entry from
+    // supplying a citation while a genuinely new entry past the
+    // growth still counts.
+    while added.len() > growth {
+        let Some(pos) = added
+            .iter()
+            .rposition(|entry| body_matches_target(entry, base))
+        else {
+            break;
+        };
+        added.remove(pos);
+    }
+    added
+}
+
+/// Whether `entry`'s body matches some target entry's body: the
+/// entry is a re-headed old entry, not an addition. Non-blank body
+/// lines only, trailing whitespace ignored — blank lines carry no
+/// content. A body-less entry never matches: it carries no citation
+/// either way, so there is nothing for the match to protect.
+fn body_matches_target(entry: &Entry, base: &ParsedChanges<'_>) -> bool {
+    let body: Vec<&str> = entry
+        .body_nonblank()
+        .iter()
+        .map(|(_, line)| line.trim_end())
+        .collect();
+    !body.is_empty()
+        && base.entries.iter().any(|other| {
+            other
+                .body_nonblank()
+                .iter()
+                .map(|(_, line)| line.trim_end())
+                .collect::<Vec<&str>>()
+                == body
+        })
+}
+
 /// Full `CVE-YYYY-NNNN` ids in a text (4+ digits in the second group).
 /// Byte offsets, but a whole character at a time: stepping one byte
 /// would slice inside a multi-byte character and panic, so a
@@ -5244,6 +5576,1319 @@ mod tests {
         assert!(report.findings.iter().any(
             |f| f.rule == Rule::BugReferences && f.message.contains("not fixed / not affected")
         ));
+    }
+
+    /// The expected CVE/bug sets for the completeness tests: parsed
+    /// the way the CLI parses `--expect-cve` / `--expect-bug`.
+    fn expected_sets(cves: &[&str], bugs: &[&str]) -> (BTreeSet<String>, BTreeSet<String>) {
+        (
+            cves.iter().map(|id| (*id).to_string()).collect(),
+            bugs.iter()
+                .map(|bug| parse_expected_bug_ref(bug).unwrap())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn expected_cves_pass_when_the_new_entry_names_each_cve() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345, boo#1234567)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (cves, bugs) = expected_sets(&["CVE-2026-12345"], &["boo#1234567"]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            bugs: Some(&bugs),
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.rule != Rule::BugReferences),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn expected_cves_flag_each_missing_cve() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345", "CVE-2026-99999"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        let missing: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", report.findings);
+        assert!(missing[0].message.contains("CVE-2026-99999"));
+        // The finding sits on the newest entry's header line.
+        assert_eq!(missing[0].line, 2);
+        assert_eq!(missing[0].file, "foo.changes");
+    }
+
+    #[test]
+    fn expected_bugs_flag_each_missing_bug_ref() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash (boo#1234567)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (_, bugs) = expected_sets(&[], &["boo#1234567", "bsc#7654321", "gh#123"]);
+        let expected = ExpectedRefs {
+            bugs: Some(&bugs),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        let missing: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 2, "findings: {:?}", report.findings);
+        assert!(missing.iter().any(|f| f.message.contains("bsc#7654321")));
+        assert!(missing.iter().any(|f| f.message.contains("gh#123")));
+    }
+
+    #[test]
+    fn expected_cve_does_not_match_a_longer_cve_number() {
+        // CVE-2026-123456 names a different CVE than CVE-2026-12345.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-123456)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        assert!(report.findings.iter().any(|f| f.rule == Rule::BugReferences
+            && f.message.contains("do not mention expected CVE-2026-12345")));
+    }
+
+    #[test]
+    fn expected_cve_does_not_match_inside_a_longer_token() {
+        // XCVE-2026-12345 is a longer token, not the CVE id — even
+        // though the format half reads a full id out of it.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix XCVE-2026-12345",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        assert!(report.findings.iter().any(|f| f.rule == Rule::BugReferences
+            && f.message.contains("do not mention expected CVE-2026-12345")));
+    }
+
+    #[test]
+    fn expected_bug_does_not_match_a_longer_bug_number() {
+        // boo#1234 is a different bug than boo#123.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash (boo#1234)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (_, bugs) = expected_sets(&[], &["boo#123"]);
+        let expected = ExpectedRefs {
+            bugs: Some(&bugs),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        assert!(report.findings.iter().any(|f| f.rule == Rule::BugReferences
+            && f.message.contains("do not mention expected boo#123")));
+    }
+
+    #[test]
+    fn expected_cve_does_not_match_a_letter_suffixed_cve() {
+        // CVE-2026-12345a is a longer token, not CVE-2026-12345 —
+        // the trailing boundary is alphanumeric, matching
+        // changelog_names_cve.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345a)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        assert!(report.findings.iter().any(|f| f.rule == Rule::BugReferences
+            && f.message.contains("do not mention expected CVE-2026-12345")));
+    }
+
+    #[test]
+    fn expected_bug_does_not_match_a_letter_suffixed_bug_ref() {
+        // boo#123a and gh#123x are longer tokens, not boo#123 / gh#123.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a crash (boo#123a, gh#123x)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (_, bugs) = expected_sets(&[], &["boo#123", "gh#123"]);
+        let expected = ExpectedRefs {
+            bugs: Some(&bugs),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        let missing: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 2, "findings: {:?}", report.findings);
+        assert!(missing.iter().any(|f| f.message.contains("boo#123")));
+        assert!(missing.iter().any(|f| f.message.contains("gh#123")));
+    }
+
+    #[test]
+    fn expected_cve_does_not_match_a_letter_suffixed_cve_in_an_older_entry() {
+        // The suffixed CVE lives in the second-newest entry: with
+        // entries: 2 it still does not count — the format half's
+        // partial-id flag only covers the newest entry.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Fix the overflow (CVE-2026-12345a)"),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report = validate_with_expected_refs(
+            &local,
+            None,
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+        );
+        assert!(report.findings.iter().any(|f| f.rule == Rule::BugReferences
+            && f.message.contains("do not mention expected CVE-2026-12345")));
+    }
+
+    #[test]
+    fn expected_bug_does_not_match_a_letter_suffixed_bug_ref_in_an_older_entry() {
+        // boo#1234567a in the second-newest entry is a longer token,
+        // not boo#1234567.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Fix a crash (boo#1234567a)"),
+            ),
+        ]);
+        let (_, bugs) = expected_sets(&[], &["boo#1234567"]);
+        let expected = ExpectedRefs {
+            bugs: Some(&bugs),
+            ..Default::default()
+        };
+        let report = validate_with_expected_refs(
+            &local,
+            None,
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+        );
+        assert!(report.findings.iter().any(|f| f.rule == Rule::BugReferences
+            && f.message.contains("do not mention expected boo#1234567")));
+    }
+
+    #[test]
+    fn expected_cve_matches_case_insensitively() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a heap overflow (cve-2026-12345)",
+                    "- Initial package",
+                ),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.rule != Rule::BugReferences),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn expected_refs_are_checked_across_the_newest_entries() {
+        // The CVE lives in the second-newest entry: with entries: 2
+        // it counts; with the default 1 it does not.
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Fix the overflow (CVE-2026-12345)"),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report_two = validate_with_expected_refs(
+            &local,
+            None,
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+        );
+        assert!(
+            report_two
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            report_two.findings
+        );
+        let report_one =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        assert!(report_one
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::BugReferences
+                && f.message.contains("do not mention expected CVE-2026-12345")));
+    }
+
+    #[test]
+    fn expected_cve_in_frozen_history_does_not_satisfy_a_submission() {
+        // The CVE lives in the target's newest entry; the local
+        // submission adds one entry that never mentions it. Under
+        // --submission with entries: 2 the frozen entry must not
+        // satisfy the check — only the submission's own entries count.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n\n{target_changes}"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let options = ValidateOptions {
+            entries: 2,
+            ..Default::default()
+        };
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &options,
+            &expected,
+            true,
+        );
+        assert!(submitted
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::BugReferences
+                && f.message.contains("do not mention expected CVE-2026-12345")));
+        // Control: the same pair without --submission searches the
+        // newest two local entries, where the CVE sits — no finding.
+        let local_only = validate_with_expected_refs(&local, Some(&target), &options, &expected);
+        assert!(
+            local_only
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            local_only.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_the_submissions_own_entry_satisfies_it() {
+        // The local submission adds an entry that mentions the CVE:
+        // under --submission with entries: 2 there is no finding.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n  * Fix a heap overflow (CVE-2026-12345)\n\n{target_changes}"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_header_corrected_entry_does_not_satisfy_a_submission() {
+        // Target [A, B] with the CVE only in A. The submission
+        // corrects A's header (one second later) and adds nothing:
+        // with zero growth no entry is searched, so the CVE must
+        // still be reported missing — the edited entry must not
+        // supply the citation, whatever older-entries-unchanged
+        // says about the edit.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = target_changes.replace(
+            "Wed May 27 16:31:48 UTC 2026",
+            "Wed May 27 16:31:49 UTC 2026",
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_header_corrected_entry_does_not_satisfy_a_submission_with_a_new_entry() {
+        // [new, corrected A, B] where new omits the CVE: the
+        // searched prefix is bounded by the one demonstrated
+        // addition, so only the new entry is searched and the CVE
+        // in the corrected A must still be reported missing.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let corrected_a = target_changes.replace(
+            "Wed May 27 16:31:48 UTC 2026",
+            "Wed May 27 16:31:49 UTC 2026",
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n\n{corrected_a}"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_the_new_entry_satisfies_a_submission_despite_a_header_correction() {
+        // Control for the bound: [new, corrected A, B] where the
+        // new entry cites the CVE — the one demonstrated addition
+        // satisfies the check, so there is no finding.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let corrected_a = target_changes.replace(
+            "Wed May 27 16:31:48 UTC 2026",
+            "Wed May 27 16:31:49 UTC 2026",
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n  * Fix a heap overflow (CVE-2026-12345)\n\n{corrected_a}"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_counts_anywhere_in_a_new_changes_file() {
+        // The target has no copy of the file: the whole local file
+        // is the submission, so a CVE in its second-newest entry
+        // counts even with entries: 1.
+        let target = snapshot(&[("foo.spec", SPEC)]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Fix the overflow (CVE-2026-12345)"),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 1,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_any_changes_file_satisfies_the_package() {
+        // Two .changes files: foo's new entry cites the CVE, bar's
+        // does not. The expected set is per package, so the union of
+        // the new entries satisfies it — no finding on either file.
+        let bar_spec = SPEC.replace("foo", "bar");
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file(
+                    "- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)",
+                    "- Initial package",
+                ),
+            ),
+            ("bar.spec", &bar_spec),
+            (
+                "bar.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_missing_from_all_changes_files_is_flagged_once() {
+        // Neither file cites the CVE: exactly one finding, on the
+        // first file in sorted order — not one per file.
+        let bar_spec = SPEC.replace("foo", "bar");
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+            ("bar.spec", &bar_spec),
+            (
+                "bar.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let report =
+            validate_with_expected_refs(&local, None, &ValidateOptions::default(), &expected);
+        let missing: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", report.findings);
+        assert_eq!(missing[0].file, "bar.changes");
+        assert_eq!(missing[0].line, 2);
+    }
+
+    #[test]
+    fn expected_cve_in_any_added_entry_satisfies_a_submission() {
+        // Two files under --submission: only foo's added entry cites
+        // the CVE, bar's does not — the union still satisfies it.
+        let bar_spec = SPEC.replace("foo", "bar");
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+            ("bar.spec", &bar_spec),
+            (
+                "bar.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest(
+                    "- Update to 2.1\n  * Fix a heap overflow (CVE-2026-12345)",
+                ),
+            ),
+            ("bar.spec", &bar_spec),
+            ("bar.changes", &changes_file_with_newest("- Update to 2.1")),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_missing_from_a_submission_is_flagged_once() {
+        // Neither added entry cites the CVE: one finding, on the
+        // first contributing file — and the submission scoping keeps
+        // it, since that file's newest entry is an added one.
+        let bar_spec = SPEC.replace("foo", "bar");
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+            ("bar.spec", &bar_spec),
+            (
+                "bar.changes",
+                &changes_file("- Update to 2.0", "- Initial package"),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            ("foo.changes", &changes_file_with_newest("- Update to 2.1")),
+            ("bar.spec", &bar_spec),
+            ("bar.changes", &changes_file_with_newest("- Update to 2.1")),
+        ]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert_eq!(missing[0].file, "bar.changes");
+        assert_eq!(missing[0].line, 2);
+    }
+
+    #[test]
+    fn expected_cve_in_an_edited_old_entry_does_not_satisfy_a_submission() {
+        // The reviewer's case: the submission adds one entry that
+        // never mentions the CVE, and the only citation sits in an
+        // old entry edited to carry it. The citation is frozen
+        // history — only the submission's own entries count, so the
+        // CVE is still missing. (The edit itself is a separate
+        // changes-file-format finding; it does not report the
+        // missing id.)
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        // The finding sits on the new entry's header line, not the
+        // edited old entry's.
+        assert_eq!(missing[0].line, 2);
+        assert_eq!(missing[0].file, "foo.changes");
+    }
+
+    #[test]
+    fn expected_cve_in_the_oldest_edited_entry_does_not_satisfy_a_submission() {
+        // Same shape with the edit at the oldest entry: the suffix
+        // match breaks at the bottom and widens the search to the
+        // whole file, so the old citation satisfies the check until
+        // the search is restricted to added entries.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].line, 2);
+        assert_eq!(missing[0].file, "foo.changes");
+    }
+
+    #[test]
+    fn expected_cve_in_the_second_added_entry_satisfies_a_submission_that_removes_one() {
+        // The submission adds two entries and drops the target's
+        // newest: the net growth is one, but both added entries
+        // count — a citation in the second one satisfies the check.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.2\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_the_second_added_entry_satisfies_a_submission_that_removes_the_last_target_entry(
+    ) {
+        // The last-target-entry case of the two-additions /
+        // one-removal regression: the target holds a single entry
+        // and the submission replaces it with two new entries, so
+        // no header survives. The net growth is one, but both
+        // added entries count — a citation in the second one
+        // satisfies the check, exactly as when an unchanged older
+        // entry survives to bound the prefix.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.2\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_reheaded_last_target_entry_does_not_satisfy_a_submission() {
+        // Adversarial counterpart: the target's single entry
+        // carries the CVE, and the submission re-heads it (one
+        // second later) alongside two genuinely new entries that
+        // never mention it. The re-headed entry's body still
+        // matches the target's, so reconciliation drops it and the
+        // CVE is still reported missing — a re-headed old entry
+        // cannot supply the citation even when no header survives.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.2\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n\n{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_missing_from_both_added_entries_is_flagged_when_the_last_target_entry_is_removed(
+    ) {
+        // Control: the target's single entry is removed and both
+        // new entries omit the CVE — the wider candidate set must
+        // not pass the check by itself; the missing id is still
+        // reported once, on the newest entry's header line.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.2\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].line, 2);
+        assert_eq!(missing[0].file, "foo.changes");
+    }
+
+    #[test]
+    fn expected_cve_in_reheaded_entries_does_not_satisfy_a_submission_with_no_surviving_header() {
+        // Both target entries are re-headed (one second later) and
+        // one genuinely new entry is added that never mentions the
+        // CVE. No header survives, so every local entry is a
+        // candidate — but reconciliation drops both re-headed
+        // entries down to the net growth of one, and the CVE in the
+        // re-headed entry still does not satisfy the check.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n\n{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:01 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_the_only_added_entry_satisfies_a_submission_that_removes_two_target_entries()
+    {
+        // Net growth is zero — the submission removes both target
+        // entries and adds one that cites the CVE. The old
+        // fallback kept zero entries, so the genuine addition's
+        // citation never counted; the reconciled candidate set
+        // keeps it.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_reheaded_only_entry_does_not_satisfy_a_submission_with_no_surviving_header(
+    ) {
+        // Fallback analogue of the header-correction test: the
+        // target's single entry is re-headed and nothing is added.
+        // No header survives, so the corrected entry is the only
+        // candidate — reconciliation drops it against zero growth
+        // and the CVE is still reported missing.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_refs_in_an_unchanged_changelog_are_flagged_at_the_fallback_location() {
+        // No added entry exists to sit the finding on: one finding
+        // per missing id, at line 0 (file level) of the first
+        // `.changes` file — and the submission scoping keeps them,
+        // since they are submission-level findings.
+        let changes = changes_file("- Update to 2.0", "- Initial package");
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
+        let (cves, bugs) = expected_sets(&["CVE-2026-12345"], &["boo#1234567"]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            bugs: Some(&bugs),
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 1,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 2, "findings: {:?}", submitted.findings);
+        assert!(
+            missing
+                .iter()
+                .all(|f| f.file == "foo.changes" && f.line == 0),
+            "findings: {:?}",
+            submitted.findings
+        );
+        assert!(missing.iter().any(|f| f.message.contains("CVE-2026-12345")));
+        assert!(missing.iter().any(|f| f.message.contains("boo#1234567")));
+    }
+
+    #[test]
+    fn expected_cve_with_no_added_entry_is_flagged_at_the_fallback_location() {
+        // The submission only edits an old entry to carry the
+        // citation: no entry is added, so the citation cannot
+        // satisfy the check and the finding lands at the fallback
+        // location.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 1,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 0);
+    }
+
+    #[test]
+    fn expected_refs_do_not_run_without_expected_ids() {
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 2.0\n  * Fix a crash", "- Initial package"),
+            ),
+        ]);
+        let report = validate(&local, None, &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            report.findings
+        );
+        // And no skip is recorded for the completeness half: the
+        // rule ran its format half.
+        assert!(
+            report.skipped.iter().all(|s| s.rule != Rule::BugReferences),
+            "skipped: {:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn parse_expected_bug_ref_accepts_boo_bsc_gh_and_normalizes_case() {
+        assert_eq!(
+            parse_expected_bug_ref("boo#1234567").unwrap(),
+            "boo#1234567"
+        );
+        assert_eq!(
+            parse_expected_bug_ref("BSC#7654321").unwrap(),
+            "bsc#7654321"
+        );
+        assert_eq!(parse_expected_bug_ref("Gh#123").unwrap(), "gh#123");
+        // Canonical ids never carry leading zeros: they are stripped.
+        assert_eq!(parse_expected_bug_ref("boo#00123").unwrap(), "boo#123");
+        assert_eq!(parse_expected_bug_ref("BOO#000123").unwrap(), "boo#123");
+    }
+
+    #[test]
+    fn parse_expected_bug_ref_refuses_bnc_and_malformed_refs() {
+        let bnc = parse_expected_bug_ref("bnc#1234567").unwrap_err();
+        assert!(bnc.to_string().contains("boo# or bsc#"), "error: {bnc}");
+        assert!(parse_expected_bug_ref("boo#").is_err());
+        assert!(parse_expected_bug_ref("boo#0000").is_err());
+        assert!(parse_expected_bug_ref("boo#0").is_err());
+        assert!(parse_expected_bug_ref("boo#12a").is_err());
+        assert!(parse_expected_bug_ref("1234567").is_err());
+        assert!(parse_expected_bug_ref("boo1234567").is_err());
+        assert!(parse_expected_bug_ref("").is_err());
     }
 
     #[test]
@@ -9597,6 +11242,7 @@ mod tests {
         let scoped = validate_prepared(
             PreparedValidation::new(&local, Some(&target)),
             &ValidateOptions::default(),
+            &ExpectedRefs::default(),
             true,
         );
         scoped
