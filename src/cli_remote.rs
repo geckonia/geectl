@@ -3275,15 +3275,23 @@ fn create_package_result(
     dry_run: bool,
     plan: Option<Vec<String>>,
 ) -> (Value, String) {
+    // The scmsync is user-supplied and may carry userinfo: the result
+    // names the sanitized URL, never the raw one — the same
+    // sanitization the dry-run plan line already applies, so the
+    // payload and the plan agree.
+    let scmsync = options
+        .scmsync
+        .as_deref()
+        .map(crate::url::sanitize_url_for_error);
     let payload = json!({
         "project": project,
         "package": package,
         "title": title,
         "description": description,
-        "scmsync": options.scmsync,
+        "scmsync": scmsync,
         "force": options.force,
     });
-    let definition = match &options.scmsync {
+    let definition = match &scmsync {
         Some(scmsync) => format!(" (title: {title}; scmsync: {scmsync})"),
         None => format!(" (title: {title})"),
     };
@@ -9338,6 +9346,41 @@ mod tests {
         assert_eq!(
             text,
             "project: P package: K\ndry_run: true\ndry-run: would create package K in project P (title: Vi)\n[dry-run] would: create package P/K"
+        );
+    }
+
+    #[test]
+    fn create_package_result_sanitizes_a_credentialed_scmsync() {
+        // OCR ffcc9f6 F1: the result echoed the raw `--scmsync`
+        // value in the JSON payload and the text line, while the
+        // dry-run plan line next to it already showed the sanitized
+        // URL. Both formats name the sanitized URL now.
+        let (payload, text) = create_package_result(
+            "P",
+            "K",
+            "Vi",
+            "A very long description",
+            &CreatePackageOptions {
+                scmsync: Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string()),
+                force: false,
+            },
+            true,
+            Some(vec![
+                "[dry-run] would: create package P/K (scmsync https://github.com/openSUSE/foo#main)"
+                    .to_string(),
+            ]),
+        );
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert_eq!(payload["scmsync"], "https://github.com/openSUSE/foo#main");
+        assert_eq!(payload["dry_run"], true);
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(
+            text.contains("scmsync: https://github.com/openSUSE/foo#main"),
+            "{text}"
+        );
+        assert!(
+            text.contains("scmsync https://github.com/openSUSE/foo#main"),
+            "{text}"
         );
     }
 

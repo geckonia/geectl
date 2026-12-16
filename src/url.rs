@@ -144,14 +144,50 @@ impl UrlBuilder {
 /// Public so the live-test harness strips userinfo the same way before
 /// printing a URL.
 pub fn sanitize_url_for_error(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
+    // A `://` only delimits a scheme when it appears before any
+    // `/`, `?`, or `#`: a `://` inside the path or query belongs
+    // to a nested URL, and treating it as the scheme leaves the
+    // outer authority's credentials in place
+    // (`//user:MARKER@host/path?next=https://example.org`).
+    let Some(scheme_end) = url
+        .find("://")
+        .filter(|&pos| !url[..pos].contains(['/', '?', '#']))
+    else {
+        // A scheme-relative URL (`//user:pass@host/path`) carries
+        // its authority after the `//`: strip userinfo there, then
+        // redact credential query values the same way as below.
+        if let Some(rest) = url.strip_prefix("//") {
+            // The authority starts after any extra slashes:
+            // `///user@host` has its authority after the third slash,
+            // and treating the first `/` as the authority end leaves
+            // the userinfo in place.
+            let slash_run = rest.len() - rest.trim_start_matches('/').len();
+            let after_slashes = &rest[slash_run..];
+            let authority_end = after_slashes
+                .find(['/', '?', '#'])
+                .unwrap_or(after_slashes.len());
+            let stripped = match after_slashes[..authority_end].rfind('@') {
+                Some(at) => format!("//{}{}", &rest[..slash_run], &after_slashes[at + 1..]),
+                None => url.to_string(),
+            };
+            return redact_credential_query_values(&sanitize_nested_path_urls(&stripped));
+        }
         // An scp-like URL (`user@host:path`) carries no scheme, so
         // the authority strip below never runs: strip its user the
         // same way, or the two SSH forms render inconsistently in
         // error context (one keeps `user@`, the other loses it).
         // A string with no `@` before its first `:` is not scp-like
-        // and passes through unchanged.
-        return strip_scp_like_user(url);
+        // and passes through unchanged. Either way, a credential
+        // query value still redacts: `host/path?token=...` has no
+        // authority to strip, but its query can still carry one.
+        // A malformed single-slash URL (`https:/user:pass@host/repo`)
+        // carries its authority after the one slash: strip userinfo
+        // there. The scp-like strip below cannot see it — its head,
+        // `https:`, holds no `@`.
+        let stripped = strip_single_slash_scheme_user(url);
+        return redact_credential_query_values(&sanitize_nested_path_urls(&strip_scp_like_user(
+            &stripped,
+        )));
     };
     let after_scheme = scheme_end + 3;
     let rest = &url[after_scheme..];
@@ -159,37 +195,89 @@ pub fn sanitize_url_for_error(url: &str) -> String {
     // exists inside the authority; an `@` in the path, query, or
     // fragment is data, not a credential separator, and must be left
     // alone (stripping at it would misname the resource).
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    //
+    // The authority starts after any extra slashes: `https:///user@host`
+    // has its authority after the third slash, and treating the first
+    // `/` as the authority end leaves the userinfo in place.
+    let slash_run = rest.len() - rest.trim_start_matches('/').len();
+    let after_slashes = &rest[slash_run..];
+    let authority_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
     // Userinfo ends at the LAST `@` in the authority (RFC 3986): a
     // password may itself contain `@` (e.g. user:p@ss@host), so
     // stripping at the first `@` would leave part of the password in
     // the sanitized URL.
-    let stripped = match rest[..authority_end].rfind('@') {
+    let stripped = match after_slashes[..authority_end].rfind('@') {
         Some(at) => {
             let mut out = String::with_capacity(url.len());
             out.push_str(&url[..after_scheme]);
-            out.push_str(&rest[at + 1..]);
+            out.push_str(&rest[..slash_run]);
+            out.push_str(&after_slashes[at + 1..]);
             out
         }
         None => url.to_string(),
     };
-    redact_credential_query_values(&stripped)
+    redact_credential_query_values(&sanitize_nested_path_urls(&stripped))
 }
 
-/// The user of an scp-like `user@host:path` URL, stripped; anything
-/// else passes through unchanged. The `:` must come after the `@`
-/// with no `/` before it, so a local path or a `host:port` never
-/// loses a segment.
+/// The authority of a URL with userinfo stripped (`user:pass@host:port`
+/// becomes `host:port`): the host a `url_host` result carries for error
+/// context. Userinfo ends at the LAST `@` (RFC 3986), as in
+/// `sanitize_url_for_error`, so a password containing `@` is fully stripped.
+/// A bare host or host:port has no `@` and passes through unchanged.
+pub fn sanitize_authority_for_error(authority: &str) -> &str {
+    match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    }
+}
+
+/// The user of a schemeless URL, stripped; anything else passes
+/// through unchanged. Userinfo ends at the last `@` before the
+/// first `/`, `?`, or `#`, so both the `user@host:path` form and the
+/// password-carrying `user:pass@host/path` form strip, while a
+/// string with no `@` before its first `/` — a local path, a
+/// `host:port` — passes through unchanged. The authority ends at
+/// `?` and `#` too: an `@` in the query or fragment is data, not a
+/// credential separator — searching past the query boundary strips
+/// the `?token=` name and leaves the secret behind
+/// (`host?token=alice@MARKER` became `MARKER`).
 fn strip_scp_like_user(url: &str) -> String {
-    let Some(colon) = url.find(':') else {
+    let head_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    match url[..head_end].rfind('@') {
+        Some(at) => url[at + 1..].to_string(),
+        None => url.to_string(),
+    }
+}
+
+/// Strip userinfo from a malformed single-slash URL
+/// (`https:/user:pass@host/repo`): the authority sits after the
+/// one slash, so the scp-like strip — which looks before the first
+/// `/` — cannot see it. The prefix before the slash must look like
+/// a scheme of at least two characters, so a drive-letter path
+/// (`C:/user@host`) passes through unchanged.
+fn strip_single_slash_scheme_user(url: &str) -> String {
+    let Some(slash) = url.find('/') else {
         return url.to_string();
     };
-    let before = &url[..colon];
-    if before.contains('/') || before.is_empty() {
+    let Some(scheme) = url[..slash].strip_suffix(':') else {
+        return url.to_string();
+    };
+    if scheme.len() < 2
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
         return url.to_string();
     }
-    match before.rfind('@') {
-        Some(at) => url[at + 1..].to_string(),
+    let after_slash = &url[slash + 1..];
+    let authority_end = after_slash
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slash.len());
+    match after_slash[..authority_end].rfind('@') {
+        Some(at) => format!("{}:/{}", scheme, &after_slash[at + 1..]),
         None => url.to_string(),
     }
 }
@@ -200,13 +288,36 @@ fn strip_scp_like_user(url: &str) -> String {
 /// name is not a credential, and dropping it makes an `ssh://` clone
 /// URL unusable (a clone from it authenticates as the local OS user).
 /// Credential-named query values are redacted the same way as for
-/// error context. This is the display contract, separate from
+/// error context. Nested credentialed URLs in the path or fragment
+/// have their passwords stripped the same way, and a malformed
+/// single-slash URL (`https:/user:pass@host`) strips its password
+/// too. This is the display contract, separate from
 /// `sanitize_url_for_error`, which strips the whole userinfo: display
 /// paths use this helper, error paths use that one, so the two cannot
 /// drift into each other.
 pub fn sanitize_url_for_display(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
+    // A `://` only delimits the outer scheme when it appears
+    // before any `/`, `?`, or `#` — the same boundary check
+    // `sanitize_url_for_error` applies: a nested `://` in the
+    // query (`user:pass@host/path?next=https://example.org`) is
+    // not the outer scheme, and treating it as one leaves the
+    // outer authority's password in place.
+    let Some(scheme_end) = url
+        .find("://")
+        .filter(|&pos| !url[..pos].contains(['/', '?', '#']))
+    else {
+        // No `://`: strip the password from the outer authority in
+        // whichever malformed/schemeless form it takes — single-slash
+        // (`https:/user:pass@host`), scheme-relative
+        // (`//user:pass@host`), or scp-like (`user:pass@host/path`).
+        // Each arm is a no-op when its shape does not apply, and a
+        // bare username (`user@host:path`) passes through unchanged.
+        // Either way, nested credentialed URLs in the path or fragment
+        // have their passwords stripped too.
+        let stripped = strip_single_slash_scheme_password(url);
+        let stripped = strip_scheme_relative_password(&stripped);
+        let stripped = strip_scp_like_password(&stripped);
+        return redact_credential_query_values(&sanitize_display_nested_urls(&stripped));
     };
     let after_scheme = scheme_end + 3;
     let rest = &url[after_scheme..];
@@ -215,20 +326,28 @@ pub fn sanitize_url_for_display(url: &str) -> String {
     // authority (RFC 3986), so a password containing `@` is fully
     // stripped. Only the part after the first `:` in the userinfo is
     // the password — a bare username has no `:` and is kept.
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let stripped = match rest[..authority_end].rfind('@') {
-        Some(at) => match rest[..at].find(':') {
+    // The authority starts after any extra slashes (`https:///user@host`),
+    // as in `sanitize_url_for_error`: the authority end is 0 otherwise
+    // and the password is never stripped.
+    let slash_run = rest.len() - rest.trim_start_matches('/').len();
+    let after_slashes = &rest[slash_run..];
+    let authority_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
+    let stripped = match after_slashes[..authority_end].rfind('@') {
+        Some(at) => match after_slashes[..at].find(':') {
             Some(colon) => {
                 let mut out = String::with_capacity(url.len());
                 out.push_str(&url[..after_scheme]);
+                out.push_str(&rest[..slash_run]);
                 if colon == 0 {
                     // Degenerate userinfo (`:pass@host`): no username
                     // to keep, so drop the whole userinfo rather than
                     // leaving a dangling `@`.
-                    out.push_str(&rest[at + 1..]);
+                    out.push_str(&after_slashes[at + 1..]);
                 } else {
-                    out.push_str(&rest[..colon]);
-                    out.push_str(&rest[at..]);
+                    out.push_str(&after_slashes[..colon]);
+                    out.push_str(&after_slashes[at..]);
                 }
                 out
             }
@@ -238,7 +357,8 @@ pub fn sanitize_url_for_display(url: &str) -> String {
                     // it rather than leaving a dangling `@`.
                     let mut out = String::with_capacity(url.len());
                     out.push_str(&url[..after_scheme]);
-                    out.push_str(&rest[at + 1..]);
+                    out.push_str(&rest[..slash_run]);
+                    out.push_str(&after_slashes[at + 1..]);
                     out
                 } else {
                     url.to_string()
@@ -247,7 +367,7 @@ pub fn sanitize_url_for_display(url: &str) -> String {
         },
         None => url.to_string(),
     };
-    redact_credential_query_values(&stripped)
+    redact_credential_query_values(&sanitize_display_nested_urls(&stripped))
 }
 
 /// Strip userinfo from every URL-shaped span in free text (git stderr,
@@ -256,33 +376,467 @@ pub fn sanitize_url_for_display(url: &str) -> String {
 /// sanitized the same way `sanitize_url_for_error` sanitizes a whole
 /// URL — userinfo stripped, credential query values redacted — so the
 /// rule cannot drift from the whole-URL one. Text with no URL shape
-/// passes through unchanged, including a bare `@` outside a URL.
+/// passes through unchanged, including a bare `@` outside a URL —
+/// but a bare schemeless span (`user:pass@host/...`) is a URL shape:
+/// the `:` before the `@` marks the password, whatever characters
+/// it holds.
 pub fn redact_credentials_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(pos) = rest.find("://") {
-        // The scheme is the run of scheme characters before `://`;
-        // anything else bounds it (a quote, a space, the line start).
-        // `rfind` returns the byte index where the bounding char
-        // starts; advance by that char's length, not by one - a
-        // multi-byte char (an ellipsis, an accented letter) directly
-        // before the scheme would otherwise land the slice
-        // mid-char and panic.
-        let scheme_start = rest[..pos]
+    loop {
+        // The next URL-shaped span: a `://` (scheme URL), a bare
+        // `//` (scheme-relative URL) that is not part of a `://`,
+        // or a bare schemeless `user:pass@host` span (handled just
+        // below, before the anchored arms).
+        // The bare `//` must be handled too: a `://` inside the
+        // span's query belongs to a nested URL, and scanning for
+        // `://` alone would redact only the nested one and leave
+        // the outer authority's credentials in the line.
+        let scheme_pos = rest.find("://");
+        let relative_pos = find_bare_double_slash(rest);
+        // A bare schemeless span (`user:pass@host/...`) has neither
+        // anchor: it is found from its `@`, and it goes first only
+        // when it starts before any `://` or `//` span, so an
+        // anchored span is never shadowed by it (a tie is the same
+        // span either way — both arms sanitize identically).
+        if let Some((bare_start, bare_end)) = find_bare_userinfo_span(rest) {
+            let first_anchor = scheme_pos
+                .map(|pos| scheme_span_start(rest, pos))
+                .into_iter()
+                .chain(relative_pos)
+                .min();
+            if first_anchor.is_none_or(|anchor| bare_start < anchor) {
+                out.push_str(&rest[..bare_start]);
+                out.push_str(&sanitize_url_for_error(&rest[bare_start..bare_end]));
+                rest = &rest[bare_end..];
+                continue;
+            }
+        }
+        let (pos, is_scheme) = match (scheme_pos, relative_pos) {
+            (Some(scheme), Some(relative)) if relative < scheme => (relative, false),
+            (Some(scheme), _) => (scheme, true),
+            (None, Some(relative)) => (relative, false),
+            (None, None) => break,
+        };
+        if is_scheme {
+            // The scheme is the run of scheme characters before `://`;
+            // anything else bounds it (a quote, a space, the line start).
+            // `rfind` returns the byte index where the bounding char
+            // starts; advance by that char's length, not by one - a
+            // multi-byte char (an ellipsis, an accented letter) directly
+            // before the scheme would otherwise land the slice
+            // mid-char and panic.
+            let scheme_start = rest[..pos]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '+' && *c != '-' && *c != '.')
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            // The URL runs to the first whitespace, quote, or angle
+            // bracket — the rest is prose, not the URL.
+            let url_end = rest[scheme_start..]
+                .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
+                .map(|i| scheme_start + i)
+                .unwrap_or(rest.len());
+            out.push_str(&rest[..scheme_start]);
+            out.push_str(&sanitize_url_for_error(&rest[scheme_start..url_end]));
+            rest = &rest[url_end..];
+        } else {
+            // The span runs to the first whitespace, quote, or angle
+            // bracket, as above. Only an authority holding `@` is a
+            // credential URL: anything else (a `//` comment, a bare
+            // path) copies past the `//` itself, so a nested `://`
+            // later in the span still gets redacted.
+            let url_end = rest[pos..]
+                .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
+                .map(|i| pos + i)
+                .unwrap_or(rest.len());
+            let span = &rest[pos..url_end];
+            let authority_end = span[2..]
+                .find(['/', '?', '#'])
+                .map(|i| i + 2)
+                .unwrap_or(span.len());
+            if span[2..authority_end].contains('@') {
+                out.push_str(&rest[..pos]);
+                out.push_str(&sanitize_url_for_error(span));
+                rest = &rest[url_end..];
+            } else {
+                out.push_str(&rest[..pos + 2]);
+                rest = &rest[pos + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first `//` in `text` that is not part of a `://`: a `//`
+/// preceded by `:` belongs to a scheme URL, not to a
+/// scheme-relative one.
+fn find_bare_double_slash(text: &str) -> Option<usize> {
+    let mut start = 0;
+    while let Some(pos) = text[start..].find("//").map(|i| start + i) {
+        if pos == 0 || text.as_bytes()[pos - 1] != b':' {
+            return Some(pos);
+        }
+        start = pos + 2;
+    }
+    None
+}
+
+/// The start of the scheme URL whose `://` sits at `scheme_pos`:
+/// the scheme is the run of scheme characters before `://`;
+/// anything else bounds it (a quote, a space, the line start).
+/// `rfind` returns the byte index where the bounding char
+/// starts; advance by that char's length, not by one - a
+/// multi-byte char (an ellipsis, an accented letter) directly
+/// before the scheme would otherwise land the slice
+/// mid-char and panic.
+fn scheme_span_start(text: &str, scheme_pos: usize) -> usize {
+    text[..scheme_pos]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '+' && *c != '-' && *c != '.')
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0)
+}
+
+/// The first bare schemeless credential span (`user:pass@host/...`)
+/// in `text`, as (start, end): the span has no `://` or `//`
+/// anchoring it, so it is found from its `@` — the preceding token,
+/// walked back to a delimiter (whitespace, quote, bracket, `=`,
+/// `,`, `;`, `&`, `|`), must hold a `:` before the `@`, marking a
+/// password. The password itself may hold any character except a
+/// delimiter, so no password allowlist is consulted. A bare
+/// username (`git@host`) or an email (`user@example.com`) has no
+/// `:` in the token and is left alone; `None` when no such span
+/// exists. The end is the first whitespace, quote, or angle
+/// bracket after the span start, like the other arms.
+fn find_bare_userinfo_span(text: &str) -> Option<(usize, usize)> {
+    for (at, _) in text.match_indices('@') {
+        // The maximal token: bounded by hard delimiters only, so a
+        // soft delimiter inside the password (`user:pa=MARKER@host`)
+        // cannot split the token and hide the colon. `/` bounds the
+        // token too, so a `host:port` after a `/` is never mistaken
+        // for a password, and a `prefix/user:pass@host` keeps its
+        // prefix.
+        let token_start = text[..at]
             .char_indices()
             .rev()
-            .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '+' && *c != '-' && *c != '.')
+            .find(|(_, c)| is_hard_delimiter(*c))
             .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
-        // The URL runs to the first whitespace, quote, or angle
-        // bracket — the rest is prose, not the URL.
-        let url_end = rest[scheme_start..]
+        let token = &text[token_start..at];
+        // The FIRST colon: a soft delimiter after it (`=` in
+        // `user:MARKER=foo:bar@host`) sits inside the password
+        // candidate, not at a field boundary, so the last colon
+        // would move the redaction start past the credential and
+        // leave `user:MARKER=host` behind. The whole ambiguous
+        // candidate redacts instead; only a soft delimiter before
+        // the first colon bounds the span (`url=user:pass@host`
+        // keeps its `url=` key, `(user:pass@host` keeps its `(`).
+        let Some(colon) = token.find(':') else {
+            continue;
+        };
+        // The span starts after the last soft delimiter (`=`, `,`,
+        // `;`, `&`, `|`, brackets) before the first colon, so
+        // `url=user:pass@host` strips only the userinfo and keeps
+        // the `url=` key, and `(user:pass@host` keeps its `(`.
+        let span_start = token[..colon]
+            .rfind(is_soft_delimiter)
+            .map(|i| token_start + i + 1)
+            .unwrap_or(token_start);
+        let end = text[span_start..]
             .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
-            .map(|i| scheme_start + i)
+            .map(|i| span_start + i)
+            .unwrap_or(text.len());
+        return Some((span_start, end));
+    }
+    None
+}
+
+/// Sanitize credentialed URLs nested in the path or fragment of `url`:
+/// the outer authority strip covers only the first authority, so a
+/// nested `https://user:pass@evil.example/x` in the path survives it.
+/// Each nested span is sanitized the same way as a whole URL, so
+/// deeper nesting is handled by recursion; the query is not scanned
+/// here — credential query values are redacted separately, and a
+/// nested URL in a query value redacts wholesale there. A path
+/// or fragment segment that percent-decodes to a credentialed URL
+/// redacts wholesale too, the same way encoded credential query
+/// values do.
+fn sanitize_nested_path_urls(url: &str) -> String {
+    // The query runs from the first `?` before any `#` to the `#`
+    // (or the end); nested spans are sanitized in the head and
+    // fragment only.
+    let frag_at = url.find('#').unwrap_or(url.len());
+    let query_at = url[..frag_at].find('?').unwrap_or(frag_at);
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&sanitize_nested_path(&url[..query_at]));
+    out.push_str(&url[query_at..frag_at]);
+    out.push_str(&sanitize_nested_fragment(&url[frag_at..]));
+    out
+}
+
+/// Sanitize nested credentialed URLs in the head of a URL (scheme,
+/// authority, and path): raw nested spans are sanitized as whole URLs
+/// and a path segment that percent-decodes to a credentialed URL
+/// redacts wholesale.
+///
+/// The outer authority is never scanned: it was already stripped,
+/// and its segments are not nested URLs.
+/// The index where the path starts in a head (scheme + authority +
+/// path): the first `/` after the outer authority — after the scheme
+/// (or after `//`, or the first `/` of a schemeless URL). Shared by
+/// the error and display nested scans, so both agree on where the
+/// authority ends.
+fn nested_path_start(url: &str) -> usize {
+    if let Some(rest) = url.strip_prefix("//") {
+        rest.find('/').map(|i| i + 2).unwrap_or(url.len())
+    } else if let Some(pos) = url
+        .find("://")
+        // A `://` only delimits the outer scheme when it appears
+        // before any `/`, `?`, or `#` — the same boundary check
+        // `sanitize_url_for_error` applies: a nested `://` in the
+        // path (`host/path/https://user:pass@evil/x`) is not the
+        // outer scheme, and treating it as one copies the nested
+        // authority into the untouched head. A nested scheme falls
+        // through to the schemeless arm, so the path scan below
+        // sanitizes it as a nested span instead.
+        .filter(|&pos| !url[..pos].contains(['/', '?', '#']))
+    {
+        let after = pos + 3;
+        url[after..]
+            .find('/')
+            .map(|i| after + i)
+            .unwrap_or(url.len())
+    } else {
+        url.find('/').unwrap_or(url.len())
+    }
+}
+
+fn sanitize_nested_path(url: &str) -> String {
+    let path_start = nested_path_start(url);
+    let (head, path) = url.split_at(path_start);
+    let scanned = sanitize_nested_spans_in(path, sanitize_url_for_error);
+    let mut out = String::with_capacity(url.len());
+    out.push_str(head);
+    out.push_str(&redact_credentialed_segments(&scanned));
+    out
+}
+
+/// Redact any `/`-separated segment that percent-decodes to a
+/// credentialed URL, wholesale. Shared by the path and the fragment:
+/// both carry nested URLs the outer authority strip never sees.
+fn redact_credentialed_segments(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
+        if value_decodes_to_credential_url(segment) {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
+/// Sanitize credentialed URLs nested in the fragment of a URL: the
+/// fragment gets the path's treatment — raw nested spans sanitized
+/// as whole URLs, then any segment that percent-decodes to a
+/// credentialed URL redacted wholesale. The query is not scanned
+/// here; a fragment `token=` value is not a credentialed URL and
+/// passes through (the credential-name rule redacts query values
+/// only).
+fn sanitize_nested_fragment(fragment: &str) -> String {
+    let Some(content) = fragment.strip_prefix('#') else {
+        return fragment.to_string();
+    };
+    let scanned = sanitize_nested_spans_in(content, sanitize_url_for_error);
+    let mut out = String::with_capacity(fragment.len());
+    out.push('#');
+    out.push_str(&redact_credentialed_segments(&scanned));
+    out
+}
+
+/// Strip only the password from a malformed single-slash URL for
+/// display (`https:/user:pass@host/repo` becomes `https:/user@host`),
+/// mirroring `strip_single_slash_scheme_user` (which strips the
+/// whole userinfo for error context). The scheme rules are the same:
+/// at least two characters, so a drive-letter path (`C:/user@host`)
+/// passes through unchanged, as does a bare username.
+fn strip_single_slash_scheme_password(url: &str) -> String {
+    let Some(slash) = url.find('/') else {
+        return url.to_string();
+    };
+    let Some(scheme) = url[..slash].strip_suffix(':') else {
+        return url.to_string();
+    };
+    if scheme.len() < 2
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return url.to_string();
+    }
+    let after_slash = &url[slash + 1..];
+    let authority_end = after_slash
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slash.len());
+    match after_slash[..authority_end].rfind('@') {
+        Some(at) => match after_slash[..at].find(':') {
+            Some(colon) if colon > 0 => {
+                format!(
+                    "{}:/{}{}",
+                    scheme,
+                    &after_slash[..colon],
+                    &after_slash[at..]
+                )
+            }
+            Some(_) => format!("{}:/{}", scheme, &after_slash[at + 1..]),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
+/// Strip only the password from any `/`-separated segment that
+/// carries a bare `user:pass@host` credential — the display
+/// counterpart of `redact_credentialed_segments`, which redacts the
+/// whole segment for error context. Display keeps the username (the
+/// display contract), so `user:pass@host` becomes `user@host`.
+/// A segment with no `:` before its `@` passes through unchanged.
+/// An encoded segment is left alone: re-encoding a decoded
+/// credential for display risks mangling the URL, and the error
+/// path already redacts it where it matters.
+fn strip_passwords_from_segments(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
+        match segment.rfind('@') {
+            Some(at) => match segment[..at].find(':') {
+                Some(colon) if colon > 0 => {
+                    out.push_str(&segment[..colon]);
+                    out.push_str(&segment[at..]);
+                }
+                Some(_) => out.push_str(&segment[at + 1..]),
+                None => out.push_str(segment),
+            },
+            None => out.push_str(segment),
+        }
+    }
+    out
+}
+
+/// Sanitize credentialed URLs nested in the path or fragment of a URL
+/// for display: the display counterpart of `sanitize_nested_path_urls`.
+/// Each nested span is sanitized with `sanitize_url_for_display`
+/// (password only, username kept), and each path or fragment segment
+/// carrying a bare credential has its password stripped. The query is
+/// not scanned here — credential query values are redacted separately.
+fn sanitize_display_nested_urls(url: &str) -> String {
+    let frag_at = url.find('#').unwrap_or(url.len());
+    let query_at = url[..frag_at].find('?').unwrap_or(frag_at);
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&sanitize_display_nested_path(&url[..query_at]));
+    out.push_str(&url[query_at..frag_at]);
+    out.push_str(&sanitize_display_nested_fragment(&url[frag_at..]));
+    out
+}
+
+fn sanitize_display_nested_path(url: &str) -> String {
+    let path_start = nested_path_start(url);
+    let (head, path) = url.split_at(path_start);
+    let scanned = sanitize_nested_spans_in(path, sanitize_url_for_display);
+    let mut out = String::with_capacity(url.len());
+    out.push_str(head);
+    out.push_str(&strip_passwords_from_segments(&scanned));
+    out
+}
+
+fn sanitize_display_nested_fragment(fragment: &str) -> String {
+    let Some(content) = fragment.strip_prefix('#') else {
+        return fragment.to_string();
+    };
+    let scanned = sanitize_nested_spans_in(content, sanitize_url_for_display);
+    let mut out = String::with_capacity(fragment.len());
+    out.push('#');
+    out.push_str(&strip_passwords_from_segments(&scanned));
+    out
+}
+/// Strip only the password from a scheme-relative URL for display
+/// (`//user:pass@host/repo` becomes `//user@host`), mirroring the
+/// scheme-relative arm of `sanitize_url_for_error` (which strips the
+/// whole userinfo). Extra slashes are preserved, as in the error
+/// path (`///user:pass@host` becomes `///user@host`).
+fn strip_scheme_relative_password(url: &str) -> String {
+    let Some(rest) = url.strip_prefix("//") else {
+        return url.to_string();
+    };
+    let slash_run = rest.len() - rest.trim_start_matches('/').len();
+    let after_slashes = &rest[slash_run..];
+    let authority_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
+    match after_slashes[..authority_end].rfind('@') {
+        Some(at) => match after_slashes[..at].find(':') {
+            Some(colon) if colon > 0 => {
+                format!(
+                    "//{}{}{}",
+                    &rest[..slash_run],
+                    &after_slashes[..colon],
+                    &after_slashes[at..]
+                )
+            }
+            Some(_) => format!("//{}{}", &rest[..slash_run], &after_slashes[at + 1..]),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
+/// Strip only the password from a schemeless scp-like URL for display
+/// (`user:pass@host/path` becomes `user@host/path`), mirroring
+/// `strip_scp_like_user` (which strips the whole user). The authority
+/// ends at the first `/`, `?`, or `#`, as there. A bare username
+/// (`user@host:path`) has no password and passes through unchanged.
+fn strip_scp_like_password(url: &str) -> String {
+    let head_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+    match url[..head_end].rfind('@') {
+        Some(at) => match url[..at].find(':') {
+            Some(colon) if colon > 0 => {
+                format!("{}{}", &url[..colon], &url[at..])
+            }
+            Some(_) => url[at + 1..].to_string(),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
+/// Sanitize every `://`-anchored span in `segment`, left to right:
+/// each span runs to the next nested scheme, or the end, and is
+/// sanitized the same way as a whole URL. The caller passes only the
+/// region after the outer authority (a path, or a fragment), so the
+/// outer span itself is never re-sanitized here — a span that runs to
+/// the end would otherwise recurse on the same string.
+fn sanitize_nested_spans_in(segment: &str, sanitize: fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+    while let Some(pos) = rest.find("://") {
+        let scheme_start = scheme_span_start(rest, pos);
+        let span_end = rest[pos + 3..]
+            .find("://")
+            .map(|i| scheme_span_start(rest, pos + 3 + i))
             .unwrap_or(rest.len());
         out.push_str(&rest[..scheme_start]);
-        out.push_str(&sanitize_url_for_error(&rest[scheme_start..url_end]));
-        rest = &rest[url_end..];
+        out.push_str(&sanitize(&rest[scheme_start..span_end]));
+        rest = &rest[span_end..];
     }
     out.push_str(rest);
     out
@@ -311,11 +865,108 @@ fn redact_credential_query_values(url: &str) -> String {
                 out.push_str(name);
                 out.push_str("=[redacted]");
             }
+            Some((name, value)) if value_decodes_to_credential_url(value) => {
+                // The value is itself a credential-bearing URL,
+                // percent-encoded (search expressions embed scmsync
+                // URLs in a `match` parameter): redact the whole
+                // value, or the credential survives inside the
+                // encoding where the outer sanitizer cannot see it.
+                out.push_str(name);
+                out.push_str("=[redacted]");
+            }
             _ => out.push_str(pair),
         }
     }
     out.push_str(tail);
     out
+}
+
+/// True when `value` percent-decodes to a URL whose authority
+/// carries userinfo: the decoded URL has a scheme and an `@` in
+/// its authority. A decoded URL without userinfo is not a
+/// credential and passes through unchanged.
+///
+/// The scheme form alone is not enough: the scmsync-prefix search
+/// accepts a scheme-relative or schemeless prefix, so the decoded
+/// match value can carry a credential with no `://` in it at all
+/// (`//user:pass@host/repo`, `user:pass@host/repo`). Both forms
+/// redact the same way — the whole value, at the diagnostic
+/// boundary only; the request itself is never modified.
+fn value_decodes_to_credential_url(value: &str) -> bool {
+    let decoded = percent_decode(value);
+    // A `scheme://` URL whose authority carries userinfo.
+    if let Some(scheme_end) = decoded.find("://") {
+        let rest = &decoded[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if rest[..authority_end].contains('@') {
+            return true;
+        }
+    }
+    // A scheme-relative URL (`//user:pass@host/...`): the authority
+    // after the `//` carries the userinfo, and no `://` appears.
+    if let Some(relative) = decoded.find("//") {
+        let rest = &decoded[relative + 2..];
+        let authority_end = rest.find(['/', '?', '#', '\'', '"']).unwrap_or(rest.len());
+        if rest[..authority_end].contains('@') {
+            return true;
+        }
+    }
+    // A schemeless URL (`user:pass@host/...`): no `://` and no
+    // leading `//` to anchor on.
+    decoded_contains_bare_userinfo(&decoded)
+}
+
+/// True when `decoded` carries a bare `user:pass@host` credential:
+/// for some `@`, the token before it — bounded by a hard delimiter
+/// (whitespace, a quote or bracket, `/`, `?`, or `#`) — holds a
+/// `:`. The walk covers every `@` in the value, so an XPath match
+/// expression (`contains(@name,'user:pa!MARKER@host')`) redacts:
+/// the `@name` token is empty, and the credential token holds the
+/// colon. There is no password character allowlist inside the
+/// token: any `:` in the token marks userinfo, whatever the password
+/// holds (`!`, `=`, `@`, `(`, `[`). A password holding a hard
+/// delimiter (`/`, `?`, `#`, whitespace, or a quote) splits the
+/// token and survives: a deliberate skip — `/`, `?`, and `#`
+/// terminate the authority.
+/// A bare `user@host` (no colon) and a `host:port` after an `@`
+/// (`git@host:8443/path@x`) do not redact. Over-matching only
+/// redacts more of a diagnostic value, which is the safe direction.
+fn decoded_contains_bare_userinfo(decoded: &str) -> bool {
+    for (at, _) in decoded.match_indices('@') {
+        let token_start = decoded[..at]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| is_hard_delimiter(*c))
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        if decoded[token_start..at].contains(':') {
+            return true;
+        }
+    }
+    false
+}
+
+/// A delimiter that bounds a userinfo token on both sides: the token
+/// holds no whitespace, quote, `/`, `?`, or `#`. Brackets are not
+/// hard delimiters: a password may hold `(` or `[` (RFC 3986
+/// sub-delims), so the token extends past them — the span still
+/// starts after the bracket, which is a soft delimiter. Shared by
+/// the decoded-match check and the free-text span finder, so the two
+/// paths agree on what a token is.
+fn is_hard_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '/' | '?' | '#')
+}
+
+/// A delimiter that bounds the start of a userinfo span but not the
+/// token: `=`, `,`, `;`, `&`, `|`, and brackets. The token extends
+/// past them (a password may hold `=` or `(`), but the span starts
+/// after the last one before the colon, so `url=user:pass@host`
+/// strips only the userinfo and `(user:pass@host` keeps its `(`.
+fn is_soft_delimiter(c: char) -> bool {
+    matches!(
+        c,
+        '=' | ',' | ';' | '&' | '|' | '(' | ')' | '[' | ']' | '{' | '}'
+    )
 }
 
 /// The path + query of `url`, with any userinfo stripped (a URL with
@@ -325,13 +976,30 @@ fn redact_credential_query_values(url: &str) -> String {
 /// the diagnostic.
 pub fn url_path(url: &str) -> String {
     let safe = sanitize_url_for_error(url);
-    let after_scheme = match safe.find("://") {
-        Some(pos) => &safe[pos + 3..],
-        None => return safe,
-    };
-    match after_scheme.find('/') {
-        Some(pos) => after_scheme[pos..].to_string(),
-        None => "/".to_string(),
+    // A `://` only delimits a scheme when it appears before any
+    // `/`, `?`, or `#`: a nested `://` in the query belongs to a
+    // nested URL and must not win over the outer authority
+    // (`//user:pass@host/path?next=https://example.org` names
+    // `/path`, not `/`).
+    if let Some(pos) = safe
+        .find("://")
+        .filter(|&pos| !safe[..pos].contains(['/', '?', '#']))
+    {
+        let after_scheme = &safe[pos + 3..];
+        return match after_scheme.find('/') {
+            Some(pos) => after_scheme[pos..].to_string(),
+            None => "/".to_string(),
+        };
+    }
+    // Scheme-relative (`//host/path`) or schemeless (`host/path`):
+    // the authority is the first segment, so the path starts at the
+    // first `/` after it — bounded by `?`/`#`, so a query-only
+    // value (`host?next=https://...`) still names `/`.
+    let start = if safe.starts_with("//") { 2 } else { 0 };
+    let body = &safe[start..];
+    match body.find(['/', '?', '#']) {
+        Some(pos) if body[pos..].starts_with('/') => body[pos..].to_string(),
+        _ => "/".to_string(),
     }
 }
 
@@ -751,6 +1419,188 @@ mod tests {
     }
 
     #[test]
+    fn scheme_relative_and_schemeless_values_are_sanitized_for_errors() {
+        // A scheme-relative URL carries its authority after the
+        // `//`: userinfo there strips the same way as after a scheme.
+        assert_eq!(
+            sanitize_url_for_error("//user:s3cret@host/path"),
+            "//host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("//host/path?token=s3cret"),
+            "//host/path?token=[redacted]"
+        );
+        // No scheme at all: there is no authority to strip, but a
+        // credential-named query value still redacts.
+        assert_eq!(
+            sanitize_url_for_error("host/path?token=s3cret"),
+            "host/path?token=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("host/path?token=s3cret&other=1"),
+            "host/path?token=[redacted]&other=1"
+        );
+        // A query value that is itself a credential-bearing URL
+        // (percent-encoded, as search expressions embed scmsync URLs)
+        // redacts whole: the outer sanitizer cannot see the
+        // credential inside the encoded value otherwise.
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
+        );
+        // The same shape without userinfo passes through unchanged.
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"
+        );
+    }
+
+    #[test]
+    fn nested_url_must_not_win_over_outer_authority() {
+        // A `://` inside the path or query belongs to a nested URL:
+        // treating it as the scheme leaves the outer authority's
+        // credentials in place.
+        assert_eq!(
+            sanitize_url_for_error("//user:MARKER@host/path?next=https://example.org"),
+            "//host/path?next=https://example.org"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://user:MARKER@host/path?next=https://example.org"),
+            "https://host/path?next=https://example.org"
+        );
+        // The nested URL keeps its own (credential-free) shape.
+        assert_eq!(
+            sanitize_url_for_error("//host/path?next=https://example.org"),
+            "//host/path?next=https://example.org"
+        );
+    }
+
+    #[test]
+    fn malformed_single_slash_scheme_url_is_stripped_for_errors() {
+        // A malformed single-slash URL carries its authority after
+        // the one slash: the scp-like strip cannot see it (its head,
+        // `https:`, holds no `@`).
+        assert_eq!(
+            sanitize_url_for_error("https:/user:MARKER@host/repo"),
+            "https:/host/repo"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:/user@host/repo"),
+            "https:/host/repo"
+        );
+        // No userinfo: a plain single-slash path passes through.
+        assert_eq!(
+            sanitize_url_for_error("https:/path/to/file"),
+            "https:/path/to/file"
+        );
+        // A drive-letter path is not a scheme: it passes through.
+        assert_eq!(sanitize_url_for_error("C:/user@host"), "C:/user@host");
+    }
+
+    #[test]
+    fn scheme_relative_and_schemeless_match_values_are_redacted() {
+        // The scmsync-prefix search accepts a scheme-relative or
+        // schemeless prefix, so the decoded match value can carry a
+        // credential with no `://` in it at all.
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27%2F%2Fuser%3AMARKER%40host%2Frepo%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%3AMARKER%40host%2Frepo%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
+        );
+        // A `!` in the password must not hide the credential: the
+        // scan does not stop at a character the password happens
+        // to hold. The malformed single-slash form redacts too.
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%3Apa%21MARKER%40host%2Frepo%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2Fuser%3Apa%21MARKER%40host%2Frepo%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2Fuser%3AMARKER%40host%2Frepo%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
+        );
+        // A bare username is not a credential: it passes through.
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%40host%2Frepo%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27user%40host%2Frepo%27%29&limit=1"
+        );
+        // No userinfo at all: unchanged.
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27%2F%2Fhost%2Frepo%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27%2F%2Fhost%2Frepo%27%29&limit=1"
+        );
+    }
+
+    #[test]
+    fn url_path_names_the_path_for_scheme_relative_and_schemeless_urls() {
+        // The debug channel prints `url_path`, so a scheme-relative
+        // URL with a nested `://` in the query must still name its
+        // real path — not `/`, and never the credential.
+        assert_eq!(
+            url_path("//user:MARKER@host/path?next=https://example.org"),
+            "/path?next=https://example.org"
+        );
+        assert_eq!(
+            url_path("host/path?next=https://example.org"),
+            "/path?next=https://example.org"
+        );
+        assert_eq!(url_path("//host/path"), "/path");
+        // A malformed single-slash URL names its path too, with the
+        // userinfo stripped; a query-only value names `/`.
+        assert_eq!(url_path("https:/user:MARKER@host/repo"), "/host/repo");
+        assert_eq!(url_path("host?next=https://example.org"), "/");
+    }
+
+    #[test]
+    fn authority_userinfo_is_stripped_for_error_hosts() {
+        // A `url_host` result carries the authority verbatim,
+        // userinfo included: the host named in an error must strip
+        // it the same way the whole URL does.
+        assert_eq!(
+            sanitize_authority_for_error("user:secret@example.com"),
+            "example.com"
+        );
+        // A password containing `@` strips at the last one (RFC 3986),
+        // the same rule as `sanitize_url_for_error`.
+        assert_eq!(
+            sanitize_authority_for_error("user:p@ss@example.com:8443"),
+            "example.com:8443"
+        );
+        assert_eq!(
+            sanitize_authority_for_error("example.com:8443"),
+            "example.com:8443"
+        );
+        assert_eq!(sanitize_authority_for_error("example.com"), "example.com");
+    }
+
+    #[test]
+    fn schemeless_password_carrying_urls_are_stripped_for_errors() {
+        // A schemeless URL can still carry a password in its
+        // userinfo (`user:pass@host/...`): the credential must not
+        // survive sanitization just because there is no scheme.
+        assert_eq!(
+            sanitize_url_for_error("user:s3cret@github.com/openSUSE/"),
+            "github.com/openSUSE/"
+        );
+        assert_eq!(
+            sanitize_url_for_error("user:p@ss@github.com/openSUSE/"),
+            "github.com/openSUSE/"
+        );
+        // No `@` before the first `/`: a local path or host:port
+        // passes through unchanged.
+        assert_eq!(
+            sanitize_url_for_error("example.com:pool/repo.git"),
+            "example.com:pool/repo.git"
+        );
+    }
+
+    #[test]
     fn display_keeps_user_strips_password() {
         // Display keeps the username — an SSH user name is not a
         // credential — and strips only the password.
@@ -890,6 +1740,62 @@ mod tests {
         assert_eq!(
             redact_credentials_in_text("…https://user:pass@example.com/x"),
             "…https://example.com/x"
+        );
+    }
+
+    #[test]
+    fn scheme_relative_urls_are_redacted_in_free_text() {
+        // Git stderr can name a scheme-relative remote: the `://`
+        // scan alone misses it, leaving the credential in the line.
+        assert_eq!(
+            redact_credentials_in_text(
+                "fatal: unable to access '//user:pass@example.com/pool/repo.git/': The requested URL returned error: 403"
+            ),
+            "fatal: unable to access '//example.com/pool/repo.git/': The requested URL returned error: 403"
+        );
+        // No `@` in the authority: not a credential URL, left alone.
+        assert_eq!(
+            redact_credentials_in_text("see //example.com/pool/repo for details"),
+            "see //example.com/pool/repo for details"
+        );
+        // A nested `://` after a credential-free `//` still redacts.
+        assert_eq!(
+            redact_credentials_in_text("//example.com/p?next=https://user:pass@evil.example/x"),
+            "//example.com/p?next=https://evil.example/x"
+        );
+    }
+
+    #[test]
+    fn bare_schemeless_spans_are_redacted_in_free_text() {
+        // A schemeless credential span has no `://` or `//` to
+        // anchor on, but it is a URL all the same: the `:` before
+        // the `@` marks the password, whatever characters it holds.
+        assert_eq!(
+            redact_credentials_in_text(
+                "fatal: unable to access 'user:pa!MARKER@host/repo': The requested URL returned error: 403"
+            ),
+            "fatal: unable to access 'host/repo': The requested URL returned error: 403"
+        );
+        // Unquoted, space-bounded: the same span redacts.
+        assert_eq!(
+            redact_credentials_in_text("fetch user:pa!MARKER@host/repo now"),
+            "fetch host/repo now"
+        );
+        // A bare username and an email have no `:` before the `@`:
+        // not credentials, left alone.
+        assert_eq!(
+            redact_credentials_in_text("see git@host/repo for details"),
+            "see git@host/repo for details"
+        );
+        assert_eq!(
+            redact_credentials_in_text("contact bob@example.com at 10:30"),
+            "contact bob@example.com at 10:30"
+        );
+        // A `:` in an earlier token does not condemn a later bare
+        // username: the token is bounded by its delimiters.
+        assert_eq!(
+            redact_credentials_in_text("at 10:30, see git@host/repo"),
+            "at 10:30, see git@host/repo"
         );
     }
 
@@ -1042,5 +1948,371 @@ mod tests {
         // Decoded bytes that are not UTF-8 read lossy.
         assert_eq!(percent_decode("%FF"), "\u{FFFD}");
         assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[test]
+    fn xpath_match_value_with_leading_at_name_redacts() {
+        // plusky CR4-1: the first `@` in the package/project XPath
+        // is in `contains(@name,...)` before the colon of the
+        // credential: scanning only to the first `@` leaves the
+        // encoded match in HTTP errors and debug output.
+        for prefix in ["user%3Apa%21MARKER%40host", "user%3AMARKER%40host"] {
+            let url = format!(
+                "http://127.0.0.1/search?match=contains%28%40name%2C%27{prefix}%27%29%20or%20contains%28title%2C%27{prefix}%27%29"
+            );
+            let sanitized = sanitize_url_for_error(&url);
+            assert!(!sanitized.contains("MARKER"), "{sanitized}");
+            assert!(sanitized.contains("match=[redacted]"), "{sanitized}");
+            assert!(sanitized.contains("127.0.0.1"), "{sanitized}");
+        }
+    }
+
+    #[test]
+    fn scp_fallback_never_searches_past_the_query_boundary() {
+        // plusky CR4-2: the SCP fallback bounded the authority at
+        // the first `/` only, so an `@` in the query value stripped
+        // the `?token=` name and the secret survived.
+        assert_eq!(
+            sanitize_url_for_error("host?token=alice@MARKER"),
+            "host?token=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("host?token=foo@MARKER/repo"),
+            "host?token=[redacted]"
+        );
+        // A plain token value with no `@` still redacts by name.
+        assert_eq!(
+            sanitize_url_for_error("host?token=MARKER"),
+            "host?token=[redacted]"
+        );
+    }
+
+    #[test]
+    fn free_text_userinfo_with_equals_in_password_redacts() {
+        // plusky CR4-3: the free-text scan treated `=` as a
+        // delimiter, so `user:pa=MARKER@host` lost its colon from
+        // the candidate and passed through unchanged.
+        let text = "fatal: unable to access 'user:pa=MARKER@host/repo': The requested URL returned error: 404";
+        let redacted = redact_credentials_in_text(text);
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        assert!(redacted.contains("host/repo"), "{redacted}");
+        // `=` before the userinfo still bounds the span after it.
+        assert_eq!(
+            redact_credentials_in_text("key url=user:pass@host/repo end"),
+            "key url=host/repo end"
+        );
+        // The whole-URL sanitizer sees the same shape in a match value.
+        let sanitized =
+            sanitize_url_for_error("http://127.0.0.1/search?match=user%3Apa%3DMARKER%40host");
+        assert!(!sanitized.contains("MARKER"), "{sanitized}");
+        assert!(sanitized.contains("match=[redacted]"), "{sanitized}");
+    }
+
+    #[test]
+    fn triple_slash_scheme_urls_strip_userinfo() {
+        // OCR 194adee HIGH-1: after `://` the rest starts with a
+        // slash, so the authority end is 0 and the strip never runs.
+        assert_eq!(
+            sanitize_url_for_error("https:///user:MARKER@host/repo"),
+            "https:///host/repo"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:////user:MARKER@host/repo"),
+            "https:////host/repo"
+        );
+        // The path helper names the real path, never the credential.
+        assert_eq!(url_path("https:///user:MARKER@host/repo"), "/host/repo");
+        assert_eq!(url_path("https:////user:MARKER@host/repo"), "//host/repo");
+        // A triple slash with no userinfo passes through unchanged.
+        assert_eq!(
+            sanitize_url_for_error("https:///host/repo"),
+            "https:///host/repo"
+        );
+        // The scheme-relative branch has the same shape.
+        assert_eq!(
+            sanitize_url_for_error("///user:MARKER@host/repo"),
+            "///host/repo"
+        );
+    }
+
+    #[test]
+    fn display_sanitizer_strips_triple_slash_password() {
+        assert_eq!(
+            sanitize_url_for_display("https:///user:MARKER@host/repo"),
+            "https:///user@host/repo"
+        );
+    }
+
+    #[test]
+    fn nested_credentialed_url_in_path_redacts() {
+        // OCR 194adee HIGH-2: a credentialed URL nested in the
+        // path survives — the authority strip covers only the first
+        // authority and the nested scan covers only query values.
+        assert_eq!(
+            sanitize_url_for_error("https://api.example.org/r/https://user:MARKER@evil.example/x"),
+            "https://api.example.org/r/https://evil.example/x"
+        );
+        // An encoded nested URL in a path segment redacts wholesale,
+        // the same way encoded credential query values do.
+        assert_eq!(
+            sanitize_url_for_error(
+                "https://api.example.org/r/https%3A%2F%2Fuser%3AMARKER%40evil.example%2Fx"
+            ),
+            "https://api.example.org/r/[redacted]"
+        );
+        // A bare credentialed segment redacts the same way.
+        assert_eq!(
+            sanitize_url_for_error("https://api.example.org/r/user:MARKER@evil.example/x"),
+            "https://api.example.org/r/[redacted]/x"
+        );
+        // A nested URL without credentials passes through unchanged.
+        assert_eq!(
+            sanitize_url_for_error("https://api.example.org/r/https://example.org/x"),
+            "https://api.example.org/r/https://example.org/x"
+        );
+        // A nested URL in the fragment redacts the same way.
+        assert_eq!(
+            sanitize_url_for_error(
+                "https://api.example.org/r/x#https://user:MARKER@evil.example/y"
+            ),
+            "https://api.example.org/r/x#https://evil.example/y"
+        );
+        // The query still redacts by value, not by nested scan.
+        assert_eq!(
+            sanitize_url_for_error(
+                "https://api.example.org/r/https://user:MARKER@evil.example/x?token=MARKER"
+            ),
+            "https://api.example.org/r/https://evil.example/x?token=[redacted]"
+        );
+    }
+
+    #[test]
+    fn free_text_nested_and_triple_slash_urls_redact() {
+        // The free-text sanitizer inherits the same fixes: a nested
+        // credentialed URL in the path and a triple-slash scheme URL.
+        let redacted = redact_credentials_in_text(
+            "redirect https://api.example.org/r/https://user:MARKER@evil.example/x end",
+        );
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        assert!(
+            redacted.contains("https://api.example.org/r/https://evil.example/x"),
+            "{redacted}"
+        );
+        let redacted = redact_credentials_in_text("see https:///user:MARKER@host/repo here");
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        assert!(redacted.contains("https:///host/repo"), "{redacted}");
+    }
+
+    #[test]
+    fn fragment_credentialed_urls_redact() {
+        // OCR 5bea5a7 F1: the fragment got only the raw `://` span
+        // scan; the path's per-segment bare/encoded treatment was
+        // missing, so every other fragment form survived.
+        // Bare credentialed fragment.
+        assert_eq!(
+            sanitize_url_for_error("https://host/p#user:MARKER@evil/x"),
+            "https://host/p#[redacted]/x"
+        );
+        // Percent-encoded `://` nested URL in the fragment.
+        assert_eq!(
+            sanitize_url_for_error("https://host/p#https%3A%2F%2Fuser%3AMARKER%40evil%2Fx"),
+            "https://host/p#[redacted]"
+        );
+        // Percent-encoded bare credential in the fragment.
+        assert_eq!(
+            sanitize_url_for_error("https://host/p#user%3AMARKER%40evil%2Fx"),
+            "https://host/p#[redacted]"
+        );
+        // Single-slash nested URL: the credentialed segment redacts.
+        assert_eq!(
+            sanitize_url_for_error("https://host/p#https:/user:MARKER@evil/x"),
+            "https://host/p#https:/[redacted]/x"
+        );
+        // Scheme-relative nested URL in the fragment.
+        assert_eq!(
+            sanitize_url_for_error("https://host/p#//user:MARKER@evil/x"),
+            "https://host/p#//[redacted]/x"
+        );
+        // A plain fragment without credentials passes through.
+        assert_eq!(
+            sanitize_url_for_error("https://host/p#section-1"),
+            "https://host/p#section-1"
+        );
+        // A fragment `token=` value is not a credentialed URL and
+        // passes through: the credential-name rule redacts query
+        // values, and does not extend to fragments.
+        assert_eq!(
+            sanitize_url_for_error("https://host/p#token=MARKER"),
+            "https://host/p#token=MARKER"
+        );
+        // The path helper inherits the fragment fix.
+        assert_eq!(
+            url_path("https://host/p#user:MARKER@evil/x"),
+            "/p#[redacted]/x"
+        );
+        assert_eq!(
+            url_path("https://host/p#https%3A%2F%2Fuser%3AMARKER%40evil%2Fx"),
+            "/p#[redacted]"
+        );
+    }
+
+    #[test]
+    fn bracketed_passwords_redact_in_both_sanitizer_paths() {
+        // OCR 5bea5a7 F2: brackets are valid userinfo characters
+        // (RFC 3986 sub-delims), so a password holding `(`, `)`,
+        // `[`, `]`, `{` or `}` must redact — they bound the span
+        // start, not the token.
+        for prefix in [
+            "user%3Apa%28MARKER%40host",
+            "user%3Apa%29MARKER%40host",
+            "user%3Apa%5BMARKER%40host",
+            "user%3Apa%5DMARKER%40host",
+            "user%3Apa%7BMARKER%40host",
+            "user%3Apa%7DMARKER%40host",
+        ] {
+            let url = format!("http://127.0.0.1/search?match={prefix}");
+            let sanitized = sanitize_url_for_error(&url);
+            assert!(!sanitized.contains("MARKER"), "{sanitized}");
+            assert!(sanitized.contains("match=[redacted]"), "{sanitized}");
+        }
+        // Free text: the credential redacts and the opening bracket
+        // that bounds the span is kept.
+        let redacted = redact_credentials_in_text(
+            "fatal: unable to access 'user:pa(MARKER@host/repo': The requested URL returned error: 404",
+        );
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        assert!(redacted.contains("host/repo"), "{redacted}");
+        assert_eq!(
+            redact_credentials_in_text("see (user:pass@host/repo) here"),
+            "see (host/repo) here"
+        );
+        assert_eq!(redact_credentials_in_text("f(x:y@z)"), "f(z)");
+        // `/`, `?`, `#` in a password survive: a deliberate skip —
+        // they terminate the authority, so the string is not a
+        // credentialed URL at all (the same class as the schemeless
+        // `/` low). Pinned so the boundary is explicit.
+        for prefix in [
+            "user%3Apa%2FMARKER%40host",
+            "user%3Apa%3FMARKER%40host",
+            "user%3Apa%23MARKER%40host",
+        ] {
+            let url = format!("http://127.0.0.1/search?match={prefix}");
+            let sanitized = sanitize_url_for_error(&url);
+            assert!(
+                sanitized.contains("MARKER"),
+                "skip pin: {sanitized} should still carry the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn display_sanitizer_strips_nested_and_single_slash_passwords() {
+        // OCR 5bea5a7 F3: display never handled nested credentialed
+        // URLs or the malformed single-slash form.
+        assert_eq!(
+            sanitize_url_for_display("https:/user:MARKER@host/repo"),
+            "https:/user@host/repo"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:/user@host/repo"),
+            "https:/user@host/repo"
+        );
+        assert_eq!(sanitize_url_for_display("C:/user@host"), "C:/user@host");
+        // A nested credentialed URL in the path: password stripped,
+        // username kept (the display contract).
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/https://user:MARKER@evil.example/x"
+            ),
+            "https://api.example.org/r/https://user@evil.example/x"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://api.example.org/r/user:MARKER@evil.example/x"),
+            "https://api.example.org/r/user@evil.example/x"
+        );
+        // The fragment gets the same treatment (the F1 lesson: the
+        // fragment is not a second-class region).
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/x#https://user:MARKER@evil.example/y"
+            ),
+            "https://api.example.org/r/x#https://user@evil.example/y"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://api.example.org/r/x#user:MARKER@evil.example/y"),
+            "https://api.example.org/r/x#user@evil.example/y"
+        );
+        // Scheme-relative and scp-like forms strip the password too.
+        assert_eq!(
+            sanitize_url_for_display("//user:MARKER@host/repo"),
+            "//user@host/repo"
+        );
+        assert_eq!(
+            sanitize_url_for_display("///user:MARKER@host/repo"),
+            "///user@host/repo"
+        );
+        assert_eq!(
+            sanitize_url_for_display("user:MARKER@host/repo"),
+            "user@host/repo"
+        );
+        assert_eq!(
+            sanitize_url_for_display("user:MARKER@host:path"),
+            "user@host:path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("//user@host/repo"),
+            "//user@host/repo"
+        );
+        assert_eq!(
+            sanitize_url_for_display("git@github.com:owner/repo.git"),
+            "git@github.com:owner/repo.git"
+        );
+        // The scp form still passes through unchanged, and a
+        // credential query value still redacts.
+        assert_eq!(sanitize_url_for_display("user@host:path"), "user@host:path");
+        assert_eq!(
+            sanitize_url_for_display("https://host/p?token=MARKER"),
+            "https://host/p?token=[redacted]"
+        );
+    }
+
+    #[test]
+    fn plusky_cr5_cr6_nested_scheme_and_equals_colon_redact() {
+        // plusky CR5/CR6 + mimi1vx 6382621157: three cases that
+        // still retained credential text on head 76614ff, each
+        // verified to leak by probe before the fix.
+        // (1) Free text: the last colon in
+        // `user:MARKER=foo:bar@host` sits after the `=`, so the
+        // scan treated part of the password as a field prefix and
+        // left `user:MARKER=host` behind. The whole ambiguous
+        // candidate redacts; a `=` before the first colon still
+        // bounds the span after it.
+        let redacted = redact_credentials_in_text(
+            "fatal: unable to access 'user:MARKER=foo:bar@host/repo': The requested URL returned error: 403",
+        );
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        assert!(redacted.contains("host/repo"), "{redacted}");
+        assert_eq!(
+            redact_credentials_in_text("key url=user:MARKER=foo:bar@host/repo end"),
+            "key url=host/repo end"
+        );
+        // (2) Schemeless URL with a nested scheme in the path:
+        // the nested `://` was treated as the outer scheme, so
+        // the nested authority was copied into the untouched head.
+        assert_eq!(
+            sanitize_url_for_error("host/path/https://user:MARKER@evil/x"),
+            "host/path/https://evil/x"
+        );
+        assert_eq!(
+            sanitize_url_for_display("host/path/https://user:MARKER@evil/x"),
+            "host/path/https://user@evil/x"
+        );
+        // (3) Display: a nested scheme in the query won over the
+        // outer schemeless authority, so the outer password was
+        // never stripped. The username stays (display contract).
+        assert_eq!(
+            sanitize_url_for_display("user:MARKER@host/path?next=https://example.org"),
+            "user@host/path?next=https://example.org"
+        );
     }
 }

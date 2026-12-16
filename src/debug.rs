@@ -396,7 +396,8 @@ fn try_redact_quoted_name(body: &str, i: usize, quote: u8) -> Option<(usize, usi
 
 /// Redact credential-looking values in `body`, replacing each value
 /// with `[redacted]` and keeping the name and quote style. Anything
-/// else passes through unchanged.
+/// else passes through unchanged, except a URL span carrying
+/// userinfo, which is sanitized (userinfo stripped, the rest kept).
 ///
 /// This is deliberately a simple name-based scan, not a parser and
 /// not a redaction of arbitrary content: OBS exposes the rest of a
@@ -410,7 +411,9 @@ fn try_redact_quoted_name(body: &str, i: usize, quote: u8) -> Option<(usize, usi
 /// array item, a structured object value, a CDATA section, a
 /// nested element, an element tag carrying attributes other than
 /// a credential `name` — is left
-/// alone: that is the design, not a gap to chase. Malformed input
+/// alone, except for a URL carrying userinfo, which is sanitized
+/// wherever it appears: a credentialed URL never rides the preview
+/// on the strength of its tag name. Malformed input
 /// is left alone too: an unterminated quote or an empty value
 /// copies through verbatim, and the scan never fails.
 pub fn redact_body(body: &str) -> String {
@@ -465,7 +468,12 @@ pub fn redact_body(body: &str) -> String {
         out.push_str(&body[i..i + len]);
         i += len;
     }
-    out
+    // A credentialed URL survives the name-based scan when no
+    // credential name sits next to it (`<scmsync>` is not one):
+    // sanitize any userinfo-bearing URL span in the scanned body
+    // the same way free text is sanitized, so the preview never
+    // carries a credential regardless of naming.
+    crate::url::redact_credentials_in_text(&out)
 }
 
 fn is_binary_body(body: &str) -> bool {
@@ -831,6 +839,26 @@ mod tests {
     }
 
     #[test]
+    fn redact_body_redacts_credentialed_url_in_element_text() {
+        // A credentialed URL in element text has no credential
+        // name next to it (`scmsync` is not one): only the URL
+        // redaction keeps it out of the preview.
+        let body = "<package><scmsync>https://alice:MARKER@github.com/openSUSE/foo#main</scmsync></package>";
+        let redacted = redact_body(body);
+        assert!(!redacted.contains("MARKER"), "{redacted}");
+        assert!(
+            redacted.contains("https://github.com/openSUSE/foo#main"),
+            "{redacted}"
+        );
+        // The same span with username `user` redacts too.
+        let body = "<package><scmsync>https://user:MARKER@github.com/openSUSE/foo#main</scmsync></package>";
+        assert!(!redact_body(body).contains("MARKER"));
+        // A URL without userinfo passes through unchanged.
+        let plain = "<package><scmsync>https://github.com/openSUSE/foo#main</scmsync></package>";
+        assert_eq!(redact_body(plain), plain);
+    }
+
+    #[test]
     fn redact_body_redacts_element_text() {
         let body = "<auth><password>hunter2-fake</password><user>tom</user></auth>";
         let redacted = redact_body(body);
@@ -1172,5 +1200,33 @@ Host: api.opensuse.org";
         );
         assert_eq!(url_host("http://[::1]:8080/test"), "::1");
         assert_eq!(url_host("not-a-url"), "");
+    }
+
+    #[test]
+    fn redact_body_masks_triple_slash_and_nested_path_urls() {
+        // OCR 194adee HIGH-1/HIGH-2: the body preview post-pass
+        // inherits the URL sanitizer, so triple-slash and nested
+        // path credentials must not reach a debug line.
+        let redacted =
+            redact_body("<scmsync>https:///alice:s3cret-pw@api.opensuse.org/project</scmsync>");
+        assert!(!redacted.contains("s3cret-pw"), "{redacted}");
+        let redacted = redact_body(
+            "<scmsync>https://api.example.org/r/https://alice:s3cret-pw@evil.example/x</scmsync>",
+        );
+        assert!(!redacted.contains("s3cret-pw"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_body_masks_fragment_credentialed_urls() {
+        // OCR 5bea5a7 F1: the body preview inherits the URL
+        // sanitizer, so credentialed fragment forms must not reach
+        // a debug line either.
+        let redacted = redact_body(
+            "<scmsync>https://host/p#https%3A%2F%2Falice%3As3cret-pw%40evil.example%2Fx</scmsync>",
+        );
+        assert!(!redacted.contains("s3cret-pw"), "{redacted}");
+        let redacted =
+            redact_body("<scmsync>https://host/p#alice:s3cret-pw@evil.example/x</scmsync>");
+        assert!(!redacted.contains("s3cret-pw"), "{redacted}");
     }
 }

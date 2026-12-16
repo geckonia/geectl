@@ -6591,6 +6591,188 @@ mod tests {
     }
 
     #[test]
+    fn failed_request_never_echoes_an_encoded_credentialed_match() {
+        // A search request embeds the scmsync prefix percent-encoded
+        // in the match expression: the HTTP layer sanitizes the outer
+        // URL, but the credential inside the encoded value must
+        // redact too. A 404 returns without retry, so one attempt
+        // proves the failed-request path (not just malformed bodies).
+        // The prefix takes six forms — scheme, scheme-relative, and
+        // schemeless, plus a `!` in the password (schemeless and
+        // single-slash) and a plain single-slash form — and the
+        // marker must be absent from the error context, the Debug
+        // rendering, and the debug channel for every one of them.
+        for prefix in [
+            "https%3A%2F%2Fuser%3AMARKER%40github.com%2FopenSUSE%2F",
+            "%2F%2Fuser%3AMARKER%40github.com%2FopenSUSE%2F",
+            "user%3AMARKER%40github.com%2FopenSUSE%2F",
+            "user%3Apa%21MARKER%40github.com%2FopenSUSE%2F",
+            "https%3A%2Fuser%3Apa%21MARKER%40github.com%2FopenSUSE%2F",
+            "https%3A%2Fuser%3AMARKER%40github.com%2FopenSUSE%2F",
+        ] {
+            let server = LoopbackServer::serve_status("not found", 404);
+            let (debug, lines) = Debug::captured(true, false);
+            let client = UreqClient::new(Timeout::default())
+                .unwrap()
+                .with_debug(debug);
+            let url = format!(
+                "{}?match=starts-with%28scmsync%2C%27{}%27%29",
+                server.url(),
+                prefix
+            );
+            let err = client.get(&url).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::NotFound, "prefix {prefix}");
+            assert!(!err.context.contains("MARKER"), "{}", err.context);
+            assert!(err.context.contains("match=[redacted]"), "{}", err.context);
+            assert!(err.context.contains("127.0.0.1"), "{}", err.context);
+            assert!(
+                !format!("{err:?}").contains("MARKER"),
+                "debug rendering must not echo the marker: {err:?}"
+            );
+            let debug_lines = take_debug_lines(&lines).join("\n");
+            assert!(
+                !debug_lines.is_empty(),
+                "a debug attempt line must exist for the failed request"
+            );
+            assert!(
+                !debug_lines.contains("MARKER"),
+                "debug channel must not echo the marker: {debug_lines}"
+            );
+            // The request itself is never redacted: the server must
+            // have received the original encoded prefix verbatim.
+            let recorded = server.request().expect("server saw the request");
+            assert!(
+                recorded.contains(prefix),
+                "request must retain its original value: {recorded}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_request_never_echoes_package_project_xpath_match() {
+        // plusky CR4-1: the package/project search embeds the term
+        // in a `contains(@name,'...')` XPath, so the first `@` in
+        // the match expression precedes the credential's colon.
+        // The wire request keeps the original encoded term while
+        // the error, its Debug rendering, and the debug channel
+        // must omit the marker.
+        for prefix in [
+            "user%3Apa%21MARKER%40host",
+            "user%3AMARKER%40host",
+            // plusky CR6-1: a `=` and a second colon inside the
+            // password (`user:MARKER=foo:bar@host`).
+            "user%3AMARKER%3Dfoo%3Abar%40host",
+        ] {
+            let server = LoopbackServer::serve_status("not found", 404);
+            let (debug, lines) = Debug::captured(true, false);
+            let client = UreqClient::new(Timeout::default())
+                .unwrap()
+                .with_debug(debug);
+            let url = format!(
+                "{}?match=contains%28%40name%2C%27{}%27%29%20or%20contains%28title%2C%27{}%27%29",
+                server.url(),
+                prefix,
+                prefix
+            );
+            let err = client.get(&url).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::NotFound, "prefix {prefix}");
+            assert!(!err.context.contains("MARKER"), "{}", err.context);
+            assert!(err.context.contains("match=[redacted]"), "{}", err.context);
+            assert!(err.context.contains("127.0.0.1"), "{}", err.context);
+            assert!(
+                !format!("{err:?}").contains("MARKER"),
+                "debug rendering must not echo the marker: {err:?}"
+            );
+            let debug_lines = take_debug_lines(&lines).join("\n");
+            assert!(
+                !debug_lines.is_empty(),
+                "a debug attempt line must exist for the failed request"
+            );
+            assert!(
+                !debug_lines.contains("MARKER"),
+                "debug channel must not echo the marker: {debug_lines}"
+            );
+            let recorded = server.request().expect("server saw the request");
+            assert!(
+                recorded.contains(prefix),
+                "request must retain its original value: {recorded}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_request_never_echoes_bracketed_password_match() {
+        // OCR 5bea5a7 F2, end to end: a `(` in the password must
+        // redact in the HTTP error path while the wire request keeps
+        // its original value.
+        let server = LoopbackServer::serve_status("not found", 404);
+        let (debug, lines) = Debug::captured(true, false);
+        let client = UreqClient::new(Timeout::default())
+            .unwrap()
+            .with_debug(debug);
+        let prefix = "user%3Apa%28MARKER%40host";
+        let url = format!(
+            "{}?match=starts-with%28scmsync%2C%27{}%27%29",
+            server.url(),
+            prefix
+        );
+        let err = client.get(&url).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(!err.context.contains("MARKER"), "{}", err.context);
+        assert!(err.context.contains("match=[redacted]"), "{}", err.context);
+        assert!(
+            !format!("{err:?}").contains("MARKER"),
+            "debug rendering must not echo the marker: {err:?}"
+        );
+        let debug_lines = take_debug_lines(&lines).join("\n");
+        assert!(!debug_lines.contains("MARKER"), "{debug_lines}");
+        let recorded = server.request().expect("server saw the request");
+        assert!(
+            recorded.contains(prefix),
+            "request must retain its original value: {recorded}"
+        );
+    }
+
+    #[test]
+    fn failed_request_never_echoes_nested_credentialed_url_in_path() {
+        // plusky CR5-3/CR6-2, end to end: a credentialed URL nested
+        // in the path of a schemeless request URL. The outer
+        // sanitizer treated the nested `://` as the outer scheme
+        // and copied the nested authority into the untouched head,
+        // so the marker reached the error context. The wire request
+        // keeps its original value.
+        let server = LoopbackServer::serve_status("not found", 404);
+        let (debug, lines) = Debug::captured(true, false);
+        let client = UreqClient::new(Timeout::default())
+            .unwrap()
+            .with_debug(debug);
+        let nested = "https://user:MARKER@evil.example/x";
+        let url = format!("{}/r/{nested}", server.url());
+        let err = client.get(&url).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(!err.context.contains("MARKER"), "{}", err.context);
+        assert!(
+            err.context.contains("evil.example/x"),
+            "sanitized nested host must still name the resource: {}",
+            err.context
+        );
+        assert!(
+            !format!("{err:?}").contains("MARKER"),
+            "debug rendering must not echo the marker: {err:?}"
+        );
+        let debug_lines = take_debug_lines(&lines).join("\n");
+        assert!(
+            !debug_lines.contains("MARKER"),
+            "debug channel must not echo the marker: {debug_lines}"
+        );
+        let recorded = server.request().expect("server saw the request");
+        assert!(
+            recorded.contains(nested),
+            "request must retain its original value: {recorded}"
+        );
+    }
+
+    #[test]
     fn post_result_limit_403_reports_result_limit() {
         let server = LoopbackServer::serve_status(SEARCH_RESULT_LIMIT_BODY, 403);
         let client = UreqClient::with_auth(Timeout::default(), None).unwrap();
@@ -9210,6 +9392,42 @@ mod tests {
             "lines: {lines:?}"
         );
         assert!(!lines.iter().any(|l| l.contains("hunter2-fake")));
+    }
+
+    #[test]
+    fn debug_body_redacts_credentialed_url_in_request_body() {
+        // A credentialed scmsync URL in a request body must not
+        // reach the --debug-body channel verbatim: the username
+        // is not a credential name, so only the URL redaction
+        // in the body preview saves it.
+        let server = LoopbackServer::serve("<status code=\"ok\" />");
+        let (debug, lines) = Debug::captured(true, true);
+        let client = UreqClient::new(Timeout::default())
+            .unwrap()
+            .with_debug(debug);
+        let body = "<package><scmsync>https://alice:MARKER@github.com/openSUSE/foo#main</scmsync></package>";
+        assert_eq!(
+            client
+                .post(&server.url(), body, &Credentials::None)
+                .unwrap(),
+            "<status code=\"ok\" />"
+        );
+        let lines = take_debug_lines(&lines);
+        let body_lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("request body"))
+            .collect();
+        assert!(!body_lines.is_empty(), "lines: {lines:?}");
+        assert!(
+            !body_lines.iter().any(|l| l.contains("MARKER")),
+            "lines: {lines:?}"
+        );
+        assert!(
+            body_lines
+                .iter()
+                .any(|l| l.contains("https://github.com/openSUSE/foo#main")),
+            "lines: {lines:?}"
+        );
     }
 
     #[test]

@@ -273,16 +273,21 @@ fn named_remote_repo(
 /// and those must never land in stderr or a pasted log. The `@`
 /// only counts inside the authority (before the first `/`); one in
 /// a path segment is data, not userinfo.
+///
+/// This delegates to the shared error sanitizer instead of
+/// re-implementing the strip: the local `find("://")` treated a
+/// nested scheme as the outer scheme, so a schemeless remote with
+/// a nested URL (`user:pass@host/path?next=https://example.org`)
+/// passed through with its password intact, and a schemeless
+/// password-carrying remote (`user:pass@host:path`) never stripped
+/// at all. The shared helper applies the outer-scheme boundary
+/// check, strips schemeless userinfo, and sanitizes nested URLs
+/// in the path, so this cannot drift from it again. A bare
+/// username strips too (`git@host:owner/repo` becomes
+/// `host:owner/repo`): the error contract names the host, not the
+/// user, the same way the shared helper treats scp-like URLs.
 fn strip_url_userinfo(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
-    };
-    let after_scheme = &url[scheme_end + 3..];
-    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
-    let Some(at) = after_scheme[..authority_end].rfind('@') else {
-        return url.to_string();
-    };
-    format!("{}://{}", &url[..scheme_end], &after_scheme[at + 1..])
+    crate::url::sanitize_url_for_error(url)
 }
 
 /// The scheme plus host of a URL, lowercased, with the default port
@@ -35256,6 +35261,23 @@ mod tests {
             "https://codeberg.org/owner/repo@2"
         );
         assert_eq!(strip_url_userinfo("/tmp/origin"), "/tmp/origin");
+        // plusky CR6 (area audit): the old local `find("://")`
+        // treated a nested scheme as the outer scheme, so these
+        // schemeless forms passed through with the password
+        // intact. A nested scheme in the path sanitizes as a
+        // nested span; a nested scheme in the query does not win
+        // over the outer schemeless authority; a bare username
+        // strips too, per the error contract.
+        assert_eq!(
+            strip_url_userinfo("host/path/https://user:MARKER@evil/x"),
+            "host/path/https://evil/x"
+        );
+        assert_eq!(
+            strip_url_userinfo("user:MARKER@host/path?next=https://example.org"),
+            "host/path?next=https://example.org"
+        );
+        assert_eq!(strip_url_userinfo("user:MARKER@host:path"), "host:path");
+        assert_eq!(strip_url_userinfo("git@host:owner/repo"), "host:owner/repo");
     }
 
     #[test]

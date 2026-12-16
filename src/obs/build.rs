@@ -422,22 +422,34 @@ fn url_host(url: &str) -> Option<&str> {
 pub fn parse_build_log_url(url: &str, api_base: &str) -> Result<BuildLogCoordinates, GeectlError> {
     let expected = "expected http(s)://<api-host>/build/<project>/<repository>/<arch>/<package>/_log \
         or http(s)://build.opensuse.org/package/live_build_log/<project>/<package>/<repository>/<arch>";
+    // The pasted URL is user input: it may carry userinfo, so the
+    // refusals name the sanitized URL, never the pasted one.
+    let safe_url = crate::url::sanitize_url_for_error(url);
     let malformed = || {
         GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("not a build-log URL: {url:?}; {expected}"),
+            format!("not a build-log URL: {safe_url:?}; {expected}"),
         )
     };
     if url.contains('?') || url.contains('#') {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("build-log URL takes no query string or fragment: {url:?}; {expected}"),
+            format!("build-log URL takes no query string or fragment: {safe_url:?}; {expected}"),
         ));
     }
     let Some(host) = url_host(url) else {
         return Err(malformed());
     };
     let api_host = url_host(api_base.trim_end_matches('/')).unwrap_or("");
+    // `url_host` returns the authority verbatim, userinfo included:
+    // a pasted `https://user:secret@host/...` would carry the
+    // credential into the host-mismatch errors below. The comparison
+    // keeps the raw hosts; only the messages name sanitized ones.
+    // When only the userinfo differs, the sanitized hosts are
+    // identical, so the refusal explains the credential instead of
+    // reporting the same host twice.
+    let safe_host = crate::url::sanitize_authority_for_error(host);
+    let safe_api_host = crate::url::sanitize_authority_for_error(api_host);
     let Some((_, rest)) = url.split_once("://") else {
         return Err(malformed());
     };
@@ -449,9 +461,15 @@ pub fn parse_build_log_url(url: &str, api_base: &str) -> Result<BuildLogCoordina
             if host != api_host {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
-                    format!(
-                        "build-log URL points at {host}, but the configured API host is {api_host}"
-                    ),
+                    if safe_host == safe_api_host {
+                        format!(
+                            "build-log URL carries userinfo for {safe_host}; repaste the URL without credentials"
+                        )
+                    } else {
+                        format!(
+                            "build-log URL points at {safe_host}, but the configured API host is {safe_api_host}"
+                        )
+                    },
                 ));
             }
             BuildLogCoordinates {
@@ -465,9 +483,15 @@ pub fn parse_build_log_url(url: &str, api_base: &str) -> Result<BuildLogCoordina
             if host != "build.opensuse.org" || api_host != "api.opensuse.org" {
                 return Err(GeectlError::new(
                     ErrorKind::InvalidInput,
-                    format!(
-                        "the web-UI build-log form is only mapped for build.opensuse.org against api.opensuse.org; the URL host is {host} and the configured API host is {api_host}"
-                    ),
+                    if safe_host == "build.opensuse.org" && safe_api_host == "api.opensuse.org" {
+                        format!(
+                            "build-log URL carries userinfo for {safe_host}; repaste the URL without credentials"
+                        )
+                    } else {
+                        format!(
+                            "the web-UI build-log form is only mapped for build.opensuse.org against api.opensuse.org; the URL host is {safe_host} and the configured API host is {safe_api_host}"
+                        )
+                    },
                 ));
             }
             BuildLogCoordinates {
@@ -12132,6 +12156,71 @@ mod tests {
     }
 
     #[test]
+    fn parse_build_log_url_never_echoes_userinfo() {
+        // A pasted URL carries its userinfo into the refusal verbatim
+        // unless sanitized: the marker must not appear in any refusal,
+        // while the sanitized host still names the resource.
+        let marker = "s3cret-pw";
+        let api = "https://api.opensuse.org";
+        // Malformed (wrong path shape).
+        let bad = format!(
+            "https://user:{marker}@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim"
+        );
+        let err = parse_build_log_url(&bad, api).unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+        assert!(err.context.contains("api.opensuse.org"), "{}", err.context);
+        // Query string refused.
+        let with_query = format!(
+            "https://user:{marker}@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log?start=1"
+        );
+        let err = parse_build_log_url(&with_query, api).unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+        // API-form host mismatch names the sanitized host, never the credential.
+        let foreign = format!(
+            "https://user:{marker}@other.example.org/build/openSUSE:Factory/standard/x86_64/vim/_log"
+        );
+        let err = parse_build_log_url(&foreign, api).unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+        assert!(err.context.contains("other.example.org"), "{}", err.context);
+        // Web-UI form host mismatch, same rule.
+        let web = format!(
+            "https://user:{marker}@build.opensuse.org/package/live_build_log/openSUSE:Factory/vim/standard/x86_64"
+        );
+        let err = parse_build_log_url(&web, "https://other.example.org").unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+        assert!(err.context.contains("other.example.org"), "{}", err.context);
+        // Scheme-relative pasted URL: no scheme to split on, so the
+        // authority after `//` must still strip.
+        let schemeless =
+            format!("//user:{marker}@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim");
+        let err = parse_build_log_url(&schemeless, api).unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+        assert!(err.context.contains("api.opensuse.org"), "{}", err.context);
+    }
+
+    #[test]
+    fn parse_build_log_url_refuses_userinfo_for_the_right_host() {
+        // A pasted URL carrying credentials for the right host is
+        // still refused, but the refusal explains itself: it must
+        // not report two identical sanitized hosts.
+        let err = parse_build_log_url(
+            "https://user:s3cret-pw@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.opensuse.org",
+        )
+        .unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(err.context.contains("userinfo"), "{}", err.context);
+        assert!(err.context.contains("api.opensuse.org"), "{}", err.context);
+        let err = parse_build_log_url(
+            "https://user:s3cret-pw@build.opensuse.org/package/live_build_log/openSUSE:Factory/vim/standard/x86_64",
+            "https://api.opensuse.org",
+        )
+        .unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(err.context.contains("userinfo"), "{}", err.context);
+    }
+
+    #[test]
     fn package_show_url_forms_the_production_link() {
         assert_eq!(
             package_show_url(
@@ -16348,5 +16437,43 @@ mod tests {
                 err.context
             );
         }
+    }
+
+    #[test]
+    fn parse_build_log_url_never_echoes_triple_slash_or_nested_userinfo() {
+        // OCR 194adee HIGH-1/HIGH-2 live proof: a triple-slash URL
+        // and a credentialed URL nested in the path must not reach
+        // the refusal.
+        let marker = "s3cret-pw";
+        let api = "https://api.opensuse.org";
+        let triple = format!(
+            "https:///user:{marker}@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim"
+        );
+        let err = parse_build_log_url(&triple, api).unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+        let nested = format!(
+            "https://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/https://user:{marker}@evil.example/x"
+        );
+        // A credentialed fragment refuses with the fragment redacted.
+        let fragment = format!(
+            "https://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log#user:{marker}@evil.example/x"
+        );
+        let err = parse_build_log_url(&fragment, api).unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+
+        let err = parse_build_log_url(&nested, api).unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+        // plusky CR5-3/CR6-2: the same nested URL in a schemeless
+        // pasted URL — the nested `://` was treated as the outer
+        // scheme and the nested authority copied into the untouched
+        // head of the refusal.
+        let schemeless_nested = format!("host/path/https://user:{marker}@evil.example/x");
+        let err = parse_build_log_url(&schemeless_nested, api).unwrap_err();
+        assert!(!err.context.contains(marker), "{}", err.context);
+        assert!(
+            err.context.contains("host/path/https://evil.example/x"),
+            "{}",
+            err.context
+        );
     }
 }

@@ -770,7 +770,10 @@ pub(crate) fn validate_meta_url(url: &str) -> Result<(), GeectlError> {
     } else {
         Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("URL {url:?} has no scheme"),
+            format!(
+                "URL {:?} has no scheme",
+                crate::url::sanitize_url_for_error(url)
+            ),
         ))
     }
 }
@@ -2287,6 +2290,31 @@ mod tests {
     use crate::error::ErrorKind;
     use crate::obs::test_support::{basic_credentials, run_test_in_subprocess, FakeHttp};
     use crate::obs::{BuildFlag, DownloadMaster, ReleaseTarget, RepositoryDownload};
+
+    #[test]
+    fn validate_meta_url_never_echoes_userinfo() {
+        // A schemeless scp-like URL strips its user the same way a
+        // schemed one does; the marker must not reach the error.
+        let err = validate_meta_url("git@github.com:owner/repo.git").unwrap_err();
+        assert!(!err.context.contains("git@"), "{}", err.context);
+        assert!(
+            err.context.contains("github.com:owner/repo.git"),
+            "{}",
+            err.context
+        );
+        // Scheme-relative: the authority after `//` strips too.
+        let err = validate_meta_url("//user:s3cret@github.com/owner/repo").unwrap_err();
+        assert!(!err.context.contains("s3cret"), "{}", err.context);
+        assert!(
+            err.context.contains("//github.com/owner/repo"),
+            "{}",
+            err.context
+        );
+        // Schemeless with a credential query value: the query redacts.
+        let err = validate_meta_url("host/path?token=s3cret").unwrap_err();
+        assert!(!err.context.contains("s3cret"), "{}", err.context);
+        assert!(err.context.contains("token=[redacted]"), "{}", err.context);
+    }
 
     const PROJECT_META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><description>Old description</description><lock><enable/></lock><person userid=\"alice\" role=\"maintainer\"/><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><build><disable/></build></project>";
 
