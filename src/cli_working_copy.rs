@@ -388,7 +388,6 @@ fn gate_working_copy<'a>(
                 auth_ref.as_ref(),
                 &wc,
                 leaf.operation,
-                leaf.authenticates,
             )?;
         } else {
             // A fetch-only leaf always carries its origin; a

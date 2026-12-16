@@ -143,7 +143,24 @@ is outside the scope and refuses the same way. A remote with
 destinations outside that scope refuses before anything is planned
 or pushed.
 The Gitea API client still needs a token: a pull-request read or
-any other Gitea call without one fails closed.
+any other Gitea call without one fails closed. For git transport
+the token must be scoped to the origin the way Git matches a
+scoped header: `update`, `commit`, and `push` refuse before
+planning or fetching when the configured token cannot reach the
+origin — a token for a forge under a subpath covers only origins
+under that subpath, and the paths compare after Git's
+normalization, so an origin under `/gitea/../other` is not
+covered by a `/gitea` token, in either spelling (literal `..` or
+percent-encoded `%2e%2e`). `commit` and `push` fetch origin
+before pushing, so they validate the effective fetch URL as well
+as every push destination: a key-only credential does not clear
+a private HTTPS fetch even when the push URL is SSH, and the
+token must cover the fetch URL the same way it covers a push
+URL. The SSH key rides only when every SSH push destination
+names the Gitea host — `ssh://`, `git+ssh://`, `ssh+git://`, and
+scp-like remotes (including absolute paths such as
+`git@host:/srv/repo.git`) all count as SSH endpoints, and a
+foreign one in any position withholds the key.
 
 ### `.env` file
 
