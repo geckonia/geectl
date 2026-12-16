@@ -4845,8 +4845,9 @@ impl<'a> SrFiling<'a> {
             Some(url) if !url.is_empty() => Err(GeectlError::new(
                 ErrorKind::ScmsyncFedTarget,
                 format!(
-                    "refusing to file a submit request to {}: the target project is scmsync-fed (syncs from {url}) and takes no submit requests; file against the git source instead",
-                    payload.target_project
+                    "refusing to file a submit request to {}: the target project is scmsync-fed (syncs from {}) and takes no submit requests; file against the git source instead",
+                    payload.target_project,
+                    crate::url::sanitize_url_for_error(url)
                 ),
             )),
             _ => Ok(()),
@@ -7293,6 +7294,43 @@ mod tests {
                 && *authed),
             "the target meta is read authenticated: {:?}",
             http.get_calls()
+        );
+    }
+
+    #[test]
+    fn scmsync_fed_target_refusal_never_echoes_scmsync_userinfo() {
+        // The target meta may carry a token-embedded scmsync URL;
+        // the refusal names the sanitized URL, never the credential.
+        let payload = SrPayload::new(
+            "home:alice:branches:devel:tools",
+            "foo",
+            "openSUSE:Backports:SLE-16.0",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.\n",
+            &[],
+        )
+        .unwrap();
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/_meta",
+            "<project name=\"openSUSE:Backports:SLE-16.0\"><title>Community packages for SLE-16.0</title><scmsync>https://user:s3cret-pw@src.opensuse.org/products/PackageHub#leap-16.0</scmsync></project>",
+        );
+        let http = http.with_get(
+            &warnings_search_url("openSUSE:Backports:SLE-16.0", "foo"),
+            "<collection matches=\"0\"></collection>",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry = DryRun::new(false);
+        let registry = ValidatorRegistry::new();
+        let filing = SrFiling::new(&obs, &dry, registry);
+        let err = filing.file(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ScmsyncFedTarget);
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(
+            err.context
+                .contains("https://src.opensuse.org/products/PackageHub#leap-16.0"),
+            "{}",
+            err.context
         );
     }
 

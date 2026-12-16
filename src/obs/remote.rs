@@ -326,11 +326,16 @@ fn create_title_description_suffix(title: &str, description: &str) -> String {
 
 /// The option suffix for a package-creation plan line: the set
 /// options, so a dry-run plan reads what the creation would have
-/// done.
+/// done. The scmsync URL is sanitized: the plan line is printed to
+/// stderr and rides the debug channel, so no credential in it may
+/// leak.
 fn create_package_option_suffix(options: &CreatePackageOptions) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(scmsync) = &options.scmsync {
-        parts.push(format!("scmsync {scmsync}"));
+        parts.push(format!(
+            "scmsync {}",
+            crate::url::sanitize_url_for_error(scmsync)
+        ));
     }
     if options.force {
         parts.push("force".to_string());
@@ -2408,13 +2413,19 @@ pub(crate) fn validate_search_term(term: &str) -> Result<&str, GeectlError> {
     if term.contains('\'') {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("search term must not contain a single quote: {term:?}"),
+            format!(
+                "search term must not contain a single quote: {:?}",
+                crate::url::sanitize_url_for_error(term)
+            ),
         ));
     }
     if term.contains('\\') {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("search term must not contain a backslash: {term:?}"),
+            format!(
+                "search term must not contain a backslash: {:?}",
+                crate::url::sanitize_url_for_error(term)
+            ),
         ));
     }
     Ok(term)
@@ -4697,7 +4708,10 @@ impl<'a> ObsClient<'a> {
         parse_package_search(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unexpected OBS package search response for {term:?}"),
+                format!(
+                    "unexpected OBS package search response for {:?}",
+                    crate::url::sanitize_url_for_error(term)
+                ),
             )
         })
     }
@@ -4793,7 +4807,10 @@ impl<'a> ObsClient<'a> {
         parse_project_search(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unexpected OBS project search response for {term:?}"),
+                format!(
+                    "unexpected OBS project search response for {:?}",
+                    crate::url::sanitize_url_for_error(term)
+                ),
             )
         })
     }
@@ -5297,7 +5314,10 @@ impl<'a> ObsClient<'a> {
         parse_package_search(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unexpected OBS package search response for name {name:?}"),
+                format!(
+                    "unexpected OBS package search response for name {:?}",
+                    crate::url::sanitize_url_for_error(name)
+                ),
             )
         })
     }
@@ -5356,7 +5376,10 @@ impl<'a> ObsClient<'a> {
         parse_search_matches(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unexpected OBS scmsync search response for {url_prefix:?}"),
+                format!(
+                    "unexpected OBS scmsync search response for {:?}",
+                    crate::url::sanitize_url_for_error(url_prefix)
+                ),
             )
         })
     }
@@ -5458,7 +5481,10 @@ impl<'a> ObsClient<'a> {
         let total = parse_search_matches(&body).ok_or_else(|| {
             GeectlError::new(
                 ErrorKind::ServerError,
-                format!("unexpected OBS scmsync search response for {url_prefix:?}"),
+                format!(
+                    "unexpected OBS scmsync search response for {:?}",
+                    crate::url::sanitize_url_for_error(url_prefix)
+                ),
             )
         })?;
         let matches = match parse_project_search(&body) {
@@ -5475,7 +5501,10 @@ impl<'a> ObsClient<'a> {
             None => {
                 return Err(GeectlError::new(
                     ErrorKind::ServerError,
-                    format!("unexpected OBS scmsync search response for {url_prefix:?}"),
+                    format!(
+                        "unexpected OBS scmsync search response for {:?}",
+                        crate::url::sanitize_url_for_error(url_prefix)
+                    ),
                 ));
             }
         };
@@ -11890,6 +11919,38 @@ mod tests {
         assert_eq!(
             puts[0].1,
             "<package name=\"test-GitPkgA\" project=\"home:Admin\"><title></title><description></description><scmsync>https://mygitea1.com#main</scmsync></package>"
+        );
+    }
+
+    #[test]
+    fn create_package_with_options_dry_run_plan_redacts_credentialed_scmsync() {
+        // The dry-run plan line names the creation's scmsync URL:
+        // a credentialed one must not ride into the plan (stderr
+        // and the debug channel) verbatim.
+        let dry_run = DryRun::new(true);
+        let options = CreatePackageOptions {
+            scmsync: Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string()),
+            ..CreatePackageOptions::default()
+        };
+        assert!(!ObsClient::create_package_with_options_plan(
+            "home:alice",
+            "foo",
+            "title",
+            "description",
+            &options,
+            &dry_run,
+        )
+        .unwrap());
+        let plan = dry_run.plan();
+        assert_eq!(plan.len(), 1);
+        assert!(
+            !plan[0].contains("MARKER"),
+            "plan line echoes the credential: {}",
+            plan[0]
+        );
+        assert_eq!(
+            plan[0],
+            "[dry-run] would: create package home:alice/foo (scmsync https://github.com/openSUSE/foo#main) (title: title) (description: description)"
         );
     }
 
@@ -18405,6 +18466,31 @@ mod tests {
     }
 
     #[test]
+    fn search_packages_by_name_error_redacts_credentialed_name() {
+        // The unexpected-response error echoes the searched name:
+        // a URL-shaped name must not carry its credential into
+        // the error, like the neighbouring search sites.
+        let name = "https://user:MARKER@github.com/openSUSE/";
+        let match_expr = format!("@name='{name}'");
+        let url = build_url(
+            "https://api.opensuse.org",
+            &["search", "package"],
+            &[("match", &match_expr)],
+        );
+        let http = FakeHttp::new().with_get(&url, "not a collection");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.search_packages_by_name(name).unwrap_err();
+        assert!(!err.context.contains("MARKER"), "{}", err.context);
+        assert!(!format!("{err:?}").contains("MARKER"), "{err:?}");
+        assert!(
+            err.context
+                .contains("unexpected OBS package search response for name"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
     fn scmsync_from_obsinfo_absent_is_none() {
         let http = FakeHttp::new().with_get_error(
             "https://api.opensuse.org/source/openSUSE:Factory/libstrophe/_scmsync.obsinfo",
@@ -19284,6 +19370,107 @@ mod tests {
         assert!(http.post_calls().is_empty());
         assert!(http.put_calls().is_empty());
         assert!(http.delete_calls().is_empty());
+    }
+
+    #[test]
+    fn search_term_with_userinfo_never_echoes_the_credential() {
+        // A search term can be a URL prefix carrying userinfo; the
+        // quote refusal must not carry the credential with it.
+        let err = validate_search_term("https://user:s3cret-pw@github.com/openSUSE/'").unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(err.context.contains("github.com"), "{}", err.context);
+    }
+
+    #[test]
+    fn search_term_backslash_refusal_never_echoes_the_credential() {
+        // The backslash refusal is the adjacent branch to the quote
+        // refusal: a credentialed term must not leak through it.
+        let err =
+            validate_search_term("https://user:s3cret-pw@github.com/openSUSE/\\").unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(err.context.contains("github.com"), "{}", err.context);
+    }
+
+    #[test]
+    fn search_packages_never_echoes_a_credentialed_term() {
+        let term = "https://user:s3cret-pw@github.com/openSUSE/";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/package?match=contains%28%40name%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29%20or%20contains%28title%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29%20or%20contains%28description%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29",
+            "<collection><package name=\"x\" project=\"y\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.search_packages(term).unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(
+            err.context.contains("github.com/openSUSE/"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn search_projects_never_echoes_a_credentialed_term() {
+        let term = "https://user:s3cret-pw@github.com/openSUSE/";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/project?match=contains%28%40name%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29%20or%20contains%28title%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29%20or%20contains%28description%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29",
+            "<collection><project name=\"x\"/></collection>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client.search_projects(term).unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(
+            err.context.contains("github.com/openSUSE/"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn count_scmsync_projects_never_echoes_prefix_userinfo() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29&limit=1",
+            "<collection/>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .count_scmsync_projects("https://user:s3cret-pw@github.com/openSUSE/")
+            .unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(
+            err.context.contains("github.com/openSUSE/"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn list_scmsync_projects_never_echoes_prefix_userinfo() {
+        let prefix = "https://user:s3cret-pw@github.com/openSUSE/";
+        let url = "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29&limit=100&offset=0";
+        // Total missing: the first refusal site.
+        let http = FakeHttp::new().with_get(url, "<collection/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_scmsync_projects(prefix, None, None)
+            .unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(
+            err.context.contains("github.com/openSUSE/"),
+            "{}",
+            err.context
+        );
+        // Rows missing below the total: the second refusal site.
+        let http = FakeHttp::new().with_get(url, "<collection matches=\"2\"/>");
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .list_scmsync_projects(prefix, None, None)
+            .unwrap_err();
+        assert!(!err.context.contains("s3cret-pw"), "{}", err.context);
+        assert!(
+            err.context.contains("github.com/openSUSE/"),
+            "{}",
+            err.context
+        );
     }
 
     #[test]

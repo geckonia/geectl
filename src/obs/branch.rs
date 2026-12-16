@@ -608,7 +608,8 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "cannot branch {source_project}/{source_package}: it is scmsync-managed (syncs from {scmsync}); branch the git repository instead: fork it with gitea repo-fork and create the branch package from the fork with remote create-package --scmsync <fork-url>#<branch>"
+                    "cannot branch {source_project}/{source_package}: it is scmsync-managed (syncs from {}); branch the git repository instead: fork it with gitea repo-fork and create the branch package from the fork with remote create-package --scmsync <fork-url>#<branch>",
+                    crate::url::sanitize_url_for_error(&scmsync)
                 ),
             ));
         }
@@ -1692,7 +1693,8 @@ impl<'a> ObsClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!(
-                    "cannot link {source_project}/{source_package} to {target_project}/{target_package}: it is scmsync-managed (syncs from {url})"
+                    "cannot link {source_project}/{source_package} to {target_project}/{target_package}: it is scmsync-managed (syncs from {})",
+                    crate::url::sanitize_url_for_error(&url)
                 ),
             ));
         }
@@ -3471,6 +3473,38 @@ mod tests {
             "refusal names the fork route: {err}"
         );
         assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn branch_package_refusal_never_echoes_scmsync_userinfo() {
+        // The scmsync URL comes from package meta, where a
+        // token-embedded URL is the private-repo pattern: the
+        // refusal must name the sanitized URL, never the credential.
+        let scmsync = "https://user:s3cret-pw@src.opensuse.org/test/test-pkgA#main";
+        let meta = format!(
+            "<package name=\"test-pkgA\" project=\"test:factory\"><scmsync>{scmsync}</scmsync></package>"
+        );
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            &meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .branch_package(
+                "test:factory",
+                "test-pkgA",
+                &BranchOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!err.to_string().contains("s3cret-pw"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("src.opensuse.org/test/test-pkgA#main"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -5573,6 +5607,33 @@ mod tests {
             assert_eq!(http.get_calls().len(), 1, "case {label}");
             assert!(http.put_calls().is_empty(), "case {label}");
         }
+    }
+
+    #[test]
+    fn link_package_refusal_never_echoes_scmsync_userinfo() {
+        let source_meta = "<package name=\"test-pkgA\" project=\"test:factory\"><title>Test</title><scmsync>https://user:s3cret-pw@example.com#main</scmsync></package>";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/test:factory/test-pkgA/_meta",
+            source_meta,
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = client
+            .link_package(
+                "test:factory",
+                "test-pkgA",
+                "test:target",
+                "test-pkgA",
+                &LinkOptions::default(),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!err.to_string().contains("s3cret-pw"), "{err}");
+        assert!(
+            err.to_string().contains("https://example.com#main"),
+            "{err}"
+        );
     }
 
     #[test]
