@@ -18787,6 +18787,10 @@ mod tests {
             "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
         );
         assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
+        assert_eq!(
+            puts[1].0,
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
+        );
         assert_eq!(puts[1].1, b"Name: bar\n".to_vec());
         // Setup check: the live read really sees the restage — the
         // retry PUT's bytes came from the snapshot, not from here.
@@ -18867,7 +18871,15 @@ mod tests {
         // restaged live ones.
         let puts = http.put_bytes_calls();
         assert_eq!(puts.len(), 2);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
+        );
         assert_eq!(puts[0].1, b"Name: bar\n".to_vec());
+        assert_eq!(
+            puts[1].0,
+            "https://api.opensuse.org/source/home:alice/foo/foo.spec?rev=repository"
+        );
         assert_eq!(puts[1].1, b"Name: bar\n".to_vec());
         // The first final pass still carries the sha256 of the
         // staged bytes, attached before the restage.

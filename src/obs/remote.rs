@@ -12907,6 +12907,10 @@ mod tests {
         );
         let puts = http.put_bytes_calls();
         assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0].0,
+            "https://api.opensuse.org/source/home:alice/foo/blob.tar.gz?rev=repository"
+        );
         assert_eq!(puts[0].1, vec![0, 1, 2, 3]);
         assert!(puts[0].2);
     }
