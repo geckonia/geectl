@@ -124,7 +124,11 @@ credential must suit the origin: an HTTP(S) origin authenticates
 with the token header only, so those leaves need a token there —
 an SSH key alone does not satisfy an HTTP(S) origin, and the run
 fails closed with `MissingCredentials` before any argument
-validates. An SSH origin takes either a token or a key. The origin
+validates. An SSH origin takes either a token or a key for the
+gate, but only the key authenticates the SSH transport: the token
+only sets an HTTP header git never sends over SSH, so a token-only
+credential still needs a usable SSH identity — a configured key,
+or Git's normal SSH setup — for the fetch or push itself. The origin
 is the one git resolves for the transport: a `url.*.insteadOf`
 rewrite (or a separate push URL) changes which scheme the gate
 sees, exactly as it changes what git fetches or pushes.
@@ -132,8 +136,12 @@ Several push destinations must be authenticatable as one set: they
 must share one scheme, host, and port, and — when the credential is
 a token — every HTTPS destination must sit under the configured
 Gitea instance URL, because the token header is sent only to URLs
-under that instance. A remote with destinations outside that scope
-refuses before anything is planned or pushed.
+under that instance. The scope match follows Git's path
+normalization, so a destination whose path only looks under the
+instance through `.` or `..` segments, literal or percent-encoded,
+is outside the scope and refuses the same way. A remote with
+destinations outside that scope refuses before anything is planned
+or pushed.
 The Gitea API client still needs a token: a pull-request read or
 any other Gitea call without one fails closed.
 

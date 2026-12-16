@@ -336,7 +336,11 @@ fn gate_working_copy<'a>(
     // token header only, so a key-only credential fails closed
     // here with MissingCredentials — before any leaf validation
     // runs — instead of failing late on a 401. An SSH origin
-    // takes either credential. The origin is the effective URL
+    // takes either credential for the gate, but only the key
+    // authenticates the SSH transport: the token only sets an
+    // HTTP header git never sends over SSH, so a token-only
+    // credential still needs a usable SSH identity for the
+    // fetch or push itself. The origin is the effective URL
     // for the leaf's transport (`git remote get-url` applies
     // `url.*.insteadOf`), so a rewrite that turns an SSH origin
     // into an HTTPS one — or the reverse — is judged as the

@@ -9190,8 +9190,13 @@ pub(crate) fn require_gitea_auth_for_fetch_and_push<'a, 'b>(
 /// `http(s)` fetch or push) — so a key-only credential does not
 /// clear the gate for an `http(s)` origin; the call fails here
 /// with a config error naming the missing token, instead of
-/// failing late on a 401. An SSH origin takes either credential,
-/// and an origin whose scheme is unknown (a local path, or no
+/// failing late on a 401. An SSH origin takes either credential
+/// for the gate, but only the key authenticates the SSH transport:
+/// the token only sets an `http.<url>.extraHeader` (see
+/// `token_env`), which git never sends over SSH, so a token-only
+/// credential still needs a usable SSH identity — a configured
+/// key, or Git's normal SSH setup — for the fetch or push itself.
+/// An origin whose scheme is unknown (a local path, or no
 /// origin at all) keeps the token-or-key gate. The origin is read
 /// only when a credential is present: a checkout with no
 /// credential fails on the credential first, without spending a
