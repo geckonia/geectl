@@ -2163,17 +2163,6 @@ impl AuthProvider for EnvGiteaAuth {
 }
 
 impl EnvGiteaAuth {
-    /// Gitea Bearer auth for one Gitea URL from the process
-    /// environment. See [`resolve_gitea_bearer_for_url`] for the
-    /// precedence and the fail-clear rule. `default_url` is the
-    /// effective configured Gitea URL — environment, then config
-    /// file, then default — never the bare
-    /// [`crate::config::DEFAULT_GITEA_URL`] constant when a custom
-    /// URL is configured, or a custom single URL with a plain
-    /// token would fail resolution. `instances` is the config
-    /// file's `[instances]` table: the alias variables for the
-    /// matching alias are snapshotted alongside the plain ones,
-    /// so resolution sees one consistent view of the environment.
     /// The environment variable names a Gitea URL resolution reads:
     /// the plain token variables, plus the alias token variables
     /// when an alias matches the URL. Shared by
@@ -2195,6 +2184,17 @@ impl EnvGiteaAuth {
         Ok(names)
     }
 
+    /// Gitea Bearer auth for one Gitea URL from the process
+    /// environment. See [`resolve_gitea_bearer_for_url`] for the
+    /// precedence and the fail-clear rule. `default_url` is the
+    /// effective configured Gitea URL — environment, then config
+    /// file, then default — never the bare
+    /// [`crate::config::DEFAULT_GITEA_URL`] constant when a custom
+    /// URL is configured, or a custom single URL with a plain
+    /// token would fail resolution. `instances` is the config
+    /// file's `[instances]` table: the alias variables for the
+    /// matching alias are snapshotted alongside the plain ones,
+    /// so resolution sees one consistent view of the environment.
     pub fn credentials_for_url(
         url: &str,
         default_url: &str,
