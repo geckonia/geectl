@@ -10691,6 +10691,50 @@ pub(crate) fn update_needs_obs_client(wc: &WorkingCopy) -> bool {
     matches!(wc.backend, Backend::Obs) || scmsync_pinned_sha(wc).is_some()
 }
 
+/// The local preflight shared by the live update and the dry-run
+/// plan: the checks that need no network and no server read, in
+/// the order both modes refuse them. It runs in `update` before
+/// `DryRun::allow`, so a refused update records no plan line and
+/// returns the same error live and dry — and in `update_git` and
+/// `record_update_plan` before the pending cleanup and the plan
+/// notes, so each path refuses the same way on its own. The order
+/// is the live order. A rebase in progress refuses first; then
+/// unmerged files — a parked target with unmerged files is not
+/// stale, so the refusal runs before any clearing, and the parked
+/// target survives. A pinned checkout reads its pinned revision
+/// from the server, so the matched client is proven next: a
+/// missing or mismatched client is a ConfigError, and it comes
+/// before the transport credential, so a pinned checkout with a
+/// mismatched OBS client and no Git credentials refuses
+/// ConfigError in both modes instead of ConfigError live and
+/// MissingCredentials dry. The transport credential is last: the
+/// origin fetch needs it, like the commit and push fetches, and a
+/// refused update leaves the pending state and the refs intact.
+/// Because the preflight runs before the plan's recorded-PR
+/// branch, a recorded pull request never returns a plan before
+/// the client is checked. The checks are pure local reads, so
+/// running the preflight twice — once in `update`, once in the
+/// path — is harmless. Returns the credential the fetch
+/// authenticates with, for the live path's token env and key.
+fn preflight_git_update<'a, 'b>(
+    wc: &WorkingCopy,
+    client: Option<&'a ObsClient<'b>>,
+    instance_base: &str,
+    gitea_auth: Option<&'a GiteaAuth<'b>>,
+) -> Result<&'a GiteaAuth<'b>, GeectlError> {
+    refuse_on_rebase(wc)?;
+    refuse_unmerged(wc, "resolve them before updating")?;
+    if scmsync_pinned_sha(wc).is_some() {
+        require_matched_obs_client(client, instance_base)?;
+    }
+    require_gitea_auth_for_origin(
+        gitea_auth,
+        || live_origin_url(wc, OriginUrlKind::Fetch),
+        "update",
+        "the fetch authenticates",
+    )
+}
+
 /// The seven-argument entry point v0.4.0 shipped: a caller
 /// that did not preflight the recorded pull request reads it in
 /// the plan and the live update. A caller that preflighted it
@@ -10739,26 +10783,14 @@ pub(crate) fn update_checked(
     // base string alone proves the checkout belongs to this
     // instance, before any plan or server read.
     wc.check_apiurl(instance_base)?;
-    // The shared Git credential check runs here — after the
-    // instance check, before the dry-run plan records anything:
-    // a refused update leaves the plan empty, in dry-run as in
-    // live, instead of recording a would-update action first and
-    // refusing after. The check runs only when a credential is
-    // configured: an empty credential (a struct naming neither a
-    // token nor a key) is the same as no credential — a public or
-    // local origin fetches anonymously, like before — so it skips
-    // the gate instead of failing it. The live and dry-run paths
-    // below carry no gate of their own.
+    // The shared Git preflight runs here — after the instance
+    // check, before the dry-run plan records anything: a refused
+    // update leaves the plan empty, in dry-run as in live,
+    // instead of recording a would-update action first and
+    // refusing after. The live and dry-run paths below carry the
+    // same preflight of their own.
     if matches!(wc.backend, Backend::Git) {
-        if let Some(auth) = gitea_auth.filter(|auth| auth.token.is_some() || auth.ssh_key.is_some())
-        {
-            require_gitea_auth_for_origin(
-                Some(auth),
-                || live_origin_url(wc, OriginUrlKind::Fetch),
-                "update",
-                "the fetch authenticates",
-            )?;
-        }
+        preflight_git_update(wc, client, instance_base, gitea_auth)?;
     }
     if !dry_run.allow(&format!(
         "update working copy {}/{}",
@@ -10929,14 +10961,11 @@ fn record_update_plan(
                 },
                 None => None,
             };
-            refuse_on_rebase(wc)?;
-            refuse_unmerged(wc, "resolve them before updating")?;
-            // A recorded pull request names the plan's target, and
-            // the plan names it without reading Gitea: the caller
-            // preflights the reader's token before planning, so the
-            // plan never promises a rebase the live run would
-            // refuse — and a caller with an independently
-            // authenticated reader plans without one.
+            // The shared preflight: the same checks `update` runs
+            // before the plan records anything, so the plan names
+            // no target the live path would refuse, and a refused
+            // plan stays empty.
+            preflight_git_update(wc, client, instance_base, gitea_auth)?;
             // A recorded pull request names the plan's target
             // without a network read: the base of the pull request
             // this checkout filed, if it is still open.
@@ -11863,30 +11892,10 @@ fn update_git(
         },
         None => None,
     };
-    refuse_on_rebase(wc)?;
-    // A parked target with unmerged files is not stale: an
-    // autostash-conflict stop finishes the rebase but leaves the
-    // pop conflicted, and `resolve` still has to adopt the parked
-    // target once the files are resolved. Refuse before clearing,
-    // so the parked target survives.
-    refuse_unmerged(wc, "resolve them before updating")?;
-    // A pinned checkout reads its pinned revision from the server,
-    // so the matched client is proven before the pending state is
-    // cleared or origin is fetched: a missing or mismatched client
-    // leaves the refs and the pending state intact.
-    if scmsync_pinned_sha(wc).is_some() {
-        require_matched_obs_client(client, instance_base)?;
-    }
-    // The origin fetch below needs the transport credential, like
-    // the commit and push fetches: prove it before the pending
-    // state is cleared or origin is fetched, so a refused update
-    // leaves both intact.
-    let auth = require_gitea_auth_for_origin(
-        gitea_auth,
-        || live_origin_url(wc, OriginUrlKind::Fetch),
-        "update",
-        "the fetch authenticates",
-    )?;
+    // The shared preflight: the same checks `update` runs before
+    // the dry-run plan, so a refused update leaves the pending
+    // state and the refs intact here too.
+    let auth = preflight_git_update(wc, client, instance_base, gitea_auth)?;
     // A pending base or pin with no rebase in progress and no
     // unresolved conflicts is stale: the rebase it waited out was
     // finished or abandoned outside geectl, and a fresh update
@@ -11905,10 +11914,7 @@ fn update_git(
     // The SSH key is scoped to the live `origin` remote, like the
     // commit and submit fetches: the recorded scmsync URL is stale
     // once the remote is re-pointed, and a PR checkout records none.
-    let ssh_key = match gitea_auth {
-        Some(auth) => ssh_key_for_live_origin(wc, auth, OriginUrlKind::Fetch)?,
-        None => None,
-    };
+    let ssh_key = ssh_key_for_live_origin(wc, auth, OriginUrlKind::Fetch)?;
     // The target: an explicit `--rev` SHA pins it outright (it
     // must be an ancestor of the upstream head, so the rebase can
     // only move the base backwards along the upstream line); without
@@ -23428,115 +23434,6 @@ mod tests {
             ssh_key_for_live_origin(&wc, &no_key, OriginUrlKind::Fetch).unwrap(),
             None
         );
-    }
-
-    #[test]
-    fn live_origin_url_resolves_the_effective_url() {
-        // `git remote get-url` applies `url.*.insteadOf` (and the
-        // push URL rules), so the gate judges the transport git
-        // will use — not the raw configured value. Both rewrite
-        // directions, for the fetch URL and the push URL.
-        let dir = TempDirGuard::new("live-origin-effective");
-        let wc = git_submit_checkout(&dir);
-        // Raw SSH, rewritten to HTTPS: both URLs read HTTPS.
-        git_ok(
-            &dir.path,
-            &[
-                "config",
-                "--local",
-                "remote.origin.url",
-                "git@src.opensuse.org:bob/foo.git",
-            ],
-        );
-        git_ok(
-            &dir.path,
-            &[
-                "config",
-                "--local",
-                "url.https://src.opensuse.org/.insteadOf",
-                "git@src.opensuse.org:",
-            ],
-        );
-        assert_eq!(
-            live_origin_url(&wc, OriginUrlKind::Fetch)
-                .unwrap()
-                .as_deref(),
-            Some("https://src.opensuse.org/bob/foo.git")
-        );
-        assert_eq!(
-            live_origin_url(&wc, OriginUrlKind::Push)
-                .unwrap()
-                .as_deref(),
-            Some("https://src.opensuse.org/bob/foo.git")
-        );
-        // Raw HTTPS, rewritten to SSH: both URLs read SSH.
-        git_ok(
-            &dir.path,
-            &[
-                "config",
-                "--local",
-                "remote.origin.url",
-                "https://src.opensuse.org/bob/foo.git",
-            ],
-        );
-        git_ok(
-            &dir.path,
-            &[
-                "config",
-                "--local",
-                "--unset",
-                "url.https://src.opensuse.org/.insteadOf",
-            ],
-        );
-        git_ok(
-            &dir.path,
-            &[
-                "config",
-                "--local",
-                "url.git@src.opensuse.org:.insteadOf",
-                "https://src.opensuse.org/",
-            ],
-        );
-        assert_eq!(
-            live_origin_url(&wc, OriginUrlKind::Fetch)
-                .unwrap()
-                .as_deref(),
-            Some("git@src.opensuse.org:bob/foo.git")
-        );
-        assert_eq!(
-            live_origin_url(&wc, OriginUrlKind::Push)
-                .unwrap()
-                .as_deref(),
-            Some("git@src.opensuse.org:bob/foo.git")
-        );
-        // A push-only rewrite splits them: the fetch stays on the
-        // rewritten SSH URL while the push goes elsewhere.
-        git_ok(
-            &dir.path,
-            &[
-                "config",
-                "--local",
-                "url.git@github.com:.pushInsteadOf",
-                "https://src.opensuse.org/",
-            ],
-        );
-        assert_eq!(
-            live_origin_url(&wc, OriginUrlKind::Fetch)
-                .unwrap()
-                .as_deref(),
-            Some("git@src.opensuse.org:bob/foo.git")
-        );
-        assert_eq!(
-            live_origin_url(&wc, OriginUrlKind::Push)
-                .unwrap()
-                .as_deref(),
-            Some("git@github.com:bob/foo.git")
-        );
-        // No origin remote at all: both kinds read as missing,
-        // not as a config error.
-        git_ok(&dir.path, &["remote", "remove", "origin"]);
-        assert_eq!(live_origin_url(&wc, OriginUrlKind::Fetch).unwrap(), None);
-        assert_eq!(live_origin_url(&wc, OriginUrlKind::Push).unwrap(), None);
     }
 
     #[test]
@@ -39584,6 +39481,416 @@ esac
             base_fetch.contains("IdentityFile=/home/user/.ssh/id_example"),
             "the base fetch must ride with the key; base fetch argv: {base_fetch}"
         );
+        let _ = origin;
+    }
+    #[test]
+    fn live_origin_url_resolves_the_effective_url() {
+        // `git remote get-url` applies `url.*.insteadOf` (and the
+        // push URL rules), so the gate judges the transport git
+        // will use — not the raw configured value. Both rewrite
+        // directions, for the fetch URL and the push URL.
+        let dir = TempDirGuard::new("live-origin-effective");
+        let wc = git_submit_checkout(&dir);
+        // Raw SSH, rewritten to HTTPS: both URLs read HTTPS.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "git@src.opensuse.org:bob/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.https://src.opensuse.org/.insteadOf",
+                "git@src.opensuse.org:",
+            ],
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Fetch)
+                .unwrap()
+                .as_deref(),
+            Some("https://src.opensuse.org/bob/foo.git")
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Push)
+                .unwrap()
+                .as_deref(),
+            Some("https://src.opensuse.org/bob/foo.git")
+        );
+        // Raw HTTPS, rewritten to SSH: both URLs read SSH.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/bob/foo.git",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--unset",
+                "url.https://src.opensuse.org/.insteadOf",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.git@src.opensuse.org:.insteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Fetch)
+                .unwrap()
+                .as_deref(),
+            Some("git@src.opensuse.org:bob/foo.git")
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Push)
+                .unwrap()
+                .as_deref(),
+            Some("git@src.opensuse.org:bob/foo.git")
+        );
+        // A push-only rewrite splits them: the fetch stays on the
+        // rewritten SSH URL while the push goes elsewhere.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "url.git@github.com:.pushInsteadOf",
+                "https://src.opensuse.org/",
+            ],
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Fetch)
+                .unwrap()
+                .as_deref(),
+            Some("git@src.opensuse.org:bob/foo.git")
+        );
+        assert_eq!(
+            live_origin_url(&wc, OriginUrlKind::Push)
+                .unwrap()
+                .as_deref(),
+            Some("git@github.com:bob/foo.git")
+        );
+        // No origin remote at all: both kinds read as missing,
+        // not as a config error.
+        git_ok(&dir.path, &["remote", "remove", "origin"]);
+        assert_eq!(live_origin_url(&wc, OriginUrlKind::Fetch).unwrap(), None);
+        assert_eq!(live_origin_url(&wc, OriginUrlKind::Push).unwrap(), None);
+    }
+
+    #[test]
+    fn update_git_plan_accepts_key_only_auth_when_rewrite_turns_http_origin_to_ssh() {
+        // `url.*.insteadOf` rewrites the configured HTTP origin to
+        // SSH, so the gate judges the effective URL: a key-only
+        // credential clears an SSH fetch even though the raw
+        // configured URL is HTTP. The raw URL alone would refuse
+        // this checkout.
+        let dir = TempDirGuard::new("git-update-key-only-http-rewritten-to-ssh");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let prefix = origin.url.strip_suffix("origin").unwrap();
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "url.ssh://git@127.0.0.1/.insteadOf",
+                prefix,
+            ],
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let dry_run = DryRun::new(true);
+        let report = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&key_only),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap();
+        assert!(report.is_none());
+        assert!(dry_run
+            .plan()
+            .iter()
+            .any(|note| note.contains("would fetch origin and rebase onto the upstream head")));
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_plan_and_live_refuse_key_only_auth_when_rewrite_turns_ssh_origin_to_http() {
+        // `url.*.insteadOf` rewrites the configured SSH origin to
+        // HTTPS, so the gate judges the effective URL: a key-only
+        // credential cannot authenticate the HTTPS fetch, and the
+        // update refuses in both modes before clearing the pending
+        // state or fetching origin. The raw URL alone would accept
+        // the key and clear the pending state first.
+        let dir = TempDirGuard::new("git-update-key-only-ssh-rewritten-to-http");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "ssh://git@src.opensuse.org/alice/foo.git",
+            ],
+        );
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "url.https://src.opensuse.org/.insteadOf",
+                "ssh://git@src.opensuse.org/",
+            ],
+        );
+        // The remote moves after the checkout, so a fetch would
+        // move the tracking ref.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let tracking_before = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_before, first_head);
+        let head_before = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let dry_run = DryRun::new(true);
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&key_only),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        // The refusal records no plan line at all.
+        assert!(dry_run.plan().is_empty());
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&key_only),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        // Neither refusal cleared the pending state, fetched
+        // origin, or moved the local HEAD.
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap().as_deref(),
+            Some(parked_base)
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap().as_deref(),
+            Some(parked_url)
+        );
+        let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_after, first_head, "origin was never fetched");
+        let head_after = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_plan_and_live_agree_on_config_error_for_pinned_checkout_with_mismatched_client_and_no_git_credentials(
+    ) {
+        // A pinned checkout with a mismatched OBS client and no
+        // Git credentials refuses ConfigError in both modes: the
+        // shared preflight proves the matched client before the
+        // transport credential, so the dry-run plan no longer
+        // returns MissingCredentials while live returns
+        // ConfigError. The refused plan records no line.
+        let dir = TempDirGuard::new("git-update-pin-mismatched-client-no-git-creds");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &obsinfo_body(&origin.url, &first_head),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        let foreign = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.com",
+            basic_credentials(),
+        )
+        .unwrap();
+        let dry_run = DryRun::new(true);
+        let err = update(
+            &mut wc,
+            Some(&foreign),
+            "https://api.opensuse.org",
+            Some(first_head.as_str()),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("https://api.example.com"),
+            "mismatch names the client base: {err}"
+        );
+        assert!(dry_run.plan().is_empty());
+        let err = update(
+            &mut wc,
+            Some(&foreign),
+            "https://api.opensuse.org",
+            Some(first_head.as_str()),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string().contains("https://api.example.com"),
+            "mismatch names the client base: {err}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_plan_is_empty_when_preflight_refuses() {
+        // The shared preflight runs before `DryRun::allow`, so a
+        // refused update records no plan line at all — not even
+        // the would-update action. A key-only credential against
+        // the http(s) origin refuses in both modes.
+        let dir = TempDirGuard::new("git-update-plan-empty-on-refusal");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let dry_run = DryRun::new(true);
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&key_only),
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(dry_run.plan().is_empty());
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&key_only),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let _ = origin;
+    }
+
+    #[test]
+    fn update_git_plan_does_not_return_pr_plan_before_checking_obs_client() {
+        // A recorded pull request on a pinned checkout with a
+        // mismatched OBS client refuses ConfigError in both modes:
+        // the shared preflight proves the matched client before
+        // the plan's recorded-PR branch, so the plan never names
+        // the PR base before the client is checked.
+        let dir = TempDirGuard::new("git-update-pr-plan-mismatched-client");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http_fragment(&origin.url, &first_head).with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &obsinfo_body(&origin.url, &first_head),
+        );
+        let mut wc = do_git_checkout(&http, &dir);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let foreign = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.example.com",
+            basic_credentials(),
+        )
+        .unwrap();
+        let dry_run = DryRun::new(true);
+        let err = update(
+            &mut wc,
+            Some(&foreign),
+            "https://api.opensuse.org",
+            Some(first_head.as_str()),
+            None,
+            &dry_run,
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(dry_run.plan().is_empty());
+        let err = update(
+            &mut wc,
+            Some(&foreign),
+            "https://api.opensuse.org",
+            Some(first_head.as_str()),
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
         let _ = origin;
     }
 
