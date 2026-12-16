@@ -19,8 +19,10 @@
 #
 # `OBS_SOURCE_DIR` is the OBS source checkout (cloned by `provision.sh`).
 # It defaults to `./obs` next to this file, so a manual
-# `podman compose up` (or `docker compose up`) works after cloning
-# the OBS repo there.
+# `docker compose up` works after cloning the OBS repo there. A manual
+# `podman compose up` needs the podman override too
+# (`-f docker-compose.podman.yml`, as `provision.sh` does), or the
+# frontend hits EACCES on the bind-mounted checkout.
 # The backend runs the development start script from the mounted source,
 # and the frontend is built from it — the checkout must be present.
 #

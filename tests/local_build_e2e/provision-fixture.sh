@@ -62,17 +62,21 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 POLL_TIMEOUT_SECONDS="${FIXTURE_POLL_TIMEOUT_SECONDS:-900}"
 # Compose command resolution: an explicit COMPOSE wins; otherwise
 # prefer `podman compose` when podman is present, else fall back to
-# `docker compose`. `podman compose` itself needs a provider binary
-# (`docker-compose` or `podman-compose`) to parse the file, so
-# podman alone is not enough. CI pins `docker compose` in
-# local-build-e2e.yml, so it never depends on the runner image's
-# toolset. This mirrors tests/live/provision.sh, so the two scripts
-# pick the same engine.
+# `docker compose`. `podman compose` itself needs a provider to parse
+# the file, and the provider is not always on PATH: on a rootless
+# podman host it may live only at the plugin path
+# (/usr/lib/docker/cli-plugins/docker-compose), which `command -v`
+# never sees. Probe `podman compose` itself instead of only looking
+# for the provider binary — the probe succeeds exactly when the
+# command works. CI pins `docker compose` in local-build-e2e.yml, so
+# it never depends on the runner image's toolset. This mirrors
+# tests/live/provision.sh, so the two scripts pick the same engine.
 if [ -z "${COMPOSE:-}" ]; then
     COMPOSE="docker compose"
     if command -v podman >/dev/null 2>&1; then
         if command -v docker-compose >/dev/null 2>&1 \
-            || command -v podman-compose >/dev/null 2>&1; then
+            || command -v podman-compose >/dev/null 2>&1 \
+            || podman compose version >/dev/null 2>&1; then
             COMPOSE="podman compose"
         fi
     fi

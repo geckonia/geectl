@@ -45,8 +45,12 @@ bash tests/live/teardown.sh    # removes containers and volumes
 default (override with `OBS_SOURCE_DIR`). The first run is slow: the
 OBS checkout plus the frontend image build take several minutes. Later
 runs reuse both. The compose command is picked automatically:
-`podman compose` when podman and a compose provider are present,
-else `docker compose` (override with `COMPOSE=...`).
+`podman compose` when podman can run it (a compose provider binary
+on PATH, or at podman's plugin path), else `docker compose`
+(override with `COMPOSE=...`). Under rootless podman the frontend
+runs with `userns_mode: keep-id` (`docker-compose.podman.yml`), so
+it writes the bind-mounted OBS checkout as its owner instead of
+failing with EACCES.
 
 ## Two instances (cross-instance copy)
 

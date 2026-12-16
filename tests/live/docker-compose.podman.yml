@@ -1,0 +1,21 @@
+# Podman-only override for the live OBS stack, loaded by
+# `provision.sh` when the compose command is podman. Never loaded
+# for docker: docker rejects `keep-id`.
+#
+# Rootless podman maps the container's uids into the invoking user's
+# subuid range, so the frontend user (uid CONTAINER_USERID, the host
+# uid the image was built for) lands on a subuid — and the
+# bind-mounted OBS checkout, owned by the host uid, shows up inside
+# the container as nobody. The frontend then cannot write the
+# checkout (log/, tmp/, bootsnap), so `rake dev:bootstrap` and
+# `foreman start` die with EACCES. `keep-id` maps the host user to
+# the same uid inside the container, restoring the Dockerfile's
+# design intent (the container user is the user who builds it) and
+# letting the frontend write the checkout as the checkout's owner.
+# Only the frontend needs it: the backend only reads the checkout
+# (its daemons write under /srv/obs inside the container), and db
+# and cache write to their own container filesystems, not the bind
+# mount.
+services:
+  frontend:
+    userns_mode: keep-id
