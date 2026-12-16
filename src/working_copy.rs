@@ -296,51 +296,38 @@ fn strip_url_userinfo(url: &str) -> String {
 /// or the authority is malformed (trailing garbage after a bracketed
 /// host, an empty port, a non-numeric port).
 fn url_host(url: &str) -> Option<String> {
-    // An scp-like remote has no `://`: its key is the `ssh://` host.
-    if !url.contains("://") {
-        let (host, _) = split_scp_like(url)?;
-        return Some(format!("ssh://{}", host.to_ascii_lowercase()));
+    // An empty port (`https://host:/path`) is malformed: the `url`
+    // crate reads it as the default port, but the key must refuse
+    // it, as before.
+    if let Some(after_scheme) = url.split_once("://").map(|(_, rest)| rest) {
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        if authority.ends_with(':') {
+            return None;
+        }
     }
-    let (scheme, rest) = url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "https" => "443",
-        "http" => "80",
-        "ssh" => "22",
+    let remote = crate::remote_url::parse_remote_url(url)?;
+    let (scheme, default_port) = match remote.scheme {
+        crate::remote_url::RemoteScheme::Ssh => ("ssh", 22),
+        crate::remote_url::RemoteScheme::Http => ("http", 80),
+        crate::remote_url::RemoteScheme::Https => ("https", 443),
         _ => return None,
     };
-    let authority = rest.split('/').next()?;
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
-        let end = bracketed.find(']')?;
-        let host = &bracketed[..end];
-        let after = &bracketed[end + 1..];
-        let port = match after {
-            "" => None,
-            _ => {
-                let port = after.strip_prefix(':')?;
-                if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                Some(port)
-            }
-        };
-        (host, port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
-            Some(_) => return None,
-            None => (hostport, None),
-        }
-    };
+    let host = remote.host?;
     if host.is_empty() {
         return None;
     }
-    let port = port.unwrap_or(default_port);
-    if port == default_port {
-        Some(format!("{scheme}://{}", host.to_ascii_lowercase()))
+    // An IPv6 literal keeps its brackets in the key: without them
+    // `https://[::1:3000]` (host ::1:3000) and `https://[::1]:3000`
+    // (host ::1, port 3000) serialize to the same string, and the
+    // credential comparison can no longer tell them apart.
+    let host = if matches!(host.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_ipv6()) {
+        format!("[{host}]")
     } else {
-        Some(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
+        host
+    };
+    match remote.port {
+        Some(port) if port != default_port => Some(format!("{scheme}://{host}:{port}")),
+        _ => Some(format!("{scheme}://{host}")),
     }
 }
 
@@ -353,34 +340,20 @@ fn url_host(url: &str) -> Option<String> {
 /// A bracketed host (`git@[::1]:owner/repo`) keeps its colons inside
 /// the brackets; the user part, when present, is dropped — the host
 /// is what the instance check needs.
-fn split_scp_like(url: &str) -> Option<(&str, &str)> {
+fn split_scp_like(url: &str) -> Option<(String, String)> {
     if url.contains("://") {
         return None;
     }
-    let (host, path) = if let Some(bracket_at) = url.find('[') {
-        let after_bracket = &url[bracket_at..];
-        let end = after_bracket.find(']')?;
-        let host = &after_bracket[1..end];
-        let path = after_bracket[end + 1..].strip_prefix(':')?;
-        // Anything before the `[` is a `user@` prefix, not a path.
-        let prefix = &url[..bracket_at];
-        if !prefix.is_empty() && !prefix.ends_with('@') {
-            return None;
-        }
-        (host, path)
-    } else {
-        let (left, path) = url.split_once(':')?;
-        if left.is_empty() || left.contains('/') {
-            return None;
-        }
-        // A single-letter drive prefix with a backslash path
-        // (`C:\repo`) is a Windows path, not an scp-like remote
-        // with a one-letter host.
-        if left.len() == 1 && left.as_bytes()[0].is_ascii_alphabetic() && path.starts_with('\\') {
-            return None;
-        }
-        (left.rsplit('@').next()?, path)
-    };
+    let remote = crate::remote_url::parse_remote_url(url)?;
+    if remote.scheme != crate::remote_url::RemoteScheme::Ssh {
+        return None;
+    }
+    let host = remote.host?;
+    let path = remote.path;
+    // An absolute path is not an scp-like remote for this split:
+    // the SSH identity scope accepts `git@host:/repo` (it is a
+    // valid SSH remote), but the owner/repo split and the host key
+    // only take relative paths, as before.
     if host.is_empty() || path.is_empty() || path.starts_with('/') {
         return None;
     }
@@ -404,6 +377,22 @@ fn host_and_port(key: &str) -> (String, Option<String>) {
             .and_then(|rest| rest.strip_prefix(':'))
             .map(normalize_port);
         return (host.to_ascii_lowercase(), port);
+    }
+    // A bare IPv6 literal with a port (`::1:3000`): the last segment
+    // is the port only when what precedes it parses as an IP address
+    // — `std::net::IpAddr` judges that, so `::1` reads as the host
+    // and `::1:3000` as host plus port, never the other way round.
+    if let Some((host, port)) = after_scheme.rsplit_once(':') {
+        if !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && host.chars().any(|c| c.is_ascii_alphanumeric())
+            && host.parse::<std::net::IpAddr>().is_ok()
+        {
+            return (host.to_ascii_lowercase(), Some(normalize_port(port)));
+        }
+    }
+    if after_scheme.parse::<std::net::IpAddr>().is_ok() {
+        return (after_scheme.to_ascii_lowercase(), None);
     }
     match after_scheme.rsplit_once(':') {
         Some((host, port))
@@ -449,12 +438,19 @@ fn same_host_and_port(a: &str, b: &str) -> bool {
 /// for anything else — a local path, or a remote with any other
 /// number of segments. A trailing `.git` is stripped.
 fn parse_origin_repo(url: &str) -> Option<(String, String)> {
-    let path = if let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .or_else(|| url.strip_prefix("ssh://"))
-    {
-        rest.split_once('/')?.1
+    let path = if url.contains("://") {
+        let remote = crate::remote_url::parse_remote_url(url)?;
+        match remote.scheme {
+            crate::remote_url::RemoteScheme::Ssh
+            | crate::remote_url::RemoteScheme::Http
+            | crate::remote_url::RemoteScheme::Https => {}
+            _ => return None,
+        }
+        remote
+            .path
+            .strip_prefix('/')
+            .unwrap_or(&remote.path)
+            .to_string()
     } else {
         split_scp_like(url)?.1
     };
@@ -21930,6 +21926,26 @@ mod tests {
             ),
             Some(key)
         );
+        // An IPv6 literal and a host-plus-port never collide: the
+        // base names host ::1:3000, the origin names host ::1 port
+        // 3000 — different forges, so the key stays home, in both
+        // directions.
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://[::1:3000]",
+                Some("ssh://[::1]:3000/repo")
+            ),
+            None
+        );
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://[::1]:3000",
+                Some("ssh://[::1:3000]/repo")
+            ),
+            None
+        );
     }
 
     #[test]
@@ -31255,7 +31271,17 @@ mod tests {
         );
         assert_eq!(
             url_host("http://[::1]:3000/owner/repo"),
-            Some("http://::1:3000".to_string())
+            Some("http://[::1]:3000".to_string())
+        );
+        // An IPv6 literal keeps its brackets in the key, so a bare
+        // literal and a host-plus-port never collide.
+        assert_eq!(
+            url_host("https://[::1:3000]/owner/repo"),
+            Some("https://[::1:3000]".to_string())
+        );
+        assert_ne!(
+            url_host("https://[::1:3000]/owner/repo"),
+            url_host("https://[::1]:3000/owner/repo")
         );
         assert_eq!(
             url_host("https://src.opensuse.org"),
@@ -31288,7 +31314,7 @@ mod tests {
         );
         assert_eq!(
             url_host("git@[::1]:owner/repo"),
-            Some("ssh://::1".to_string())
+            Some("ssh://[::1]".to_string())
         );
         assert_eq!(url_host("ftp://example.org/owner/repo"), None);
         assert_eq!(url_host("https:///owner/repo"), None);
@@ -31354,15 +31380,18 @@ mod tests {
     fn split_scp_like_cases() {
         assert_eq!(
             split_scp_like("git@code.opensuse.org:owner/repo.git"),
-            Some(("code.opensuse.org", "owner/repo.git"))
+            Some((
+                "code.opensuse.org".to_string(),
+                "owner/repo.git".to_string()
+            ))
         );
         assert_eq!(
             split_scp_like("code.opensuse.org:owner/repo"),
-            Some(("code.opensuse.org", "owner/repo"))
+            Some(("code.opensuse.org".to_string(), "owner/repo".to_string()))
         );
         assert_eq!(
             split_scp_like("git@[::1]:owner/repo"),
-            Some(("::1", "owner/repo"))
+            Some(("::1".to_string(), "owner/repo".to_string()))
         );
         assert_eq!(split_scp_like("/tmp/origin"), None);
         assert_eq!(split_scp_like("https://code.opensuse.org/owner/repo"), None);
@@ -31374,7 +31403,10 @@ mod tests {
         // plain relative path still parses.
         assert_eq!(split_scp_like("C:\\repo"), None);
         assert_eq!(split_scp_like("c:\\Users\\repo"), None);
-        assert_eq!(split_scp_like("c:repo"), Some(("c", "repo")));
+        assert_eq!(
+            split_scp_like("c:repo"),
+            Some(("c".to_string(), "repo".to_string()))
+        );
     }
 
     #[test]

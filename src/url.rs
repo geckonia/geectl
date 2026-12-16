@@ -69,19 +69,33 @@ impl UrlBuilder {
     /// here instead of at the first request.
     pub fn new(base: impl Into<String>) -> Result<Self, GeectlError> {
         let base = base.into();
-        if !base.starts_with("https://") {
+        // The base must be `https://` with a host: an `http://` base
+        // would send credentials in cleartext, and a hostless
+        // `https://` names no server, so both fail fast here instead
+        // of at the first request. The `url` crate judges the
+        // scheme, host, and port — including the empty-authority
+        // check, since it reads `https:///path` as a host named
+        // `path` — and the base itself is still used verbatim when
+        // building.
+        let authority = base
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+            .unwrap_or("");
+        if authority.is_empty() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "URL base must have a host",
+            ));
+        }
+        let parsed = url::Url::parse(&base)
+            .map_err(|_| GeectlError::new(ErrorKind::InvalidInput, "URL base must use https://"))?;
+        if parsed.scheme() != "https" {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "URL base must use https://",
             ));
         }
-        // The base must carry a host: `https://` and `https:///path`
-        // pass the scheme check but name no server.
-        let after_scheme = &base["https://".len()..];
-        let host_end = after_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(after_scheme.len());
-        if after_scheme[..host_end].is_empty() {
+        if parsed.host_str().is_none_or(|h| h.is_empty()) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "URL base must have a host",
@@ -133,6 +147,35 @@ impl UrlBuilder {
     }
 }
 
+/// Drop the `/` the `url` crate adds for an empty path, when the
+/// input carried no path: `https://example.com` sanitizes to
+/// `https://example.com`, not `https://example.com/`. A path, query,
+/// or fragment in the input keeps the serialized form as-is.
+fn without_serialized_empty_path(original: &str, serialized: String) -> String {
+    let Some(after_scheme) = original.split_once("://").map(|(_, rest)| rest) else {
+        return serialized;
+    };
+    // The input has a path when a `/` comes before any `?` or `#`.
+    if let Some(first) = after_scheme.find(['/', '?', '#']) {
+        if after_scheme.as_bytes()[first] == b'/' {
+            return serialized;
+        }
+    }
+    // The serialized form put the empty path's `/` right after the
+    // authority; drop exactly that one.
+    let Some(scheme_end) = serialized.find("://") else {
+        return serialized;
+    };
+    let after = &serialized[scheme_end + 3..];
+    let Some(slash) = after.find('/') else {
+        return serialized;
+    };
+    let cut = scheme_end + 3 + slash;
+    let mut out = serialized;
+    out.remove(cut);
+    out
+}
+
 /// Strip any userinfo (`user:pass@`) from a URL before it is used in an
 /// error context, and redact the values of credential-named query
 /// parameters (`scm_token`, `token`, ...). A URL with embedded
@@ -144,27 +187,49 @@ impl UrlBuilder {
 /// Public so the live-test harness strips userinfo the same way before
 /// printing a URL.
 pub fn sanitize_url_for_error(url: &str) -> String {
+    let stripped = if url.contains("://") {
+        match url::Url::parse(url) {
+            Ok(mut parsed) => {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                without_serialized_empty_path(url, parsed.to_string())
+            }
+            // A scheme URL the library cannot parse (a malformed
+            // port, an unclosed bracket) still goes through the
+            // string strip below, so a credential in it never
+            // reaches an error message.
+            Err(_) => strip_scheme_userinfo(url),
+        }
+    } else {
+        match crate::remote_url::parse_remote_url(url) {
+            Some(remote) if remote.scheme == crate::remote_url::RemoteScheme::Ssh => {
+                let host = remote.host.unwrap_or_default();
+                let host = if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host
+                };
+                format!("{host}:{}", remote.path)
+            }
+            _ => strip_scp_like_user(url),
+        }
+    };
+    redact_credential_query_values(&stripped)
+}
+
+/// Strip userinfo from a scheme URL the `url` crate cannot parse:
+/// the authority ends at the first `/`, `?`, or `#`, and userinfo
+/// ends at the LAST `@` in it (RFC 3986 — a password may itself
+/// contain `@`). Well-formed URLs never reach this; the library
+/// strips their userinfo.
+fn strip_scheme_userinfo(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
-        // An scp-like URL (`user@host:path`) carries no scheme, so
-        // the authority strip below never runs: strip its user the
-        // same way, or the two SSH forms render inconsistently in
-        // error context (one keeps `user@`, the other loses it).
-        // A string with no `@` before its first `:` is not scp-like
-        // and passes through unchanged.
-        return strip_scp_like_user(url);
+        return url.to_string();
     };
     let after_scheme = scheme_end + 3;
     let rest = &url[after_scheme..];
-    // The authority ends at the first `/`, `?`, or `#`. Userinfo only
-    // exists inside the authority; an `@` in the path, query, or
-    // fragment is data, not a credential separator, and must be left
-    // alone (stripping at it would misname the resource).
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    // Userinfo ends at the LAST `@` in the authority (RFC 3986): a
-    // password may itself contain `@` (e.g. user:p@ss@host), so
-    // stripping at the first `@` would leave part of the password in
-    // the sanitized URL.
-    let stripped = match rest[..authority_end].rfind('@') {
+    match rest[..authority_end].rfind('@') {
         Some(at) => {
             let mut out = String::with_capacity(url.len());
             out.push_str(&url[..after_scheme]);
@@ -172,8 +237,7 @@ pub fn sanitize_url_for_error(url: &str) -> String {
             out
         }
         None => url.to_string(),
-    };
-    redact_credential_query_values(&stripped)
+    }
 }
 
 /// The user of an scp-like `user@host:path` URL, stripped; anything
@@ -205,26 +269,43 @@ fn strip_scp_like_user(url: &str) -> String {
 /// paths use this helper, error paths use that one, so the two cannot
 /// drift into each other.
 pub fn sanitize_url_for_display(url: &str) -> String {
+    let stripped = if url.contains("://") {
+        match url::Url::parse(url) {
+            Ok(mut parsed) => {
+                let _ = parsed.set_password(None);
+                if parsed.username().is_empty() {
+                    let _ = parsed.set_username("");
+                }
+                without_serialized_empty_path(url, parsed.to_string())
+            }
+            // As in `sanitize_url_for_error`: a URL the library
+            // cannot parse still goes through the string strip, so
+            // a password in it never reaches display output.
+            Err(_) => strip_scheme_password(url),
+        }
+    } else {
+        url.to_string()
+    };
+    redact_credential_query_values(&stripped)
+}
+
+/// Strip only the password from a scheme URL the `url` crate cannot
+/// parse: `user:pass@host` becomes `user@host`, a bare username is
+/// kept, and an empty username drops the whole userinfo rather than
+/// leaving a dangling `@`. Well-formed URLs never reach this.
+fn strip_scheme_password(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
     };
     let after_scheme = scheme_end + 3;
     let rest = &url[after_scheme..];
-    // The authority ends at the first `/`, `?`, or `#`, as in
-    // `sanitize_url_for_error`; userinfo ends at the LAST `@` in the
-    // authority (RFC 3986), so a password containing `@` is fully
-    // stripped. Only the part after the first `:` in the userinfo is
-    // the password — a bare username has no `:` and is kept.
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let stripped = match rest[..authority_end].rfind('@') {
+    match rest[..authority_end].rfind('@') {
         Some(at) => match rest[..at].find(':') {
             Some(colon) => {
                 let mut out = String::with_capacity(url.len());
                 out.push_str(&url[..after_scheme]);
                 if colon == 0 {
-                    // Degenerate userinfo (`:pass@host`): no username
-                    // to keep, so drop the whole userinfo rather than
-                    // leaving a dangling `@`.
                     out.push_str(&rest[at + 1..]);
                 } else {
                     out.push_str(&rest[..colon]);
@@ -234,8 +315,6 @@ pub fn sanitize_url_for_display(url: &str) -> String {
             }
             None => {
                 if at == 0 {
-                    // Empty userinfo (`@host`): nothing to keep, drop
-                    // it rather than leaving a dangling `@`.
                     let mut out = String::with_capacity(url.len());
                     out.push_str(&url[..after_scheme]);
                     out.push_str(&rest[at + 1..]);
@@ -246,8 +325,7 @@ pub fn sanitize_url_for_display(url: &str) -> String {
             }
         },
         None => url.to_string(),
-    };
-    redact_credential_query_values(&stripped)
+    }
 }
 
 /// Strip userinfo from every URL-shaped span in free text (git stderr,
@@ -325,14 +403,19 @@ fn redact_credential_query_values(url: &str) -> String {
 /// the diagnostic.
 pub fn url_path(url: &str) -> String {
     let safe = sanitize_url_for_error(url);
-    let after_scheme = match safe.find("://") {
-        Some(pos) => &safe[pos + 3..],
-        None => return safe,
+    let Ok(parsed) = url::Url::parse(&safe) else {
+        return safe;
     };
-    match after_scheme.find('/') {
-        Some(pos) => after_scheme[pos..].to_string(),
-        None => "/".to_string(),
+    let mut out = parsed.path().to_string();
+    if let Some(query) = parsed.query() {
+        out.push('?');
+        out.push_str(query);
     }
+    if let Some(fragment) = parsed.fragment() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
 }
 
 /// The name with case, separators, and quoting dropped, so
@@ -397,40 +480,6 @@ pub(crate) fn build_url(base: &str, segments: &[&str], query: &[(&str, &str)]) -
     url
 }
 
-/// True when the authority's `:port`, if present, is a decimal port
-/// number (0-65535). A port is never anything else: `api.opensuse.org:abc`
-/// names no server, and today it sails through validation only to fail
-/// at the first request inside the transport, with a transport error
-/// instead of the bare-base message. Neither downstream check looks at
-/// the port — `UrlBuilder::new` checks scheme and host only, and
-/// `is_loopback_url` classifies the host and ignores the port — so this
-/// is the one place that can reject it early. An empty port
-/// (`api.opensuse.org:`) stays accepted: it means the default port.
-fn port_is_valid(authority: &str) -> bool {
-    // The port separator is the `:` after the closing bracket of a
-    // bracketed host, or the first `:` of a bare host (a bare host
-    // carries no `:` of its own).
-    let after_host = if authority.starts_with('[') {
-        match authority.find(']') {
-            Some(end) => &authority[end + 1..],
-            // Unterminated bracket: the bracket check rejects the
-            // authority; this check has nothing to say about it.
-            None => return true,
-        }
-    } else {
-        match authority.find(':') {
-            Some(pos) => &authority[pos..],
-            None => return true,
-        }
-    };
-    let Some(port) = after_host.strip_prefix(':') else {
-        return true;
-    };
-    port.is_empty()
-        || (port.chars().all(|c| c.is_ascii_digit())
-            && port.parse::<u32>().is_ok_and(|p| p <= 65535))
-}
-
 /// True when `authority` is a bare authority: non-empty, with no path,
 /// query, fragment, userinfo, whitespace, or control character, and with
 /// a non-empty host. A control character is not whitespace (`\x01`,
@@ -445,6 +494,11 @@ fn port_is_valid(authority: &str) -> bool {
 /// A `:port`, when present, must be a decimal port number (see
 /// `port_is_valid`).
 pub(crate) fn is_bare_authority(authority: &str) -> bool {
+    // The `url` crate trims leading/trailing whitespace from its
+    // input and accepts userinfo, so those are checked on the raw
+    // authority first: a base must never carry them. The rest —
+    // the host, the bracketed-IPv6 shape, the port — is the
+    // library's parse.
     !authority.is_empty()
         && !authority.contains(['/', '?', '#', '@'])
         && !authority
@@ -452,15 +506,12 @@ pub(crate) fn is_bare_authority(authority: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control())
         && !authority.starts_with(':')
         && !authority.starts_with("[]")
-        && (!authority.starts_with('[')
-            || match authority.find(']') {
-                Some(end) => {
-                    let rest = &authority[end + 1..];
-                    rest.is_empty() || rest.starts_with(':')
-                }
-                None => false,
-            })
-        && port_is_valid(authority)
+        && url::Url::parse(&format!("https://{authority}")).is_ok_and(|parsed| {
+            parsed.host().is_some()
+                && parsed.path() == "/"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+        })
 }
 
 /// Validate a bare base URL — scheme plus authority only, no path,
@@ -501,19 +552,19 @@ pub(crate) fn validate_bare_base(base: &str, what: &str) -> Result<String, Geect
 /// (`:443` for https, `:80` for http). A non-default port is
 /// kept — it names a different instance.
 pub(crate) fn normalize_authority(authority: &str, scheme: &str) -> String {
-    let hostport = authority
-        .rsplit_once('@')
-        .map(|(_, after)| after)
-        .unwrap_or(authority);
-    let default_port = match scheme {
-        "https" => ":443",
-        "http" => ":80",
-        _ => "",
+    let Ok(parsed) = url::Url::parse(&format!("{scheme}://{authority}")) else {
+        return authority.to_string();
     };
-    hostport
-        .strip_suffix(default_port)
-        .unwrap_or(hostport)
-        .to_string()
+    let host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        Some(url::Host::Ipv4(addr)) => addr.to_string(),
+        Some(url::Host::Ipv6(addr)) => format!("[{addr}]"),
+        None => return authority.to_string(),
+    };
+    match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    }
 }
 
 /// Normalize a repo URL the way the scmsync URL parser does, so the
@@ -530,52 +581,51 @@ pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
             format!("invalid repo URL {}: {reason}", sanitize_url_for_error(url)),
         )
     };
-    let (scheme, rest) = url.split_once("://").ok_or_else(|| invalid("no scheme"))?;
+    let (scheme_raw, rest) = url.split_once("://").ok_or_else(|| invalid("no scheme"))?;
     // The scheme compares case-insensitively: `HTTPS://` and
     // `Git+https://` name the same repo as their lowercase forms,
     // and the default-port strip below sees the lowered scheme.
-    let scheme = scheme.to_ascii_lowercase();
+    let scheme = scheme_raw.to_ascii_lowercase();
     let scheme = scheme.strip_prefix("git+").unwrap_or(&scheme);
     if scheme != "https" && scheme != "http" {
         return Err(invalid(
             "the scheme must be https (or http for a test instance)",
         ));
     }
-    let (authority, path) = rest
-        .split_once('/')
-        .ok_or_else(|| invalid("no host/path"))?;
+    // An empty authority names no host — and the `url` crate reads
+    // `https:///pool/systemd` as a host named `pool`, so the check
+    // happens here, on the raw input, before parsing.
+    let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
         return Err(invalid("no host"));
     }
-    // Userinfo and the scheme's default port do not change which
-    // instance the URL names, so both are stripped before the
-    // authority is compared — the same strip the parse applies.
-    let authority = normalize_authority(authority, scheme);
+    // Parse under the normalized scheme, not the raw one: the
+    // `url` crate knows no default port for `git+https`, so parsing
+    // the raw spelling keeps an explicit `:443`; under `https` it
+    // folds, and the normalised prefix drops it as intended.
+    let reparsed = format!("{scheme}://{rest}");
+    let parsed = url::Url::parse(&reparsed).map_err(|_| invalid("no host/path"))?;
+    let host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        Some(url::Host::Ipv4(addr)) => addr.to_string(),
+        Some(url::Host::Ipv6(addr)) => format!("[{addr}]"),
+        None => return Err(invalid("no host")),
+    };
+    let host = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
     // A `?trackingbranch=...` query names the tracked branch, not
-    // the repository: it must not change which repo the URL names,
-    // so it is stripped before the path is compared — a meta URL
-    // carrying the query and an obsinfo URL without it name the
-    // same repo.
-    let path = path
-        .split_once('?')
-        .map(|(before, _)| before)
-        .unwrap_or(path);
-    // A `#fragment` names a branch (or a pin), not the
-    // repository, so it is stripped the same way — a repo URL
-    // carrying one still names the same repo.
-    let path = path
-        .split_once('#')
-        .map(|(before, _)| before)
-        .unwrap_or(path);
-    // Strip a trailing `.git` from the path, like the server, and
-    // trailing slashes, which the parse ignores when it splits the
-    // path into segments.
+    // the repository, and a `#fragment` names a branch (or a pin):
+    // the `url` crate splits both off the path already, so neither
+    // changes which repo the URL names.
+    let path = parsed.path();
     let path = path.strip_suffix(".git").unwrap_or(path);
     let path = path.trim_end_matches('/');
     if path.is_empty() {
         return Err(invalid("no host/path"));
     }
-    Ok(format!("{scheme}://{authority}/{path}"))
+    Ok(format!("{scheme}://{host}{path}"))
 }
 
 /// Decode `%XX` sequences in a branch value (the fragment or the
@@ -583,22 +633,9 @@ pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
 /// malformed sequence is left as-is rather than failing the whole
 /// parse — the branch is validated again by the server.
 pub(crate) fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(decoded) = u8::from_str_radix(hex, 16) {
-                out.push(decoded);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]

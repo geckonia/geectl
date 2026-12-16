@@ -1471,25 +1471,14 @@ pub(crate) fn sanitize_alias(value: &str) -> String {
 /// (`GEECTL_OBS_USERNAME_<ALIAS>`). A URL with no host is an error
 /// naming the URL.
 pub fn alias_from_url(url: &str) -> Result<String, GeectlError> {
-    let after_scheme = url.split("://").nth(1).unwrap_or(url);
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        // Bracketed host (IPv6): up to the closing bracket.
-        rest.split(']').next().unwrap_or("")
-    } else {
-        // Strip a trailing `:port` (a port is all digits after the
-        // last colon).
-        match authority.rfind(':') {
-            Some(i)
-                if !authority[i + 1..].is_empty()
-                    && authority[i + 1..].chars().all(|c| c.is_ascii_digit()) =>
-            {
-                &authority[..i]
-            }
-            _ => authority,
-        }
-    };
-    let alias = sanitize_alias(host);
+    // The host comes from the URL parser, which owns the bracket,
+    // userinfo and port cases the old split handled by hand; an
+    // scp-like remote yields its host, not the `user@host:path`
+    // spelling the split used to sanitize whole.
+    let host = crate::remote_url::parse_remote_url(url)
+        .and_then(|remote| remote.host)
+        .unwrap_or_default();
+    let alias = sanitize_alias(&host);
     if alias.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,

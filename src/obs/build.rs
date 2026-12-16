@@ -399,11 +399,20 @@ pub struct BuildLogCoordinates {
 
 /// The host (with port, if any) of an `http(s)://` URL, or None
 /// when the URL has no `http(s)://` scheme.
-fn url_host(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    Some(rest.split('/').next().unwrap_or(""))
+fn url_host(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return None;
+    }
+    let host = match parsed.host()? {
+        url::Host::Domain(domain) => domain.to_string(),
+        url::Host::Ipv4(addr) => addr.to_string(),
+        url::Host::Ipv6(addr) => format!("[{addr}]"),
+    };
+    match parsed.port() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host),
+    }
 }
 
 /// Parse a pasted build-log URL into its coordinates. Two forms,
@@ -437,7 +446,7 @@ pub fn parse_build_log_url(url: &str, api_base: &str) -> Result<BuildLogCoordina
     let Some(host) = url_host(url) else {
         return Err(malformed());
     };
-    let api_host = url_host(api_base.trim_end_matches('/')).unwrap_or("");
+    let api_host = url_host(api_base.trim_end_matches('/')).unwrap_or_default();
     let Some((_, rest)) = url.split_once("://") else {
         return Err(malformed());
     };
@@ -520,7 +529,7 @@ pub fn package_show_url(
         let base = validate_bare_base(base, "web base URL")?;
         return Ok(format!("{base}/package/show/{project}/{package}"));
     }
-    let api_host = url_host(api_base.trim_end_matches('/')).unwrap_or("");
+    let api_host = url_host(api_base.trim_end_matches('/')).unwrap_or_default();
     if api_host != "api.opensuse.org" {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,

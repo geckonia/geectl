@@ -1,0 +1,358 @@
+//! One parser for git remote URLs, on top of the libraries that
+//! already parse them: `gix-url` for the git transports (scp-like,
+//! `ssh://`, `git://`, `http(s)://`, `ext::`, file paths) and the
+//! `url` crate for `http(s)://` URLs, whose WHATWG parsing
+//! normalizes scheme, host, port, and dot segments.
+//!
+//! The hand-rolled parsers this replaces each reimplemented one
+//! slice of this — the scp split, the bracketed-IPv6 host, the
+//! default-port fold — and each new edge case (a bracket in a path,
+//! a `::` transport, an escape spelling) drew another CR round.
+//! The libraries own the parsing now; the callers in this module
+//! only apply geectl's own rules on top of the parsed parts:
+//! which schemes name a forge, which shapes are local paths, and
+//! the `ssh://host` key format.
+//!
+//! Two gaps the libraries do not cover, kept here and covered by
+//! tests:
+//! * `gix-url` cannot parse an scp-like remote whose host is a
+//!   bracketed IPv6 literal with a user (`git@[::1]:owner/repo`);
+//!   the input is rewritten to its `ssh://` form first. The
+//!   rewrite only moves the brackets — the classification still
+//!   comes from the library. A bracket that does not open the host
+//!   immediately after the user separator is a malformed authority
+//!   and the remote is rejected, not rewritten to a different host.
+//! * A one-letter host with a backslash path (`C:\repo`) is a
+//!   Windows drive path, not an scp-like remote with a one-letter
+//!   host; `gix-url` parses it as the latter, so it is rejected
+//!   before parsing.
+//!
+//! What stays hand-rolled, deliberately: the git-urlmatch
+//! comparison (`token_url_covers_origin` and its escape/dot
+//! normalization) implements git's own matching semantics, and no
+//! crate provides `git config --get-urlmatch`. Its inputs come
+//! from this module; the comparison itself is git's rule, not
+//! generic URL parsing.
+
+/// The transport of a parsed remote URL: the three forge
+/// transports geectl speaks, anything else that names a helper
+/// program, and local paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteScheme {
+    /// `ssh://`, `git+ssh://`, `ssh+git://`, or scp-like.
+    Ssh,
+    /// Plain `http://`.
+    Http,
+    /// `https://`.
+    Https,
+    /// Any other transport: `ext::`, a `<helper>::` remote, a
+    /// `git://` URL, or an unknown `scheme://` URL. Not a forge
+    /// remote geectl speaks.
+    Other,
+    /// A local path or a `file://` URL: no host, no network.
+    Local,
+}
+
+/// The parsed parts of a git remote URL: the transport, the host
+/// (lowercased, brackets stripped from an IPv6 literal), the
+/// explicit port when the URL carries one, and the path — for a
+/// scheme URL the path as written (leading `/`, escapes kept,
+/// dot segments resolved by the `url` crate); for an scp-like
+/// remote the path after the `:` as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedRemote {
+    pub scheme: RemoteScheme,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub path: String,
+}
+
+/// Parse a git remote URL into its parts: `None` only when
+/// neither library parses the input (and for the explicit
+/// Windows drive-path rejection); a local path yields `Some` with
+/// scheme `Local`, not `None`. The scheme decides which library parses it:
+/// `http(s)://` (and the `ssh://` aliases) go through the `url`
+/// crate, whose path keeps `%XX` escapes intact for the segment
+/// split; scp-like remotes go through `gix-url`, which is the
+/// library that parses them.
+pub(crate) fn parse_remote_url(url: &str) -> Option<ParsedRemote> {
+    if url.contains("://") {
+        parse_scheme_url(url)
+    } else {
+        parse_scp_like(url)
+    }
+}
+
+fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
+    // An empty authority names no host — and the `url` crate
+    // accepts `https:///owner/repo` by reading `owner` as the host,
+    // so the check has to happen here, on the raw input, before
+    // parsing. A `file://` URL is the exception: its authority is
+    // empty by construction and it names a local path.
+    let (scheme_raw, after_scheme) = url.split_once("://")?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() && !scheme_raw.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let parsed = url::Url::parse(url).ok()?;
+    let scheme = match parsed.scheme() {
+        "ssh" | "git+ssh" | "ssh+git" => RemoteScheme::Ssh,
+        "http" => RemoteScheme::Http,
+        "https" => RemoteScheme::Https,
+        "file" => RemoteScheme::Local,
+        _ => RemoteScheme::Other,
+    };
+    let host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => Some(domain.to_string()),
+        Some(url::Host::Ipv4(addr)) => Some(addr.to_string()),
+        Some(url::Host::Ipv6(addr)) => Some(addr.to_string()),
+        None => None,
+    };
+    Some(ParsedRemote {
+        scheme,
+        host,
+        port: parsed.port(),
+        path: parsed.path().to_string(),
+    })
+}
+
+/// Whether `url` is a Windows drive path (`C:\repo`): a single
+/// letter, a `:`, and a backslash path. Git treats that as a local
+/// path, and so does the scp split — without this check `gix-url`
+/// parses it as an scp-like remote with a one-letter host.
+fn is_windows_drive_path(url: &str) -> bool {
+    let mut chars = url.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && chars.next() == Some(':')
+        && chars.next() == Some('\\')
+}
+
+/// Rewrite an scp-like remote with a bracketed-IPv6 host and a
+/// user (`git@[::1]:owner/repo`) to its `ssh://` form, which
+/// `gix-url` parses: the library rejects the scp-like spelling
+/// (it splits the authority at the first `:` — inside the
+/// brackets). Without a user (`[::1]:owner/repo`) the library
+/// parses the scp-like spelling directly, so only the
+/// `user@[...]` form is rewritten. The bracket must sit in the
+/// AUTHORITY, before the first `:` that separates host from path:
+/// a `[` in the path (`host:path@[::1]:owner/repo`) passes through
+/// unchanged, and the `@` is the last one before the bracket, so an
+/// `@` inside the username (`user@x@[::1]:...`) still rewrites.
+/// `None` when the authority is malformed: a bracket that does not
+/// open immediately after the user separator
+/// (`git@other[::1]:owner/repo`) names a different host than the
+/// rewrite would produce, so the remote is rejected rather than
+/// rewritten to `ssh://git@[::1]/owner/repo` — and passing it
+/// through is no better, the library reads it as host `other[`
+/// with path `:1]:owner/repo`. A bracket the rewrite cannot close
+/// (`git@[::1]extra:...`, unclosed `[`) is malformed the same way.
+fn rewrite_bracketed_scp_host(url: &str) -> Option<String> {
+    let Some(bracket_at) = url.find('[') else {
+        return Some(url.to_string());
+    };
+    if url[..bracket_at].contains(':') {
+        return Some(url.to_string());
+    }
+    let Some(at) = url[..bracket_at].rfind('@') else {
+        return Some(url.to_string());
+    };
+    // The bracket must open immediately after the user separator.
+    if at + 1 != bracket_at {
+        return None;
+    }
+    let bracketed = &url[bracket_at + 1..];
+    let end = bracketed.find(']')?;
+    let host = &bracketed[..end];
+    let path = bracketed[end + 1..].strip_prefix(':')?;
+    Some(format!("ssh://{}@[{}]/{}", &url[..at], host, path))
+}
+
+fn parse_scp_like(url: &str) -> Option<ParsedRemote> {
+    if is_windows_drive_path(url) {
+        return None;
+    }
+    let rewritten = rewrite_bracketed_scp_host(url)?;
+    let was_rewritten = rewritten != url;
+    let parsed = gix_url::parse(rewritten.as_bytes()).ok()?;
+    let scheme = match parsed.scheme {
+        gix_url::Scheme::Ssh => RemoteScheme::Ssh,
+        gix_url::Scheme::Http => RemoteScheme::Http,
+        gix_url::Scheme::Https => RemoteScheme::Https,
+        gix_url::Scheme::File => RemoteScheme::Local,
+        _ => RemoteScheme::Other,
+    };
+    let host = parsed.host_unbracketed().map(str::to_string);
+    let mut path = parsed.path.to_string();
+    if was_rewritten {
+        // The rewrite added the `/` between the bracketed host and
+        // the path; the scp-like path has none.
+        path = path.strip_prefix('/').unwrap_or(&path).to_string();
+    }
+    Some(ParsedRemote {
+        scheme,
+        host,
+        port: parsed.port,
+        path,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(url: &str) -> ParsedRemote {
+        parse_remote_url(url).unwrap_or_else(|| panic!("{url} should parse"))
+    }
+
+    #[test]
+    fn scp_like_parses_through_gix_url() {
+        assert_eq!(
+            parsed("git@host:owner/repo"),
+            ParsedRemote {
+                scheme: RemoteScheme::Ssh,
+                host: Some("host".to_string()),
+                port: None,
+                path: "owner/repo".to_string(),
+            }
+        );
+        // No user: still an scp-like remote.
+        assert_eq!(parsed("host:owner/repo").host.as_deref(), Some("host"));
+        // An absolute path is a valid SSH remote (git invokes SSH
+        // for it); the split that needs a relative path refuses it,
+        // not the parser.
+        assert_eq!(
+            parsed("git@host:/srv/repo.git").path,
+            "/srv/repo.git".to_string()
+        );
+    }
+
+    #[test]
+    fn bracket_in_path_is_not_the_host() {
+        // CR7 (#1239): a `[` in the path must not be read as part
+        // of the authority.
+        let remote = parsed("git@other.invalid:repo[1].git");
+        assert_eq!(remote.scheme, RemoteScheme::Ssh);
+        assert_eq!(remote.host.as_deref(), Some("other.invalid"));
+        assert_eq!(remote.path, "repo[1].git");
+    }
+
+    #[test]
+    fn double_colon_is_ssh_with_a_user_and_a_helper_without() {
+        // CR6 (#1239): git invokes SSH for `git@host::cmd` and
+        // treats bare `host::cmd` as a remote-helper transport.
+        assert_eq!(parsed("git@host::cmd").scheme, RemoteScheme::Ssh);
+        assert_eq!(parsed("git@host::cmd").path, ":cmd");
+        assert_eq!(parsed("host::cmd").scheme, RemoteScheme::Other);
+        assert_eq!(parsed("127.0.0.1::/bin/true").scheme, RemoteScheme::Other);
+    }
+
+    #[test]
+    fn ext_is_a_distinct_helper_not_ssh() {
+        assert_eq!(parsed("ext::/bin/true").scheme, RemoteScheme::Other);
+    }
+
+    #[test]
+    fn bracketed_ipv6_scp_host_needs_the_rewrite() {
+        // gix-url rejects `user@[...]` in scp-like form; the
+        // rewrite to `ssh://` form parses it, and the path keeps
+        // its scp-like shape (no leading `/`).
+        let remote = parsed("git@[::1]:owner/repo");
+        assert_eq!(remote.scheme, RemoteScheme::Ssh);
+        assert_eq!(remote.host.as_deref(), Some("::1"));
+        assert_eq!(remote.path, "owner/repo");
+        // Without a user the library parses the scp-like spelling
+        // directly.
+        assert_eq!(parsed("[::1]:owner/repo").host.as_deref(), Some("::1"));
+    }
+
+    #[test]
+    fn malformed_bracketed_authority_is_rejected_not_rewritten() {
+        // CR3 (#1257): `git@other[::1]:owner/repo` names a host the
+        // rewrite would silently drop — the remote is rejected, not
+        // rewritten to `ssh://git@[::1]/owner/repo`, and the library
+        // on its own reads it as host `other[` with path
+        // `:1]:owner/repo`, which is no better.
+        assert_eq!(parse_remote_url("git@other[::1]:owner/repo"), None);
+        assert_eq!(parse_remote_url("git@other[example.org]:owner/repo"), None);
+        // A bracket the rewrite cannot close is malformed the same
+        // way, with or without a user.
+        assert_eq!(parse_remote_url("git@[::1]extra:owner/repo"), None);
+        assert_eq!(parse_remote_url("git@[::1:owner/repo"), None);
+        assert_eq!(parse_remote_url("[::1]extra:owner/repo"), None);
+    }
+
+    #[test]
+    fn bracket_in_path_is_not_rewritten_as_a_host() {
+        // A `[` after the path separator is path text, not an
+        // authority: the rewrite must leave it alone.
+        let remote = parsed("host:path@[::1]:owner/repo");
+        assert_eq!(remote.scheme, RemoteScheme::Ssh);
+        assert_eq!(remote.host.as_deref(), Some("host"));
+        assert_eq!(remote.path, "path@[::1]:owner/repo");
+        // An `@` inside the username still rewrites.
+        let remote = parsed("user@x@[::1]:owner/repo");
+        assert_eq!(remote.scheme, RemoteScheme::Ssh);
+        assert_eq!(remote.host.as_deref(), Some("::1"));
+        assert_eq!(remote.path, "owner/repo");
+    }
+
+    #[test]
+    fn bracketed_ipv6_and_bare_literal_stay_distinct() {
+        // CR3 (#1248): `[::1]:2222` is host ::1 port 2222;
+        // `[::1:2222]` is the literal ::1:2222 with no port.
+        let with_port = parsed("https://[::1]:2222/x");
+        assert_eq!(with_port.host.as_deref(), Some("::1"));
+        assert_eq!(with_port.port, Some(2222));
+        let bare = parsed("https://[::1:2222]/x");
+        assert_eq!(bare.host.as_deref(), Some("::1:2222"));
+        assert_eq!(bare.port, None);
+    }
+
+    #[test]
+    fn windows_drive_path_is_not_a_remote() {
+        assert_eq!(parse_remote_url("C:\\repo"), None);
+        assert_eq!(parse_remote_url("c:\\Users\\repo"), None);
+        // A one-letter host with a plain relative path still parses.
+        assert_eq!(parsed("c:repo").host.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn local_paths_are_local_not_ssh() {
+        assert_eq!(parsed("/tmp/foo::bar").scheme, RemoteScheme::Local);
+        assert_eq!(parsed("/srv/repo.git").scheme, RemoteScheme::Local);
+        assert_eq!(parse_remote_url(""), None);
+    }
+
+    #[test]
+    fn scheme_urls_keep_escapes_and_resolve_dots() {
+        // The `url` crate keeps `%2F` encoded in the path (it is a
+        // segment separator only when literal) and resolves dot
+        // segments, matching git's path matching.
+        assert_eq!(
+            parsed("https://host/a%2Fb/repo").path,
+            "/a%2Fb/repo".to_string()
+        );
+        assert_eq!(
+            parsed("https://host/gitea/../other/repo.git").path,
+            "/other/repo.git".to_string()
+        );
+    }
+
+    #[test]
+    fn ssh_aliases_and_empty_authority() {
+        assert_eq!(
+            parsed("git+ssh://host/owner/repo").scheme,
+            RemoteScheme::Ssh
+        );
+        assert_eq!(
+            parsed("ssh+git://host/owner/repo").scheme,
+            RemoteScheme::Ssh
+        );
+        // The `url` crate reads `https:///owner/repo` as a host
+        // named `owner`; the raw-authority check refuses it.
+        assert_eq!(parse_remote_url("https:///owner/repo"), None);
+        assert_eq!(parse_remote_url("https://"), None);
+        // Unknown schemes are not forge remotes.
+        assert_eq!(parsed("ftp://host/x").scheme, RemoteScheme::Other);
+    }
+}

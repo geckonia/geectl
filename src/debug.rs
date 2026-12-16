@@ -173,7 +173,9 @@ pub fn install() {
 /// The host of `url`: the authority with any userinfo and any port
 /// stripped, brackets stripped from an IPv6 literal. Empty when the
 /// URL has no usable host. Only a host is ever printed — never a
-/// username, never a value.
+/// username, never a value. Borrowed: the host is a slice of the
+/// input URL, so no library parse is involved — a borrowed return
+/// cannot come out of a normalizing parser.
 pub fn url_host(url: &str) -> &str {
     let Some(after_scheme) = url.split("://").nth(1) else {
         return "";
@@ -192,6 +194,21 @@ pub fn url_host(url: &str) -> &str {
         }
     } else {
         without_userinfo.split(':').next().unwrap_or("")
+    }
+}
+
+/// The same host, normalized through the `url` crate (lowercased,
+/// IDNA-canonicalized): the form the instance matching compares
+/// against. Owned, because normalization allocates.
+pub fn url_host_normalized(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return String::new();
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        Some(url::Host::Ipv4(addr)) => addr.to_string(),
+        Some(url::Host::Ipv6(addr)) => addr.to_string(),
+        None => String::new(),
     }
 }
 
@@ -1172,5 +1189,14 @@ Host: api.opensuse.org";
         );
         assert_eq!(url_host("http://[::1]:8080/test"), "::1");
         assert_eq!(url_host("not-a-url"), "");
+    }
+
+    #[test]
+    fn url_host_normalized_lowercases_the_host() {
+        assert_eq!(
+            url_host_normalized("https://API.OPENSUSE.ORG/source/foo"),
+            "api.opensuse.org"
+        );
+        assert_eq!(url_host_normalized("not-a-url"), "");
     }
 }

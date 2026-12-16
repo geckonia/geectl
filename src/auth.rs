@@ -720,6 +720,91 @@ pub(crate) fn split_api_url(url: &str) -> Result<(String, String, Option<u16>), 
     // the `@` check), and an error must never carry a credential.
     let invalid =
         |what: &str| GeectlError::new(ErrorKind::InvalidInput, format!("invalid API URL: {what}"));
+    // Validate the raw syntax before the library normalizes it:
+    // the `url` crate repairs `https:///host` (empty authority read
+    // as the host) and `https://host:` (empty port read as the
+    // default), which the old split refused; a missing `://`
+    // (`https:host`) fails here too, as before.
+    let Some((_, rest)) = url.split_once("://") else {
+        return Err(invalid("expected scheme://host"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(invalid("must have a host"));
+    }
+    if authority.ends_with(':') {
+        return Err(invalid("invalid port"));
+    }
+    // The `url` crate owns every URL it can represent. The one
+    // class it cannot is a host carrying a control character (for
+    // example `http://127.0.0.1\u{1}x:3000`): the domain parser
+    // rejects it, but the credential-guidance flow must still
+    // round-trip such a URL into its TOML example instead of failing
+    // at read time, so those inputs take the lenient split below.
+    // A `"` in the host parses fine and stays on the strict path.
+    let Ok(parsed) = url::Url::parse(url) else {
+        // The lenient split exists for exactly one class the `url`
+        // crate cannot represent: a host carrying a control
+        // character (`http://127.0.0.1\u{1}x:3000`). Every other
+        // parse failure is rejected here, not retried leniently:
+        // the lenient split strips brackets without validating
+        // IPv6, so `https://[example.org]` would otherwise read as
+        // host `example.org` and compare equal to
+        // `https://example.org`.
+        if !has_control_chars(authority) {
+            return Err(invalid("malformed URL"));
+        }
+        return split_api_url_lenient(url);
+    };
+    let scheme = parsed.scheme().to_string();
+    if scheme != "http" && scheme != "https" {
+        return Err(invalid("scheme must be http or https"));
+    }
+    // A query or fragment after the authority would ride along
+    // verbatim into every request built from the base: the path
+    // would land inside the query. Refuse it here — this is the
+    // read boundary — so a mistyped `[instances]` URL fails at
+    // read time instead of going out as a mangled request.
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(invalid("must not contain a query or fragment"));
+    }
+    // The `url` crate parses `https://@host` with an empty username
+    // and no password, so the parsed userinfo alone does not catch
+    // it: the raw authority must carry no `@` at all.
+    if !parsed.username().is_empty() || parsed.password().is_some() || authority.contains('@') {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "invalid API URL: must not contain userinfo ('@')".to_string(),
+        ));
+    }
+    let host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.to_string(),
+        Some(url::Host::Ipv4(addr)) => addr.to_string(),
+        Some(url::Host::Ipv6(addr)) => addr.to_string(),
+        None => return Err(invalid("must have a host")),
+    };
+    if host.is_empty() {
+        return Err(invalid("must have a host"));
+    }
+    let port = parsed.port();
+    if port == Some(0) {
+        return Err(invalid("invalid port"));
+    }
+    Ok((scheme, host, port))
+}
+
+/// Fallback split for API URLs the `url` crate cannot
+/// represent: a host carrying a control character. Only a
+/// control-character authority reaches here (see the call site);
+/// this keeps the old string split for that remainder so the
+/// credential-guidance flow can still round-trip a mistyped
+/// `[instances]` URL into its TOML example. A bracketed host here
+/// is still an IPv6 literal: the brackets come off only after the
+/// content parses as one. The error strings match the strict
+/// path's so callers see one vocabulary either way.
+fn split_api_url_lenient(url: &str) -> Result<(String, String, Option<u16>), GeectlError> {
+    let invalid =
+        |what: &str| GeectlError::new(ErrorKind::InvalidInput, format!("invalid API URL: {what}"));
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| invalid("expected scheme://host"))?;
@@ -731,17 +816,10 @@ pub(crate) fn split_api_url(url: &str) -> Result<(String, String, Option<u16>), 
     if authority.is_empty() {
         return Err(invalid("must have a host"));
     }
-    // A query or fragment after the authority would ride along
-    // verbatim into every request built from the base: the path
-    // would land inside the query. Refuse it here — this is the
-    // read boundary — so a mistyped `[instances]` URL fails at
-    // read time instead of going out as a mangled request.
     if rest[authority.len()..].contains(['?', '#']) {
         return Err(invalid("must not contain a query or fragment"));
     }
     if authority.contains('@') {
-        // The URL is not echoed here: the authority before the `@`
-        // is a credential, and the error must never carry one.
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "invalid API URL: must not contain userinfo ('@')".to_string(),
@@ -751,6 +829,13 @@ pub(crate) fn split_api_url(url: &str) -> Result<(String, String, Option<u16>), 
         let (host, rest) = bracketed
             .split_once(']')
             .ok_or_else(|| invalid("unclosed IPv6 bracket"))?;
+        // A bracketed host is an IPv6 literal: anything else
+        // (`[example.org]`) is malformed, not a host spelled with
+        // brackets — the brackets must not be stripped off a name
+        // that is not an IPv6 address.
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid("invalid IPv6 host"));
+        }
         let port = match rest.strip_prefix(':') {
             Some(port) => Some(parse_port(port).map_err(|_| invalid("invalid port"))?),
             None if rest.is_empty() => None,
@@ -2457,6 +2542,24 @@ mod tests {
     }
 
     #[test]
+    fn same_api_url_rejects_invalid_bracketed_hosts() {
+        // CR3 (#1257): `[example.org]` is not an IPv6 literal —
+        // the brackets must not be stripped to read it as host
+        // `example.org`, or it would compare equal to the
+        // unbracketed URL and share its credentials.
+        for bad in ["https://[example.org]", "https://[example.org]:443"] {
+            let err = same_api_url(bad, "https://example.org").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad}");
+        }
+        // The lenient fallback stays open for its one intended
+        // case: a host carrying a control character still splits,
+        // so the credential-guidance flow round-trips it.
+        assert!(
+            same_api_url("http://127.0.0.1\u{1}x:3000", "http://127.0.0.1\u{1}x:3000").unwrap()
+        );
+    }
+
+    #[test]
     fn same_api_url_rejects_malformed_urls() {
         for bad in [
             "notaurl",
@@ -2466,10 +2569,16 @@ mod tests {
             "https://user:secret@api.opensuse.org",
             "https://api.opensuse.org:0",
             "https://api.opensuse.org:notaport",
+            "https://[example.org]",
+            "https://[::1]extra",
             "https://[::1",
             "https://api.opensuse.org?x=1",
             "https://api.opensuse.org#frag",
             "https://api.opensuse.org/path?x=1",
+            "https:host",
+            "https:///host",
+            "https://host:",
+            "https://api.opensuse.org:",
         ] {
             let err = same_api_url(bad, "https://api.opensuse.org").unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad}");

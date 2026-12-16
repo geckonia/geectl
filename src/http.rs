@@ -3020,30 +3020,23 @@ fn require_credentials_transport(url: &str, credentials: &Credentials) -> Result
 /// Public so the live-test harness (`tests/gitea.rs`) shares the one
 /// check the transport guard uses, instead of a copy that can drift.
 pub fn is_loopback_url(url: &str) -> bool {
-    let Some(after_scheme) = url.split("://").nth(1) else {
+    // A scheme-less string names no host (`127.0.0.1/x` is not
+    // loopback), and an scp-like remote never reaches the HTTP
+    // transport guard. Only `://` URLs take the host extraction
+    // below; the library owns the bracket and userinfo cases the
+    // old split handled by hand (`http://[::1]evil.com` is not a
+    // bracketed host, an unterminated bracket is not a host).
+    if !url.contains("://") {
+        return false;
+    }
+    let Some(remote) = crate::remote_url::parse_remote_url(url) else {
         return false;
     };
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    // Strip any userinfo first: an `@` in it must not be mistaken for
-    // the host separator.
-    let without_userinfo = authority.rsplit('@').next().unwrap_or(authority);
-    // A bracketed host is only a bracketed host if the closing bracket
-    // is followed by the end of the authority or a `:port`: without
-    // that, `http://[::1]evil.com` would read as `::1` and be classified
-    // loopback while the real host is `[::1]evil.com`. An unterminated
-    // bracket is not a host at all.
-    let host = if let Some(bracketed) = without_userinfo.strip_prefix('[') {
-        match bracketed.split_once(']') {
-            Some((inside, rest)) if rest.is_empty() || rest.starts_with(':') => inside,
-            _ => "",
-        }
-    } else {
-        without_userinfo.split(':').next().unwrap_or("")
+    let Some(host) = remote.host else {
+        return false;
     };
-    if host.eq_ignore_ascii_case("localhost") {
+    // The parser lowercases the host, so the comparison is exact.
+    if host == "localhost" {
         return true;
     }
     matches!(host.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_loopback())
