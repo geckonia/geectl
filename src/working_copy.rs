@@ -38715,6 +38715,92 @@ mod tests {
     }
 
     #[test]
+    fn update_git_without_gitea_credentials_keeps_pending_state() {
+        // The origin fetch needs the transport credential, so it is
+        // proven before the pending state is cleared or origin is
+        // fetched: with no credential, and with a key-only
+        // credential against the http(s) origin, the update refuses
+        // and the pending state and the refs stay exactly as they
+        // were. A credential check moved past the cleanup or the
+        // fetch would clear the pending base or move the tracking
+        // ref, and this test would fail.
+        let dir = TempDirGuard::new("git-update-noauth-keeps-pending");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // The remote moves after the checkout, so a fetch would
+        // move the tracking ref.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let tracking_before = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_before, first_head);
+        let head_before = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        let key_only = GiteaAuth {
+            token: None,
+            url: "https://src.opensuse.org",
+            ssh_key: Some(Path::new("/home/user/.ssh/id_example")),
+        };
+        let err = update(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&key_only),
+            &DryRun::new(false),
+            &no_pr_target,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        // Neither refusal cleared the pending state, fetched
+        // origin, or moved the local HEAD.
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap().as_deref(),
+            Some(parked_base)
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap().as_deref(),
+            Some(parked_url)
+        );
+        let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_after, first_head, "origin was never fetched");
+        let head_after = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before);
+        let _ = origin;
+    }
+
+    #[test]
     fn require_pr_token_passes_without_a_recorded_pr() {
         // No recorded pull request takes no PR path and needs no
         // token, with or without one configured.
