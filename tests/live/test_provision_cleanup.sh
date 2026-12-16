@@ -74,12 +74,32 @@ walk_dirs() {
 }
 case "${1:-}" in
     ps)
-        cat "$SCENARIO_DIR/containers.ps" 2>/dev/null || true
+        # The first listing answers from containers.ps; later
+        # listings answer from containers.ps-after when the scenario
+        # provides one (a container that stopped between the listing
+        # and its inspect), else repeat containers.ps.
+        ps_count_file="$SCENARIO_DIR/ps.count"
+        ps_count=0
+        if [ -f "$ps_count_file" ]; then
+            ps_count="$(cat "$ps_count_file")"
+        fi
+        printf '%s\n' "$((ps_count + 1))" > "$ps_count_file"
+        if [ "$ps_count" -gt 0 ] && [ -f "$SCENARIO_DIR/containers.ps-after" ]; then
+            cat "$SCENARIO_DIR/containers.ps-after" 2>/dev/null || true
+        else
+            cat "$SCENARIO_DIR/containers.ps" 2>/dev/null || true
+        fi
         ;;
     inspect)
         # Last argument is the container id; print only its sources.
+        # An id listed in containers.inspect-fail fails the inspect
+        # (a running container the script cannot list the mounts of).
         req=""
         for req in "$@"; do :; done
+        if [ -f "$SCENARIO_DIR/containers.inspect-fail" ] && grep -qx "$req" "$SCENARIO_DIR/containers.inspect-fail" 2>/dev/null; then
+            echo "stub podman inspect: simulated failure for $req" >&2
+            exit 1
+        fi
         while read -r cid src; do
             if [ "$cid" = "$req" ]; then
                 printf '%s\n' "$src"
@@ -89,6 +109,20 @@ case "${1:-}" in
     compose)
         shift
         printf 'podman compose %s\n' "$*" >> "$CALL_LOG"
+        # The backend/frontend start brackets the window the start
+        # lock is held through: timestamp it so the
+        # concurrent-waiters scenario can prove the two runs did not
+        # overlap. STUB_UP_DELAY widens the window (seconds).
+        # provision.sh always passes -f flags before the
+        # subcommand, so match the trailing words, not the whole
+        # argument list.
+        case "$*" in
+            *"up -d backend frontend")
+                printf 'compose-up-start %s\n' "$(date +%s)" >> "$CALL_LOG"
+                sleep "${STUB_UP_DELAY:-0}" 2>/dev/null || true
+                printf 'compose-up-end %s\n' "$(date +%s)" >> "$CALL_LOG"
+                ;;
+        esac
         ;;
     unshare)
         shift
@@ -144,7 +178,24 @@ STUB_EOF
 # Stub curl: the readiness probe always sees a 200.
 printf '200'
 STUB_EOF
-    chmod +x "$STUBS/podman" "$STUBS/docker" "$STUBS/curl"
+    cat > "$STUBS/git" <<'STUB_EOF'
+#!/usr/bin/env bash
+# Stub git: every call runs the real git except clone, which
+# materialises a fake OBS checkout (no network, no real OBS repo).
+# The clone destination is the last argument.
+set -uo pipefail
+if [ "${1:-}" = "clone" ]; then
+    dest=""
+    for dest in "$@"; do :; done
+    mkdir -p "$dest/src/api/log" "$dest/src/api/db/sphinx/development" \
+        "$dest/src/api/tmp/binlog/development" "$dest/src/backend"
+    /usr/bin/git init -q "$dest"
+    printf 'git clone %s\n' "$*" >> "$CALL_LOG"
+    exit 0
+fi
+exec /usr/bin/git "$@"
+STUB_EOF
+    chmod +x "$STUBS/podman" "$STUBS/docker" "$STUBS/curl" "$STUBS/git"
 }
 
 # --- scenario setup ------------------------------------------------
@@ -164,6 +215,7 @@ setup_scenario() {
     : > "$SCENARIO_DIR/containers.mounts"
     UNSHARE_MODE=ok
     LOCK_TIMEOUT=10
+    STUB_UP_DELAY=0
     write_stubs
     # Fake OBS checkout: just enough that provision.sh treats it as
     # a reusable checkout (src/api present, a git repo).
@@ -238,6 +290,9 @@ reopen_checkout() {
     done
 }
 
+# The provision lock lives in /tmp (not $TMPDIR): the lock name is
+# a checksum of the physical checkout path, so the fixtures
+# pre-create it there.
 lock_name() {
     printf 'geectl-live-provision-%s.lock' "$(printf '%s' "$CHECKOUT_RESOLVED" | cksum | awk '{print $1}')"
 }
@@ -245,13 +300,14 @@ lock_name() {
 # --- running provision.sh ------------------------------------------
 
 run_provision() {
-    PROVISION_OUT="$WORK/provision.out"
+    PROVISION_OUT="${PROVISION_OUT:-$WORK/provision.out}"
     PROVISION_RC=0
     env -i PATH="$STUBS:/usr/bin:/bin" HOME="$HOME" \
         OBS_SOURCE_DIR="$CHECKOUT" COMPOSE="podman compose" \
         TMPDIR="$WORK/tmp" PROVISION_LOCK_TIMEOUT_SECONDS="$LOCK_TIMEOUT" \
         FIXTURE_CHECKOUT="$CHECKOUT" SCENARIO_DIR="$SCENARIO_DIR" \
         CALL_LOG="$CALL_LOG" UNSHARE_MODE="$UNSHARE_MODE" \
+        STUB_UP_DELAY="${STUB_UP_DELAY:-0}" \
         "$@" timeout 120 bash "$PROVISION_SH" > "$PROVISION_OUT" 2>&1 || PROVISION_RC=$?
 }
 
@@ -457,7 +513,7 @@ scenario_symlink_escape() {
     run_provision
     expect_rc 1 || return
     expect_present "$WORK/outside-log/development.sphinx.pid" || return
-    expect_out_contains "outside the checkout" || return
+    expect_out_contains "redirected state directory" || return
     pass
 }
 
@@ -480,37 +536,39 @@ scenario_dangling_remains() {
 scenario_stale_lock() {
     setup_scenario stale-lock
     make_stale_state
-    mkdir -p "$WORK/tmp/$(lock_name)"
+    mkdir -p "/tmp/$(lock_name)"
     # A pid that is already dead: start a sleeper and wait for it.
     # (sleep 1, not a fraction: macOS sleep takes whole seconds.)
     sleep 1 &
     dead_pid=$!
     wait "$dead_pid" 2>/dev/null || true
-    printf '%s\n' "$dead_pid" > "$WORK/tmp/$(lock_name)/pid"
+    printf '%s\n' "$dead_pid" > "/tmp/$(lock_name)/pid"
     run_provision
     expect_rc 0 || return
     expect_out_contains "stale provision lock" || return
-    if [ -e "$WORK/tmp/$(lock_name)" ]; then
+    if [ -e "/tmp/$(lock_name)" ]; then
         fail "$SCENARIO_NAME: lock directory was not released"
         return
     fi
     expect_log_contains "up -d backend frontend" || return
+    rm -rf "/tmp/$(lock_name)"
     pass
 }
 
 scenario_live_lock() {
     setup_scenario live-lock
     make_stale_state
-    mkdir -p "$WORK/tmp/$(lock_name)"
+    mkdir -p "/tmp/$(lock_name)"
     sleep 60 &
     live_pid=$!
-    printf '%s\n' "$live_pid" > "$WORK/tmp/$(lock_name)/pid"
+    printf '%s\n' "$live_pid" > "/tmp/$(lock_name)/pid"
     LOCK_TIMEOUT=5
     run_provision
     rc=$PROVISION_RC
     kill "$live_pid" 2>/dev/null || true
     wait "$live_pid" 2>/dev/null || true
     PROVISION_RC=$rc
+    rm -rf "/tmp/$(lock_name)"
     expect_rc 1 || return
     expect_out_contains "already running" || return
     expect_log_lacks "up -d backend frontend" || return
@@ -536,6 +594,179 @@ scenario_dangling_log_dir() {
     pass
 }
 
+scenario_concurrent_waiters() {
+    setup_scenario concurrent-waiters
+    make_stale_state
+    LOCK_TIMEOUT=30
+    STUB_UP_DELAY=2
+    # A stale lock (dead pid): the two runs race to steal it, and
+    # the loser must wait for the winner instead of deleting the
+    # winner's newly acquired lock.
+    mkdir -p "/tmp/$(lock_name)"
+    sleep 1 &
+    dead_pid=$!
+    wait "$dead_pid" 2>/dev/null || true
+    printf '%s\n' "$dead_pid" > "/tmp/$(lock_name)/pid"
+    (PROVISION_OUT="$WORK/provision1.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc1") &
+    p1=$!
+    (PROVISION_OUT="$WORK/provision2.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc2") &
+    p2=$!
+    wait "$p1"; wait "$p2"
+    rc1="$(cat "$WORK/rc1")"
+    rc2="$(cat "$WORK/rc2")"
+    rm -rf "/tmp/$(lock_name)"
+    if [ "$rc1" != 0 ]; then
+        fail "$SCENARIO_NAME: first run exited $rc1, expected 0 (see $WORK/provision1.out)"
+        return
+    fi
+    if [ "$rc2" != 0 ]; then
+        fail "$SCENARIO_NAME: second run exited $rc2, expected 0 (see $WORK/provision2.out)"
+        return
+    fi
+    # The two backend/frontend starts must not overlap: the second
+    # run waited for the first to release the lock.
+    starts=()
+    ends=()
+    while IFS= read -r line; do
+        case "$line" in
+            compose-up-start*) starts+=("${line#compose-up-start }") ;;
+            compose-up-end*) ends+=("${line#compose-up-end }") ;;
+        esac
+    done < "$CALL_LOG"
+    if [ "${#starts[@]}" -ne 2 ] || [ "${#ends[@]}" -ne 2 ]; then
+        fail "$SCENARIO_NAME: expected 2 up windows in the call log, got ${#starts[@]} starts and ${#ends[@]} ends"
+        return
+    fi
+    if [ "${ends[0]}" -le "${starts[1]}" ] || [ "${ends[1]}" -le "${starts[0]}" ]; then
+        reopen_checkout
+        expect_all_gone "$(stale_files)" || return
+        pass
+    else
+        fail "$SCENARIO_NAME: backend/frontend starts overlapped (${starts[0]}-${ends[0]} vs ${starts[1]}-${ends[1]}): the second run did not wait for the lock"
+        return
+    fi
+}
+
+scenario_inspect_fails_running() {
+    setup_scenario inspect-fails-running
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.mounts"
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.inspect-fail"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_log_lacks "up -d backend frontend" || return
+    expect_out_contains "cannot inspect running container abc123" || return
+    pass
+}
+
+scenario_inspect_fails_stopped() {
+    setup_scenario inspect-fails-stopped
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.inspect-fail"
+    : > "$SCENARIO_DIR/containers.ps-after"
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    expect_log_contains "up -d backend frontend" || return
+    expect_out_contains "stopped during the in-use check" || return
+    pass
+}
+
+scenario_production_sentinel_symlink() {
+    setup_scenario production-sentinel-symlink
+    make_stale_state
+    mkdir -p "$CHECKOUT/src/api/db/sphinx/production"
+    printf 'sentinel\n' > "$CHECKOUT/src/api/db/sphinx/production/bs_request_core.lock"
+    rm -rf "$CHECKOUT/src/api/db/sphinx/development"
+    ln -s "$CHECKOUT/src/api/db/sphinx/production" "$CHECKOUT/src/api/db/sphinx/development"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/src/api/db/sphinx/production/bs_request_core.lock" || return
+    expect_out_contains "expected $CHECKOUT_RESOLVED/src/api/db/sphinx/development" || return
+    pass
+}
+
+scenario_newline_filename() {
+    setup_scenario newline-filename
+    make_stale_state
+    make_chunk_files
+    newline_file="$CHECKOUT/src/api/db/sphinx/development/bs_request_core"$'\n'"evil.lock"
+    printf 'x' > "$newline_file"
+    chmod 000 "$CHECKOUT/src/api/db/sphinx/development"
+    run_provision
+    expect_rc 0 || return
+    reopen_checkout
+    expect_gone "$newline_file" || return
+    expect_all_gone "$(stale_files)" || return
+    expect_all_gone "$(chunk_files)" || return
+    expect_log_contains "podman unshare find" || return
+    pass
+}
+
+scenario_inaccessible_ancestor() {
+    setup_scenario inaccessible-ancestor
+    make_stale_state
+    chmod 000 "$CHECKOUT/src/api/db"
+    UNSHARE_MODE=fail
+    run_provision
+    expect_rc 1 || return
+    reopen_checkout
+    expect_present "$CHECKOUT/src/api/log/development.sphinx.pid" || return
+    expect_out_contains "cannot tell whether state directory" || return
+    pass
+}
+
+# OBS_REPO here must match the constant in provision.sh.
+FIXTURE_OBS_REPO="https://github.com/openSUSE/open-build-service.git"
+
+scenario_partial_clone_modified() {
+    setup_scenario partial-clone-modified
+    # A working checkout that lost src/api but holds an uncommitted
+    # modification: refuse it, do not delete it.
+    git -C "$CHECKOUT" config user.email "fixture@example.invalid"
+    git -C "$CHECKOUT" config user.name "Fixture"
+    printf 'readme\n' > "$CHECKOUT/README"
+    git -C "$CHECKOUT" add README
+    git -C "$CHECKOUT" commit -qm "init"
+    printf 'more\n' >> "$CHECKOUT/README"
+    rm -rf "$CHECKOUT/src"
+    git -C "$CHECKOUT" remote add origin "$FIXTURE_OBS_REPO"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/README" || return
+    expect_present "$CHECKOUT/.git" || return
+    expect_out_contains "local modifications" || return
+    pass
+}
+
+scenario_partial_clone_genuine() {
+    setup_scenario partial-clone-genuine
+    # A genuine interrupted clone: shallow, clean apart from the
+    # files the checkout never materialised, no stash. It is removed
+    # and re-cloned (stubbed), and provisioning completes.
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    rm -rf "$CHECKOUT/src"
+    run_provision
+    expect_rc 0 || return
+    expect_gone "$CHECKOUT/src/api/log/.keep" || return
+    expect_present "$CHECKOUT/src/api/log" || return
+    expect_out_contains "Removing partial OBS clone" || return
+    pass
+}
+
 scenario_reused_clean
 scenario_flushed_chunks
 scenario_active_same_project
@@ -550,6 +781,14 @@ scenario_stale_lock
 scenario_live_lock
 scenario_no_state
 scenario_dangling_log_dir
+scenario_concurrent_waiters
+scenario_inspect_fails_running
+scenario_inspect_fails_stopped
+scenario_production_sentinel_symlink
+scenario_newline_filename
+scenario_inaccessible_ancestor
+scenario_partial_clone_modified
+scenario_partial_clone_genuine
 
 echo "provision cleanup fixtures: $SCENARIOS scenarios, $FAILURES failures"
 if [ "$FAILURES" -gt 0 ]; then
