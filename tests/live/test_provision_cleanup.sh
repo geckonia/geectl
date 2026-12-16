@@ -267,10 +267,21 @@ STUB_EOF
 set -uo pipefail
 if [ "${1:-}" = "clone" ]; then
     dest=""
-    for dest in "$@"; do :; done
+    token=""
+    for arg in "$@"; do
+        case "$arg" in
+            geectl.live.clone-token=*) token="${arg#geectl.live.clone-token=}" ;;
+        esac
+        dest="$arg"
+    done
     mkdir -p "$dest/src/api/log" "$dest/src/api/db/sphinx/development" \
         "$dest/src/api/tmp/binlog/development" "$dest/src/backend"
     /usr/bin/git init -q "$dest"
+    # The clone token provision.sh passes with -c is stored in the
+    # fake checkout's .git/config, mirroring a real clone.
+    if [ -n "$token" ]; then
+        /usr/bin/git -C "$dest" config geectl.live.clone-token "$token"
+    fi
     printf 'git clone %s\n' "$*" >> "$CALL_LOG"
     exit 0
 fi
@@ -423,6 +434,16 @@ lock_name() {
 }
 clone_marker_name() {
     printf 'geectl-live-clone-%s.marker' "$(printf '%s' "$CHECKOUT_RESOLVED" | cksum | awk '{print $1}')"
+}
+
+# Write a script-ownership token to the marker and into the
+# checkout's .git/config, mirroring what provision.sh does when it
+# clones: the marker and the checkout must agree for a partial
+# clone to be removable.
+stage_clone_marker() {
+    local token="$$-fixture-$RANDOM"
+    printf '%s\n' "$token" > "/tmp/$(clone_marker_name)"
+    git -C "$CHECKOUT" config geectl.live.clone-token "$token"
 }
 
 # --- running provision.sh ------------------------------------------
@@ -976,7 +997,7 @@ scenario_partial_clone_modified() {
     rm -rf "$CHECKOUT/src"
     # Staged by a previous script run, so the marker check passes
     # and the refusal must come from the modification itself.
-    printf '%s\n' "$$" > "/tmp/$(clone_marker_name)"
+    stage_clone_marker
     run_provision
     expect_rc 1 || return
     expect_present "$CHECKOUT/README" || return
@@ -1005,7 +1026,7 @@ scenario_partial_clone_genuine() {
     rm -rf "$CHECKOUT/src"
     # A previous run of this script staged the clone: the marker
     # proves it, so the partial clone may be removed.
-    printf '%s\n' "$$" > "/tmp/$(clone_marker_name)"
+    stage_clone_marker
     run_provision
     expect_rc 0 || return
     expect_gone "$CHECKOUT/src/api/log/.keep" || return
@@ -1061,7 +1082,7 @@ scenario_partial_clone_unpushed() {
     git -C "$CHECKOUT" add local.txt
     git -C "$CHECKOUT" commit -qm "local work"
     rm -rf "$CHECKOUT/src"
-    printf '%s\n' "$$" > "/tmp/$(clone_marker_name)"
+    stage_clone_marker
     run_provision
     expect_rc 1 || return
     expect_present "$CHECKOUT/local.txt" || return
@@ -1089,11 +1110,42 @@ scenario_partial_clone_ignored() {
     git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
     printf 'build output\n' > "$CHECKOUT/build.log"
     rm -rf "$CHECKOUT/src"
-    printf '%s\n' "$$" > "/tmp/$(clone_marker_name)"
+    stage_clone_marker
     run_provision
     expect_rc 1 || return
     expect_present "$CHECKOUT/build.log" || return
     expect_out_contains "ignored files" || return
+    rm -f "/tmp/$(clone_marker_name)"
+    pass
+}
+
+scenario_partial_clone_token_mismatch() {
+    # A stale marker from an interrupted clone at this path, but the
+    # checkout is a later operator checkout: the marker's token and
+    # the checkout's token disagree, so the partial clone is refused
+    # and left in place.
+    setup_scenario partial-clone-token-mismatch
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    rm -rf "$CHECKOUT/src"
+    # A marker from a different (earlier, interrupted) clone, and a
+    # checkout token that does not match it: the operator checkout
+    # was not staged by this script.
+    printf '%s\n' "stale-token-$$" > "/tmp/$(clone_marker_name)"
+    git -C "$CHECKOUT" config geectl.live.clone-token "operator-token-$$"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/.git" || return
+    expect_out_contains "matching script-ownership token" || return
     rm -f "/tmp/$(clone_marker_name)"
     pass
 }
@@ -1245,6 +1297,23 @@ scenario_fresh_clone() {
     pass
 }
 
+scenario_fresh_clone_inaccessible_parent() {
+    # A checkout path below an unreadable parent is not a fresh
+    # clone: the path may exist and hold a container's mount, so
+    # the in-use check refuses instead of treating it as absent.
+    setup_scenario fresh-clone-inaccessible-parent
+    local parent="$WORK/parent"
+    mkdir -p "$parent"
+    CHECKOUT="$parent/obs"
+    CHECKOUT_RESOLVED="$CHECKOUT"
+    chmod 000 "$parent"
+    run_provision
+    chmod 700 "$parent"
+    expect_rc 1 || return
+    expect_out_contains "not searchable" || return
+    pass
+}
+
 # A scenario must end in pass(); a scenario that exits non-zero
 # without recording a failure (a broken helper, a bad setup step)
 # would otherwise pass uncounted, so the runner counts it here.
@@ -1288,7 +1357,9 @@ for scenario in \
     scenario_mount_source_file_inside \
     scenario_reuse_dangling_gitlink \
     scenario_fresh_clone \
+    scenario_fresh_clone_inaccessible_parent \
     scenario_partial_clone_no_marker \
+    scenario_partial_clone_token_mismatch \
     scenario_partial_clone_unpushed \
     scenario_partial_clone_ignored \
 ; do
