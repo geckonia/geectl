@@ -1043,6 +1043,22 @@ scenario_mount_source_file_inside() {
     pass
 }
 
+scenario_reuse_dangling_gitlink() {
+    # A .git entry that is a dangling symlink is not a readable
+    # checkout: the reuse branch refuses instead of treating the
+    # tree as a tarball.
+    setup_scenario reuse-dangling-gitlink
+    make_stale_state
+    rm -rf "$CHECKOUT/.git"
+    ln -s "$WORK/nonexistent-gitdir" "$CHECKOUT/.git"
+    run_provision
+    expect_rc 1 || return
+    reopen_checkout
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "not a readable git checkout" || return
+    pass
+}
+
 # A scenario must end in pass(); a scenario that exits non-zero
 # without recording a failure (a broken helper, a bad setup step)
 # would otherwise pass uncounted, so the runner counts it here.
@@ -1082,6 +1098,7 @@ for scenario in \
     scenario_reuse_foreign_origin \
     scenario_lock_no_pid \
     scenario_mount_source_file_inside \
+    scenario_reuse_dangling_gitlink \
 ; do
     failures_before=$FAILURES
     if ! "$scenario"; then

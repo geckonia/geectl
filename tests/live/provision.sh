@@ -488,8 +488,12 @@ resolve_mount_source() {
     fi
     # A symlink resolves to its target: a symlink outside the
     # checkout pointing at a file inside it must be followed, or
-    # the mount is missed. A dangling link has no target, so it
-    # cannot be the checkout and is skipped like a deleted source.
+    # the mount is missed. A dangling link resolves to its target
+    # path (readlink -f succeeds on a dangling final component),
+    # so a dangling link to inside the checkout still refuses —
+    # the safe direction, since the container mounted a file that
+    # existed at mount time — while a dangling link to outside,
+    # or under a missing parent, is skipped like a deleted source.
     if [ -L "$src" ]; then
         if ! src="$(readlink -f "$src" 2>/dev/null)" || [ -z "$src" ]; then
             return 2
@@ -1105,7 +1109,7 @@ else
     # appended, and submodule update run. A non-git directory (an
     # extracted tarball) is still accepted. A .git entry that is not
     # a readable checkout is refused, not treated as a tarball.
-    if [ -e "$OBS_SOURCE_DIR/.git" ]; then
+    if [ -e "$OBS_SOURCE_DIR/.git" ] || [ -L "$OBS_SOURCE_DIR/.git" ]; then
         if ! git -C "$OBS_SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1; then
             echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR has a .git entry but it is not a readable git checkout; remove it or point OBS_SOURCE_DIR elsewhere" >&2
             exit 1
