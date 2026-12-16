@@ -2090,8 +2090,12 @@ fn ls_files_raw_entries(wc: &WorkingCopy) -> Result<Vec<RawIndexEntry>, GeectlEr
 /// from a second live diff — a file restaged between two reads keeps
 /// its blob in the map but drops out of a separately read diff, and
 /// the candidate then sends the base version of it. A conflicted
-/// name keeps its last stage, so the two maps can never disagree
-/// about a name. An intent-to-add entry is not in the map at all:
+/// name refuses here instead of keeping a stage: its stages 1-3
+/// would otherwise collapse into one entry — the last stage winning
+/// in both the candidate and the snapshot, so the drift checks agree
+/// on an unresolved file and the first OBS file-list request can
+/// commit that side when the server already has the blobs.
+/// (#1225 fix round 3) An intent-to-add entry is not in the map at all:
 /// it is a placeholder git never stages — `git diff --cached` and
 /// `git write-tree` both exclude it — so the candidate built from
 /// this map cannot send it as a staged empty file. A genuinely
@@ -2100,11 +2104,28 @@ fn ls_files_index(
     wc: &WorkingCopy,
 ) -> Result<std::collections::HashMap<String, (String, String)>, GeectlError> {
     let mut entries = std::collections::HashMap::new();
+    let mut conflicted: Vec<String> = Vec::new();
     for entry in ls_files_raw_entries(wc)? {
         if entry.intent_to_add {
             continue;
         }
+        if entry.stage != "0" {
+            if !conflicted.contains(&entry.name) {
+                conflicted.push(entry.name.clone());
+            }
+            continue;
+        }
         entries.insert(entry.name, (entry.mode, entry.sha));
+    }
+    if !conflicted.is_empty() {
+        conflicted.sort();
+        return Err(GeectlError::new(
+            ErrorKind::FileConflict,
+            format!(
+                "the working copy has unresolved conflicts in: {}; resolve them and run the commit again",
+                conflicted.join(", ")
+            ),
+        ));
     }
     Ok(entries)
 }
@@ -6334,6 +6355,15 @@ fn stage_gate_changes(wc: &WorkingCopy, before: &GateSnapshot) -> Result<Vec<Str
         }
     }
     if !changed.is_empty() {
+        // A conflict that appeared while the service gate ran
+        // refuses here, before any staging: `git add` on an
+        // unmerged path stages the worktree content — conflict
+        // markers included — and silently resolves it, so the
+        // candidate capture after this would send the markers as
+        // a clean stage-0 file. The capture refusal cannot see
+        // it: by capture time the index is resolved.
+        // (#1225 fix round 3)
+        refuse_unmerged(wc, "resolve them and run the commit again")?;
         let mut args = vec!["--"];
         args.extend(changed.iter().map(String::as_str));
         // Literal pathspecs: a gate-changed path is a path, never
@@ -19490,6 +19520,174 @@ mod tests {
             message.contains("bar.spec")
                 && message.contains("candidate construction and snapshot capture"),
             "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    /// The three-stage index entries a merge leaves on `path`: the
+    /// base blob at stage 1, an "ours" blob at stage 2, a "theirs"
+    /// blob at stage 3. `git add` never writes stages, so the
+    /// entries go in through `update-index --index-info` on piped
+    /// stdin, after the stage-0 entry is removed — `--index-info`
+    /// adds entries, it does not replace the stage-0 one.
+    fn introduce_three_stage_conflict(
+        dir: &Path,
+        path: &str,
+        base: &str,
+        ours: &str,
+        theirs: &str,
+    ) {
+        use std::io::Write;
+        let mut shas = Vec::new();
+        for (stage, content) in [(1, base), (2, ours), (3, theirs)] {
+            let tmp = format!(".conflict-stage-{stage}");
+            write_file(dir, &tmp, content);
+            let sha = git(dir, "hash-object", &["-w", "--", &tmp], &[]).unwrap();
+            std::fs::remove_file(dir.join(&tmp)).unwrap();
+            shas.push(sha.trim().to_string());
+        }
+        let staged = git(dir, "ls-files", &["-s", "--", path], &[]).unwrap();
+        let mode = staged.split_whitespace().next().unwrap().to_string();
+        git_ok(dir, &["update-index", "--force-remove", "--", path]);
+        let input = shas
+            .iter()
+            .enumerate()
+            .map(|(i, sha)| format!("{mode} {sha} {}\t{path}\n", i + 1))
+            .collect::<String>();
+        let mut child = std::process::Command::new("git")
+            .args(["update-index", "--index-info"])
+            .current_dir(dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "test setup: update-index --index-info failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Sanity: the fixture really is a three-stage conflict, and
+        // `git show :path` refuses it, as plusky reproduced.
+        let raw = git(dir, "ls-files", &["-s", "--", path], &[]).unwrap();
+        assert_eq!(raw.lines().count(), 3, "test setup: {raw}");
+        assert!(
+            raw.contains(" 1\t")
+                && raw.contains(" 2\t")
+                && raw.contains(" 3\t")
+                && !raw.contains(" 0\t"),
+            "test setup: {raw}"
+        );
+        assert!(
+            git(dir, "show", &["--no-textconv", &format!(":{path}")], &[]).is_err(),
+            "test setup: git show :{path} must refuse a conflicted path"
+        );
+    }
+
+    #[test]
+    fn commit_gates_refuse_a_conflict_introduced_after_the_initial_check() {
+        // #1225 fix round 3, plusky's repro: a three-stage foo.spec
+        // appears after `refuse_on_conflicts` but before candidate
+        // capture, with a staged changelog the gate would accept on
+        // the "theirs" side. The captured index must refuse the
+        // nonzero stages instead of letting the last stage win in
+        // both the candidate and the snapshot — and nothing is sent:
+        // the gates run before the first OBS file-list request.
+        let dir = TempDirGuard::new("gate-conflict-after-check");
+        let base = changes_file_entries(&[(UTC_2025, OLD_BODY)]);
+        let staged = changes_file_entries(&[(NEW_HEADER, NEW_BODY), (UTC_2025, OLD_BODY)]);
+        let wc = gate_checkout(&dir, Some(&base), &staged);
+        // The initial check passes: the index is clean here.
+        refuse_on_conflicts(&wc).unwrap();
+        let http = checkout_http();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let base_spec = read_file(&dir.path, "foo.spec");
+        let ours_spec = format!("{base_spec}# ours\n");
+        let theirs_spec = format!("{base_spec}# theirs\n");
+        let err = run_commit_gates(
+            &wc,
+            Some(&client),
+            &Config::default(),
+            ServiceSkips::all(),
+            false,
+            |wc| {
+                // The conflict appears after the initial check but
+                // before candidate capture.
+                introduce_three_stage_conflict(
+                    &dir.path,
+                    "foo.spec",
+                    &base_spec,
+                    &ours_spec,
+                    &theirs_spec,
+                );
+                let index = ls_files_index(wc)?;
+                let staged = sent_files(wc);
+                Ok(((), staged, index))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileConflict);
+        let message = err.to_string();
+        assert!(
+            message.contains("foo.spec") && message.contains("unresolved conflicts"),
+            "message: {message}"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn stage_gate_changes_refuses_a_conflict_before_staging_it() {
+        // #1225 fix round 3: a conflict that appears while the
+        // service gate runs — after the snapshot, before staging —
+        // must refuse instead of being staged whole: `git add` on
+        // an unmerged path stages the worktree content, markers
+        // included, and silently resolves it, so the candidate
+        // capture after staging would send the markers as a clean
+        // stage-0 file.
+        let dir = TempDirGuard::new("gate-stage-conflict");
+        init_repo(&dir.path);
+        base_commit_with(&dir.path, REV1, SRCMD5_1);
+        let wc = open(&dir.path).unwrap();
+        let snapshot = snapshot_gate_inputs(&wc).unwrap();
+        let base_spec = read_file(&dir.path, "foo.spec");
+        introduce_three_stage_conflict(
+            &dir.path,
+            "foo.spec",
+            &base_spec,
+            &format!("{base_spec}# ours\n"),
+            &format!("{base_spec}# theirs\n"),
+        );
+        // The merge left markers in the worktree, so the file
+        // differs from the snapshot and the gate would stage it.
+        write_file(
+            &dir.path,
+            "foo.spec",
+            "<<<<<<< ours\nName: foo ours\n=======\nName: foo theirs\n>>>>>>> theirs\n",
+        );
+        let err = stage_gate_changes(&wc, &snapshot).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileConflict);
+        let message = err.to_string();
+        assert!(
+            message.contains("foo.spec") && message.contains("unresolved conflicts"),
+            "message: {message}"
+        );
+        // Nothing was staged: the conflict is still there, all
+        // three stages and no stage 0.
+        let raw = git(&dir.path, "ls-files", &["-s", "--", "foo.spec"], &[]).unwrap();
+        assert_eq!(raw.lines().count(), 3, "index after refusal: {raw}");
+        assert!(
+            raw.contains(" 1\t")
+                && raw.contains(" 2\t")
+                && raw.contains(" 3\t")
+                && !raw.contains(" 0\t"),
+            "index after refusal: {raw}"
         );
         let _ = dir;
     }
