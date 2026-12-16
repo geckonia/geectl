@@ -19,7 +19,10 @@
 # so compose adds nothing — and `podman compose` on the Mac is only a
 # wrapper around an external provider binary (`docker-compose`,
 # installed via Homebrew). `CONTAINER` selects the runtime: `docker` by
-# default (CI runners), `podman` on the Mac.
+# default (CI runners), `podman` on the Mac. When Gitea joins the OBS
+# compose network (`GITEA_NETWORK`) and CONTAINER is unset, the
+# runtime is derived from the OBS engine instead, so it always
+# matches the stack whose network it joins.
 #
 # The image is pinned to a stable release (1.24.7), bumped by hand
 # when a new stable Gitea lands — the pin lives in `IMAGE` below, and
@@ -51,6 +54,25 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../live/compose-engine.sh
+. "$SCRIPT_DIR/../live/compose-engine.sh"
+# When Gitea joins the OBS compose network it must run on the same
+# engine as the OBS stack: a container network lives on one engine,
+# so a docker Gitea cannot join a podman network (and the docker
+# default fails outright on a podman-only host). Derive the runtime
+# from the OBS engine selection when CONTAINER is not set explicitly:
+# the engine provision recorded for the OBS project named by the
+# network, else the engine-backed probe. An explicit CONTAINER
+# always wins.
+if [ -z "${CONTAINER:-}" ] && [ -n "${GITEA_NETWORK:-}" ]; then
+    obs_project="${GITEA_NETWORK%_default}"
+    recorded="$(COMPOSE_PROJECT_NAME="$obs_project" recorded_compose_engine "$SCRIPT_DIR/../live" || true)"
+    if [ -n "$recorded" ]; then
+        CONTAINER="$(compose_engine "$recorded")"
+    else
+        CONTAINER="$(compose_engine "$(resolve_compose_command)")"
+    fi
+fi
 CONTAINER="${CONTAINER:-docker}"
 CONTAINER_NAME="geectl-gitea-live"
 VOLUME_NAME="geectl-gitea-data"
@@ -118,6 +140,14 @@ if [ -n "${GITEA_NETWORK:-}" ]; then
             exit 1
             ;;
     esac
+fi
+# Fail fast when the network to join does not exist on this runtime:
+# the `run` below would fail late, after the image pull.
+if [ -n "${GITEA_NETWORK:-}" ]; then
+    if ! "$CONTAINER" network inspect "$GITEA_NETWORK" >/dev/null 2>&1; then
+        echo "network $GITEA_NETWORK does not exist on $CONTAINER; provision the OBS stack first" >&2
+        exit 1
+    fi
 fi
 $CONTAINER run -d --name "$CONTAINER_NAME" --rm \
     ${GITEA_NETWORK:+--network} ${GITEA_NETWORK:+$GITEA_NETWORK} \

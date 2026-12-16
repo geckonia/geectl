@@ -47,7 +47,9 @@ OBS checkout plus the frontend image build take several minutes. Later
 runs reuse both. The compose command is picked automatically by an
 engine-backed probe (`compose ls` must answer through the engine),
 preferring podman when it answers, else docker (override with
-`COMPOSE=...`). Under rootless podman the frontend
+`COMPOSE=...`). Any podman spelling counts — `podman compose`,
+`/usr/bin/podman compose`, and the standalone `podman-compose` — and
+all of them load the override. Under rootless podman the frontend
 runs with `userns_mode: keep-id` (`docker-compose.podman.yml`), so
 it writes the bind-mounted OBS checkout as its owner instead of
 failing with EACCES. The provisioned engine is recorded per project

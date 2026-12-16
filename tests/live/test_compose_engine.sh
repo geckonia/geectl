@@ -52,6 +52,7 @@ SCENARIOS=0
 cleanup() {
     # Remove the test projects' record files from the real tests/live.
     rm -f "$LIVE_DIR"/.compose-engine-geectl-live-test-*
+    rm -f "$REPO_ROOT/tests/gitea/.gitea-token"
     chmod -R u+w "$TEMP_ROOT" 2>/dev/null || true
     rm -rf "$TEMP_ROOT"
 }
@@ -101,6 +102,7 @@ reset_scenario_env() {
     : > "$CALL_LOG"
     rm -f "$SCENARIO_DIR/cookie.count"
     rm -f "$LIVE_DIR"/.compose-engine-geectl-live-test-*
+    rm -f "$REPO_ROOT/tests/gitea/.gitea-token"
     rm -f "$STUBS/docker-compose" "$STUBS/podman-compose"
     export SCENARIO_DIR CALL_LOG
 }
@@ -121,11 +123,11 @@ write_stub_engine() {
 #!/usr/bin/env bash
 # Stub $engine for test_compose_engine.sh; see the test header.
 set -uo pipefail
-log() { printf '%s compose %s\n' "$engine" "\$*" >> "\${CALL_LOG:-/dev/null}"; }
+log() { printf '%s %s\n' "$engine" "\$*" >> "\${CALL_LOG:-/dev/null}"; }
 case "\${1:-}" in
     compose)
         shift
-        log "\$*"
+        log "compose \$*"
         while [ "\${1:-}" = "-f" ] && [ \$# -ge 2 ]; do shift 2; done
         case "\${1:-}" in
             ls) exit "\${STUB_${upper}_LS:-1}" ;;
@@ -153,6 +155,24 @@ case "\${1:-}" in
                 esac
                 ;;
             *) : ;;
+        esac
+        ;;
+    pull|run|stop|rm|volume|logs)
+        log "\$*"
+        ;;
+    network)
+        shift
+        log "network \$*"
+        case "\${1:-}" in
+            inspect) exit "\${STUB_NETWORK_EXISTS:-0}" ;;
+            *) : ;;
+        esac
+        ;;
+    exec)
+        shift
+        log "exec \$*"
+        case "\$*" in
+            *generate-access-token*) printf 'Access token was successfully created: testtoken1234567890\n' ;;
         esac
         ;;
     *)
@@ -468,6 +488,89 @@ if [ "$fix_status" -eq 0 ]; then
 fi
 expect_contains "$(cat "$SCENARIO_DIR/fix.err")" "docker compose" "B9 refusal names docker"
 expect_not_contains "$(cat "$CALL_LOG")" "exec -T backend date" "B9 no exec before the refusal"
+
+scenario "A12 engine-answers probe"
+reset_scenario_env
+export STUB_PODMAN_LS=0
+compose_engine_answers "podman compose" || fail "A12a podman answering"
+export STUB_PODMAN_LS=1
+if compose_engine_answers "podman compose"; then
+    fail "A12b podman dead must not answer"
+fi
+export STUB_DOCKER_LS=0
+compose_engine_answers "docker compose" || fail "A12c docker answering"
+
+scenario "B10 provision fails fast when the resolved engine is dead"
+reset_scenario_env
+export STUB_PODMAN_LS=1 STUB_DOCKER_LS=0
+export COMPOSE="podman compose"
+make_fake_checkout "$SCENARIO_DIR/checkout"
+run_provision geectl-live-test-b10
+prov_status=$?
+if [ "$prov_status" -eq 0 ]; then
+    fail "B10 provision must fail, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/prov.err")" "does not reach its engine" "B10 fail-fast message"
+expect_not_contains "$(cat "$CALL_LOG")" "up -d" "B10 no provisioning attempted"
+
+# --- Part C: gitea runtime derivation --------------------------------
+# The gitea provision runs the real script with stubbed runtimes:
+# podman/docker answer stop/rm/volume/pull/run/network/exec, and the
+# stub curl answers the health check. The token file lands in
+# tests/gitea/.gitea-token; the trap removes it.
+run_gitea() {
+    # $1 = network name (empty for no network); env CONTAINER
+    # (optional) and STUB_* already set.
+    env GITEA_PORT=3199 GITEA_NETWORK="$1" \
+        ${CONTAINER+CONTAINER="$CONTAINER"} \
+        bash "$REPO_ROOT/tests/gitea/provision.sh" >"$SCENARIO_DIR/gitea.out" 2>"$SCENARIO_DIR/gitea.err"
+}
+
+scenario "G1 gitea joins the OBS network on the recorded engine"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0 STUB_NETWORK_EXISTS=0
+printf 'docker compose\n' > "$LIVE_DIR/.compose-engine-geectl-live-test-gitea"
+run_gitea geectl-live-test-gitea_default
+gitea_status=$?
+if [ "$gitea_status" -ne 0 ]; then
+    fail "G1 gitea exited $gitea_status: $(cat "$SCENARIO_DIR/gitea.err")"
+fi
+expect_contains "$(cat "$CALL_LOG")" "docker run -d --name geectl-gitea-live" "G1 docker runs gitea"
+expect_not_contains "$(cat "$CALL_LOG")" "podman run -d" "G1 podman must not run gitea"
+
+scenario "G2 gitea without a record probes the engine"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0 STUB_NETWORK_EXISTS=0
+run_gitea geectl-live-test-gitea_default
+gitea_status=$?
+if [ "$gitea_status" -ne 0 ]; then
+    fail "G2 gitea exited $gitea_status: $(cat "$SCENARIO_DIR/gitea.err")"
+fi
+expect_contains "$(cat "$CALL_LOG")" "podman run -d --name geectl-gitea-live" "G2 podman runs gitea"
+
+scenario "G3 gitea fails fast when the network does not exist"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0 STUB_NETWORK_EXISTS=1
+run_gitea geectl-live-test-gitea_default
+gitea_status=$?
+if [ "$gitea_status" -eq 0 ]; then
+    fail "G3 gitea must fail, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/gitea.err")" "does not exist on" "G3 fail-fast message"
+expect_not_contains "$(cat "$CALL_LOG")" "run -d" "G3 no container started"
+
+scenario "G4 explicit CONTAINER wins over the recorded engine"
+reset_scenario_env
+export STUB_PODMAN_LS=0 STUB_DOCKER_LS=0 STUB_NETWORK_EXISTS=0
+export CONTAINER="podman"
+printf 'docker compose\n' > "$LIVE_DIR/.compose-engine-geectl-live-test-gitea"
+run_gitea geectl-live-test-gitea_default
+gitea_status=$?
+if [ "$gitea_status" -ne 0 ]; then
+    fail "G4 gitea exited $gitea_status: $(cat "$SCENARIO_DIR/gitea.err")"
+fi
+expect_contains "$(cat "$CALL_LOG")" "podman run -d --name geectl-gitea-live" "G4 podman runs gitea"
+expect_not_contains "$(cat "$CALL_LOG")" "docker run -d" "G4 docker must not run gitea"
 
 # --- Summary ----------------------------------------------------------
 echo "---"
