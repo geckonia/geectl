@@ -6534,11 +6534,11 @@ fn confirm_convert_sync(
     let body = match client.package_scmsync_with_obsinfo(None, project, package)? {
         Some((url, body)) => {
             if url != expected_scmsync {
-                return Err(GeectlError::new(
-                    ErrorKind::InvalidInput,
-                    format!(
-                        "package {project}/{package} became git-backed while converting (scmsync: {url}); nothing to convert"
-                    ),
+                return Err(git_backed_refusal(
+                    project,
+                    package,
+                    "became git-backed while converting",
+                    &url,
                 ));
             }
             body
@@ -6564,11 +6564,11 @@ fn confirm_convert_sync(
         .filter(|url| !url.trim().is_empty())
     {
         if url != expected_scmsync {
-            return Err(GeectlError::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "package {project}/{package} became git-backed while converting (scmsync: {url}); nothing to convert"
-                ),
+            return Err(git_backed_refusal(
+                project,
+                package,
+                "became git-backed while converting",
+                &url,
             ));
         }
     }
@@ -6775,11 +6775,11 @@ fn convert_to_gitea_push_and_wire(
     if let Some((url, _)) =
         client.package_scmsync_with_obsinfo(fresh.scmsync.clone(), project, package)?
     {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "package {project}/{package} became git-backed while converting (scmsync: {url}); nothing to convert"
-            ),
+        return Err(git_backed_refusal(
+            project,
+            package,
+            "became git-backed while converting",
+            &url,
         ));
     }
     let merged = merge_package_meta(&fresh, &flags)?;
@@ -6895,11 +6895,11 @@ fn convert_poll_sync(
             if let Ok(Some((url, _))) = client.package_scmsync_with_obsinfo(None, project, package)
             {
                 if url != expected_scmsync {
-                    return Err(GeectlError::new(
-                        ErrorKind::InvalidInput,
-                        format!(
-                            "package {project}/{package} became git-backed while converting (scmsync: {url}); nothing to convert"
-                        ),
+                    return Err(git_backed_refusal(
+                        project,
+                        package,
+                        "became git-backed while converting",
+                        &url,
                     ));
                 }
             }
@@ -7581,6 +7581,23 @@ fn convert_push_wire_recovery(
     (team_note, recovery)
 }
 
+/// The git-backed refusal for a stored scmsync URL: the URL is a
+/// stored value rendered into the error, so it sanitizes here — a
+/// pre-existing credentialed value would echo verbatim otherwise
+/// (plusky CR on #1255). The wire comparison uses the raw value;
+/// only this rendering sanitizes. The shape is the one
+/// [`became_git_backed_scmsync_url`] parses back out for the
+/// recovery, so the two stay in step.
+fn git_backed_refusal(project: &str, package: &str, state: &str, url: &str) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "package {project}/{package} {state} (scmsync: {}); nothing to convert",
+            crate::url::sanitize_url_for_error(url)
+        ),
+    )
+}
+
 /// The wired scmsync URL in a became-git-backed error's context
 /// (`... became git-backed while converting (scmsync: <url>);
 /// nothing to convert`), when the context carries one. The
@@ -7839,11 +7856,11 @@ fn convert_to_gitea(
     if let Some((url, _)) =
         client.package_scmsync_with_obsinfo(meta.scmsync.clone(), project, package)?
     {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "package {project}/{package} is already git-backed (scmsync: {url}); nothing to convert"
-            ),
+        return Err(git_backed_refusal(
+            project,
+            package,
+            "is already git-backed",
+            &url,
         ));
     }
     // The repo pre-check: with an org the org owns the new repo,
@@ -17799,6 +17816,46 @@ mod tests {
     }
 
     #[test]
+    fn convert_poll_sync_fails_fast_without_echoing_a_credentialed_winner() {
+        // The poll fail-fast arm of the became-git-backed refusal
+        // names the winner's wire verbatim too (plusky CR on
+        // #1255): the same stored-URL echo as the already-git-backed
+        // refusal, from the obsinfo re-read.
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "cccccccccccccccccccccccccccccccccccccccc";
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            &format!("mtime: 1763900000\ncommit: {other}\nurl: https://user:MARKER@example.org/other\nrevision: main\n"),
+        );
+        let (obs, _) = convert_clients(&http);
+        let err = convert_poll_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            head,
+            "https://example.com/foo#main",
+            &|commit| commit == head,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(
+            text.contains("became git-backed while converting"),
+            "unexpected error: {text}"
+        );
+        assert!(
+            !text.contains("MARKER"),
+            "the refusal must not echo the credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://example.org/other#main"),
+            "the refusal must still name the sanitized wired repo; error: {text}"
+        );
+    }
+
+    #[test]
     fn convert_poll_sync_timeout_names_the_last_seen_commit() {
         // The OBS side synced a commit that is not the pushed
         // head, and the wire still names this convert's repo: the
@@ -18217,6 +18274,100 @@ mod tests {
         assert!(
             err.to_string().contains("https://example.com/foo#main"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_an_already_git_backed_package_without_echoing_a_credentialed_meta_scmsync(
+    ) {
+        // Plusky CR on #1255: the already-git-backed refusal
+        // interpolates the stored scmsync URL verbatim, so a
+        // pre-existing credentialed meta value echoes even though
+        // new writes refuse it. The refusal names the sanitized
+        // repo, never the credential.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            "<package name=\"foo\" project=\"home:alice\"><title>Foo</title><scmsync>https://user:MARKER@example.org/repo</scmsync></package>",
+        );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(
+            text.contains("already git-backed"),
+            "unexpected error: {text}"
+        );
+        assert!(
+            !text.contains("MARKER"),
+            "the refusal must not echo the credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://example.org/repo"),
+            "the refusal must still name the sanitized repo; error: {text}"
+        );
+    }
+
+    #[test]
+    fn convert_to_gitea_refuses_an_already_git_backed_package_without_echoing_a_credentialed_obsinfo_scmsync(
+    ) {
+        // The obsinfo source of the same refusal: the
+        // `_scmsync.obsinfo` `url` + `revision` reach the refusal
+        // verbatim too.
+        let obsinfo = "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://user:MARKER@example.org/repo\nrevision: main\ntrackingbranch: main\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"><title>Foo</title></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                obsinfo,
+            );
+        let (obs, gitea) = convert_clients(&http);
+        let dry_run = DryRun::new(false);
+        let err = convert_to_gitea(
+            &obs,
+            &gitea,
+            "home:alice",
+            "foo",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(
+            text.contains("already git-backed"),
+            "unexpected error: {text}"
+        );
+        assert!(
+            !text.contains("MARKER"),
+            "the refusal must not echo the credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://example.org/repo#main"),
+            "the refusal must still name the sanitized repo; error: {text}"
         );
     }
 
@@ -18810,6 +18961,86 @@ mod tests {
         assert!(
             err.to_string().contains("https://example.com/other#main"),
             "the refusal must name the wired repo; error: {err}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_credentialed_obsinfo_winner_without_echoing_it() {
+        // The obsinfo arm of the confirm-time became-git-backed
+        // refusal: the winner's wire landed before the obsinfo
+        // read, so its credentialed URL names the refusal.
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+            "mtime: 1763900000\ncommit: cccccccccccccccccccccccccccccccccccccccc\nurl: https://user:MARKER@example.org/other\nrevision: main\n",
+        );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://example.com/foo#main",
+            &|commit| commit == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(
+            text.contains("became git-backed while converting"),
+            "unexpected error: {text}"
+        );
+        assert!(
+            !text.contains("MARKER"),
+            "the refusal must not echo the credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://example.org/other#main"),
+            "the refusal must still name the sanitized wired repo; error: {text}"
+        );
+    }
+
+    #[test]
+    fn confirm_convert_sync_refuses_a_credentialed_meta_winner_without_echoing_it() {
+        // The meta arm of the same refusal: the obsinfo read still
+        // names this convert's repo, but the winner's wire landed
+        // between the obsinfo read and the meta read, so the meta
+        // scmsync names it.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                &convert_meta_body("https://user:MARKER@example.org/other#main"),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                &convert_obsinfo_body("abcdef1234567890abcdef1234567890abcdef12", Some("main")),
+            );
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let err = confirm_convert_sync(
+            &obs,
+            "home:alice",
+            "foo",
+            "main",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "abcdef1234567890abcdef1234567890abcdef12",
+            "https://example.com/foo#main",
+            &|commit| commit == "abcdef1234567890abcdef1234567890abcdef12",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(
+            text.contains("became git-backed while converting"),
+            "unexpected error: {text}"
+        );
+        assert!(
+            !text.contains("MARKER"),
+            "the refusal must not echo the credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://example.org/other#main"),
+            "the refusal must still name the sanitized wired repo; error: {text}"
         );
     }
 

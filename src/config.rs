@@ -2062,6 +2062,9 @@ mod tests {
             "https:///user%3AMARKER%2540example.org",
             "https:////user:MARKER@example.org",
             "///user:MARKER@example.org",
+            // A malformed single-slash scheme: the authority
+            // sits after the one slash (plusky CR on #1255).
+            "https:/user:MARKER@example.org/path",
         ] {
             let text = format!("[instances]\nalpha = \"{bad}\"\n");
             let err = parse_config(&text, &config_path()).unwrap_err();
@@ -2431,6 +2434,10 @@ mod tests {
             "https://api.opensuse.org?x=1",
             "https://api.opensuse.org#frag",
             "https://api.opensuse.org/path?x=1",
+            // A malformed single-slash scheme carries its authority
+            // after the one slash (plusky CR on #1255).
+            "https:/user:MARKER@example.org/path",
+            "https:/user@example.org/path",
         ] {
             let err = validate_endpoint_url(bad, "obs_url").unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConfigError, "url {bad}");

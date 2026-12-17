@@ -2972,12 +2972,50 @@ fn read_error_body_capped(reader: impl Read, cap: usize) -> String {
 /// does not end the userinfo.
 fn url_has_userinfo(url: &str) -> bool {
     let Some(after_scheme) = url.split("://").nth(1) else {
-        return false;
+        // No `://`: a malformed single-slash scheme
+        // (`http:/user:pass@host/path`) still carries its
+        // authority after the one slash — the WHATWG URL parser
+        // normalises the single slash away for special schemes,
+        // so the credential would travel as basic auth unless
+        // the transport guard sees it. The scheme shape mirrors
+        // `single_slash_scheme_has_userinfo` in `crate::url`,
+        // but the `@` here is literal only, like the `://`
+        // arm above: an encoded separator is host data, not a
+        // userinfo delimiter.
+        return single_slash_scheme_has_literal_userinfo(url);
     };
     let authority_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     after_scheme[..authority_end].contains('@')
+}
+
+/// True when a malformed single-slash scheme URL
+/// (`http:/user:pass@host/path`) carries a literal `@` in the first
+/// segment after the one slash — the authority-like position the
+/// `://` split cannot see. The scheme check mirrors
+/// `single_slash_scheme_has_userinfo` in `crate::url`: at least two
+/// characters, so a drive-letter path (`C:/user@host`) never counts.
+fn single_slash_scheme_has_literal_userinfo(url: &str) -> bool {
+    let Some(slash) = url.find('/') else {
+        return false;
+    };
+    let Some(scheme) = url[..slash].strip_suffix(':') else {
+        return false;
+    };
+    if scheme.len() < 2
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return false;
+    }
+    let after_slash = &url[slash + 1..];
+    let authority_end = after_slash
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slash.len());
+    after_slash[..authority_end].contains('@')
 }
 
 /// Refuse to send credentials over cleartext http, except to a loopback
@@ -7084,6 +7122,13 @@ mod tests {
     fn userinfo_detection_is_authority_only() {
         assert!(url_has_userinfo("http://user:pass@example.com/"));
         assert!(url_has_userinfo("http://user@example.com"));
+        // A malformed single-slash scheme carries its authority
+        // after the one slash (area audit on #1255): the WHATWG
+        // parser normalises it away, so the guard must see it.
+        assert!(url_has_userinfo("http:/user:pass@example.com/path"));
+        assert!(url_has_userinfo("http:/user@example.com/path"));
+        assert!(!url_has_userinfo("http:/path/to/file"));
+        assert!(!url_has_userinfo("C:/user@host"));
         assert!(!url_has_userinfo("http://example.com/@user"));
         assert!(!url_has_userinfo("http://example.com/?x=user@host"));
         assert!(!url_has_userinfo("http://example.com/"));
