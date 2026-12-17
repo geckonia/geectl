@@ -7468,6 +7468,59 @@ mod tests {
     }
 
     #[test]
+    fn expected_cve_in_a_reheaded_and_typo_fixed_single_bullet_entry_does_not_satisfy() {
+        // Plusky CR 6387535655 case 1: a one-entry target whose
+        // only bullet is the CVE-bearing one; the submission
+        // changes the header timestamp and fixes the typo on
+        // that bullet, with no other changes. The historical
+        // entry survives neither pass as an addition, so the
+        // expected CVE is reported missing — and the finding
+        // accompanies the history error on the edited entry.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix teh overflow (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix the overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 0);
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
     fn expected_cve_in_a_case_renamed_changes_file_is_not_satisfied_from_history() {
         // Plusky CR 6387535655 case 2: a case-only rename from
         // foo.changes to Foo.changes is not a new file — the
