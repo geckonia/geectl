@@ -97,6 +97,14 @@ walk_dirs() {
 }
 case "${1:-}" in
     ps)
+        # A scenario that provides containers.ps-fail models a
+        # daemon-down listing: ps prints the engine's real
+        # cannot-connect output and exits 1, instead of listing
+        # any containers.
+        if [ -f "$SCENARIO_DIR/containers.ps-fail" ]; then
+            cat "$SCENARIO_DIR/containers.ps-fail"
+            exit 1
+        fi
         # The first listing answers from containers.ps; later
         # listings answer from containers.ps-after when the scenario
         # provides one (a container that stopped between the listing
@@ -472,6 +480,12 @@ make_chunk_files() {
     # and must survive: the *.meta/*.lock glob would otherwise sweep
     # them up.
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.meta"
+    # Multi-component names are not chunks even when the first
+    # component names an owned index and the last-but-one is
+    # numeric: the documented shape is exactly
+    # <index>.<chunk-id>.<ext>.
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.5.6.spa"
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.foo.5.spa"
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.lock"
     printf 'x\n' > "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved"
     # A digit-prefixed non-binlog in the binlog directory must also
@@ -487,6 +501,8 @@ non_chunk_files() {
         "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spp" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.meta" \
+        "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.5.6.spa" \
+        "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.foo.5.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.lock" \
         "$CHECKOUT/src/api/db/sphinx/development/binlog.1.saved" \
         "$CHECKOUT/src/api/tmp/binlog/development/binlog.1.saved"
@@ -1089,6 +1105,39 @@ scenario_inspect_fails_stopped() {
     expect_all_gone "$(stale_files)" || return
     expect_log_contains "up -d backend frontend" || return
     expect_out_contains "stopped during the in-use check" || return
+    pass
+}
+
+scenario_daemon_down_podman() {
+    setup_scenario daemon-down-podman
+    make_stale_state
+    # Real podman 6.2.1 output for a dead socket (probed live):
+    # the capital-C line plus the socket line. The listing fails,
+    # but the daemon is provably down, so provision warns and skips
+    # the check instead of refusing — and still cleans the stale
+    # state. (The docker listing fails with the same stub output;
+    # it is skipped the same way.)
+    printf 'Cannot connect to Podman. Please verify your connection to the Podman service.\nError: unable to connect to Podman socket: dial unix /run/user/1000/podman/podman.sock: connect: no such file or directory\n' > "$SCENARIO_DIR/containers.ps-fail"
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    expect_log_contains "up -d backend frontend" || return
+    expect_out_contains "podman daemon is down" || return
+    pass
+}
+
+scenario_daemon_down_docker() {
+    setup_scenario daemon-down-docker
+    make_stale_state
+    # Real docker output for a down daemon. Provision runs under
+    # docker here; the podman listing fails with the same stub
+    # output and is skipped the same way.
+    printf 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n' > "$SCENARIO_DIR/containers.ps-fail"
+    run_provision COMPOSE="docker compose"
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    expect_log_contains "up -d backend frontend" || return
+    expect_out_contains "docker daemon is down" || return
     pass
 }
 
@@ -1843,6 +1892,8 @@ for scenario in \
     scenario_lock_held_through_readiness \
     scenario_project_lock_normalized \
     scenario_config_index_names \
+    scenario_daemon_down_podman \
+    scenario_daemon_down_docker \
 ; do
     failures_before=$FAILURES
     if ! "$scenario"; then

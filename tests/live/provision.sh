@@ -490,8 +490,15 @@ check_checkout_not_in_use() {
             # a local daemon that cannot be reached is provably
             # down (and so has no running containers); any other
             # listing failure leaves the mount state unknown.
+            # The engines' real cannot-connect messages: docker
+            # prints "Cannot connect to the Docker daemon ...", and
+            # podman 6.2.1 prints "Cannot connect to Podman. Please
+            # verify your connection ..." followed by "unable to
+            # connect to Podman socket: ... no such file or
+            # directory". Match those spellings — the lowercase
+            # "cannot connect to Podman" is printed by no engine.
             case "$ps_out" in
-                *"Cannot connect to the Docker daemon"*|*"cannot connect to Podman"*|*"connection refused"*)
+                *"Cannot connect to the Docker daemon"*|*"Cannot connect to Podman"*|*"unable to connect to Podman"*|*"connection refused"*)
                     if [ "$engine_is_local" -eq 1 ]; then
                         echo "warning: $engine daemon is down; skipping $engine in-use check" >&2
                         continue
@@ -846,6 +853,13 @@ is_index_owned_name() {
 # a digit — those are not chunks and must survive the cleanup.
 is_chunk_file() {
     local base="${1##*/}" without_ext chunk_id index_name
+    # The documented shape is exactly <index>.<chunk-id>.<ext>:
+    # a name with more components (bs_request_core.5.6.spa) is not
+    # a chunk, even when its last-but-one component is all digits
+    # and its first names an owned index.
+    case "$base" in
+        *.*.*.*) return 1 ;;
+    esac
     without_ext="${base%.*}"
     chunk_id="${without_ext##*.}"
     case "$chunk_id" in
