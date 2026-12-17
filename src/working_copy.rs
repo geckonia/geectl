@@ -815,9 +815,12 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
                 return None;
             }
             // A single-letter drive prefix with a slash path
-            // (`C:\repo`, `C:/repo`) is a Windows path, not an
-            // scp-like remote with a one-letter host.
-            if left.len() == 1
+            // (`C:/repo`, `C:\\repo`) is a Windows path, not an
+            // scp-like remote with a one-letter host — on Windows
+            // only. On Unix git invokes SSH for `x:/srv/repo.git`,
+            // so the same spelling is a one-letter host there.
+            if cfg!(windows)
+                && left.len() == 1
                 && left.as_bytes()[0].is_ascii_alphabetic()
                 && (path.starts_with('\\') || path.starts_with('/'))
             {
@@ -36792,15 +36795,26 @@ mod tests {
             split_scp_like("git@forge.example:/srv/a.git"),
             Some(("forge.example", "/srv/a.git"))
         );
-        // A Windows drive path is still not a remote, with a
-        // forward slash as with a backslash.
-        assert_eq!(split_scp_like("C:/repo"), None);
+        // A Windows drive path is not an scp-like remote on
+        // Windows; on Unix git invokes SSH for `C:/repo`, so it
+        // splits as a one-letter host there — with a forward
+        // slash as with a backslash (git probes on Unix: `C:/repo`,
+        // `C:\repo` and `c:\Users\repo` all invoke SSH for the
+        // one-letter host).
+        if cfg!(windows) {
+            assert_eq!(split_scp_like("C:/repo"), None);
+            assert_eq!(split_scp_like("C:\\repo"), None);
+            assert_eq!(split_scp_like("c:\\Users\\repo"), None);
+        } else {
+            assert_eq!(split_scp_like("C:/repo"), Some(("C", "/repo")));
+            assert_eq!(split_scp_like("C:\\repo"), Some(("C", "\\repo")));
+            assert_eq!(
+                split_scp_like("c:\\Users\\repo"),
+                Some(("c", "\\Users\\repo"))
+            );
+        }
         assert_eq!(split_scp_like("git@code.opensuse.org:"), None);
         assert_eq!(split_scp_like(":owner/repo"), None);
-        // A Windows drive path is not an scp-like remote: a slash
-        // after a one-letter drive marks it on every platform.
-        assert_eq!(split_scp_like("C:\\repo"), None);
-        assert_eq!(split_scp_like("c:\\Users\\repo"), None);
         // A one-letter drive prefix with a plain relative path is
         // a drive-relative Windows path on Windows, and an scp-like
         // remote with a one-letter host everywhere else (plusky
