@@ -37,8 +37,9 @@ write_stubs() {
     cat > "$STUBS/podman" <<'STUB_EOF'
 #!/usr/bin/env bash
 # Stub podman: compose ps lists scenario containers, inspect answers
-# /obs bind sources (NUL-delimited) and geectl-live.checkout labels
-# from the scenario files, compose down logs the call.
+# /obs bind sources (NUL-delimited), /obs volume mounts
+# (volume:<name>) and geectl-live.checkout labels from the scenario
+# files, compose down logs the call.
 set -uo pipefail
 case "${1:-}" in
     compose)
@@ -87,11 +88,110 @@ case "${1:-}" in
                 [ "$found" -eq 1 ] || printf '<no value>\n'
                 ;;
             *".Mounts"*)
+                # The mounts template must terminate each record
+                # with a single-backslash NUL: a double-backslash
+                # template prints literal \x00 text, and a template
+                # without the terminator prints records no reader
+                # can split.
+                if printf '%s' "$fmt" | grep -qF '\\x00'; then
+                    echo "stub podman inspect: template has a double-backslash NUL terminator: $fmt" >&2
+                    exit 1
+                fi
+                if ! printf '%s' "$fmt" | grep -qF '\x00'; then
+                    echo "stub podman inspect: template lacks a NUL record terminator: $fmt" >&2
+                    exit 1
+                fi
                 while read -r cid src; do
-                    if [ "$cid" = "$req" ]; then printf '%s\0' "$src"; fi
+                    if [ "$cid" = "$req" ]; then
+                        if [ -f "$SCENARIO_DIR/containers.mounts-unterminated" ] && grep -qx "$req" "$SCENARIO_DIR/containers.mounts-unterminated" 2>/dev/null; then
+                            # The old double-backslash template printed
+                            # literal \x00 text instead of NUL bytes: no
+                            # record is NUL-terminated.
+                            printf '%s\\x00' "$src"
+                        else
+                            printf '%s\0' "$src"
+                        fi
+                    fi
                 done < "$SCENARIO_DIR/containers.mounts" 2>/dev/null || true
+                while read -r cid vol; do
+                    if [ "$cid" = "$req" ]; then
+                        if [ -f "$SCENARIO_DIR/containers.mounts-unterminated" ] && grep -qx "$req" "$SCENARIO_DIR/containers.mounts-unterminated" 2>/dev/null; then
+                            printf 'volume:%s\\x00' "$vol"
+                        else
+                            printf 'volume:%s\0' "$vol"
+                        fi
+                    fi
+                done < "$SCENARIO_DIR/containers.volumes" 2>/dev/null || true
+                # The engines append one newline after the formatted
+                # result, so a mount-less container yields a lone
+                # newline and every other output ends NUL-newline.
+                printf '\n'
                 ;;
             *) echo "stub podman inspect: unexpected format: $fmt" >&2; exit 1 ;;
+        esac
+        ;;
+    volume)
+        # volume inspect --format ... <name>: answer per format.
+        # .Options.device prints the device from
+        # containers.volume-devices (nothing for a plain named
+        # volume). .Driver prints the driver from
+        # containers.volume-drivers, defaulting to local. The type
+        # ({{index .Options "type"}}) prints the type from
+        # containers.volume-types, defaulting to bind when the
+        # volume has a device and empty otherwise. The options
+        # ({{index .Options "o"}}) print the mount options from
+        # containers.volume-o, empty when the volume has none.
+        shift
+        req=""
+        fmt=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--format" ]; then
+                fmt="$arg"
+            fi
+            prev="$arg"
+            req="$arg"
+        done
+        case "$fmt" in
+            *".Options.device"*)
+                while read -r vol dev; do
+                    if [ "$vol" = "$req" ]; then
+                        printf '%s\n' "$dev"
+                    fi
+                done < "$SCENARIO_DIR/containers.volume-devices" 2>/dev/null || true
+                ;;
+            *".Driver"*)
+                while read -r vol drv; do
+                    if [ "$vol" = "$req" ]; then
+                        printf '%s\n' "$drv"
+                        exit 0
+                    fi
+                done < "$SCENARIO_DIR/containers.volume-drivers" 2>/dev/null || true
+                printf 'local\n'
+                ;;
+            *type*)
+                while read -r vol typ; do
+                    if [ "$vol" = "$req" ]; then
+                        printf '%s\n' "$typ"
+                        exit 0
+                    fi
+                done < "$SCENARIO_DIR/containers.volume-types" 2>/dev/null || true
+                if grep -q "^$req " "$SCENARIO_DIR/containers.volume-devices" 2>/dev/null; then
+                    printf 'bind\n'
+                else
+                    printf '\n'
+                fi
+                ;;
+            *'"o"'*)
+                while read -r vol o; do
+                    if [ "$vol" = "$req" ]; then
+                        printf '%s\n' "$o"
+                        exit 0
+                    fi
+                done < "$SCENARIO_DIR/containers.volume-o" 2>/dev/null || true
+                printf '\n'
+                ;;
+            *) printf '\n' ;;
         esac
         ;;
     *) echo "stub podman: unexpected arguments: $*" >&2; exit 1 ;;
@@ -171,6 +271,30 @@ set_containers() {
     done
 }
 
+# Relative path from $1 (base) to $2 (target), pure bash: the
+# relative-label scenario needs a label that names the checkout from
+# the compose file's directory, whatever the checkout root is.
+relpath() {
+    local base="$1" target="$2"
+    local -a bparts tparts
+    IFS=/ read -r -a bparts <<< "${base#/}"
+    IFS=/ read -r -a tparts <<< "${target#/}"
+    local i=0 rel="" j
+    while [ "$i" -lt "${#bparts[@]}" ] && [ "$i" -lt "${#tparts[@]}" ] && [ "${bparts[$i]}" = "${tparts[$i]}" ]; do
+        i=$((i + 1))
+    done
+    j="$i"
+    while [ "$j" -lt "${#bparts[@]}" ]; do
+        rel="$rel../"
+        j=$((j + 1))
+    done
+    while [ "$i" -lt "${#tparts[@]}" ]; do
+        rel="$rel${tparts[$i]}/"
+        i=$((i + 1))
+    done
+    printf '%s\n' "${rel%/}"
+}
+
 # --- scenarios --------------------------------------------------------
 scenario_full_stack() {
     setup_scenario full-stack
@@ -202,7 +326,7 @@ scenario_partial_no_label() {
     printf 'db\ncache\n' > "$SCENARIO_DIR/containers.ps"
     run_teardown
     expect_rc 1 || return
-    expect_out_contains "proves it belongs to" || return
+    expect_out_contains "does not prove it belongs to" || return
     expect_log_absent "down -v" || return
     pass
 }
@@ -290,6 +414,106 @@ scenario_label_inspect_fail() {
     pass
 }
 
+scenario_unlabeled_bindless_extra() {
+    # One matching container must not authorise the rest: an
+    # unlabeled container with no /obs bind in an otherwise proven
+    # project still refuses the teardown.
+    setup_scenario unlabeled-bindless-extra
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'stray\n' >> "$SCENARIO_DIR/containers.ps"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "does not prove it belongs to" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_relative_label() {
+    # A label naming the checkout by a path relative to the compose
+    # file's directory proves ownership: it is resolved against
+    # SCRIPT_DIR, not the caller's working directory.
+    setup_scenario relative-label
+    set_containers db cache backend frontend
+    local rel
+    rel="$(relpath "$SCRIPT_DIR" "$CHECKOUT_RESOLVED")"
+    : > "$SCENARIO_DIR/containers.labels"
+    for cid in db cache backend frontend; do
+        printf '%s %s\n' "$cid" "$rel" >> "$SCENARIO_DIR/containers.labels"
+    done
+    run_teardown
+    expect_rc 0 || return
+    expect_log_contains "down -v" || return
+    pass
+}
+
+scenario_mounts_unterminated() {
+    # The mounts inspect prints literal \x00 text instead of NUL
+    # bytes (the old double-backslash template): no record is
+    # NUL-terminated, so the run refuses instead of reading a
+    # truncated mount list.
+    setup_scenario mounts-unterminated
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'backend\n' > "$SCENARIO_DIR/containers.mounts-unterminated"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "unterminated NUL record" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_volume_bind_foreign() {
+    # A matching label does not authorise a foreign /obs volume
+    # bind: a container mounting /obs through a local bind volume
+    # from another checkout refuses the teardown.
+    setup_scenario volume-bind-foreign
+    set_containers db cache backend frontend
+    printf 'backend volforeign\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volforeign %s\n' "$FOREIGN_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "binds /obs from" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_volume_bind_checkout() {
+    # A volume bind of /obs from this checkout proves the
+    # container: a container with no label, mounting /obs through
+    # a local bind volume from this checkout, is torn down.
+    setup_scenario volume-bind-checkout
+    set_containers db cache backend frontend
+    # The backend container has no label: only its /obs volume
+    # bind can prove it.
+    grep -v '^backend ' "$SCENARIO_DIR/containers.labels" > "$SCENARIO_DIR/containers.labels.tmp"
+    mv "$SCENARIO_DIR/containers.labels.tmp" "$SCENARIO_DIR/containers.labels"
+    printf 'backend volcheckout\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volcheckout %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    run_teardown
+    expect_rc 0 || return
+    expect_log_contains "down -v" || return
+    pass
+}
+
+scenario_volume_bind_type_none() {
+    # A Docker local bind volume (type=none, o=bind) mounting /obs
+    # from another checkout refuses, like a bind source does.
+    setup_scenario volume-bind-type-none
+    set_containers db cache backend frontend
+    printf 'backend volbind\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volbind %s\n' "$FOREIGN_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volbind none\n' > "$SCENARIO_DIR/containers.volume-types"
+    printf 'volbind bind\n' > "$SCENARIO_DIR/containers.volume-o"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "binds /obs from" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
 # --- runner -----------------------------------------------------------
 for scenario in \
     scenario_full_stack \
@@ -301,8 +525,19 @@ for scenario in \
     scenario_foreign_only \
     scenario_inspect_fail \
     scenario_label_inspect_fail \
+    scenario_unlabeled_bindless_extra \
+    scenario_relative_label \
+    scenario_mounts_unterminated \
+    scenario_volume_bind_foreign \
+    scenario_volume_bind_checkout \
+    scenario_volume_bind_type_none \
 ; do
-    "$scenario" || true
+    # setup_scenario resets FAILED, so after a run FAILED != 0 means
+    # this scenario recorded a failure; a non-zero exit with FAILED
+    # still 0 is a broken scenario, not a pass.
+    if ! "$scenario"; then
+        [ "$FAILED" -ne 0 ] || fail "$scenario: exited non-zero without a recorded failure"
+    fi
     if [ "$FAILED" -ne 0 ]; then
         FAILURES=$((FAILURES + 1))
     fi

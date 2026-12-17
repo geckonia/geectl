@@ -88,17 +88,18 @@ fi
 # Verify the project to tear down is this checkout's stack before
 # removing anything: list its containers (running or stopped — a
 # stopped service still mounts the checkout). Ownership is proved
-# from first startup, not from a single matching bind: every
-# container carries a geectl-live.checkout label with the checkout
-# it was started from, and every /obs bind is checked. A container
-# whose label names another checkout, or whose /obs bind resolves
-# elsewhere, makes the project mixed and refuses the teardown — a
-# single matching bind must not authorize a project-wide down -v
-# over other containers. A db/cache-only failed start (no /obs
-# binds at all) is still cleaned: its labels prove ownership. A
-# project with no containers cannot be verified, so it is refused
-# too — remove its volumes by hand once the project name is
-# confirmed.
+# from first startup, per container: every container carries a
+# geectl-live.checkout label with the checkout it was started
+# from, and every /obs bind is checked. A container whose label
+# names another checkout, or whose /obs bind resolves elsewhere,
+# makes the project mixed and refuses the teardown — and a
+# container that proves nothing (no label, no /obs bind) refuses
+# it too, so one matching container cannot authorize a
+# project-wide down -v over other unverified containers. A
+# db/cache-only failed start (no /obs binds at all) is still
+# cleaned: its labels prove ownership. A project with no
+# containers cannot be verified, so it is refused too — remove its
+# volumes by hand once the project name is confirmed.
 acquire_provision_lock
 
 # The engine command is $COMPOSE without its trailing "compose"
@@ -107,21 +108,38 @@ acquire_provision_lock
 # hit the same endpoint ps/down use.
 # shellcheck disable=SC2086
 read -ra compose_words <<<"$COMPOSE"
-engine_cmd=("${compose_words[@]:0:$((${#compose_words[@]} - 1))}")
+if [ "${#compose_words[@]}" -lt 2 ]; then
+    # A single-word COMPOSE has no trailing "compose" word to drop;
+    # the engine is the binary itself (see provision.sh).
+    engine_cmd=("${compose_words[0]}")
+else
+    engine_cmd=("${compose_words[@]:0:$((${#compose_words[@]} - 1))}")
+fi
 project_containers="$($COMPOSE -f "$COMPOSE_FILE" ps -a -q)"
 if [ -z "$project_containers" ]; then
     echo "no containers found for compose project ${COMPOSE_PROJECT_NAME:-<default>}; refusing to run down -v without a project to verify against $OBS_SOURCE_DIR" >&2
     exit 1
 fi
 checkout_resolved="$(cd -P "$OBS_SOURCE_DIR" 2>/dev/null && pwd -P || printf '%s\n' "$OBS_SOURCE_DIR")"
-owned=0
 # Word-splitting $project_containers is intended: container ids
 # contain no whitespace.
 # shellcheck disable=SC2086
 for container_id in $project_containers; do
-    # The label is the absolute checkout the container was started
-    # from (provision exports an absolute OBS_SOURCE_DIR). A label
-    # naming another checkout refuses; an absent label (a container
+    # Every container must prove it belongs to this checkout: one
+    # matching container must not authorise a project-wide down -v
+    # over other unverified containers. A container proves itself
+    # with a matching checkout label or a matching /obs bind; a
+    # container with neither refuses the teardown even when the
+    # rest of the project is proven.
+    proved=0
+    # The label is the checkout the container was started from
+    # (provision exports an absolute OBS_SOURCE_DIR, so labels are
+    # absolute in practice). A label naming another checkout
+    # refuses. A relative label is resolved against the directory
+    # holding the compose file, not the caller's working directory:
+    # a relative label is a path in the compose file's world (the
+    # ${OBS_SOURCE_DIR:-./obs} default), so the working directory
+    # must not decide what it names. An absent label (a container
     # started before the label existed, or by hand) is skipped and
     # the /obs binds below decide.
     # A failed label inspect refuses like a failed mounts inspect:
@@ -133,29 +151,101 @@ for container_id in $project_containers; do
         exit 1
     fi
     if [ -n "$label" ] && [ "$label" != "<no value>" ]; then
-        resolved_label="$(cd -P "$label" 2>/dev/null && pwd -P || printf '%s\n' "$label")"
+        case "$label" in
+            /*|[A-Za-z]:[\/]*) label_path="$label" ;;
+            *) label_path="$SCRIPT_DIR/$label" ;;
+        esac
+        resolved_label="$(cd -P "$label_path" 2>/dev/null && pwd -P || printf '%s\n' "$label")"
         if [ "$resolved_label" != "$checkout_resolved" ]; then
             echo "container $container_id belongs to checkout $label, not $OBS_SOURCE_DIR; refusing to tear down a mixed project" >&2
             exit 1
         fi
-        owned=1
+        proved=1
     fi
-    # NUL-delimited /obs bind sources: a source may contain a
+    # NUL-delimited /obs bind sources (and volume names for /obs
+    # volume mounts, resolved below): a source may contain a
     # newline, so a line-delimited inspect would split it into
     # fragments. The inspect writes to a file (a shell variable
     # cannot hold NUL bytes) so a failed inspect refuses instead of
     # silently contributing no binds.
     mounts_tmp="$(mktemp)"
-    if ! "${engine_cmd[@]}" inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/obs")}}{{.Source}}{{printf "\\x00"}}{{end}}{{end}}' "$container_id" >"$mounts_tmp" 2>/dev/null; then
+    if ! "${engine_cmd[@]}" inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/obs")}}{{.Source}}{{printf "\x00"}}{{else if and (eq .Type "volume") (eq .Destination "/obs")}}volume:{{.Name}}{{printf "\x00"}}{{end}}{{end}}' "$container_id" >"$mounts_tmp" 2>/dev/null; then
         echo "cannot inspect container $container_id; refusing to tear down a project that cannot be verified" >&2
+        rm -f "$mounts_tmp"
+        exit 1
+    fi
+    # Every record must be NUL-terminated: an unterminated
+    # trailing record would be silently dropped by the reader
+    # below, and with it the bind it names.
+    if ! assert_nul_terminated "$mounts_tmp"; then
+        echo "inspect output for container $container_id has an unterminated NUL record; refusing to tear down a project that cannot be verified" >&2
         rm -f "$mounts_tmp"
         exit 1
     fi
     while IFS= read -r -d '' src; do
         [ -n "$src" ] || continue
+        case "$src" in
+            volume:*)
+                # A volume mount of /obs can be a bind in disguise:
+                # a volume created with driver_opts device=<path>,
+                # o=bind mounts that host path. Resolve the device
+                # the same way as a bind source: a device inside
+                # this checkout proves the container, a device
+                # elsewhere refuses it. A plain named volume mounts
+                # nothing host-side and proves nothing.
+                vol="${src#volume:}"
+                if ! device="$("${engine_cmd[@]}" volume inspect --format '{{.Options.device}}' "$vol" 2>/dev/null)"; then
+                    echo "cannot inspect volume $vol of container $container_id; refusing to tear down a project that cannot be verified" >&2
+                    rm -f "$mounts_tmp"
+                    exit 1
+                fi
+                if ! vol_driver="$("${engine_cmd[@]}" volume inspect --format '{{.Driver}}' "$vol" 2>/dev/null)"; then
+                    echo "cannot inspect volume $vol of container $container_id; refusing to tear down a project that cannot be verified" >&2
+                    rm -f "$mounts_tmp"
+                    exit 1
+                fi
+                if ! vol_type="$("${engine_cmd[@]}" volume inspect --format '{{index .Options "type"}}' "$vol" 2>/dev/null)"; then
+                    echo "cannot inspect volume $vol of container $container_id; refusing to tear down a project that cannot be verified" >&2
+                    rm -f "$mounts_tmp"
+                    exit 1
+                fi
+                if ! vol_o="$("${engine_cmd[@]}" volume inspect --format '{{index .Options "o"}}' "$vol" 2>/dev/null)"; then
+                    echo "cannot inspect volume $vol of container $container_id; refusing to tear down a project that cannot be verified" >&2
+                    rm -f "$mounts_tmp"
+                    exit 1
+                fi
+                case "$vol_driver" in
+                    ""|local) ;;
+                    *) continue ;;
+                esac
+                case "$vol_type" in
+                    ""|bind) ;;
+                    none)
+                        # Docker's local bind volumes use type=none
+                        # with o=bind: the device is a host path.
+                        # Any other o is not a bind, so it is
+                        # skipped.
+                        case ",$vol_o," in
+                            *,bind,*) ;;
+                            *) continue ;;
+                        esac
+                        ;;
+                    *) continue ;;
+                esac
+                case "$device" in
+                    /*) src="$device" ;;
+                    ""|"<no value>") continue ;;
+                    *)
+                        echo "volume $vol of container $container_id has a relative device path ($device); refusing to tear down a project that cannot be verified" >&2
+                        rm -f "$mounts_tmp"
+                        exit 1
+                        ;;
+                esac
+                ;;
+        esac
         resolved_src="$(cd -P "$src" 2>/dev/null && pwd -P || printf '%s\n' "$src")"
         case "$resolved_src" in
-            "$checkout_resolved"|"$checkout_resolved"/*) owned=1 ;;
+            "$checkout_resolved"|"$checkout_resolved"/*) proved=1 ;;
             *)
                 echo "container $container_id binds /obs from $src, not $OBS_SOURCE_DIR; refusing to tear down a mixed project" >&2
                 rm -f "$mounts_tmp"
@@ -164,12 +254,12 @@ for container_id in $project_containers; do
         esac
     done <"$mounts_tmp"
     rm -f "$mounts_tmp"
+    if [ "$proved" -eq 0 ]; then
+        echo "container $container_id does not prove it belongs to $OBS_SOURCE_DIR (no matching checkout label, no /obs bind); refusing to tear down a project with an unverified container" >&2
+        exit 1
+    fi
 done
-if [ "$owned" -eq 0 ]; then
-    echo "no container of compose project ${COMPOSE_PROJECT_NAME:-<default>} proves it belongs to $OBS_SOURCE_DIR; refusing to tear down a stack that is not this checkout's" >&2
 
-    exit 1
-fi
 
 $COMPOSE -f "$COMPOSE_FILE" down -v
 echo "Live OBS instance torn down (containers and volumes removed)."
