@@ -29556,6 +29556,81 @@ mod tests {
     }
 
     #[test]
+    fn update_git_refuses_a_credential_less_update_before_fetching_origin() {
+        // The anonymous fetch Tom flagged: with no credential,
+        // `update_git` used to fetch the origin with an empty
+        // environment and no SSH key. The shared preflight inside
+        // `update_git` refuses first — before either fetch site,
+        // the pinned-SHA arm and the resolved-target arm — so no
+        // caller, direct or through `update`, can reach an
+        // unauthenticated origin fetch. The remote moves, so a
+        // fetch would move the tracking ref; the refusal leaves
+        // it, the pending state and HEAD exactly as they were.
+        let dir = TempDirGuard::new("git-update-git-no-auth");
+        let origin = git_origin(&dir.path);
+        let first_head = origin.head.clone();
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        // The remote moves after the checkout, so a fetch would
+        // move the tracking ref.
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let parked_base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parked_url = "https://src.opensuse.org/lua/lua54#abc";
+        record_pending_base_rev(&wc.root, parked_base).unwrap();
+        record_pending_scmsync_url(&wc.root, parked_url).unwrap();
+        let tracking_before = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_before, first_head);
+        let head_before = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        // Both fetch sites: the pinned-SHA arm (`--rev`) and the
+        // resolved-target arm (no `--rev`).
+        for rev in [None, Some(first_head.as_str())] {
+            let err = update_git(
+                &mut wc,
+                Some(&client),
+                &client.base,
+                rev,
+                None,
+                &no_pr_target,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials, "rev: {rev:?}");
+        }
+        // Neither refusal fetched origin, cleared the pending
+        // state, or moved the local HEAD.
+        assert_eq!(
+            pending_base_rev(&wc.root).unwrap().as_deref(),
+            Some(parked_base)
+        );
+        assert_eq!(
+            pending_scmsync_url(&wc.root).unwrap().as_deref(),
+            Some(parked_url)
+        );
+        let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(tracking_after, first_head, "origin was never fetched");
+        let head_after = git(&wc.root, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after, head_before);
+        let _ = origin;
+    }
+
+    #[test]
     fn update_git_rebases_onto_the_upstream_head() {
         let dir = TempDirGuard::new("git-update");
         let origin = git_origin(&dir.path);
