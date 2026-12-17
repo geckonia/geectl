@@ -248,17 +248,31 @@ pub fn sanitize_url_for_error(url: &str) -> String {
         // unchanged, so scp-like remotes and local paths keep
         // their existing handling below.
         let url = strip_single_slash_scheme_userinfo(url);
-        match crate::remote_url::parse_remote_url(&url) {
-            Some(remote) if remote.scheme == crate::remote_url::RemoteScheme::Ssh => {
-                let host = remote.host.unwrap_or_default();
-                let host = if host.contains(':') {
-                    format!("[{host}]")
-                } else {
-                    host
-                };
-                format!("{host}:{}", remote.path)
+        // A one-letter scheme is a Windows drive path (`C:/...`),
+        // not a URL: the strip above already leaves it alone, but
+        // the remote parse below would read it as an scp-like SSH
+        // remote with a lowercased one-letter host on Linux, while
+        // on Windows the library reads it as a drive path - so the
+        // Ssh reconstruction would rewrite it on one platform and
+        // not the other. It passes through unchanged, so the error
+        // spelling is the same everywhere. This is the same
+        // one-letter exclusion the strip above and the display
+        // helper apply.
+        if has_one_letter_scheme(&url) {
+            url
+        } else {
+            match crate::remote_url::parse_remote_url(&url) {
+                Some(remote) if remote.scheme == crate::remote_url::RemoteScheme::Ssh => {
+                    let host = remote.host.unwrap_or_default();
+                    let host = if host.contains(':') {
+                        format!("[{host}]")
+                    } else {
+                        host
+                    };
+                    format!("{host}:{}", remote.path)
+                }
+                _ => strip_scp_like_user(&url),
             }
-            _ => strip_scp_like_user(&url),
         }
     };
     redact_credential_query_values(&stripped)
@@ -305,6 +319,15 @@ fn is_special_scheme(scheme: &str) -> bool {
         .any(|special| cleaned.eq_ignore_ascii_case(special))
 }
 
+/// Whether `url` spells a one-letter scheme (`C:/...`): a
+/// Windows drive path, not a URL. The check is shared by the
+/// sanitize path and both single-slash strips, so the three cannot
+/// drift into disagreeing about a drive path.
+fn has_one_letter_scheme(url: &str) -> bool {
+    url.find(':')
+        .is_some_and(|colon| url[..colon].chars().count() == 1)
+}
+
 /// Strip userinfo from a URL spelled with a single slash
 /// (`https:/user:pass@host/...`): the `://` branch in
 /// `sanitize_url_for_error` never sees the spelling, and the scp
@@ -322,10 +345,10 @@ fn strip_single_slash_scheme_userinfo(url: &str) -> String {
     let Some(colon) = url.find(':') else {
         return url.to_string();
     };
-    let scheme = &url[..colon];
-    if scheme.chars().count() == 1 {
+    if has_one_letter_scheme(url) {
         return url.to_string();
     }
+    let scheme = &url[..colon];
     let rest = &url[colon + 1..];
     let slashes = rest.len() - rest.trim_start_matches('/').len();
     if slashes == 0 {
@@ -361,7 +384,7 @@ fn strip_single_slash_scheme_password(url: &str) -> String {
     let Some(colon) = url.find(':') else {
         return url.to_string();
     };
-    if url[..colon].chars().count() == 1 {
+    if has_one_letter_scheme(url) {
         return url.to_string();
     }
     let rest = &url[colon + 1..];
@@ -1025,12 +1048,16 @@ mod tests {
             "https:/example.com/path@x"
         );
         // A single-letter scheme is a Windows drive path, not a
-        // URL authority: the `user@host` directory keeps its name
-        // (the drive letter case normalizes the same way the plain
-        // spelling does, as with the mixed-case scheme above).
+        // URL authority: the `user@host` directory keeps its name,
+        // and the whole spelling passes through unchanged on every
+        // platform. The drive letter is NOT lowercased the way the
+        // mixed-case scheme above normalizes: gix-url reads `C:/...`
+        // as an scp-like remote with host `c` on Linux but as a
+        // drive path on Windows, so lowercasing it here would make
+        // the error spelling platform-dependent.
         assert_eq!(
             sanitize_url_for_error("C:/user@host/path"),
-            "c:/user@host/path"
+            "C:/user@host/path"
         );
         // A non-special scheme reads the segment as a path, so only
         // a `user:pass@` spelling strips - and the build-log error
@@ -1059,8 +1086,13 @@ mod tests {
         );
         assert_eq!(
             sanitize_url_for_error("C:/user:secret@host/path"),
-            "c:/user:secret@host/path"
+            "C:/user:secret@host/path"
         );
+        // The short-circuit is on the one-letter scheme, not the
+        // slash: a drive-relative spelling keeps its case too, so
+        // the error spelling never depends on which platform's
+        // library read it.
+        assert_eq!(sanitize_url_for_error("C:repo"), "C:repo");
         assert_eq!(
             sanitize_url_for_display("ssh:/user:secret@host/path"),
             "ssh:/user@host/path"
