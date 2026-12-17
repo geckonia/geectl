@@ -270,19 +270,27 @@ fn named_remote_repo(
 /// and those must never land in stderr or a pasted log. The `@`
 /// only counts inside the authority (before the first `/`, `?`, or
 /// `#`); one in a path segment — or in the query or fragment — is
-/// data, not userinfo.
+/// data, not userinfo. The authority starts past any separators
+/// WHATWG ignores after `://` (see `crate::url::authority_start`),
+/// as in the sanitizers' raw strips: `https:///user@host` names
+/// the authority `user@host`, not an empty one.
 fn strip_url_userinfo(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
     };
     let after_scheme = &url[scheme_end + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let Some(at) = after_scheme[..authority_end].rfind('@') else {
+    let start = crate::url::authority_start(&url[..scheme_end], after_scheme);
+    let authority = &after_scheme[start..];
+    let authority_end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+    let Some(at) = authority[..authority_end].rfind('@') else {
         return url.to_string();
     };
-    format!("{}://{}", &url[..scheme_end], &after_scheme[at + 1..])
+    format!(
+        "{}://{}{}",
+        &url[..scheme_end],
+        &after_scheme[..start],
+        &authority[at + 1..]
+    )
 }
 
 /// The scheme plus host of a URL, lowercased, with the default port
@@ -31451,6 +31459,22 @@ mod tests {
         assert_eq!(
             strip_url_userinfo("https://host#frag@x/y"),
             "https://host#frag@x/y"
+        );
+        // Extra slashes after `://` do not hide the authority:
+        // WHATWG ignores them, so the userinfo still strips.
+        assert_eq!(
+            strip_url_userinfo("https:///user:MARKER@host:bad/path"),
+            "https:///host:bad/path"
+        );
+        assert_eq!(
+            strip_url_userinfo("https:////user:MARKER@host:bad/path"),
+            "https:////host:bad/path"
+        );
+        // A `?` right after the ignored slash still bounds the
+        // authority: an `@` in the query is data.
+        assert_eq!(
+            strip_url_userinfo("https:///?user@host"),
+            "https:///?user@host"
         );
     }
 

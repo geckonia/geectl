@@ -12211,10 +12211,12 @@ mod tests {
         // The malformed-URL diagnostic names the sanitized URL, so
         // a pasted credential must never reach it — including the
         // spellings the sanitizer misses: an opaque URL whose
-        // setters fail, and a special scheme with no slashes.
+        // setters fail, a special scheme with no slashes, and a
+        // special scheme with extra slashes before the authority.
         for bad in [
             "custom:path://user:MARKER@host",
             "https:user:MARKER@api.opensuse.org/build/p/r/a/pkg/_log",
+            "https:///user:MARKER@api.opensuse.org:bad/build/p/r/a/pkg/_log",
         ] {
             let err = parse_build_log_url(bad, "https://api.opensuse.org").unwrap_err();
             assert!(

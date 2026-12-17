@@ -293,22 +293,43 @@ pub fn sanitize_url_for_error(url: &str) -> String {
     redact_credential_query_values(&stripped)
 }
 
+/// Byte offset of the authority in the text after `scheme://`:
+/// WHATWG ignores leading `/` (and `\`, for a special scheme)
+/// before the authority, so `https:///user@host` names the
+/// authority `user@host`, not an empty one — a raw strip that
+/// bounds the authority at the first `/` inspects nothing and
+/// keeps the credential. A non-special scheme does not ignore
+/// them: a `/` there ends the (empty) authority and the text after
+/// it is path data, so nothing is skipped. Shared by the raw strips
+/// in both sanitizers and `strip_url_userinfo`, so the three cannot
+/// drift into disagreeing about an extra slash.
+pub(crate) fn authority_start(scheme: &str, after_scheme: &str) -> usize {
+    if is_special_scheme(scheme) {
+        after_scheme.len() - after_scheme.trim_start_matches(['/', '\\']).len()
+    } else {
+        0
+    }
+}
+
 /// Strip userinfo from a scheme URL the `url` crate cannot parse:
 /// the authority ends at the first `/`, `?`, or `#`, and userinfo
 /// ends at the LAST `@` in it (RFC 3986 — a password may itself
-/// contain `@`). Well-formed URLs never reach this; the library
-/// strips their userinfo.
+/// contain `@`). The authority starts past any separators WHATWG
+/// ignores after `://` (see `authority_start`): `https:///user@host`
+/// names the authority `user@host`, not an empty one. Well-formed
+/// URLs never reach this; the library strips their userinfo.
 fn strip_scheme_userinfo(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
     };
     let after_scheme = scheme_end + 3;
-    let rest = &url[after_scheme..];
+    let start = authority_start(&url[..scheme_end], &url[after_scheme..]);
+    let rest = &url[after_scheme + start..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     match rest[..authority_end].rfind('@') {
         Some(at) => {
             let mut out = String::with_capacity(url.len());
-            out.push_str(&url[..after_scheme]);
+            out.push_str(&url[..after_scheme + start]);
             out.push_str(&rest[at + 1..]);
             out
         }
@@ -523,19 +544,22 @@ pub fn sanitize_url_for_display(url: &str) -> String {
 /// Strip only the password from a scheme URL the `url` crate cannot
 /// parse: `user:pass@host` becomes `user@host`, a bare username is
 /// kept, and an empty username drops the whole userinfo rather than
-/// leaving a dangling `@`. Well-formed URLs never reach this.
+/// leaving a dangling `@`. The authority starts past any separators
+/// WHATWG ignores after `://` (see `authority_start`), as in
+/// `strip_scheme_userinfo`. Well-formed URLs never reach this.
 fn strip_scheme_password(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
     };
     let after_scheme = scheme_end + 3;
-    let rest = &url[after_scheme..];
+    let start = authority_start(&url[..scheme_end], &url[after_scheme..]);
+    let rest = &url[after_scheme + start..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     match rest[..authority_end].rfind('@') {
         Some(at) => match rest[..at].find(':') {
             Some(colon) => {
                 let mut out = String::with_capacity(url.len());
-                out.push_str(&url[..after_scheme]);
+                out.push_str(&url[..after_scheme + start]);
                 if colon == 0 {
                     out.push_str(&rest[at + 1..]);
                 } else {
@@ -547,7 +571,7 @@ fn strip_scheme_password(url: &str) -> String {
             None => {
                 if at == 0 {
                     let mut out = String::with_capacity(url.len());
-                    out.push_str(&url[..after_scheme]);
+                    out.push_str(&url[..after_scheme + start]);
                     out.push_str(&rest[at + 1..]);
                     out
                 } else {
@@ -1277,6 +1301,100 @@ mod tests {
         );
         assert_eq!(sanitize_url_for_error("ssh://host"), "ssh://host");
         assert_eq!(sanitize_url_for_error("https://host"), "https://host");
+    }
+
+    #[test]
+    fn triple_slash_fallback_inspects_the_real_authority() {
+        // `https:///user:MARKER@host:bad/path`: the bad port makes
+        // parsing fail, and the extra slash makes the raw fallback
+        // inspect an empty authority — the credential must still
+        // strip, in both sanitizers and in free text.
+        assert_eq!(
+            sanitize_url_for_error("https:///user:MARKER@host:bad/path"),
+            "https:///host:bad/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:///user:MARKER@host:bad/path"),
+            "https:///user@host:bad/path"
+        );
+        // Four slashes: WHATWG ignores all of them before the
+        // authority, so the fallback must too.
+        assert_eq!(
+            sanitize_url_for_error("https:////user:MARKER@host:bad/path"),
+            "https:////host:bad/path"
+        );
+        // A backslash after `://` is a slash to WHATWG for a
+        // special scheme, so it counts as the ignored separator too.
+        assert_eq!(
+            sanitize_url_for_error("https://\\user:MARKER@host:bad/path"),
+            "https://\\host:bad/path"
+        );
+        // Free text inherits the fix through the error sanitizer.
+        assert_eq!(
+            redact_credentials_in_text("clone https:///user:MARKER@host:bad/path failed"),
+            "clone https:///host:bad/path failed"
+        );
+        // A non-special scheme with an empty authority has no
+        // authority at all: the `@` is path data and stays.
+        assert_eq!(
+            sanitize_url_for_error("custom:///user:MARKER@host:bad/path"),
+            "custom:///user:MARKER@host:bad/path"
+        );
+        // `file:` is a special scheme, so WHATWG reads the text
+        // after `///` as an authority after all: its userinfo
+        // strips like any other special scheme's.
+        assert_eq!(
+            sanitize_url_for_error("file:///user:MARKER@host/path"),
+            "file:///host/path"
+        );
+        // A password containing `@` strips at the last one, as in
+        // the two-slash fallback.
+        assert_eq!(
+            sanitize_url_for_error("https:///user:p@ss@host:bad/path"),
+            "https:///host:bad/path"
+        );
+        // The two-slash spelling with a bad port still strips.
+        assert_eq!(
+            sanitize_url_for_error("https://user:MARKER@host:bad/path"),
+            "https://host:bad/path"
+        );
+        // An empty username drops the whole userinfo, in both
+        // sanitizers.
+        assert_eq!(
+            sanitize_url_for_error("https:///:MARKER@host:bad/path"),
+            "https:///host:bad/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:///:MARKER@host:bad/path"),
+            "https:///host:bad/path"
+        );
+        // A credential-named query value redacts on top of the strip.
+        assert_eq!(
+            sanitize_url_for_error("https:///user:MARKER@host:bad/path?token=SECRET"),
+            "https:///host:bad/path?token=[redacted]"
+        );
+        // The scheme compares the way WHATWG reads it: uppercase,
+        // and with a tab the parser strips.
+        assert_eq!(
+            sanitize_url_for_error("HTTPS:///user:MARKER@host:bad/path"),
+            "HTTPS:///host:bad/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("ht\ttps:///user:MARKER@host:bad/path"),
+            "ht\ttps:///host:bad/path"
+        );
+        // Mixed separators ignore the same way.
+        assert_eq!(
+            sanitize_url_for_error("https:////\\user:MARKER@host:bad/path"),
+            "https:////\\host:bad/path"
+        );
+        // A non-special scheme with one slash still strips a
+        // `user:pass@` spelling — the slash count is not the rule,
+        // the colon before `@` is.
+        assert_eq!(
+            sanitize_url_for_error("ssh:/user:MARKER@host/path"),
+            "ssh:/host/path"
+        );
     }
     #[test]
     fn display_keeps_user_strips_password() {
