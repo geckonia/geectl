@@ -35,8 +35,8 @@ use crate::changelog::validate::{
     entry_sequence_finding_refuses, validate, PackageSnapshot, Rule, ValidateOptions,
 };
 use crate::checkout_record::{
-    encode_mtimes, git_config_get, git_config_get_many, git_config_set, parse_base_message,
-    root_commit, root_message,
+    encode_mtimes, git_config_get, git_config_get_many, git_config_set, git_config_unset,
+    parse_base_message, root_commit, root_message,
 };
 pub use crate::checkout_record::{open, open_read, Backend, Base, FileMtime, WorkingCopy};
 use crate::config::{Config, Identity};
@@ -202,10 +202,10 @@ fn named_remote_repo(
     long_remedy: &str,
 ) -> Result<(String, String), GeectlError> {
     let key = format!("remote.{remote}.url");
-    let (success, stdout, stderr) =
+    let (success, code, stdout, stderr) =
         git_status(&wc.root, "config", &["--local", "--get", key.as_str()], &[])?;
     if !success {
-        if stderr.trim().is_empty() {
+        if code == Some(1) {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 format!("the checkout has no {remote} remote: {short_remedy}"),
@@ -1261,7 +1261,7 @@ pub(crate) fn live_origin_url(
         args.push("--push");
     }
     args.push("origin");
-    let (success, stdout, stderr) = git_status(&wc.root, "remote", &args, &[])?;
+    let (success, _code, stdout, stderr) = git_status(&wc.root, "remote", &args, &[])?;
     if success {
         let url = stdout.trim().to_string();
         Ok(if url.is_empty() { None } else { Some(url) })
@@ -1282,7 +1282,7 @@ pub(crate) fn live_origin_url(
 /// on failure means the config itself is broken, and that is an
 /// error, like `named_remote_repo`.
 pub(crate) fn live_origin_urls(wc: &WorkingCopy) -> Result<Vec<String>, GeectlError> {
-    let (success, stdout, stderr) = git_status(
+    let (success, _code, stdout, stderr) = git_status(
         &wc.root,
         "remote",
         &["get-url", "--push", "--all", "origin"],
@@ -1830,19 +1830,23 @@ fn git_blob_to_file(dir: &Path, sha: &str, dest: &Path) -> Result<(), GeectlErro
     }
 }
 
-/// Run `git` and return the raw outcome: whether it succeeded, and
-/// the stdout and stderr as text. For commands whose non-zero exit
-/// is data, not failure (`config --get` on a missing key, a rebase
-/// that stops on a conflict).
+/// Run `git` and return the raw outcome: whether it succeeded, the
+/// exit code, and the stdout and stderr as text. For commands whose
+/// non-zero exit is data, not failure (`config --get` on a missing
+/// key, a rebase that stops on a conflict). The code is what tells
+/// a missing key (exit 1) from a broken config (exit 128):
+/// trace output on stderr makes the two indistinguishable without
+/// it.
 fn git_status(
     dir: &Path,
     subcommand: &str,
     args: &[&str],
     extra_env: &[(&str, &str)],
-) -> Result<(bool, String, String), GeectlError> {
+) -> Result<(bool, Option<i32>, String, String), GeectlError> {
     let output = run_git(dir, subcommand, args, extra_env)?;
     Ok((
         output.success,
+        output.code,
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     ))
@@ -2052,7 +2056,7 @@ fn git_synth_status(
 /// value is empty, or when git is not installed.
 fn git_scope_value(dir: &Path, scope: &str, key: &str) -> Result<Option<String>, GeectlError> {
     match git_status(dir, "config", &[scope, "--get", key], &[]) {
-        Ok((true, stdout, _)) => {
+        Ok((true, _, stdout, _)) => {
             let value = stdout.trim().to_string();
             if value.is_empty() {
                 Ok(None)
@@ -2060,15 +2064,15 @@ fn git_scope_value(dir: &Path, scope: &str, key: &str) -> Result<Option<String>,
                 Ok(Some(value))
             }
         }
-        Ok((false, _, stderr)) if stderr.is_empty() => Ok(None),
-        Ok((false, _, stderr))
+        Ok((false, Some(1), _, _)) => Ok(None),
+        Ok((false, _, _, stderr))
             if stderr.contains("not a git repository")
                 || stderr.contains("--local can only be used inside a git repository") =>
         {
             // No work tree here: the --local scope does not exist.
             Ok(None)
         }
-        Ok((false, _, stderr)) => Err(git_error("config", stderr.as_bytes())),
+        Ok((false, _, _, stderr)) => Err(git_error("config", stderr.as_bytes())),
         Err(err) if err.kind == ErrorKind::NoGit => Ok(None),
         Err(err) => Err(err),
     }
@@ -2095,9 +2099,37 @@ fn git_user_value(dir: &Path, key: &str, placeholder: &str) -> Result<Option<Str
 /// Record the submit request filed from the checkout in `dir`: the
 /// OBS request id from `pull-request submit`, under
 /// `geectl.submitted-request`. A later filing overwrites the
-/// earlier id: only the live request can trigger cleanup.
+/// earlier id: only the live request can trigger cleanup. The write
+/// runs under the checkout's commit lock, so a concurrent update or
+/// cleanup deciding on the old id cannot clear the new one. When
+/// the write fails, the recovery clear runs under the same hold;
+/// when the clear fails too, the error names both failures and
+/// marks the record possibly stale, so the caller warns that the
+/// record is unsafe instead of reporting only the write failure.
 pub fn record_submitted_request(dir: &Path, id: u64) -> Result<(), GeectlError> {
-    git_config_set(dir, "submitted-request", &id.to_string())
+    // The write runs under the checkout's commit lock, and the
+    // recovery clear runs under the same hold: a concurrent submit
+    // cannot land between a failed write and the clear and lose
+    // its record to it. A lock failure returns before any write
+    // or clear: nothing is cleared without the lock.
+    let _lock = acquire_commit_lock(dir, "submit")?;
+    if let Err(err) = git_config_set(dir, "submitted-request", &id.to_string()) {
+        // The recovery clear runs under the same hold, never
+        // after unlocking: a failed clear leaves the previous
+        // record in place, and the caller must know the record
+        // is unsafe. The diagnostic names both failures.
+        if let Err(clear_err) = clear_submitted_request_locked(dir) {
+            return Err(GeectlError::new(
+                err.kind(),
+                format!(
+                    "could not record submitted request obs:{id}: {err}; recovery clear also failed: {clear_err}; the previously recorded request may still be present, so the checkout must not be cleaned up against it"
+                ),
+            )
+            .with_stale_submitted_record());
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// The submit request id recorded for the checkout in `dir`, if
@@ -2119,19 +2151,41 @@ pub fn submitted_request(dir: &Path) -> Result<Option<u64>, GeectlError> {
 }
 
 /// Clear the recorded submit request for the checkout in `dir`,
-/// once its roots are cleaned. A missing key is already clear.
+/// once its roots are cleaned. A missing key is already clear. The
+/// clear runs under the checkout's commit lock; callers that must
+/// clear only the record they decided on use
+/// [`clear_submitted_request_if_equal`] instead.
 pub fn clear_submitted_request(dir: &Path) -> Result<(), GeectlError> {
-    let (success, _stdout, stderr) = git_status(
-        dir,
-        "config",
-        &["--local", "--unset", "geectl.submitted-request"],
-        &[],
-    )?;
-    if success || stderr.trim().is_empty() {
-        Ok(())
+    let _lock = acquire_commit_lock(dir, "submit")?;
+    clear_submitted_request_locked(dir)
+}
+
+/// The recorded submit request for the checkout in `dir` is cleared
+/// only when it is still the decided one: the compare and the clear
+/// run under the checkout's commit lock, and the record write takes
+/// the same lock, so a submit landing between them cannot re-point
+/// the record into the clear. Returns whether the record was
+/// cleared. A record that moved meanwhile stays: the caller leaves
+/// the live record to its own cleanup.
+pub fn clear_submitted_request_if_equal(
+    dir: &Path,
+    id: u64,
+    operation: &str,
+) -> Result<bool, GeectlError> {
+    let _lock = acquire_commit_lock(dir, operation)?;
+    if submitted_request(dir)? == Some(id) {
+        clear_submitted_request_locked(dir)?;
+        Ok(true)
     } else {
-        Err(git_error("config", stderr.as_bytes()))
+        Ok(false)
     }
+}
+
+/// The locked clear behind [`clear_submitted_request`] and
+/// [`clear_submitted_request_if_equal`]. The caller holds the
+/// commit lock.
+pub(crate) fn clear_submitted_request_locked(dir: &Path) -> Result<(), GeectlError> {
+    git_config_unset(dir, "submitted-request")
 }
 
 /// Record the pull request filed from the checkout in `dir`: the
@@ -2147,8 +2201,49 @@ pub fn clear_submitted_request(dir: &Path) -> Result<(), GeectlError> {
 /// it was filed with. `None` records the handle alone and clears
 /// any stale provenance keys, so the record never pairs a new
 /// handle with an old filing's provenance; the cleanup refuses a
-/// handle without provenance.
+/// handle without provenance. When the write fails, the recovery
+/// clear runs under the same hold; when the clear fails too, the
+/// error names both failures and marks the record possibly stale.
 pub fn record_submitted_pull_request(
+    dir: &Path,
+    reference: &PullRequestRef,
+    provenance: Option<&SubmittedProvenance>,
+) -> Result<(), GeectlError> {
+    // The whole write runs under the checkout's commit lock, so a
+    // concurrent update or cleanup deciding on the old handle
+    // cannot clear the new one between the provenance write and
+    // the handle write. The recovery clear runs under the same
+    // hold, and a lock failure returns before any write or
+    // clear: nothing is cleared without the lock.
+    let _lock = acquire_commit_lock(dir, "submit")?;
+    if let Err(err) = record_submitted_pull_request_locked(dir, reference, provenance) {
+        // The recovery clear runs under the same hold, never
+        // after unlocking: a failed clear leaves the previous
+        // handle in place, possibly beside partially replaced
+        // provenance, and the caller must know the record is
+        // unsafe. The diagnostic names both failures.
+        if let Err(clear_err) = clear_submitted_pull_request_locked(dir) {
+            return Err(GeectlError::new(
+                err.kind(),
+                format!(
+                    "could not record submitted pull request {reference}: {err}; recovery clear also failed: {clear_err}; the previously recorded pull request may still be present, so its handle may pair with partially replaced provenance"
+                ),
+            )
+            .with_stale_submitted_record());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// The locked write behind [`record_submitted_pull_request`]:
+/// the provenance keys first and the handle last, so a partially
+/// written record never carries a handle without the provenance
+/// it was filed with. `None` records the handle alone and clears
+/// any stale provenance keys, so the record never pairs a new
+/// handle with an old filing's provenance; the cleanup refuses a
+/// handle without provenance. The caller holds the commit lock.
+fn record_submitted_pull_request_locked(
     dir: &Path,
     reference: &PullRequestRef,
     provenance: Option<&SubmittedProvenance>,
@@ -2167,7 +2262,7 @@ pub fn record_submitted_pull_request(
             )?;
             git_config_set(dir, "submitted-pull-request-instance", &provenance.instance)?;
         }
-        None => clear_submitted_pull_request_provenance(dir)?,
+        None => clear_submitted_pull_request_provenance_locked(dir)?,
     }
     git_config_set(dir, "submitted-pull-request", &reference.to_string())
 }
@@ -2231,24 +2326,60 @@ fn split_repo_at_branch(value: &str, key: &str) -> Result<(String, String), Geec
 }
 
 /// Clear the recorded pull-request provenance for the checkout in
-/// `dir`. A missing key is already clear.
+/// `dir`. A missing key is already clear. The clear runs under the
+/// checkout's commit lock.
 pub fn clear_submitted_pull_request_provenance(dir: &Path) -> Result<(), GeectlError> {
+    let _lock = acquire_commit_lock(dir, "submit")?;
+    clear_submitted_pull_request_provenance_locked(dir)
+}
+
+fn clear_submitted_pull_request_provenance_locked(dir: &Path) -> Result<(), GeectlError> {
     for key in [
         "submitted-pull-request-source",
         "submitted-pull-request-base",
         "submitted-pull-request-instance",
     ] {
-        let (success, _stdout, stderr) = git_status(
-            dir,
-            "config",
-            &["--local", "--unset", &format!("geectl.{key}")],
-            &[],
-        )?;
-        if !(success || stderr.trim().is_empty()) {
-            return Err(git_error("config", stderr.as_bytes()));
-        }
+        git_config_unset(dir, key)?;
     }
     Ok(())
+}
+
+/// The recorded pull request read as one pair: the handle and
+/// the provenance filed beside it. The two are read under the
+/// checkout's commit lock, and the record write takes the same
+/// lock, so a submit landing mid-read cannot pair the decided
+/// handle with a newer filing's provenance — the pair is the
+/// decision the caller acts on, not two reads that drifted apart.
+/// `Ok(None)` when nothing was recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedRecord {
+    /// The recorded pull-request handle.
+    pub reference: PullRequestRef,
+    /// The submit-time provenance filed with the handle, if any.
+    pub provenance: Option<SubmittedProvenance>,
+}
+
+/// The recorded pull request for the checkout in `dir`, read as
+/// one pair under the commit lock. `Ok(None)` when nothing was
+/// recorded.
+pub fn submitted_pull_request_snapshot(dir: &Path) -> Result<Option<SubmittedRecord>, GeectlError> {
+    let _lock = acquire_commit_lock(dir, "read")?;
+    submitted_pull_request_snapshot_locked(dir)
+}
+
+/// The locked read behind [`submitted_pull_request_snapshot`].
+/// The caller holds the commit lock.
+pub(crate) fn submitted_pull_request_snapshot_locked(
+    dir: &Path,
+) -> Result<Option<SubmittedRecord>, GeectlError> {
+    let Some(reference) = submitted_pull_request(dir)? else {
+        return Ok(None);
+    };
+    let provenance = submitted_pull_request_provenance(dir)?;
+    Ok(Some(SubmittedRecord {
+        reference,
+        provenance,
+    }))
 }
 
 /// The pull request recorded for the checkout in `dir`, if
@@ -2273,19 +2404,51 @@ pub fn submitted_pull_request(dir: &Path) -> Result<Option<PullRequestRef>, Geec
 /// once its roots are cleaned. A missing key is already clear.
 /// The provenance keys go with the handle: a handle without its
 /// provenance is refused, so a cleared record leaves nothing
-/// behind to authorize a later wipe.
+/// behind to authorize a later wipe. The clear runs under the
+/// checkout's commit lock; callers that must clear only the record
+/// they decided on use [`clear_submitted_pull_request_if_equal`]
+/// instead.
 pub fn clear_submitted_pull_request(dir: &Path) -> Result<(), GeectlError> {
-    let (success, _stdout, stderr) = git_status(
-        dir,
-        "config",
-        &["--local", "--unset", "geectl.submitted-pull-request"],
-        &[],
-    )?;
-    if success || stderr.trim().is_empty() {
-        clear_submitted_pull_request_provenance(dir)
+    let _lock = acquire_commit_lock(dir, "submit")?;
+    clear_submitted_pull_request_locked(dir)
+}
+
+/// The recorded pull request for the checkout in `dir` is cleared
+/// only when it is still the decided one: the compare and the clear
+/// run under the checkout's commit lock, and the record write takes
+/// the same lock, so a submit landing between them cannot re-point
+/// the record into the clear. The compare is on the (handle,
+/// provenance) pair, not the handle alone: a re-submit of the same
+/// pull request with new provenance is a different record, and
+/// clearing it would drop the live filing's provenance. Returns
+/// whether the record was cleared. A record that moved meanwhile
+/// stays: the caller falls through to the pin or the upstream, and
+/// the live record still authorizes its own cleanup.
+pub fn clear_submitted_pull_request_if_equal(
+    dir: &Path,
+    reference: &PullRequestRef,
+    provenance: Option<&SubmittedProvenance>,
+    operation: &str,
+) -> Result<bool, GeectlError> {
+    let _lock = acquire_commit_lock(dir, operation)?;
+    let decided = SubmittedRecord {
+        reference: reference.clone(),
+        provenance: provenance.cloned(),
+    };
+    if submitted_pull_request_snapshot_locked(dir)? == Some(decided) {
+        clear_submitted_pull_request_locked(dir)?;
+        Ok(true)
     } else {
-        Err(git_error("config", stderr.as_bytes()))
+        Ok(false)
     }
+}
+
+/// The locked clear behind [`clear_submitted_pull_request`] and
+/// [`clear_submitted_pull_request_if_equal`]. The caller holds
+/// the commit lock.
+pub(crate) fn clear_submitted_pull_request_locked(dir: &Path) -> Result<(), GeectlError> {
+    git_config_unset(dir, "submitted-pull-request")?;
+    clear_submitted_pull_request_provenance_locked(dir)
 }
 
 pub fn record_pending_scmsync_url(dir: &Path, url: &str) -> Result<(), GeectlError> {
@@ -2297,17 +2460,7 @@ pub fn pending_scmsync_url(dir: &Path) -> Result<Option<String>, GeectlError> {
 }
 
 pub fn clear_pending_scmsync_url(dir: &Path) -> Result<(), GeectlError> {
-    let (success, _stdout, stderr) = git_status(
-        dir,
-        "config",
-        &["--local", "--unset", "geectl.pending-scmsync-url"],
-        &[],
-    )?;
-    if success || stderr.trim().is_empty() {
-        Ok(())
-    } else {
-        Err(git_error("config", stderr.as_bytes()))
-    }
+    git_config_unset(dir, "pending-scmsync-url")
 }
 
 /// The base a stopped update resolved to: the rebase stopped on a
@@ -2324,17 +2477,7 @@ pub fn pending_base_rev(dir: &Path) -> Result<Option<String>, GeectlError> {
 }
 
 pub fn clear_pending_base_rev(dir: &Path) -> Result<(), GeectlError> {
-    let (success, _stdout, stderr) = git_status(
-        dir,
-        "config",
-        &["--local", "--unset", "geectl.pending-base-rev"],
-        &[],
-    )?;
-    if success || stderr.trim().is_empty() {
-        Ok(())
-    } else {
-        Err(git_error("config", stderr.as_bytes()))
-    }
+    git_config_unset(dir, "pending-base-rev")
 }
 
 /// Open the working copy at `dir` for `client`: the record is
@@ -2665,7 +2808,7 @@ fn ls_files_stage0_entries(wc: &WorkingCopy) -> Result<Vec<(String, String, Stri
 
 /// Whether `path` is in the index.
 fn index_has(wc: &WorkingCopy, path: &str) -> Result<bool, GeectlError> {
-    let (success, stdout, _) = git_status(
+    let (success, _code, stdout, _) = git_status(
         &wc.root,
         "ls-files",
         &["--cached", "--", &format!(":(literal){path}")],
@@ -7307,6 +7450,20 @@ fn pre_push_failed(message: String) -> GeectlError {
     GeectlError::new(ErrorKind::PrePushCheckFailed, message)
 }
 
+/// A commit-lock failure: the checkout is not in a usable state
+/// while its lock cannot be taken, so it maps to the
+/// checkout-not-usable kind instead of growing the public error
+/// enum — `ErrorKind` is public and exhaustive, and a new variant
+/// would break downstream exhaustive matches. The kind is the
+/// checkout's, not the operation's: a lock failure during a
+/// submit is not a pre-push failure, and the instance remediation
+/// names the lock problem and the fix, so the caller never sees
+/// the kind's generic re-checkout advice for a lock fault.
+fn commit_lock_failed(message: String) -> GeectlError {
+    GeectlError::new(ErrorKind::WorkingCopyInconsistent, message)
+        .with_remediation("fix the named lock problem and retry the operation")
+}
+
 /// The first twelve hex digits of a commit SHA, for messages.
 fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
@@ -7388,7 +7545,7 @@ fn gate_status(
     subcommand: &str,
     args: &[&str],
     extra_env: &[(&str, &str)],
-) -> Result<(bool, String, String), GeectlError> {
+) -> Result<(bool, Option<i32>, String, String), GeectlError> {
     git_status(dir, subcommand, args, extra_env).map_err(|e| {
         pre_push_failed(format!(
             "refusing to push: the pre-push gate could not run: {e}"
@@ -7448,7 +7605,7 @@ fn effective_hooks_dir(root: &Path) -> Result<PathBuf, GeectlError> {
 /// config. A broken value fails the gate instead of passing as
 /// "off".
 fn worktree_config_enabled(root: &Path) -> Result<bool, GeectlError> {
-    let (success, stdout, stderr) = gate_status(
+    let (success, code, stdout, stderr) = gate_status(
         root,
         "config",
         &["--local", "--bool", "--get", "extensions.worktreeConfig"],
@@ -7456,7 +7613,7 @@ fn worktree_config_enabled(root: &Path) -> Result<bool, GeectlError> {
     )?;
     if success {
         Ok(stdout.trim() == "true")
-    } else if stderr.trim().is_empty() {
+    } else if code == Some(1) {
         Ok(false)
     } else {
         Err(pre_push_failed(format!(
@@ -7467,19 +7624,20 @@ fn worktree_config_enabled(root: &Path) -> Result<bool, GeectlError> {
 }
 
 /// Read one config key from one scope (`--worktree`, `--local`,
-/// `--global`, `--system`). `Ok(None)` when the key is not set;
-/// a stderr on failure means the config itself is broken, and
-/// that is an error — the same rule as `git_config_get`. The
-/// read is a path read (`--path`): a leading `~` in the value
-/// expands the way git expands it, so `~user/` resolves instead
-/// of passing through as a literal path. A failure inside the
-/// gate is a gate failure, not a git-classified error.
+/// `--global`, `--system`). `Ok(None)` when the key is not set:
+/// `git config --get` exits 1 for a missing key, whatever trace
+/// output lands on stderr. Any other failure means the config
+/// itself is broken, and that is an error — the same rule as
+/// `git_config_get`. The read is a path read (`--path`): a leading
+/// `~` in the value expands the way git expands it, so `~user/`
+/// resolves instead of passing through as a literal path. A failure
+/// inside the gate is a gate failure, not a git-classified error.
 fn git_config_scoped(dir: &Path, scope: &str, key: &str) -> Result<Option<String>, GeectlError> {
-    let (success, stdout, stderr) =
+    let (success, code, stdout, stderr) =
         gate_status(dir, "config", &[scope, "--get", "--path", key], &[])?;
     if success {
         Ok(Some(stdout.trim_end_matches('\n').to_string()))
-    } else if stderr.trim().is_empty() {
+    } else if code == Some(1) {
         Ok(None)
     } else {
         Err(pre_push_failed(format!(
@@ -7500,29 +7658,40 @@ const COMMIT_LOCK_FILE: &str = "geectl-commit.lock";
 /// The file lives in the common directory, not the worktree git
 /// directory: linked worktrees share it, so they serialize too.
 /// The lock is blocking: a concurrent commit waits for the push
-/// to land instead of failing. Released on drop.
+/// to land instead of failing. Released on drop. Never take it
+/// twice on the same checkout in one thread: the lock is
+/// blocking, and a second take on a separately opened file
+/// deadlocks — a caller that already holds the lock uses the
+/// `_locked` record helpers, never the lock-taking ones.
 #[derive(Debug)]
-struct CommitLock {
+pub(crate) struct CommitLock {
     _file: std::fs::File,
 }
 
 /// Take the checkout's commit lock. A lock file that is not a
 /// regular file (a planted symlink) is refused, not followed:
 /// the open would truncate and overwrite the link's target. A
-/// failure to take the lock refuses the push: the gate cannot
-/// be trusted without it.
-fn acquire_commit_lock(root: &Path) -> Result<CommitLock, GeectlError> {
+/// failure to take the lock refuses the operation named by
+/// `operation` ("push", "submit", "update", "cleanup"): the
+/// decision the lock serializes cannot be trusted without it.
+/// The lock is the checkout's commit lock whatever the operation:
+/// the submitted-record writes and the compare-and-clear helpers
+/// take the same lock, so a submit cannot re-point the record
+/// into another operation's clear. A caller that already holds
+/// the lock uses the `_locked` record helpers instead: taking
+/// it twice on one checkout deadlocks.
+pub(crate) fn acquire_commit_lock(root: &Path, operation: &str) -> Result<CommitLock, GeectlError> {
     let path = git_common_dir(root)
         .map_err(|e| {
-            pre_push_failed(format!(
-                "refusing to push: the pre-push gate could not read the git directory: {e}"
+            commit_lock_failed(format!(
+                "refusing to {operation}: the commit lock could not read the git directory: {e}"
             ))
         })?
         .join(COMMIT_LOCK_FILE);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if !meta.file_type().is_file() {
-            return Err(pre_push_failed(format!(
-                "refusing to push: the commit lock {} is not a regular file; remove it and retry",
+            return Err(commit_lock_failed(format!(
+                "refusing to {operation}: the commit lock {} is not a regular file; remove it and retry",
                 path.display()
             )));
         }
@@ -7534,14 +7703,14 @@ fn acquire_commit_lock(root: &Path) -> Result<CommitLock, GeectlError> {
         .truncate(false)
         .open(&path)
         .map_err(|e| {
-            pre_push_failed(format!(
-                "refusing to push: the commit lock {} could not be opened ({e}); fix the permissions and retry",
+            commit_lock_failed(format!(
+                "refusing to {operation}: the commit lock {} could not be opened ({e}); fix the permissions and retry",
                 path.display()
             ))
         })?;
     file.lock_exclusive().map_err(|e| {
-        pre_push_failed(format!(
-            "refusing to push: the commit lock {} could not be taken ({e})",
+        commit_lock_failed(format!(
+            "refusing to {operation}: the commit lock {} could not be taken ({e})",
             path.display()
         ))
     })?;
@@ -7781,7 +7950,8 @@ fn submodule_urls_at(
     // List first: a missing `.gitmodules` is an empty map, but
     // an unlistable commit (a bad SHA, a corrupt object) is a
     // real failure, and the caller must hear about it.
-    let (listed, listing, stderr) = gate_status(root, "ls-tree", &[sha, "--", ".gitmodules"], &[])?;
+    let (listed, _code, listing, stderr) =
+        gate_status(root, "ls-tree", &[sha, "--", ".gitmodules"], &[])?;
     if !listed {
         return Err(pre_push_failed(format!(
             "refusing to push: commit {}: .gitmodules could not be listed: {}",
@@ -7793,7 +7963,7 @@ fn submodule_urls_at(
     if listing.trim().is_empty() {
         return Ok(urls);
     }
-    let (success, stdout, stderr) =
+    let (success, _code, stdout, stderr) =
         gate_status(root, "show", &[&format!("{sha}:.gitmodules")], &[])?;
     if !success {
         return Err(pre_push_failed(format!(
@@ -8154,7 +8324,7 @@ fn submodule_commit_present(root: &Path, path: &str, sha: &str) -> Result<bool, 
 /// Whether `sha` names a commit object in the repository at
 /// `dir`.
 fn object_is_commit(dir: &Path, sha: &str) -> Result<bool, GeectlError> {
-    let (success, stdout, _) = gate_status(dir, "cat-file", &["-t", sha], &[])?;
+    let (success, _code, stdout, _) = gate_status(dir, "cat-file", &["-t", sha], &[])?;
     Ok(success && stdout.trim() == "commit")
 }
 
@@ -9537,7 +9707,7 @@ pub fn push(
         // adoption waited is pushed below instead of adopted over.
         synced = poll_pushed_head_sync(client, wc, &head)?;
         let moved = {
-            let _commit_lock = acquire_commit_lock(&wc.root)?;
+            let _commit_lock = acquire_commit_lock(&wc.root, "push")?;
             let current = git(&wc.root, "rev-parse", &["HEAD"], &[])?
                 .trim()
                 .to_string();
@@ -9581,7 +9751,7 @@ pub fn push(
     // is pushed — `push origin HEAD` would push to the
     // same-named branch instead.
     let head = {
-        let _commit_lock = acquire_commit_lock(&wc.root)?;
+        let _commit_lock = acquire_commit_lock(&wc.root, "push")?;
         let head = git(&wc.root, "rev-parse", &["HEAD"], &[])?
             .trim()
             .to_string();
@@ -9772,7 +9942,7 @@ fn commit_git(
     // before the OBS poll: the poll waits on the server, not on
     // the checkout.
     let head = {
-        let _commit_lock = acquire_commit_lock(&wc.root)?;
+        let _commit_lock = acquire_commit_lock(&wc.root, "push")?;
         // The synthesized commit sends the index: verify the
         // inputs are still the snapshotted ones, under the lock,
         // before the commit exists.
@@ -10115,7 +10285,7 @@ fn pop_stash_entry(
         args.push("--index");
     }
     args.push(entry);
-    let (ok, _, stderr) = git_status(&wc.root, "stash", &args, &[])?;
+    let (ok, _code, _, stderr) = git_status(&wc.root, "stash", &args, &[])?;
     Ok((ok, stderr))
 }
 
@@ -10257,7 +10427,7 @@ pub fn update(
 /// `None` when the caller did not preflight — the plan and the
 /// live update read the record themselves — `Some(None)` when the
 /// preflight found no recorded pull request, and
-/// `Some(Some(reference))` when it found one. A separate-reader
+/// `Some(Some(record))` when it found one. A separate-reader
 /// caller passes `None` and keeps the read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_checked(
@@ -10268,7 +10438,7 @@ pub(crate) fn update_checked(
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
-    checked_submitted: Option<Option<PullRequestRef>>,
+    checked_submitted: Option<Option<SubmittedRecord>>,
 ) -> Result<Option<UpdateReport>, GeectlError> {
     // The instance check needs no credentials: the configured
     // base string alone proves the checkout belongs to this
@@ -10390,7 +10560,7 @@ fn record_update_plan(
     instance_base: &str,
     rev: Option<&str>,
     dry_run: &DryRun,
-    checked_submitted: Option<Option<PullRequestRef>>,
+    checked_submitted: Option<Option<SubmittedRecord>>,
 ) -> Result<(), GeectlError> {
     match wc.backend {
         Backend::Obs => {
@@ -10470,12 +10640,14 @@ fn record_update_plan(
                 // The checked record arrives with the call when the
                 // caller preflighted it, so the plan uses that value
                 // instead of reading the record again; a caller that
-                // did not preflight reads it here.
-                let reference = match checked_submitted {
+                // did not preflight reads it here — as one pair,
+                // never a bare handle.
+                let record = match checked_submitted {
                     Some(record) => record,
-                    None => submitted_pull_request(&wc.root)?,
+                    None => submitted_pull_request_snapshot(&wc.root)?,
                 };
-                if let Some(reference) = reference {
+                if let Some(record) = record {
+                    let reference = &record.reference;
                     let PullRequestRef::Gitea { .. } = reference else {
                         return Err(GeectlError::new(
                             ErrorKind::WorkingCopyInconsistent,
@@ -10934,13 +11106,16 @@ fn refuse_when_remote_moved(before: &str, after: &str) -> Result<(), GeectlError
 fn refuse_when_remote_ahead(wc: &WorkingCopy) -> Result<(), GeectlError> {
     if let Ok(upstream) = git(&wc.root, "rev-parse", &["@{u}"], &[]) {
         let upstream = upstream.trim();
-        let (is_ancestor, _, stderr) = git_status(
+        let (is_ancestor, code, _, stderr) = git_status(
             &wc.root,
             "merge-base",
             &["--is-ancestor", upstream, "HEAD"],
             &[],
         )?;
-        if !stderr.trim().is_empty() {
+        // Exit status is the verdict: 0 ancestor, 1 not ancestor,
+        // anything else a git failure. Trace output on stderr must
+        // not turn a verdict into an error.
+        if !is_ancestor && code != Some(1) {
             return Err(git_error("merge-base", stderr.as_bytes()));
         }
         if !is_ancestor {
@@ -10999,9 +11174,9 @@ fn push_upstream_branch(wc: &WorkingCopy) -> Result<Option<String>, GeectlError>
 /// the remote at the synced head, and the rewind lands exactly
 /// there. A rebase flow never trips this — its rewritten HEAD is
 /// not an ancestor of the upstream. An equal head is up to date,
-/// not behind. The `--is-ancestor` exit status is the verdict; a
-/// non-empty stderr is a real git failure, not a "not an ancestor"
-/// (exit 1 prints nothing).
+/// not behind. The `--is-ancestor` exit status is the verdict: 0
+/// ancestor, 1 not ancestor, anything else a git failure — trace
+/// output on stderr is not an error.
 fn refuse_when_head_behind_upstream(
     root: &Path,
     head: &str,
@@ -11010,13 +11185,16 @@ fn refuse_when_head_behind_upstream(
     if head == upstream_before {
         return Ok(());
     }
-    let (is_ancestor, _, stderr) = git_status(
+    let (is_ancestor, code, _, stderr) = git_status(
         root,
         "merge-base",
         &["--is-ancestor", head, upstream_before],
         &[],
     )?;
-    if !stderr.trim().is_empty() {
+    // Exit status is the verdict: 0 ancestor, 1 not ancestor,
+    // anything else a git failure. Trace output on stderr must
+    // not turn a verdict into an error.
+    if !is_ancestor && code != Some(1) {
         return Err(git_error("merge-base", stderr.as_bytes()));
     }
     if is_ancestor {
@@ -11037,19 +11215,25 @@ fn refuse_when_head_behind_upstream(
 /// object is invalid input, not a git failure. The existence
 /// check is `rev-parse --verify --quiet`, classified by exit
 /// code alone, so the wording survives git updates; `^{commit}`
-/// requires a commit object, not any object the SHA names.
+/// requires a commit object, not any object the SHA names. The
+/// ancestry check classifies the same way: exit 0 ancestor,
+/// exit 1 not ancestor, anything else a git failure.
 fn refuse_when_pin_not_ancestor(root: &Path, sha: &str, head: &str) -> Result<(), GeectlError> {
     let spec = format!("{sha}^{{commit}}");
-    let (exists, _, _) = git_status(root, "rev-parse", &["--verify", "--quiet", &spec], &[])?;
+    let (exists, _code, _, _) =
+        git_status(root, "rev-parse", &["--verify", "--quiet", &spec], &[])?;
     if !exists {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!("no such commit in the checkout: {sha}"),
         ));
     }
-    let (is_ancestor, _, stderr) =
+    let (is_ancestor, code, _, stderr) =
         git_status(root, "merge-base", &["--is-ancestor", sha, head], &[])?;
-    if !stderr.trim().is_empty() {
+    // Exit status is the verdict: 0 ancestor, 1 not ancestor,
+    // anything else a git failure. Trace output on stderr must
+    // not turn a verdict into an error.
+    if !is_ancestor && code != Some(1) {
         return Err(git_error("merge-base", stderr.as_bytes()));
     }
     if !is_ancestor {
@@ -11201,7 +11385,7 @@ enum GitUpdateTarget {
 /// Returns the checked record, so the caller passes it to the plan
 /// and the live update instead of reading it again: `None` when no
 /// PR path is taken (an explicit `--rev` pin, or no recorded pull
-/// request), `Some(reference)` when a pull request is recorded and
+/// request), `Some(record)` when a pull request is recorded and
 /// the token is present — including a non-Gitea record, which the
 /// plan or the resolver refuses from the passed value exactly as it
 /// would from a fresh read.
@@ -11209,18 +11393,19 @@ pub fn require_pr_token(
     wc: &WorkingCopy,
     pin: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
-) -> Result<Option<PullRequestRef>, GeectlError> {
+) -> Result<Option<SubmittedRecord>, GeectlError> {
     if pin.is_some() {
         return Ok(None);
     }
-    let Some(reference) = submitted_pull_request(&wc.root)? else {
+    let Some(record) = submitted_pull_request_snapshot(&wc.root)? else {
         return Ok(None);
     };
+    let reference = &record.reference;
     let PullRequestRef::Gitea { .. } = reference else {
-        return Ok(Some(reference));
+        return Ok(Some(record));
     };
     if gitea_auth.and_then(|auth| auth.token).is_some() {
-        return Ok(Some(reference));
+        return Ok(Some(record));
     }
     // The message matches the CLI's `update_needs_gitea_credentials`:
     // the library must not name the CLI layer (see the
@@ -11244,17 +11429,18 @@ fn resolve_git_update_target(
     client: Option<&ObsClient>,
     instance_base: &str,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
-    checked_submitted: Option<Option<PullRequestRef>>,
+    checked_submitted: Option<Option<SubmittedRecord>>,
 ) -> Result<GitUpdateTarget, GeectlError> {
     // The checked record arrives with the call when the caller
     // preflighted it, so the resolver uses that value instead of
     // reading the record again; a caller that did not preflight
-    // reads it here.
-    let reference = match checked_submitted {
+    // reads it here — as one pair, never a bare handle.
+    let record = match checked_submitted {
         Some(record) => record,
-        None => submitted_pull_request(&wc.root)?,
+        None => submitted_pull_request_snapshot(&wc.root)?,
     };
-    if let Some(reference) = reference {
+    if let Some(record) = record {
+        let reference = &record.reference;
         let PullRequestRef::Gitea { .. } = reference else {
             // `submitted-pr` only ever records Gitea handles; an
             // OBS handle here is a corrupt record, not a fallback.
@@ -11263,7 +11449,7 @@ fn resolve_git_update_target(
                 format!("geectl.submitted-pr value {reference} is not a Gitea pull request"),
             ));
         };
-        let read = pr_target(&reference)?;
+        let read = pr_target(reference)?;
         if read.status == PullRequestStatus::Open {
             // The base commit is a full SHA, never a ref and never
             // an abbreviation: a server answering with a branch
@@ -11299,8 +11485,22 @@ fn resolve_git_update_target(
         }
         // The pull request is no longer open: the checkout backs
         // no live pull request, so the record clears and the
-        // resolution falls through to the pin or the upstream.
-        clear_submitted_pull_request(&wc.root)?;
+        // resolution falls through to the pin or the upstream — but
+        // only when the record on disk is still the decided one. A
+        // caller that passed a checked record may have raced a
+        // re-point, and clearing then would drop a live pull
+        // request's record. The compare is on the (handle,
+        // provenance) pair the resolver decided on, and the
+        // compare and the clear run under the checkout's commit
+        // lock, and the record write takes the same lock, so a
+        // submit landing between them cannot re-point the record
+        // into the clear.
+        clear_submitted_pull_request_if_equal(
+            &wc.root,
+            reference,
+            record.provenance.as_ref(),
+            "update",
+        )?;
     }
     if scmsync_pinned_sha(wc).is_some() {
         return Ok(GitUpdateTarget::Pin {
@@ -11331,7 +11531,7 @@ fn update_git(
     rev: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
-    checked_submitted: Option<Option<PullRequestRef>>,
+    checked_submitted: Option<Option<SubmittedRecord>>,
 ) -> Result<UpdateReport, GeectlError> {
     // The credential gate runs in `update`, before the revision
     // parses: a key-only credential against an http(s) origin
@@ -12057,16 +12257,19 @@ fn adopt_pending_target(wc: &mut WorkingCopy) -> Result<bool, GeectlError> {
             // `update` to drop it (`update --abort` needs a
             // rebase still in progress).
             let spec = format!("{target}^{{commit}}");
-            let (exists, _, _) =
+            let (exists, _code, _, _) =
                 git_status(&wc.root, "rev-parse", &["--verify", "--quiet", &spec], &[])?;
             if exists {
-                let (is_ancestor, _, stderr) = git_status(
+                let (is_ancestor, code, _, stderr) = git_status(
                     &wc.root,
                     "merge-base",
                     &["--is-ancestor", &target, "HEAD"],
                     &[],
                 )?;
-                if !stderr.trim().is_empty() {
+                // Exit status is the verdict: 0 ancestor, 1 not ancestor,
+                // anything else a git failure. Trace output on stderr must
+                // not turn a verdict into an error.
+                if !is_ancestor && code != Some(1) {
                     return Err(git_error("merge-base", stderr.as_bytes()));
                 }
                 if !is_ancestor {
@@ -12179,7 +12382,7 @@ pub(crate) fn abort_rebase_outcome(
     )) {
         return Ok(AbortOutcome::WouldAbort);
     }
-    let (success, _, stderr) = git_status(&wc.root, "rebase", &["--abort"], &[])?;
+    let (success, _code, _, stderr) = git_status(&wc.root, "rebase", &["--abort"], &[])?;
     if !success {
         return Err(git_error("rebase --abort", stderr.as_bytes()));
     }
@@ -12399,7 +12602,10 @@ mod tests {
     use crate::auth::Credentials;
     use crate::changelog::validate::Finding;
     use crate::http::HttpClient;
-    use crate::obs::test_support::{basic_credentials, FakeHttp, RestoreVar, HOME_ENV_LOCK};
+    use crate::obs::test_support::{
+        basic_credentials, run_test_in_subprocess, FakeHttp, RestoreVar, GITEA_ENV_LOCK,
+        HOME_ENV_LOCK,
+    };
     use crate::pull_request::PullRequestClient;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18069,7 +18275,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local bar"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18077,6 +18283,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18123,7 +18330,7 @@ mod tests {
         let _ = git(&wc.root, "merge", &["other"], &[]);
         assert!(!unmerged_files(&wc).unwrap().is_empty());
         assert!(!rebase_in_progress(&wc).unwrap());
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18131,6 +18338,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -18162,7 +18370,7 @@ mod tests {
         let _ = git(&wc.root, "merge", &["other"], &[]);
         assert!(!unmerged_files(&wc).unwrap().is_empty());
         assert!(!rebase_in_progress(&wc).unwrap());
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18170,6 +18378,7 @@ mod tests {
             None,
             &DryRun::new(true),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -18210,7 +18419,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18218,6 +18427,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18233,7 +18443,7 @@ mod tests {
         assert_eq!(wc.base.as_obs().map(|(rev, _)| rev), Some("2"));
         assert_eq!(wc.base.as_obs().map(|(_, srcmd5)| srcmd5), Some(SRCMD5_2));
         // The same md5 again: the base already is that revision.
-        let again = update(
+        let again = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18241,6 +18451,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18400,7 +18611,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         let dry_run = DryRun::new(true);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18408,6 +18619,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         );
         assert!(report.unwrap().is_none());
         assert!(
@@ -18436,7 +18648,7 @@ mod tests {
         );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18444,6 +18656,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18461,7 +18674,7 @@ mod tests {
         let (dir, mut wc) = do_checkout(&http);
         let reads_before = http.get_calls().len();
         let downloads_before = http.get_to_file_calls().len();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18469,6 +18682,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -18502,7 +18716,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18510,6 +18724,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18558,7 +18773,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18566,6 +18781,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18635,7 +18851,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18643,6 +18859,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18705,7 +18922,7 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "second line"]);
         // Revision 2 changes line 1 too: the rebase stops on the
         // first commit.
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18713,6 +18930,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18753,7 +18971,7 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "second line"]);
         // Revision 2 changes line 1 too: the rebase stops on the
         // first commit.
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18761,6 +18979,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18866,7 +19085,7 @@ mod tests {
         git_ok(&wc.root, &["commit", "--quiet", "-m", "fifth line"]);
         // Revision 2 changes line 1 too: the rebase stops on the
         // first commit.
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18874,6 +19093,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -18986,7 +19206,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -18994,6 +19214,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -19033,7 +19254,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        update(
+        update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -19041,6 +19262,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -19088,7 +19310,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        update(
+        update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -19096,6 +19318,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -26147,7 +26370,7 @@ mod tests {
         // The consumer reopens the checkout before updating, so
         // the update proves the base move for a reopened record.
         let mut wc = open(&wc.root).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -26155,6 +26378,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &reader,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -26479,7 +26703,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -26487,6 +26711,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &reader,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -27860,7 +28085,7 @@ mod tests {
             .trim()
             .to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -27868,6 +28093,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -27938,7 +28164,7 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         assert_eq!(wc.scmsync_branch, None);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -27946,6 +28172,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -28025,7 +28252,7 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         assert_eq!(wc.scmsync_branch.as_deref(), Some("main"));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28033,6 +28260,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -28084,7 +28312,7 @@ mod tests {
                 ErrorKind::NotFound,
             );
         let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28092,6 +28320,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28134,7 +28363,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28142,6 +28371,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28180,7 +28410,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28188,6 +28418,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -28225,7 +28456,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28233,6 +28464,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28271,7 +28503,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28279,6 +28511,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28310,7 +28543,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28318,6 +28551,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -28356,7 +28590,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28364,6 +28598,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -28451,7 +28686,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28459,6 +28694,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -28504,7 +28740,7 @@ mod tests {
             .trim()
             .to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28512,6 +28748,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -28547,7 +28784,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let srcmd5 = "e".repeat(32);
         for rev in ["2", srcmd5.as_str()] {
-            let err = update(
+            let err = update_checked(
                 &mut wc,
                 Some(&client),
                 &client.base,
@@ -28555,6 +28792,7 @@ mod tests {
                 None,
                 &DryRun::new(false),
                 &no_pr_target,
+                None,
             )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28568,7 +28806,7 @@ mod tests {
         // The dry-run plan refuses the same way, before any plan
         // line beyond the action itself.
         let dry_run = DryRun::new(true);
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28576,6 +28814,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28604,7 +28843,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28612,13 +28851,14 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
         assert!(!report.updated);
         assert_eq!(report.conflicts, vec!["foo.spec".to_string()]);
         assert!(rebase_in_progress(&wc).unwrap());
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28626,6 +28866,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28652,7 +28893,7 @@ mod tests {
         git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
         git_ok(&work, &["push", "--quiet", "origin", "main"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28660,6 +28901,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -28671,7 +28913,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local file"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28679,6 +28921,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -28710,7 +28953,7 @@ mod tests {
             .trim()
             .to_string();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28718,6 +28961,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28733,7 +28977,7 @@ mod tests {
         let http = git_checkout_http(&origin.url);
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28741,6 +28985,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -28761,7 +29006,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28769,6 +29014,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(report.is_none());
@@ -28804,7 +29050,7 @@ mod tests {
         let mut pin_wc = do_git_checkout(&pin_http, &pin_dir);
         let pin_client = ObsClient::with_credentials(&pin_http, basic_credentials()).unwrap();
         let pin_dry_run = DryRun::new(true);
-        let pin_report = update(
+        let pin_report = update_checked(
             &mut pin_wc,
             Some(&pin_client),
             &pin_client.base,
@@ -28812,6 +29058,7 @@ mod tests {
             None,
             &pin_dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(pin_report.is_none());
@@ -28835,7 +29082,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28843,6 +29090,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(report.is_none());
@@ -28879,7 +29127,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        update(
+        update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28887,11 +29135,12 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
         assert!(rebase_in_progress(&wc).unwrap());
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28899,6 +29148,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -28932,7 +29182,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -28940,6 +29190,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -29459,7 +29710,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -29467,6 +29718,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -29673,7 +29925,7 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let out = update(
+        let out = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -29681,6 +29933,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(out.is_none());
@@ -29737,7 +29990,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -29745,6 +29998,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -29805,7 +30059,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&update_http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -29813,6 +30067,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -29865,7 +30120,7 @@ mod tests {
         assert_eq!(wc.base.as_git(), Some(main_head.as_str()));
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let out = update(
+        let out = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -29873,6 +30128,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(out.is_none());
@@ -29903,7 +30159,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         let dry_run = DryRun::new(true);
-        let out = update(
+        let out = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -29911,6 +30167,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(out.is_none());
@@ -29950,7 +30207,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local file"]);
         let dry_run = DryRun::new(true);
-        let out = update(
+        let out = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -29958,6 +30215,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(out.is_none());
@@ -30000,7 +30258,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local file"]);
         let dry_run = DryRun::new(true);
-        let out = update(
+        let out = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -30008,6 +30266,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(out.is_none());
@@ -30054,7 +30313,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
         let dry_run = DryRun::new(true);
-        let out = update(
+        let out = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -30062,6 +30321,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(out.is_none());
@@ -30163,7 +30423,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
         write_file(&wc.root, "foo.spec", "Name: local\n");
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -30171,6 +30431,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -30470,7 +30731,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -30478,6 +30739,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -30517,7 +30779,7 @@ mod tests {
             .unwrap()
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local spec"]);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -30525,6 +30787,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -30601,7 +30864,7 @@ mod tests {
             );
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let (dir, mut wc) = do_checkout(&http);
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -30609,6 +30872,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -31783,7 +32047,7 @@ mod tests {
         // first holder drops.
         let dir = TempDirGuard::new("git-commit-lock");
         init_repo(&dir.path);
-        let first = acquire_commit_lock(&dir.path).unwrap();
+        let first = acquire_commit_lock(&dir.path, "push").unwrap();
         let path = git_common_dir(&dir.path).unwrap().join(COMMIT_LOCK_FILE);
         assert!(path.is_file());
         let second = std::fs::File::options()
@@ -31819,8 +32083,19 @@ mod tests {
         let target = dir.path.join("target");
         std::fs::write(&target, "target\n").unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        let err = acquire_commit_lock(&dir.path).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::PrePushCheckFailed);
+        let err = acquire_commit_lock(&dir.path, "push").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
+        // The kind is the checkout's, not the operation's: a lock
+        // failure during a submit reports the same kind, never
+        // the pre-push gate's — and the remediation names the
+        // lock problem, not the kind's generic re-checkout advice.
+        let err = acquire_commit_lock(&dir.path, "submit").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
+        assert!(
+            err.remediation().contains("lock problem"),
+            "remediation: {}",
+            err.remediation()
+        );
         let message = err.to_string();
         assert!(
             message.contains("is not a regular file"),
@@ -32858,7 +33133,7 @@ mod tests {
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("foo.spec"), "stale\n").unwrap();
         std::fs::write(git_dir.join("geectl-tmp-index"), "stale\n").unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -32866,6 +33141,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -32966,7 +33242,7 @@ mod tests {
         let (dir, mut wc) = do_checkout(&http);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         write_file(&wc.root, "new.txt", "mine\n");
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -32974,6 +33250,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -34243,6 +34520,614 @@ mod tests {
             "https://codeberg.org/owner/repo@2"
         );
         assert_eq!(strip_url_userinfo("/tmp/origin"), "/tmp/origin");
+    }
+
+    #[test]
+    fn clear_submitted_pull_request_if_equal_clears_only_the_decided_record() {
+        // The compare and the clear are one locked step: a record
+        // that moved meanwhile stays, and the decided one clears.
+        let dir = TempDirGuard::new("submitted-pr-if-equal");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        let first = PullRequestRef::Gitea {
+            owner: "openSUSE".to_string(),
+            repo: "geectl".to_string(),
+            number: 122,
+        };
+        let second = PullRequestRef::Gitea {
+            owner: "openSUSE".to_string(),
+            repo: "geectl".to_string(),
+            number: 123,
+        };
+        record_submitted_pull_request(&dir.path, &first, None).unwrap();
+        assert!(clear_submitted_pull_request_if_equal(&dir.path, &first, None, "update").unwrap());
+        assert_eq!(submitted_pull_request(&dir.path).unwrap(), None);
+        record_submitted_pull_request(&dir.path, &second, None).unwrap();
+        assert!(!clear_submitted_pull_request_if_equal(&dir.path, &first, None, "update").unwrap());
+        assert_eq!(submitted_pull_request(&dir.path).unwrap(), Some(second));
+        // Clearing an already-clear record reports nothing cleared.
+        clear_submitted_pull_request(&dir.path).unwrap();
+        assert!(!clear_submitted_pull_request_if_equal(&dir.path, &first, None, "update").unwrap());
+        let _ = dir;
+    }
+
+    #[test]
+    fn clear_submitted_pull_request_if_equal_compares_the_provenance_pair() {
+        // The compare is on the (handle, provenance) pair: a
+        // re-submit of the same pull request with new provenance
+        // is a different record, and clearing the decided pair
+        // must not drop it.
+        let dir = TempDirGuard::new("submitted-pr-if-equal-provenance");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        let reference: PullRequestRef = "gitea:alice/foo#7".parse().unwrap();
+        let first = SubmittedProvenance {
+            source_repo: "alice/foo".to_string(),
+            source_branch: "work".to_string(),
+            base_repo: "alice/foo".to_string(),
+            base_branch: "main".to_string(),
+            instance: "https://src.opensuse.org".to_string(),
+        };
+        let second = SubmittedProvenance {
+            source_branch: "other-work".to_string(),
+            ..first.clone()
+        };
+        record_submitted_pull_request(&dir.path, &reference, Some(&first)).unwrap();
+        // The decided pair clears.
+        assert!(clear_submitted_pull_request_if_equal(
+            &dir.path,
+            &reference,
+            Some(&first),
+            "update"
+        )
+        .unwrap());
+        assert_eq!(submitted_pull_request(&dir.path).unwrap(), None);
+        // The same handle with new provenance survives a clear
+        // of the old pair.
+        record_submitted_pull_request(&dir.path, &reference, Some(&first)).unwrap();
+        record_submitted_pull_request(&dir.path, &reference, Some(&second)).unwrap();
+        assert!(!clear_submitted_pull_request_if_equal(
+            &dir.path,
+            &reference,
+            Some(&first),
+            "update"
+        )
+        .unwrap());
+        assert_eq!(
+            submitted_pull_request_snapshot(&dir.path).unwrap(),
+            Some(SubmittedRecord {
+                reference: reference.clone(),
+                provenance: Some(second.clone()),
+            })
+        );
+        // And the new pair clears.
+        assert!(clear_submitted_pull_request_if_equal(
+            &dir.path,
+            &reference,
+            Some(&second),
+            "update"
+        )
+        .unwrap());
+        assert_eq!(submitted_pull_request(&dir.path).unwrap(), None);
+        // A handle without provenance is a different pair from
+        // one with it.
+        record_submitted_pull_request(&dir.path, &reference, Some(&first)).unwrap();
+        assert!(
+            !clear_submitted_pull_request_if_equal(&dir.path, &reference, None, "update").unwrap()
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn submitted_record_reads_tolerate_git_trace() {
+        run_test_in_subprocess(
+            "working_copy::tests::submitted_record_reads_tolerate_git_trace_subprocess_helper",
+            &[("GIT_TRACE", "1"), ("GEectl_GUARD_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `submitted_record_reads_tolerate_git_trace`: GIT_TRACE is
+    /// process state, and setting it in-process would change what
+    /// other tests in the shared process read from a missing-key
+    /// `--get`. Run directly it does nothing.
+    #[test]
+    fn submitted_record_reads_tolerate_git_trace_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = TempDirGuard::new("submitted-pr-trace-reads");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        // No record at all: every read reports absence, never a
+        // Git error, even though each missing-key `--get` writes
+        // trace output to stderr — the exit code, not the stderr,
+        // tells a missing key from a broken config.
+        assert_eq!(submitted_pull_request(&dir.path).unwrap(), None);
+        assert_eq!(submitted_pull_request_provenance(&dir.path).unwrap(), None);
+        assert_eq!(submitted_pull_request_snapshot(&dir.path).unwrap(), None);
+        assert_eq!(submitted_request(&dir.path).unwrap(), None);
+        // Clearing an absent record is already clear, and the
+        // pending clears too: each `--unset` exits 5 under trace.
+        clear_submitted_pull_request(&dir.path).unwrap();
+        clear_submitted_request(&dir.path).unwrap();
+        clear_pending_base_rev(&dir.path).unwrap();
+        clear_pending_scmsync_url(&dir.path).unwrap();
+        // A broken config is still an error, not absence.
+        let config = dir.path.join(".git").join("config");
+        let mut broken = std::fs::read(&config).unwrap();
+        broken.extend_from_slice(b"this is not a config line\n");
+        std::fs::write(&config, broken).unwrap();
+        assert!(submitted_pull_request(&dir.path).is_err());
+        let _ = dir;
+    }
+
+    #[test]
+    fn git_config_unset_clears_duplicate_values_under_git_trace() {
+        run_test_in_subprocess(
+            "working_copy::tests::git_config_unset_clears_duplicate_values_under_git_trace_subprocess_helper",
+            &[("GIT_TRACE", "1"), ("GEectl_GUARD_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `git_config_unset_clears_duplicate_values_under_git_trace`:
+    /// GIT_TRACE is process state, and setting it in-process would
+    /// change what other tests in the shared process read from a
+    /// missing-key `--get`. Run directly it does nothing.
+    ///
+    /// #1244 CR4: `git config --unset` exits 5 on a duplicated key
+    /// and leaves both values in place, so the clear reported
+    /// success while the handle survived. The unset removes every
+    /// value for the key, so a duplicated handle clears with its
+    /// provenance, and an absent key is already clear — all under
+    /// trace output on stderr.
+    #[test]
+    fn git_config_unset_clears_duplicate_values_under_git_trace_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = TempDirGuard::new("git-config-unset-duplicates");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        // Two values for the same singleton key: the reproduction
+        // from the review — `--unset` exits 5 here and both values
+        // remain.
+        for _ in 0..2 {
+            git(
+                &dir.path,
+                "config",
+                &["--local", "--add", "geectl.submitted-request", "1398492"],
+                &[],
+            )
+            .unwrap();
+        }
+        let (success, _, stdout, _) = crate::checkout_record::record_git_status(
+            &dir.path,
+            "config",
+            &["--local", "--get-all", "geectl.submitted-request"],
+        )
+        .unwrap();
+        assert!(success);
+        assert_eq!(stdout.lines().count(), 2, "two values recorded: {stdout}");
+        clear_submitted_request(&dir.path).unwrap();
+        assert_eq!(submitted_request(&dir.path).unwrap(), None);
+        let (success, code, _, _) = crate::checkout_record::record_git_status(
+            &dir.path,
+            "config",
+            &["--local", "--get-all", "geectl.submitted-request"],
+        )
+        .unwrap();
+        assert!(!success);
+        assert_eq!(code, Some(1), "no value remains after the clear");
+        // The same for the pull-request handle: a duplicated
+        // handle clears with its provenance, so no handle
+        // survives the clear to authorize a later wipe.
+        for _ in 0..2 {
+            git(
+                &dir.path,
+                "config",
+                &[
+                    "--local",
+                    "--add",
+                    "geectl.submitted-pull-request",
+                    "gitea:openSUSE/geectl#122",
+                ],
+                &[],
+            )
+            .unwrap();
+        }
+        git(
+            &dir.path,
+            "config",
+            &[
+                "--local",
+                "geectl.submitted-pull-request-source",
+                "scarabeus_iv/foo@work",
+            ],
+            &[],
+        )
+        .unwrap();
+        git(
+            &dir.path,
+            "config",
+            &[
+                "--local",
+                "geectl.submitted-pull-request-base",
+                "openSUSE/geectl@main",
+            ],
+            &[],
+        )
+        .unwrap();
+        git(
+            &dir.path,
+            "config",
+            &[
+                "--local",
+                "geectl.submitted-pull-request-instance",
+                "https://src.opensuse.org",
+            ],
+            &[],
+        )
+        .unwrap();
+        clear_submitted_pull_request(&dir.path).unwrap();
+        assert_eq!(submitted_pull_request_snapshot(&dir.path).unwrap(), None);
+        let (success, code, _, _) = crate::checkout_record::record_git_status(
+            &dir.path,
+            "config",
+            &["--local", "--get-all", "geectl.submitted-pull-request"],
+        )
+        .unwrap();
+        assert!(!success);
+        assert_eq!(code, Some(1), "no handle value remains after the clear");
+        // An absent key is already clear.
+        clear_submitted_request(&dir.path).unwrap();
+        clear_submitted_pull_request(&dir.path).unwrap();
+        clear_pending_base_rev(&dir.path).unwrap();
+        let _ = dir;
+    }
+
+    #[test]
+    fn merge_base_is_ancestor_classifies_by_exit_code_under_git_trace() {
+        run_test_in_subprocess(
+            "working_copy::tests::merge_base_is_ancestor_classifies_by_exit_code_under_git_trace_subprocess_helper",
+            &[("GIT_TRACE", "1"), ("GEectl_GUARD_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `merge_base_is_ancestor_classifies_by_exit_code_under_git_trace`:
+    /// GIT_TRACE is process state, and setting it in-process would
+    /// change what other tests in the shared process read from a
+    /// missing-key `--get`. Run directly it does nothing.
+    ///
+    /// `merge-base --is-ancestor` answers by exit status — 0
+    /// ancestor, 1 not ancestor — and writes trace output to
+    /// stderr for both, so a stderr check refuses a verdict that
+    /// is not a failure.
+    #[test]
+    fn merge_base_is_ancestor_classifies_by_exit_code_under_git_trace_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = TempDirGuard::new("merge-base-trace");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        git(
+            &dir.path,
+            "config",
+            &["--local", "user.name", "geectl"],
+            &[],
+        )
+        .unwrap();
+        git(
+            &dir.path,
+            "config",
+            &["--local", "user.email", "geectl@example.com"],
+            &[],
+        )
+        .unwrap();
+        git_ok(
+            &dir.path,
+            &["commit", "--quiet", "--allow-empty", "-m", "root"],
+        );
+        let root = git(&dir.path, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_ok(
+            &dir.path,
+            &["commit", "--quiet", "--allow-empty", "-m", "second"],
+        );
+        let head = git(&dir.path, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        // Both verdicts hold under trace: the root is an ancestor
+        // of HEAD, and HEAD is an ancestor of itself.
+        refuse_when_pin_not_ancestor(&dir.path, &root, &head).unwrap();
+        refuse_when_pin_not_ancestor(&dir.path, &head, &head).unwrap();
+        // HEAD is not an ancestor of the root: exit 1 is data,
+        // and the refusal names the pin, not git.
+        let err = refuse_when_pin_not_ancestor(&dir.path, &head, &root).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // An unresolvable pin is invalid input, from the
+        // rev-parse existence check before merge-base runs.
+        let err = refuse_when_pin_not_ancestor(&dir.path, "deadbeef", &head).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let _ = dir;
+    }
+
+    #[test]
+    fn record_submitted_pull_request_clears_the_stale_record_when_the_write_fails() {
+        // A record write that fails after the lock is held clears
+        // the stale record under the same hold: the recovery runs
+        // inside the locked write, so a submit landing between a
+        // failed write and the clear cannot lose its record to
+        // it. The write fails here on the newline the value
+        // validation refuses, before any git call — the old record
+        // is gone all the same.
+        let dir = TempDirGuard::new("submitted-pr-write-fails");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        let reference: PullRequestRef = "gitea:alice/foo#7".parse().unwrap();
+        let provenance = SubmittedProvenance {
+            source_repo: "alice/foo".to_string(),
+            source_branch: "work".to_string(),
+            base_repo: "alice/foo".to_string(),
+            base_branch: "main".to_string(),
+            instance: "https://src.opensuse.org".to_string(),
+        };
+        record_submitted_pull_request(&dir.path, &reference, Some(&provenance)).unwrap();
+        assert_eq!(
+            submitted_pull_request_snapshot(&dir.path).unwrap(),
+            Some(SubmittedRecord {
+                reference: reference.clone(),
+                provenance: Some(provenance.clone()),
+            })
+        );
+        let broken = SubmittedProvenance {
+            source_branch: "work\ninjected".to_string(),
+            ..provenance
+        };
+        let err = record_submitted_pull_request(&dir.path, &reference, Some(&broken)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            !err.stale_submitted_record(),
+            "the recovery clear succeeded, so no stale record remains: {err}"
+        );
+        assert_eq!(
+            submitted_pull_request_snapshot(&dir.path).unwrap(),
+            None,
+            "the stale record is cleared by the failed write"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn record_submitted_pull_request_reports_a_failed_recovery_clear() {
+        // #1244 CR5: the pull-request writer has the same shape
+        // as the OBS one — a stale config lock blocks the
+        // provenance write and the recovery clear alike, so the
+        // diagnostic names both failures and marks the record
+        // possibly stale, and the old handle stays beside its
+        // provenance instead of pairing with the partial
+        // replacement.
+        let dir = TempDirGuard::new("submitted-pr-clear-fails");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        let reference: PullRequestRef = "gitea:alice/foo#7".parse().unwrap();
+        let provenance = SubmittedProvenance {
+            source_repo: "alice/foo".to_string(),
+            source_branch: "work".to_string(),
+            base_repo: "alice/foo".to_string(),
+            base_branch: "main".to_string(),
+            instance: "https://src.opensuse.org".to_string(),
+        };
+        record_submitted_pull_request(&dir.path, &reference, Some(&provenance)).unwrap();
+        std::fs::write(dir.path.join(".git").join("config.lock"), "").unwrap();
+        let replacement: PullRequestRef = "gitea:alice/foo#8".parse().unwrap();
+        let other = SubmittedProvenance {
+            source_branch: "other".to_string(),
+            ..provenance.clone()
+        };
+        let err = record_submitted_pull_request(&dir.path, &replacement, Some(&other)).unwrap_err();
+        assert!(
+            err.stale_submitted_record(),
+            "the error marks the stale record: {err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("recovery clear also failed"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("may still be present"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("partially replaced provenance"),
+            "message: {message}"
+        );
+        std::fs::remove_file(dir.path.join(".git").join("config.lock")).unwrap();
+        assert_eq!(
+            submitted_pull_request_snapshot(&dir.path).unwrap(),
+            Some(SubmittedRecord {
+                reference,
+                provenance: Some(provenance),
+            })
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn record_submitted_pull_request_never_clears_when_the_lock_cannot_be_taken() {
+        // A lock failure returns before any write or clear: the
+        // old record stays, and no clear is attempted without the
+        // lock.
+        let dir = TempDirGuard::new("submitted-pr-lock-fails");
+        init_repo(&dir.path);
+        let reference: PullRequestRef = "gitea:alice/foo#7".parse().unwrap();
+        let provenance = SubmittedProvenance {
+            source_repo: "alice/foo".to_string(),
+            source_branch: "work".to_string(),
+            base_repo: "alice/foo".to_string(),
+            base_branch: "main".to_string(),
+            instance: "https://src.opensuse.org".to_string(),
+        };
+        record_submitted_pull_request(&dir.path, &reference, Some(&provenance)).unwrap();
+        let path = git_common_dir(&dir.path).unwrap().join(COMMIT_LOCK_FILE);
+        let target = dir.path.join("target");
+        std::fs::write(&target, "target\n").unwrap();
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err =
+            record_submitted_pull_request(&dir.path, &reference, Some(&provenance)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
+        // The lock path is a symlink again, so the snapshot read
+        // cannot take the lock either: drop the symlink first,
+        // then the old record reads back intact.
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            submitted_pull_request_snapshot(&dir.path).unwrap(),
+            Some(SubmittedRecord {
+                reference,
+                provenance: Some(provenance),
+            })
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn record_submitted_request_never_clears_when_the_lock_cannot_be_taken() {
+        // The OBS writer takes the lock first, like the
+        // pull-request writer: a lock failure returns before any
+        // write or clear, so the old record stays.
+        let dir = TempDirGuard::new("submitted-request-lock-fails");
+        init_repo(&dir.path);
+        record_submitted_request(&dir.path, 1398492).unwrap();
+        let path = git_common_dir(&dir.path).unwrap().join(COMMIT_LOCK_FILE);
+        let target = dir.path.join("target");
+        std::fs::write(&target, "target\n").unwrap();
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = record_submitted_request(&dir.path, 1398493).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
+        // The lock path is a symlink again, so the record read
+        // cannot take the lock either: drop the symlink first,
+        // then the old record reads back intact.
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(submitted_request(&dir.path).unwrap(), Some(1398492));
+        let _ = dir;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn record_submitted_request_clears_the_stale_record_when_the_write_fails() {
+        run_test_in_subprocess(
+            "working_copy::tests::record_submitted_request_clears_the_stale_record_when_the_write_fails_subprocess_helper",
+            &[("GEectl_GUARD_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `record_submitted_request_clears_the_stale_record_when_the_write_fails`:
+    /// the git shim is installed on PATH, and PATH is process
+    /// state — setting it in-process would change what other
+    /// tests in the shared process resolve `git` to. Run directly
+    /// it does nothing.
+    ///
+    /// The single-key OBS record has no value that fails
+    /// validation, so the write failure is injected with a shim
+    /// that fails the record set and delegates everything else
+    /// to the real git: the set fails, the recovery clear runs
+    /// under the same lock hold, and the stale record is gone.
+    #[test]
+    #[cfg(unix)]
+    fn record_submitted_request_clears_the_stale_record_when_the_write_fails_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("submitted-request-write-fails");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        record_submitted_request(&dir.path, 1398492).unwrap();
+        assert_eq!(submitted_request(&dir.path).unwrap(), Some(1398492));
+        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("git"))
+            .find(|candidate| candidate.is_file())
+            .expect("git must be on PATH");
+        let shim_dir = TempDirGuard::new("submitted-request-git-shim");
+        let shim = shim_dir.path.join("git");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *'config --local geectl.submitted-request 1398493'*) exit 1 ;;\nesac\nexec \"{}\" \"$@\"\n",
+                real_git.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            shim_dir.path.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        std::env::set_var("PATH", &path);
+        let err = record_submitted_request(&dir.path, 1398493).unwrap_err();
+        assert!(
+            !err.stale_submitted_record(),
+            "the recovery clear succeeded, so no stale record remains: {err}"
+        );
+        assert_eq!(
+            submitted_request(&dir.path).unwrap(),
+            None,
+            "the stale record is cleared by the failed write"
+        );
+        let _ = dir;
+    }
+
+    #[test]
+    fn record_submitted_request_reports_a_failed_recovery_clear() {
+        // #1244 CR5: a config write that fails while a stale
+        // record stands, and whose recovery clear fails the same
+        // way, must not report only the write failure. A stale
+        // config lock blocks both the set and the unset, so the
+        // diagnostic names both failures and marks the record
+        // possibly stale, and the old record stays: a previous
+        // submission remains eligible for cleanup, so the caller
+        // must know the record is unsafe.
+        let dir = TempDirGuard::new("submitted-request-clear-fails");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        record_submitted_request(&dir.path, 1398492).unwrap();
+        std::fs::write(dir.path.join(".git").join("config.lock"), "").unwrap();
+        let err = record_submitted_request(&dir.path, 1398493).unwrap_err();
+        assert!(
+            err.stale_submitted_record(),
+            "the error marks the stale record: {err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("recovery clear also failed"),
+            "message: {message}"
+        );
+        assert!(
+            message.contains("may still be present"),
+            "message: {message}"
+        );
+        std::fs::remove_file(dir.path.join(".git").join("config.lock")).unwrap();
+        assert_eq!(submitted_request(&dir.path).unwrap(), Some(1398492));
+        let _ = dir;
+    }
+
+    #[test]
+    fn clear_submitted_request_if_equal_clears_only_the_decided_record() {
+        let dir = TempDirGuard::new("submitted-request-if-equal");
+        git(&dir.path, "init", &["--quiet"], &[]).unwrap();
+        record_submitted_request(&dir.path, 1398492).unwrap();
+        assert!(clear_submitted_request_if_equal(&dir.path, 1398492, "cleanup").unwrap());
+        assert_eq!(submitted_request(&dir.path).unwrap(), None);
+        record_submitted_request(&dir.path, 1398493).unwrap();
+        assert!(!clear_submitted_request_if_equal(&dir.path, 1398492, "cleanup").unwrap());
+        assert_eq!(submitted_request(&dir.path).unwrap(), Some(1398493));
+        clear_submitted_request(&dir.path).unwrap();
+        assert!(!clear_submitted_request_if_equal(&dir.path, 1398492, "cleanup").unwrap());
+        let _ = dir;
     }
 
     #[test]
@@ -35574,7 +36459,7 @@ mod tests {
             .unwrap()
             .trim()
             .to_string();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             None,
             "https://api.opensuse.org",
@@ -35582,6 +36467,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
@@ -35591,7 +36477,7 @@ mod tests {
             basic_credentials(),
         )
         .unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&foreign),
             "https://api.opensuse.org",
@@ -35599,6 +36485,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
@@ -35735,7 +36622,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -35743,6 +36630,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -35864,7 +36752,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -35872,6 +36760,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -35904,7 +36793,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -35912,6 +36801,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -35956,7 +36846,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -35964,6 +36854,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -36011,7 +36902,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36019,6 +36910,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -36166,7 +37058,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36174,6 +37066,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -36243,7 +37136,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36251,6 +37144,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -36350,7 +37244,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36358,6 +37252,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -36371,7 +37266,7 @@ mod tests {
         // A second plain update must not clear the parked target
         // out from under the unresolved conflicts: it refuses
         // instead, and the parked target survives for `resolve`.
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36379,6 +37274,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -36425,7 +37321,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let reader = test_pr_target(&http, Some(&auth));
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36433,6 +37329,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &reader,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -36466,7 +37363,7 @@ mod tests {
         assert!(!unmerged_files(&wc).unwrap().is_empty());
         assert!(!rebase_in_progress(&wc).unwrap());
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36474,6 +37371,7 @@ mod tests {
             None,
             &DryRun::new(true),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileConflict);
@@ -36498,7 +37396,7 @@ mod tests {
         // handle without reading the pull request.
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let out = update(
+        let out = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36506,6 +37404,7 @@ mod tests {
             Some(&test_auth()),
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap();
         assert!(out.is_none());
@@ -36526,7 +37425,7 @@ mod tests {
         git_config_set(&wc.root, "submitted-pull-request", "obs:123").unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let dry_run = DryRun::new(true);
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36534,6 +37433,7 @@ mod tests {
             None,
             &dry_run,
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
@@ -36560,7 +37460,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let reader = test_pr_target(&http, Some(&auth));
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36568,6 +37468,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &reader,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -36598,7 +37499,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let reader = test_pr_target(&http, Some(&auth));
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36606,6 +37507,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &reader,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -36632,7 +37534,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let reader = test_pr_target(&http, Some(&auth));
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36640,6 +37542,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &reader,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -36669,7 +37572,7 @@ mod tests {
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = test_auth();
         let reader = test_pr_target(&http, Some(&auth));
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36677,6 +37580,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &reader,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ServerError);
@@ -36693,7 +37597,7 @@ mod tests {
         record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
             .unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36701,6 +37605,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &test_pr_target(&http, None),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingCredentials);
@@ -36794,7 +37699,17 @@ mod tests {
         assert!(err.to_string().contains("gitea:alice/foo#7"), "err: {err}");
         // An explicit `--rev` takes no PR path: the plan names the
         // SHA even with no token.
-        require_pr_token(&wc, Some(first_head.as_str()), Some(&auth)).unwrap();
+        assert_eq!(
+            require_pr_token(&wc, Some(first_head.as_str()), Some(&auth)).unwrap(),
+            None
+        );
+        // With a token the preflight returns the checked record.
+        assert_eq!(
+            require_pr_token(&wc, None, Some(&test_auth()))
+                .unwrap()
+                .map(|record| record.reference),
+            Some("gitea:alice/foo#7".parse::<PullRequestRef>().unwrap())
+        );
         assert_eq!(
             http.get_calls().len(),
             calls_before,
@@ -36882,8 +37797,291 @@ mod tests {
         let origin = git_origin(&dir.path);
         let http = git_checkout_http(&origin.url);
         let wc = do_git_checkout(&http, &dir);
-        require_pr_token(&wc, None, Some(&key_only_auth())).unwrap();
-        require_pr_token(&wc, None, None).unwrap();
+        assert_eq!(
+            require_pr_token(&wc, None, Some(&key_only_auth())).unwrap(),
+            None
+        );
+        assert_eq!(require_pr_token(&wc, None, None).unwrap(), None);
+        let _ = origin;
+    }
+
+    #[test]
+    fn checked_submitted_record_reaches_the_plan_without_a_re_read() {
+        // #1247: the CLI preflight already read the recorded pull
+        // request, so the plan uses the checked value instead of
+        // reading it again: re-pointing the on-disk record after
+        // the preflight leaves the plan naming the checked one —
+        // and a preflighted absence stays absent when a record
+        // appears after the preflight.
+        let dir = TempDirGuard::new("git-update-checked-submitted-plan");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let auth = test_auth();
+        let checked = require_pr_token(&wc, None, Some(&auth)).unwrap();
+        assert_eq!(
+            checked.as_ref().map(|record| &record.reference),
+            Some(&"gitea:alice/foo#7".parse::<PullRequestRef>().unwrap())
+        );
+        // The record moves after the preflight: the plan still
+        // names the checked pull request, not the new one.
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#8".parse().unwrap(), None)
+            .unwrap();
+        let dry_run = DryRun::new(true);
+        let out = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &dry_run,
+            &no_pr_target,
+            Some(checked),
+        )
+        .unwrap();
+        assert!(out.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would fetch the base of gitea:alice/foo#7")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|line| line.contains("foo#8")), "{plan:?}");
+        // A preflighted absence stays absent: the plan names no PR
+        // base even though a record appeared after the preflight.
+        clear_submitted_pull_request(&wc.root).unwrap();
+        let checked = require_pr_token(&wc, None, Some(&auth)).unwrap();
+        assert_eq!(checked, None);
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#8".parse().unwrap(), None)
+            .unwrap();
+        let dry_run = DryRun::new(true);
+        update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &dry_run,
+            &no_pr_target,
+            Some(checked),
+        )
+        .unwrap();
+        let plan = dry_run.plan();
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("would fetch the base of")),
+            "{plan:?}"
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn checked_submitted_record_reaches_the_live_resolver_without_a_re_read() {
+        // #1247: the live resolver uses the checked record, not a
+        // fresh read: the on-disk record is re-pointed at another
+        // pull request after the preflight, and the update still
+        // rebases onto the checked open pull request's base — the
+        // reader sees the checked handle, never the new one.
+        let dir = TempDirGuard::new("git-update-checked-submitted-live");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let checked = require_pr_token(&wc, None, Some(&auth)).unwrap();
+        assert_eq!(
+            checked.as_ref().map(|record| &record.reference),
+            Some(&"gitea:alice/foo#7".parse::<PullRequestRef>().unwrap())
+        );
+        // The record moves after the preflight: the resolver must
+        // still read the checked pull request.
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#8".parse().unwrap(), None)
+            .unwrap();
+        let reader = |reference: &PullRequestRef| {
+            assert_eq!(
+                reference,
+                &"gitea:alice/foo#7".parse::<PullRequestRef>().unwrap(),
+                "the resolver reads the checked record, not the re-pointed one"
+            );
+            Ok(PullRequestTarget {
+                status: PullRequestStatus::Open,
+                target: crate::pull_request_handle::PullRequestEndpoint {
+                    repository: "alice/foo".to_string(),
+                    branch: Some("main".to_string()),
+                    commit: Some(new_head.clone()),
+                },
+            })
+        };
+        let report = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &reader,
+            Some(checked),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git().unwrap(), new_head);
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: remote\n");
+        // The re-pointed record is untouched: the resolver never
+        // read it, and an open pull request clears nothing.
+        assert_eq!(
+            submitted_pull_request(&wc.root).unwrap(),
+            Some("gitea:alice/foo#8".parse().unwrap())
+        );
+        let _ = origin;
+    }
+    #[test]
+    fn checked_submitted_merged_pr_keeps_a_repointed_record() {
+        // #1247 (OCR NO-GO on 83916b8): the resolver decides from
+        // the checked record but clears the record on disk — if the
+        // record was re-pointed after the preflight, the clear must
+        // not drop the new record: only the decided record clears,
+        // and the update still falls back to the upstream.
+        let dir = TempDirGuard::new("git-update-checked-submitted-merged-repoint");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let work = dir.path.join("work");
+        write_file(&work, "foo.spec", "Name: remote\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
+            .unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let checked = require_pr_token(&wc, None, Some(&auth)).unwrap();
+        assert_eq!(
+            checked.as_ref().map(|record| &record.reference),
+            Some(&"gitea:alice/foo#7".parse::<PullRequestRef>().unwrap())
+        );
+        // The record moves after the preflight: the checked pull
+        // request is merged, so the update falls back to the
+        // upstream — but the new record survives.
+        record_submitted_pull_request(&wc.root, &"gitea:alice/foo#8".parse().unwrap(), None)
+            .unwrap();
+        let merged = |reference: &PullRequestRef| {
+            assert_eq!(
+                reference,
+                &"gitea:alice/foo#7".parse::<PullRequestRef>().unwrap(),
+                "the resolver reads the checked record, not the re-pointed one"
+            );
+            Ok(PullRequestTarget {
+                status: PullRequestStatus::Merged,
+                target: Default::default(),
+            })
+        };
+        let report = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &merged,
+            Some(checked),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git().unwrap(), new_head);
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: remote\n");
+        // The re-pointed record is untouched: the clear applies to
+        // the decided record only.
+        assert_eq!(
+            submitted_pull_request(&wc.root).unwrap(),
+            Some("gitea:alice/foo#8".parse().unwrap())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn checked_submitted_non_gitea_record_is_refused_from_the_passed_value() {
+        // #1247 (OCR nit on 83916b8): a preflighted non-Gitea
+        // record reaches the plan and the resolver as the passed
+        // value, and both refuse it exactly as they would a fresh
+        // read — the dry-run plan here, the live resolver below.
+        let dir = TempDirGuard::new("git-update-checked-submitted-non-gitea");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_config_set(&wc.root, "submitted-pull-request", "obs:123").unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let checked = require_pr_token(&wc, None, Some(&auth)).unwrap();
+        assert_eq!(
+            checked.as_ref().map(|record| &record.reference),
+            Some(&"obs:123".parse::<PullRequestRef>().unwrap())
+        );
+        let dry_run = DryRun::new(true);
+        let err = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &dry_run,
+            &no_pr_target,
+            Some(checked),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
+        let _ = origin;
+    }
+
+    #[test]
+    fn checked_submitted_non_gitea_record_is_refused_by_the_live_resolver() {
+        // #1247 (OCR nit on 83916b8): the live resolver refuses a
+        // preflighted non-Gitea record from the passed value, before
+        // any fetch — the reader is never invoked.
+        let dir = TempDirGuard::new("git-update-checked-submitted-non-gitea-live");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        git_config_set(&wc.root, "submitted-pull-request", "obs:123").unwrap();
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = test_auth();
+        let checked = require_pr_token(&wc, None, Some(&auth)).unwrap();
+        assert_eq!(
+            checked.as_ref().map(|record| &record.reference),
+            Some(&"obs:123".parse::<PullRequestRef>().unwrap())
+        );
+        let err = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &no_pr_target,
+            Some(checked),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
         let _ = origin;
     }
 
@@ -36892,7 +38090,10 @@ mod tests {
         // #1242: the preflight runs before live `update_git`
         // clears pending state, so a token-less refusal leaves
         // the pending records — and the refs — exactly as they
-        // were.
+        // were. The actual CLI runs in both modes, so moving
+        // or removing the preflight would fail the test: the
+        // dry-run would plan the PR base, and the live run
+        // would clear pending state before failing.
         let dir = TempDirGuard::new("git-pr-token-preflight-keeps-pending");
         let origin = git_origin(&dir.path);
         let first_head = origin.head.clone();
@@ -36911,23 +38112,51 @@ mod tests {
         let parked_url = "https://src.opensuse.org/lua/lua54#abc";
         record_pending_base_rev(&wc.root, parked_base).unwrap();
         record_pending_scmsync_url(&wc.root, parked_url).unwrap();
-        let auth = key_only_auth();
-        let err = require_pr_token(&wc, None, Some(&auth)).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(err.to_string().contains("gitea:alice/foo#7"), "err: {err}");
-        assert_eq!(
-            pending_base_rev(&wc.root).unwrap().as_deref(),
-            Some(parked_base)
-        );
-        assert_eq!(
-            pending_scmsync_url(&wc.root).unwrap().as_deref(),
-            Some(parked_url)
-        );
-        let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
-            .unwrap()
-            .trim()
-            .to_string();
-        assert_eq!(tracking_after, first_head, "origin was never fetched");
+        // Key-only Gitea credentials, no token anywhere: the
+        // preflight must refuse in both modes. The home is
+        // empty, so the CLI loads no config and the default
+        // instance base matches the fixture checkout; the key
+        // is a real file with a PEM shape and private mode,
+        // which the key resolution requires.
+        let _gitea_lock = GITEA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_home_lock, _home, _home_guard) = empty_home_guard();
+        let key_path = dir.path.join("id_example");
+        std::fs::write(
+            &key_path,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nbG9yZW0gaXBzdW0=\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let _key = RestoreVar::set("GEECTL_GITEA_SSH_KEY", key_path.to_str().unwrap());
+        let _no_token = RestoreVar::remove("GEECTL_GITEA_TOKEN");
+        let _no_token_file = RestoreVar::remove("GEECTL_GITEA_TOKEN_FILE");
+        let _no_key_file = RestoreVar::remove("GEECTL_GITEA_SSH_KEY_FILE");
+        let _cwd_guard = CWD_GUARD.lock().unwrap();
+        let _cwd = RestoreCwd::set(&wc.root);
+        let debug = crate::debug::Debug::disabled();
+        for live in [false, true] {
+            let err = crate::cli_working_copy::update(None, false, false, &debug, live, None)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+            assert!(err.to_string().contains("gitea:alice/foo#7"), "err: {err}");
+            assert_eq!(
+                pending_base_rev(&wc.root).unwrap().as_deref(),
+                Some(parked_base)
+            );
+            assert_eq!(
+                pending_scmsync_url(&wc.root).unwrap().as_deref(),
+                Some(parked_url)
+            );
+            let tracking_after = git(&wc.root, "rev-parse", &["refs/remotes/origin/main"], &[])
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(tracking_after, first_head, "origin was never fetched");
+        }
         let _ = origin;
     }
 
@@ -36961,7 +38190,7 @@ mod tests {
                 target: Default::default(),
             })
         };
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -36969,6 +38198,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &merged,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -36982,15 +38212,35 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn update_git_key_only_ssh_origin_still_updates() {
-        // #1242 preserves key-only updates without a PR — and the
-        // key must actually carry the fetch: the origin is SSH on
-        // the Gitea host, so the key is scoped to it, and the
-        // transport is a stub `ssh` on PATH that runs
-        // `git-upload-pack` against the origin directory. The stub
-        // records its argv, so the test pins the key riding along;
-        // anything but the test's remote command delegates to the
-        // real ssh, so other tests sharing the process see no
-        // difference.
+        run_test_in_subprocess(
+            "working_copy::tests::update_git_key_only_ssh_origin_still_updates_subprocess_helper",
+            &[("GEectl_GUARD_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `update_git_key_only_ssh_origin_still_updates`: the stub
+    /// `ssh` is installed on PATH, and PATH is process state —
+    /// setting it in-process would change what other tests in
+    /// the shared process resolve `ssh` to. Run directly it does
+    /// nothing.
+    ///
+    /// #1242 preserves key-only updates without a PR — and the
+    /// key must actually carry the fetch: the origin is SSH on
+    /// the Gitea host, so the key is scoped to it, and the
+    /// transport is a stub `ssh` on PATH that runs
+    /// `git-upload-pack` against the origin directory. The stub
+    /// records its argv, so the test pins the key riding along.
+    /// Anything but the expected local transport fails loudly
+    /// instead of delegating to a real ssh: no other test in the
+    /// process, and no control-socket shutdown, may reach a real
+    /// SSH through this stub.
+    #[test]
+    #[cfg(unix)]
+    fn update_git_key_only_ssh_origin_still_updates_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDirGuard::new("git-update-key-only-ssh-origin");
         let origin = git_origin(&dir.path);
@@ -37010,37 +38260,24 @@ mod tests {
         // key decision judges the live remote, not the record.
         let ssh_url = format!("ssh://git@src.opensuse.org{}", origin.path.display());
         git_ok(&wc.root, &["remote", "set-url", "origin", &ssh_url]);
-        let real_ssh = std::env::var_os("PATH")
-            .and_then(|paths| {
-                std::env::split_paths(&paths).find_map(|d| {
-                    let p = d.join("ssh");
-                    if p.is_file() {
-                        Some(p)
-                    } else {
-                        None
-                    }
-                })
-            })
-            .expect("ssh must be on PATH for the stub to delegate");
         let bin = dir.path.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let record = dir.path.join("ssh-argv.log");
         let origin_path = origin.path.display().to_string();
         let stub = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{record}'\nhost=\"\"\ncmd=\"\"\nskip_next=0\nfor arg in \"$@\"; do\n  if [ \"$skip_next\" = 1 ]; then skip_next=0; continue; fi\n  case \"$arg\" in\n    -o) skip_next=1 ;;\n    -*) ;;\n    *) if [ -z \"$host\" ]; then host=\"$arg\"; else cmd=\"$arg\"; fi ;;\n  esac\ndone\ncase \"$cmd\" in\n  *'{origin_path}'*) eval \"$cmd\" ;;\n  *) exec '{real_ssh}' \"$host\" \"$cmd\" ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{record}'\nhost=\"\"\ncmd=\"\"\nskip_next=0\nfor arg in \"$@\"; do\n  if [ \"$skip_next\" = 1 ]; then skip_next=0; continue; fi\n  case \"$arg\" in\n    -o) skip_next=1 ;;\n    -*) ;;\n    *) if [ -z \"$host\" ]; then host=\"$arg\"; else cmd=\"$arg\"; fi ;;\n  esac\ndone\ncase \"$cmd\" in\n  *'{origin_path}'*) eval \"$cmd\" ;;\n  *) printf 'unexpected ssh call: %s\\n' \"$*\" >&2; exit 1 ;;\nesac\n",
             record = record.display(),
             origin_path = origin_path,
-            real_ssh = real_ssh.display(),
         );
         let stub_path = bin.join("ssh");
         std::fs::write(&stub_path, stub).unwrap();
         std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let old_path = std::env::var_os("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", bin.display(), old_path.to_string_lossy());
-        let _restore_path = RestoreVar::set("PATH", &new_path);
+        std::env::set_var("PATH", &new_path);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = key_only_auth();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -37048,6 +38285,7 @@ mod tests {
             Some(&auth),
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -37084,7 +38322,7 @@ mod tests {
         );
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -37092,6 +38330,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -37134,7 +38373,7 @@ mod tests {
             .to_string();
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -37142,6 +38381,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -37224,7 +38464,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         assert_eq!(wc.base.as_git().unwrap(), first_head);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -37232,6 +38472,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -37270,7 +38511,7 @@ mod tests {
         );
         let mut wc = do_git_checkout(&http, &dir);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let err = update(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -37278,6 +38519,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -37305,7 +38547,7 @@ mod tests {
         record_pending_scmsync_url(&wc.root, "https://src.opensuse.org/lua/lua54#abc").unwrap();
         record_pending_base_rev(&wc.root, "abc").unwrap();
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -37313,6 +38555,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -37357,7 +38600,7 @@ mod tests {
             .unwrap();
         git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -37365,6 +38608,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -37420,7 +38664,7 @@ mod tests {
         let mut wc = do_git_checkout(&http, &dir);
         write_file(&wc.root, "foo.spec", "Name: local\n");
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update(
+        let report = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -37428,6 +38672,7 @@ mod tests {
             None,
             &DryRun::new(false),
             &no_pr_target,
+            None,
         )
         .unwrap()
         .unwrap();

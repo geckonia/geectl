@@ -2174,9 +2174,29 @@ fn edit_text(
 /// Gitea handle for `update` (the OBS record stands alongside it).
 /// A dry run that filed nothing records nothing. A record that
 /// fails to write is a warning, not a failed filing: the request
-/// was filed, only the bookkeeping failed — but the stale record is
-/// cleared best-effort, so a partially written record never
-/// authorizes a wipe after the wrong request was accepted.
+/// was filed, only the bookkeeping failed — the record write
+/// itself clears the stale record under the same lock when it
+/// fails, so a partially written record never authorizes a wipe
+/// after the wrong request was accepted; when the clear fails
+/// too, the warning names the stale record. The recovery
+/// never runs here: clearing after the write returned would race
+/// a submit that landed meanwhile.
+/// The warning for a submitted-record write that failed after the
+/// filing landed: the filing stands, only the bookkeeping failed.
+/// When the recovery clear also failed, the warning names the
+/// stale record the checkout may still carry, so the caller treats
+/// the recorded submission as unsafe; when recovery cleared it,
+/// the warning says only that the record is missing.
+fn submitted_record_warning(filed: &str, err: &GeectlError) -> String {
+    if err.stale_submitted_record() {
+        format!(
+            "warning: filed {filed} but could not record it in the checkout: {err}; the stale record could not be cleared, so the checkout may still carry the previous submission; do not clean up against the recorded submission until it is re-recorded or cleared"
+        )
+    } else {
+        format!("warning: filed {filed} but could not record it in the checkout: {err}")
+    }
+}
+
 fn record_submitted_request(root: &std::path::Path, submitted: &Option<Submitted>) {
     let Some(inner) = submitted else {
         return;
@@ -2184,8 +2204,10 @@ fn record_submitted_request(root: &std::path::Path, submitted: &Option<Submitted
     match &inner.reference {
         PullRequestRef::Obs(id) => {
             if let Err(err) = working_copy::record_submitted_request(root, *id) {
-                eprintln!("warning: filed obs:{id} but could not record it in the checkout: {err}");
-                let _ = working_copy::clear_submitted_request(root);
+                eprintln!(
+                    "{}",
+                    submitted_record_warning(&inner.reference.to_string(), &err)
+                );
             }
         }
         PullRequestRef::Gitea { .. } => record_submitted_pull_request(root, submitted),
@@ -2197,9 +2219,13 @@ fn record_submitted_request(root: &std::path::Path, submitted: &Option<Submitted
 /// a pull request: an OBS submit request, or a dry run that filed
 /// nothing, records nothing. A record that fails to write is a
 /// warning, not a failed filing: the pull request was filed, only
-/// the bookkeeping failed — but the stale record is cleared
-/// best-effort, so a partially written record never authorizes a
-/// wipe after the wrong pull request merged.
+/// the bookkeeping failed — the record write itself clears the
+/// stale record under the same lock when it fails, so a
+/// partially written record never authorizes a wipe after the
+/// wrong pull request merged; when the clear fails too, the
+/// warning names the stale record. The recovery never runs here:
+/// clearing after the write returned would race a submit that
+/// landed meanwhile.
 fn record_submitted_pull_request(root: &std::path::Path, submitted: &Option<Submitted>) {
     let Some(Submitted {
         reference,
@@ -2215,8 +2241,7 @@ fn record_submitted_pull_request(root: &std::path::Path, submitted: &Option<Subm
     if let Err(err) =
         working_copy::record_submitted_pull_request(root, reference, provenance.as_ref())
     {
-        eprintln!("warning: filed {reference} but could not record it in the checkout: {err}");
-        let _ = working_copy::clear_submitted_pull_request(root);
+        eprintln!("{}", submitted_record_warning(&reference.to_string(), &err));
     }
 }
 
@@ -2262,10 +2287,14 @@ fn cleanup(
             cleanup_with(Some(obs), &effective.config, &wc, id, &dry_run)
         });
     }
-    let Some(reference) = working_copy::submitted_pull_request(&wc.root)? else {
+    // The record is read once, as one pair, under the commit
+    // lock: the handle and the provenance the wipe verifies
+    // against are the decided record, never two reads that a
+    // submit landing between them could pair across.
+    let Some(record) = working_copy::submitted_pull_request_snapshot(&wc.root)? else {
         return cleanup_result(&wc.project, &wc.package, None, None, &[], false, &dry_run);
     };
-    match &reference {
+    match &record.reference {
         PullRequestRef::Obs(id) => crate::cli_arms::with_obs(debug, instance, |obs| {
             let path = config::config_path()?;
             let file_config = config::load_config_at(&path)?;
@@ -2280,7 +2309,7 @@ fn cleanup(
             // runs without an OBS client, so no OBS client is
             // built here at all.
             let client = PullRequestClient::new(None, Some(gitea));
-            cleanup_with_gitea(None, &client, &effective.config, &wc, &reference, &dry_run)
+            cleanup_with_gitea(None, &client, &effective.config, &wc, &record, &dry_run)
         }),
     }
 }
@@ -2389,6 +2418,24 @@ fn cleanup_with(
     // does apply is the wipe's own safety: the marker must name
     // this project and package, and a locked root is refused,
     // never deleted around.
+    //
+    // The record is revalidated under the writer lock before the
+    // first destructive action, and the lock is held through the
+    // wipe and the clear: the server show takes time, and a submit
+    // landing between it and the wipe would otherwise lose its
+    // roots to this cleanup while its record survived — a
+    // replacement keeps both its roots and its metadata. The
+    // record write takes the same lock, so a submit cannot land
+    // between the revalidation and the clear.
+    let _lock = working_copy::acquire_commit_lock(&wc.root, "cleanup")?;
+    if working_copy::submitted_request(&wc.root)? != Some(id) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "recorded request obs:{id} changed during cleanup; refusing to wipe its build roots"
+            ),
+        ));
+    }
     let mut outcomes = Vec::new();
     let mut refused = false;
     for root in &roots {
@@ -2414,12 +2461,13 @@ fn cleanup_with(
     }
     let mut record_cleared = false;
     if !refused {
-        // A record that cannot be cleared after its roots are
-        // gone fails the cleanup: leaving the record would wipe
-        // the same roots again — harmless — but the caller must
-        // know the cleanup did not finish, so the failure is an
-        // error naming the record, never a stderr note.
-        working_copy::clear_submitted_request(&wc.root).map_err(|err| {
+        // The record is still the decided one: the lock was held
+        // from the revalidation through the wipe, and the record
+        // write takes the same lock, so no submit could have
+        // re-pointed it meanwhile. The clear runs under the held
+        // lock, never through the lock-taking helper — taking the
+        // lock twice on one checkout deadlocks.
+        working_copy::clear_submitted_request_locked(&wc.root).map_err(|err| {
             GeectlError::new(
                 err.kind(),
                 format!(
@@ -2446,14 +2494,21 @@ fn cleanup_with(
 /// keeps its roots like a request still in review, and the record
 /// stays. Separated from `cleanup` so tests can drive it with a
 /// canned pull-request read.
+/// The Gitea cleanup over the record `cleanup` decided on:
+/// the handle and the provenance filed beside it, read once
+/// before the wipe. The provenance is never re-read from the
+/// checkout: the server show and the wipe take time, and a
+/// submit landing between them must not pair the decided handle
+/// with a newer filing's provenance.
 fn cleanup_with_gitea(
     obs: Option<&ObsClient>,
     client: &PullRequestClient,
     effective_config: &config::Config,
     wc: &working_copy::WorkingCopy,
-    reference: &PullRequestRef,
+    record: &working_copy::SubmittedRecord,
     dry_run: &DryRun,
 ) -> Result<(Value, String), GeectlError> {
+    let reference = &record.reference;
     let vertical = LocalBuild::from_config(obs, effective_config)?;
     let roots = vertical.roots_for_package(&wc.project, &wc.package)?;
     if dry_run.enabled() {
@@ -2482,16 +2537,15 @@ fn cleanup_with_gitea(
         );
     }
     // The recorded pull request must be the one filed from this
-    // checkout, pinned at submit time: the record's provenance —
-    // the source repo and branch, the base repo and branch, and
-    // the instance — must match the live pull request. A handle
-    // without provenance is unverifiable and refuses, and the
-    // instance must be the client's own: a record filed on
+    // checkout, pinned at submit time: the decided record's
+    // provenance — the source repo and branch, the base repo and
+    // branch, and the instance — must match the live pull request.
+    // A handle without provenance is unverifiable and refuses, and
+    // the instance must be the client's own: a record filed on
     // another Gitea host never authorizes a wipe here. Both are
     // local checks, so they run before the server read: an
     // unverifiable record fails without the show GETs.
-    let provenance = working_copy::submitted_pull_request_provenance(&wc.root)?;
-    let Some(provenance) = provenance else {
+    let Some(provenance) = &record.provenance else {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
@@ -2586,6 +2640,29 @@ fn cleanup_with_gitea(
     // at the first one. The record is cleared only when every
     // matching root is gone, so a partial cleanup retries on the
     // next run.
+    //
+    // The record is revalidated under the writer lock before the
+    // first destructive action, and the lock is held through the
+    // wipe and the clear: the server show takes time, and a submit
+    // landing between it and the wipe would otherwise lose its
+    // roots to this cleanup while its record survived — a
+    // replacement keeps both its roots and its metadata. The
+    // compare is on the (handle, provenance) pair the cleanup
+    // decided on, and the record write takes the same lock, so a
+    // submit cannot land between the revalidation and the clear.
+    let _lock = working_copy::acquire_commit_lock(&wc.root, "cleanup")?;
+    let decided = working_copy::SubmittedRecord {
+        reference: reference.clone(),
+        provenance: record.provenance.clone(),
+    };
+    if working_copy::submitted_pull_request_snapshot_locked(&wc.root)? != Some(decided) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "recorded pull request {reference} changed during cleanup; refusing to wipe its build roots"
+            ),
+        ));
+    }
     let mut outcomes = Vec::new();
     let mut refused = false;
     for root in &roots {
@@ -2611,11 +2688,13 @@ fn cleanup_with_gitea(
     }
     let mut record_cleared = false;
     if !refused {
-        // A record that cannot be cleared after its roots are
-        // gone fails the cleanup: the caller must know the
-        // cleanup did not finish, so the failure is an error
-        // naming the record, never a stderr note.
-        working_copy::clear_submitted_pull_request(&wc.root).map_err(|err| {
+        // The record is still the decided one: the lock was held
+        // from the revalidation through the wipe, and the record
+        // write takes the same lock, so no submit could have
+        // re-pointed it meanwhile. The clear runs under the held
+        // lock, never through the lock-taking helper — taking the
+        // lock twice on one checkout deadlocks.
+        working_copy::clear_submitted_pull_request_locked(&wc.root).map_err(|err| {
             GeectlError::new(
                 err.kind(),
                 format!(
@@ -5130,6 +5209,41 @@ mod tests {
     }
 
     #[test]
+    fn submitted_record_warning_names_the_stale_record_when_recovery_fails() {
+        // #1244 CR5: the CLI warning for a write whose recovery
+        // clear also failed names the stale record, so it reads
+        // differently from the warning for a write whose recovery
+        // cleared it.
+        let err = GeectlError::new(ErrorKind::WorkingCopyInconsistent, "write failed")
+            .with_stale_submitted_record();
+        let warning = submitted_record_warning("obs:1398493", &err);
+        assert!(
+            warning.contains("filed obs:1398493 but could not record it"),
+            "warning: {warning}"
+        );
+        assert!(
+            warning.contains("the stale record could not be cleared"),
+            "warning: {warning}"
+        );
+        assert!(
+            warning.contains("may still carry the previous submission"),
+            "warning: {warning}"
+        );
+    }
+
+    #[test]
+    fn submitted_record_warning_says_only_the_record_is_missing_when_recovery_clears() {
+        let err = GeectlError::new(ErrorKind::WorkingCopyInconsistent, "write failed");
+        let warning = submitted_record_warning("gitea:alice/foo#7", &err);
+        assert!(
+            warning.contains("filed gitea:alice/foo#7 but could not record it"),
+            "warning: {warning}"
+        );
+        assert!(!warning.contains("stale record"), "warning: {warning}");
+        assert!(!warning.contains("may still carry"), "warning: {warning}");
+    }
+
+    #[test]
     fn cleanup_result_json_and_text_agree() {
         let dry_run = DryRun::new(false);
         let (payload, text) =
@@ -5270,6 +5384,40 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_with_refuses_the_wipe_when_the_record_repointed() {
+        let (_dir, wc) = git_parts_checkout(None);
+        // The record moved on after the read that decided this
+        // cleanup: the wipe is for 1398492, the record now names
+        // 1398493. The cleanup revalidates under the writer lock
+        // before the first destructive action, so the replacement
+        // keeps both its roots and its metadata.
+        working_copy::record_submitted_request(&wc.root, 1398493).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/request/1398492?withhistory=1",
+            &cleanup_request_xml("accepted"),
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with(Some(&client), &cfg, &wc, 1398492, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("changed during cleanup"),
+            "refusal names the moved record: {err}"
+        );
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_request(&wc.root).unwrap(),
+            Some(1398493)
+        );
+    }
+
+    #[test]
     fn cleanup_with_keeps_roots_and_the_record_while_in_review() {
         let (_dir, wc) = git_parts_checkout(None);
         working_copy::record_submitted_request(&wc.root, 1398492).unwrap();
@@ -5379,6 +5527,17 @@ mod tests {
         }
     }
 
+    /// The record a cleanup test decided on, read back from
+    /// the checkout: every test below records the decided pair
+    /// before calling `cleanup_with_gitea`, except the
+    /// re-pointed-record test, which builds its decided record
+    /// by hand because the record on disk moved on.
+    fn decided_cleanup_record(wc: &working_copy::WorkingCopy) -> working_copy::SubmittedRecord {
+        working_copy::submitted_pull_request_snapshot(&wc.root)
+            .unwrap()
+            .unwrap()
+    }
+
     /// The same pull request with the fork deleted after the
     /// merge: the head repo is gone, so the head endpoint carries
     /// no repository and the guard falls back to the record.
@@ -5450,8 +5609,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, text) =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        let (payload, text) = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap();
         assert_eq!(payload["state"], "merged");
         assert_eq!(payload["recorded"], "gitea:openSUSE/geectl#122");
         assert_eq!(payload["roots"][0]["status"], "wiped");
@@ -5461,6 +5627,223 @@ mod tests {
         assert_eq!(
             working_copy::submitted_pull_request(&wc.root).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_the_wipe_when_the_record_repointed() {
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        // The cleanup was decided on #122 with #122's
+        // provenance; the record on disk now names #123 with
+        // the same provenance (provenance carries no pull
+        // request number). The cleanup revalidates under the
+        // writer lock before the first destructive action, so
+        // the replacement keeps both its roots and its metadata.
+        let repointed = PullRequestRef::Gitea {
+            owner: "openSUSE".to_string(),
+            repo: "geectl".to_string(),
+            number: 123,
+        };
+        working_copy::record_submitted_pull_request(
+            &wc.root,
+            &repointed,
+            Some(&cleanup_provenance()),
+        )
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &working_copy::SubmittedRecord {
+                reference: reference.clone(),
+                provenance: Some(cleanup_provenance()),
+            },
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("changed during cleanup"),
+            "refusal names the moved record: {err}"
+        );
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(repointed)
+        );
+    }
+
+    #[test]
+    fn cleanup_with_gitea_refuses_the_wipe_when_the_provenance_repointed() {
+        // The cleanup was decided on #122 with #122's provenance;
+        // the record on disk now names the same #122 with a
+        // different provenance — a re-submit after the decision.
+        // The cleanup revalidates under the writer lock before
+        // the first destructive action, so the replacement keeps
+        // both its roots and its metadata: the compare is on the
+        // pair, not the handle alone.
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        let decided = cleanup_provenance();
+        let repointed = SubmittedProvenance {
+            source_branch: "other-work".to_string(),
+            ..cleanup_provenance()
+        };
+        working_copy::record_submitted_pull_request(&wc.root, &reference, Some(&repointed))
+            .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let dry_run = DryRun::new(false);
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &working_copy::SubmittedRecord {
+                reference: reference.clone(),
+                provenance: Some(decided),
+            },
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("changed during cleanup"),
+            "refusal names the moved record: {err}"
+        );
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request_snapshot(&wc.root).unwrap(),
+            Some(working_copy::SubmittedRecord {
+                reference,
+                provenance: Some(repointed),
+            })
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cleanup_with_gitea_refuses_before_the_wipe_when_the_lock_fails() {
+        // The commit lock cannot be taken: the revalidation runs
+        // under the writer lock before the first destructive
+        // action, so the lock failure refuses before any wipe —
+        // the roots and the record both stay. The lock fails
+        // because the commit lock path is a symlink, which the
+        // lock refuses.
+        let (_dir, wc) = gitea_parts_checkout("https://src.opensuse.org/scarabeus_iv/foo");
+        let reference = cleanup_gitea_reference();
+        working_copy::record_submitted_pull_request(
+            &wc.root,
+            &reference,
+            Some(&cleanup_provenance()),
+        )
+        .unwrap();
+        let decided = decided_cleanup_record(&wc);
+        let cache = tempfile::tempdir().unwrap();
+        let root = cleanup_root(cache.path());
+        let http = FakeHttp::new()
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
+                &cleanup_pr_json("closed", true),
+            )
+            .with_get(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122/reviews?page=1&limit=50",
+                REVIEWS_JSON,
+            );
+        let gitea = GiteaClient::new(
+            &http,
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let client = PullRequestClient::new(None, Some(&gitea));
+        let obs = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let cfg = config::Config {
+            build_cache_dir: Some(cache.path().to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        // The commit lock lives in the common git directory.
+        let common = std::process::Command::new("git")
+            .current_dir(&wc.root)
+            .args(["rev-parse", "--git-common-dir"])
+            .output()
+            .unwrap();
+        assert!(common.status.success());
+        let common = String::from_utf8_lossy(&common.stdout).trim().to_string();
+        let common = if std::path::Path::new(&common).is_absolute() {
+            std::path::PathBuf::from(common)
+        } else {
+            wc.root.join(common)
+        };
+        let lock_path = common.join("geectl-commit.lock");
+        // The record write left a lock file behind: replace it
+        // with the symlink the lock refuses.
+        let _ = std::fs::remove_file(&lock_path);
+        std::os::unix::fs::symlink("/nonexistent", &lock_path).unwrap();
+        let dry_run = DryRun::new(false);
+        let err =
+            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &decided, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WorkingCopyInconsistent);
+        assert!(
+            err.to_string().contains("is not a regular file"),
+            "refusal names the lock problem: {err}"
+        );
+        // Nothing was wiped before the refusal: the lock is taken
+        // before the first destructive action.
+        assert!(root.join("stale-output").exists());
+        assert_eq!(
+            working_copy::submitted_pull_request(&wc.root).unwrap(),
+            Some(reference)
         );
     }
 
@@ -5504,8 +5887,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, _) =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        let (payload, _) = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap();
         assert_eq!(payload["roots"][0]["status"], "wiped");
         assert!(!root.join("stale-output").exists());
     }
@@ -5545,8 +5935,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, _) =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        let (payload, _) = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap();
         assert_eq!(payload["roots"][0]["status"], "wiped");
         assert_eq!(payload["record_cleared"], true);
         assert!(!root.join("stale-output").exists());
@@ -5587,8 +5984,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let (payload, text) =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        let (payload, text) = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap();
         assert_eq!(payload["state"], "open");
         assert_eq!(payload["roots"][0]["status"], "pending");
         assert_eq!(payload["record_cleared"], false);
@@ -5666,9 +6070,10 @@ mod tests {
         let reference = cleanup_gitea_reference();
         let root = wc.root.clone();
         // A raw `git` runner for the setup and the direct
-        // `--get` / `--get-regexp` contrast below: the library
-        // helpers refuse a missing key under trace stderr, so
-        // the fixture is written with plain config sets.
+        // `--get` / `--get-regexp` contrast below: the fixture
+        // is written with plain config sets, and the library
+        // readers below must tolerate the trace output a
+        // missing-key read carries.
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .current_dir(&root)
@@ -5801,7 +6206,10 @@ mod tests {
             &client,
             &cfg,
             &wc,
-            &reference,
+            &working_copy::SubmittedRecord {
+                reference: reference.clone(),
+                provenance: None,
+            },
             &DryRun::new(false),
         )
         .unwrap_err();
@@ -5853,8 +6261,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("not filed from home:alice/foo"));
         assert!(root.join("stale-output").exists());
@@ -5901,8 +6316,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("not filed from home:alice/foo"));
         assert!(root.join("stale-output").exists());
@@ -5944,8 +6366,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err
             .to_string()
@@ -5982,8 +6411,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err
             .to_string()
@@ -6027,8 +6463,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("filed on another Gitea instance"));
         assert!(root.join("stale-output").exists());
@@ -6077,8 +6520,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(false);
-        let err =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap_err();
+        let err = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("no source repo on the server"));
         assert!(root.join("stale-output").exists());
@@ -6116,8 +6566,15 @@ mod tests {
             ..Default::default()
         };
         let dry_run = DryRun::new(true);
-        let (payload, text) =
-            cleanup_with_gitea(Some(&obs), &client, &cfg, &wc, &reference, &dry_run).unwrap();
+        let (payload, text) = cleanup_with_gitea(
+            Some(&obs),
+            &client,
+            &cfg,
+            &wc,
+            &decided_cleanup_record(&wc),
+            &dry_run,
+        )
+        .unwrap();
         assert_eq!(payload["state"], serde_json::Value::Null);
         assert_eq!(payload["roots"][0]["status"], "planned");
         assert_eq!(payload["dry_run"], true);

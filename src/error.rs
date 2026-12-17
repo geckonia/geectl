@@ -165,7 +165,12 @@ pub enum ErrorKind {
     /// revision at commit time.
     WorkingCopyOutdated,
     /// The checkout is not in a usable state, or its recorded base
-    /// coordinates disagree with its base commit.
+    /// coordinates disagree with its base commit. A commit lock
+    /// that cannot be taken is this kind too: the checkout cannot
+    /// be operated on, and the instance remediation names the lock
+    /// fix. The lock has no kind of its own: the enum is public
+    /// and exhaustive, and a new variant would break downstream
+    /// exhaustive matches.
     WorkingCopyInconsistent,
     /// The project meta changed while it was being edited, and kept
     /// changing across every retry — the edit was not applied, so no
@@ -491,9 +496,8 @@ impl ErrorKind {
             ErrorKind::ResultLimitExceeded => 23,
             ErrorKind::SearchTooBroad => 39,
             // Exit 48 and 49 are the forward-check outcome codes
-            // (see the reserve test below) and 17 and 29 belonged
-            // to removed kinds and are never reused: 54 is the
-            // next free code.
+            // (see the reserve test below) and 17, 29 and 55
+            // belonged to removed kinds and are never reused.
             ErrorKind::ContentTooLarge => 54,
             ErrorKind::NetworkError => 7,
             ErrorKind::TlsError => 8,
@@ -637,6 +641,14 @@ pub struct GeectlError {
     /// error. An in-process signal — never part of the JSON
     /// payload or the display text.
     pub refusal_blockers: Vec<String>,
+    /// A failed submitted-record write whose recovery clear also
+    /// failed: the checkout may still carry the previously
+    /// recorded submission, so the caller warns that the record
+    /// is unsafe instead of reporting only the write failure.
+    /// Set only by the submitted-record writers. An in-process
+    /// signal — never part of the JSON payload or the display
+    /// text.
+    pub stale_submitted_record: bool,
     /// The HTTP status that produced this error, when it came from
     /// an HTTP response — the typed datum that distinguishes
     /// statuses sharing one kind (a 401 from a 403 under
@@ -677,6 +689,7 @@ impl GeectlError {
             remediation: None,
             mutation_signal: MutationSignal::None,
             refusal_blockers: Vec::new(),
+            stale_submitted_record: false,
             status: None,
         }
     }
@@ -761,6 +774,20 @@ impl GeectlError {
     /// this error is one; empty otherwise.
     pub fn refusal_blockers(&self) -> &[String] {
         &self.refusal_blockers
+    }
+
+    /// Mark this error as one whose submitted-record write failed
+    /// and whose recovery clear failed too, so the previously
+    /// recorded submission may still be present.
+    pub fn with_stale_submitted_record(mut self) -> Self {
+        self.stale_submitted_record = true;
+        self
+    }
+
+    /// Whether the failed write left a possibly-stale submitted
+    /// record behind because the recovery clear also failed.
+    pub fn stale_submitted_record(&self) -> bool {
+        self.stale_submitted_record
     }
 
     /// Re-wrap this error in a new context, keeping everything
@@ -899,6 +926,24 @@ mod tests {
         assert!(rewrapped.to_json()["error"]
             .get("refusal_blockers")
             .is_none());
+    }
+
+    #[test]
+    fn stale_submitted_record_survives_rewrap_and_stays_out_of_json() {
+        // #1244 CR5: the failed-clear diagnostic rides on the
+        // error as a structured signal, so the CLI tells a failed
+        // recovery clear from a successful one without matching
+        // the rendered message.
+        let err = GeectlError::new(ErrorKind::WorkingCopyInconsistent, "write failed")
+            .with_stale_submitted_record();
+        assert!(err.stale_submitted_record());
+        let rewrapped = err.with_context("record submitted request");
+        assert!(rewrapped.stale_submitted_record());
+        assert!(rewrapped.to_json()["error"]
+            .get("stale_submitted_record")
+            .is_none());
+        let plain = GeectlError::new(ErrorKind::WorkingCopyInconsistent, "write failed");
+        assert!(!plain.stale_submitted_record());
     }
 
     #[test]
