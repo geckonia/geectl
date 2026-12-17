@@ -10291,10 +10291,7 @@ pub(crate) fn require_gitea_auth_for_fetch_and_push<'a, 'b>(
     // against the normalized path — so the gate refuses it
     // before anything is planned. This covers the fetch URL and
     // single destinations, which the multi-destination check
-    // above never sees. The fetch URL's scope is not judged
-    // here beyond that class: a token scoped to one subpath
-    // does not refuse a fetch from another — only the
-    // single-origin gate judges an origin's coverage.
+    // above never sees.
     let urls = effective_transport_urls(wc, &push_urls)?;
     if let Some(scope) = token_url {
         for url in &urls {
@@ -10324,6 +10321,27 @@ pub(crate) fn require_gitea_auth_for_fetch_and_push<'a, 'b>(
                 "a git-backed {operation} against an http(s) origin needs a Gitea token: the configured SSH key cannot authenticate it — {authenticates} with the token header, not the key"
             ),
         ));
+    }
+    // The token must cover every URL the operation touches, the
+    // fetch URL and each push destination alike: the header is
+    // scoped to the token URL, so a destination outside it would
+    // fetch or push without the token. The multi-destination
+    // check above judges scope only when there are several
+    // destinations, and the escape loop above judges only the
+    // smuggled class — a plain out-of-scope fetch URL or single
+    // destination reaches here. The shared single-origin check
+    // judges each URL in turn; it is a no-op for SSH and local
+    // legs, and loopback origins are covered by ambient
+    // resolution, like in the update gate. The token-presence
+    // and escape cases above already refused, so only the
+    // coverage (and an above-root traversal) can refuse here.
+    for url in &urls {
+        check_gitea_auth_for_origin(
+            auth,
+            Some(url.as_str()),
+            operation,
+            "the fetch and the push authenticate",
+        )?;
     }
     Ok(auth)
 }
@@ -25545,9 +25563,20 @@ mod tests {
         let err = fetch_and_push_gate_err(Some(&with_token), &wc, "push");
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(err.context.contains("token scope"), "{}", err.context);
-        // Both destinations under the scope pass the gate.
+        // Both destinations under the scope pass the gate — with
+        // the fetch URL under it too, since the gate judges the
+        // fetch URL's coverage as well as the push destinations'.
         let dir = TempDirGuard::new("fetch-push-gate-token-scope-ok");
         let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/gitea/scarabeus_iv/foo",
+            ],
+        );
         git_ok(
             &dir.path,
             &[
@@ -25566,6 +25595,77 @@ mod tests {
                 "--add",
                 "remote.origin.pushurl",
                 "https://src.opensuse.org/gitea/scarabeus_iv/bar.git",
+            ],
+        );
+        assert!(require_gitea_auth_for_fetch_and_push(Some(&with_token), &wc, "push",).is_ok());
+    }
+
+    #[test]
+    fn fetch_and_push_gate_refuses_a_single_destination_outside_the_token_scope() {
+        // OCR on the port (LOW-1): the multi-destination scope
+        // check never sees a single destination, and the gate
+        // judged the fetch URL only for escapes — so a token
+        // scoped to `/gitea` cleared a lone push destination (or
+        // the fetch URL itself) under `/other`, and the operation
+        // planned a push it could not authenticate. The gate now
+        // judges the coverage of every transport URL, fetch and
+        // push alike, before anything is planned.
+        let with_token = GiteaAuth {
+            token: Some("gitea-token"),
+            url: "https://src.opensuse.org/gitea",
+            ssh_key: None,
+        };
+        // The fetch URL itself is outside the scope: the default
+        // submit checkout's origin is under `/scarabeus_iv`.
+        let dir = TempDirGuard::new("fetch-push-gate-fetch-scope");
+        let wc = git_submit_checkout(&dir);
+        let err = fetch_and_push_gate_err(Some(&with_token), &wc, "push");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("scoped to that origin"),
+            "{}",
+            err.context
+        );
+        // A single push destination outside the scope refuses
+        // too, even when the fetch URL is covered.
+        let dir = TempDirGuard::new("fetch-push-gate-single-push-scope");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/gitea/scarabeus_iv/foo",
+            ],
+        );
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "--add",
+                "remote.origin.pushurl",
+                "https://src.opensuse.org/other/scarabeus_iv/foo.git",
+            ],
+        );
+        let err = fetch_and_push_gate_err(Some(&with_token), &wc, "push");
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.context.contains("scoped to that origin"),
+            "{}",
+            err.context
+        );
+        // A single destination under the scope still passes.
+        let dir = TempDirGuard::new("fetch-push-gate-single-push-scope-ok");
+        let wc = git_submit_checkout(&dir);
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://src.opensuse.org/gitea/scarabeus_iv/foo",
             ],
         );
         assert!(require_gitea_auth_for_fetch_and_push(Some(&with_token), &wc, "push",).is_ok());
