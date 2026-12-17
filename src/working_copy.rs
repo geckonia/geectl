@@ -8765,6 +8765,24 @@ pub fn commit(
     // while OBS is unreachable or credential-less. An OBS-backend
     // commit writes through the queried server, so it keeps the
     // server-mediated fallbacks.
+    // The Git push needs its origin credentials, so they are
+    // proven before the guards read the server: a commit that
+    // would fail on a missing token must not contact OBS
+    // first. An OBS-backend commit pushes through the API and
+    // needs no Git credentials. The gate is not part of the
+    // pull-request skip below: a pull-request checkout still
+    // pushes to its fork, so a dry-run commit from one must prove
+    // the push credential before it records the plan, like any
+    // other Git-backed commit — the live path proves it again in
+    // `commit_git`.
+    if matches!(wc.backend, Backend::Git) {
+        require_gitea_auth_for_origin(
+            gitea_auth,
+            || live_origin_url(wc, OriginUrlKind::Push),
+            "commit",
+            "the push authenticates",
+        )?;
+    }
     if !is_pull_request_checkout(wc) {
         // The guards read the server, so the matched client is
         // required before them; a pull-request checkout runs no
@@ -17396,6 +17414,51 @@ mod tests {
             dry.plan()[0],
             "[dry-run] would: commit working copy home:alice/foo: subject  body line (no service, no meta sync, bypass-devel-guard)"
         );
+        let _ = dir;
+    }
+
+    #[test]
+    fn commit_pr_dry_run_without_credentials_refuses() {
+        // A dry-run commit from a pull-request checkout proves the
+        // push credential before it records the plan: the checkout
+        // still pushes to its fork, so the gate is not part of the
+        // pull-request skip.
+        let dir = TempDirGuard::new("pr-checkout-dry-run-no-credentials");
+        let origin = git_pr_origin(&dir.path);
+        let pr_url = format!("{}/api/v1/repos/alice/foo/pulls/7", origin.base);
+        let http = FakeHttp::new().with_get(&pr_url, &pr_checkout_json(&origin.head));
+        let (client, gitea) = pr_clients(&http, &origin.base);
+        let auth = GiteaAuth {
+            token: Some("SECRET"),
+            url: origin.base.as_str(),
+            ssh_key: None,
+        };
+        let wc = checkout_pull_request(
+            &client.base,
+            &gitea,
+            &pr_reference(),
+            &dir.path,
+            Some(&auth),
+        )
+        .unwrap();
+        let mut wc = open(&wc.root).unwrap();
+        let dry = DryRun::new(true);
+        let err = commit(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            &Config::default(),
+            "test",
+            ServiceSkips::none(),
+            true,
+            false,
+            None,
+            &dry,
+            DevelGuardBypass::Enforce,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(dry.plan().is_empty());
         let _ = dir;
     }
 
@@ -36660,6 +36723,55 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Timeout);
         assert_eq!(open(&wc.root).unwrap().base.as_git().unwrap(), origin.head);
         set_poll_timeout_for_test(None);
+    }
+
+    #[test]
+    fn push_dry_run_without_credentials_refuses() {
+        // The credential gate runs before the dry-run plan, like
+        // commit's: a dry-run push without a token or key refuses
+        // instead of recording a plan live would refuse.
+        let dir = TempDirGuard::new("git-push-dry-run-no-credentials");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let err = push(&mut wc, Some(&client), &client.base, None, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(dry_run.plan().is_empty());
+        let _ = origin;
+    }
+
+    #[test]
+    fn push_dry_run_key_only_ssh_origin_plans() {
+        // A key-only credential clears the gate for an SSH origin
+        // in dry-run too: the plan records, and no fetch runs.
+        let dir = TempDirGuard::new("git-push-dry-run-key-only-ssh");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        write_file(&wc.root, "foo.spec", "Name: local\n");
+        add(&wc, &["foo.spec".to_string()], &DryRun::new(false))
+            .unwrap()
+            .unwrap();
+        git_ok(&wc.root, &["commit", "--quiet", "-m", "local change"]);
+        let ssh_url = format!("ssh://git@src.opensuse.org{}", origin.path.display());
+        git_ok(&wc.root, &["remote", "set-url", "origin", &ssh_url]);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = key_only_auth();
+        let dry_run = DryRun::new(true);
+        let report = push(&mut wc, Some(&client), &client.base, Some(&auth), &dry_run).unwrap();
+        assert!(report.is_none());
+        assert!(dry_run
+            .plan()
+            .iter()
+            .any(|note| note.contains("would push main to origin/main (force-with-lease)")));
+        let _ = origin;
     }
 
     #[test]
