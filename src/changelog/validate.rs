@@ -4060,7 +4060,12 @@ fn check_expected_refs(
 /// entry's body that has not already explained a drop is dropped —
 /// one target entry explains at most one dropped candidate, so
 /// duplicated bodies cannot shield a re-headed entry past the
-/// growth floor. The match runs exact first, then near: a body
+/// growth floor. Target entries retained in the local file are
+/// reserved before matching: a local entry carrying a target
+/// entry's header already accounts for that entry, so the target
+/// cannot also explain a drop — a genuinely new entry repeating
+/// a retained entry's body counts, its citation included. The
+/// match runs exact first, then near: a body
 /// that keeps at least half of the shorter body's lines still
 /// matches its target entry, so a header edit combined with a
 /// small body edit — a corrected header plus a typo fix in one
@@ -4069,7 +4074,9 @@ fn check_expected_refs(
 /// where the candidates already number the growth, no drop is
 /// demanded, so a re-headed old entry in the prefix counts as
 /// added: the boundary and the growth agree, so there is no excess
-/// to reconcile. That needs a misplaced boundary (two entries
+/// to reconcile, and the candidates are returned as-is there,
+/// before the reservation pass, so the ordinary prepend stays
+/// linear. That needs a misplaced boundary (two entries
 /// sharing one header, see below) or a new entry below it; with
 /// the boundary placed right, a re-headed entry in the prefix
 /// always leaves the candidates above the growth. A header edit to
@@ -4084,9 +4091,12 @@ fn check_expected_refs(
 /// first and then near: a genuinely new entry whose body is
 /// identical to — or shares at least half of the shorter body's
 /// lines with — a target entry's body is dropped conservatively
-/// when the growth demands it — the safe direction, a missing-ID
+/// when the growth demands it and that target entry is not
+/// retained in the local file — the safe direction, a missing-ID
 /// finding, never a false pass except where every candidate
-/// matches a single target entry. Known limit: two entries sharing
+/// matches a single target entry. A retained target entry
+/// already accounts for its body, so a new entry repeating it
+/// cannot be the retained one and counts. Known limit: two entries sharing
 /// one header (same timestamp and author) can hide an added entry
 /// behind the boundary — the finding then lands at the fallback
 /// location instead of passing.
@@ -4121,6 +4131,20 @@ fn added_entries<'a>(file: &'a ParsedChanges<'a>, base: &ParsedChanges<'_>) -> V
         // unrelated older history.
         None => file.entries.iter().collect(),
     };
+    // The common path is an ordinary prepend: the candidates
+    // already number the growth or fewer, so neither drop loop
+    // below can run — both are guarded by `added.len() > growth`
+    // — and the reservation pass only feeds those loops. Return
+    // the candidates here, before reservation: that pass scans
+    // the local history from the beginning for each target entry,
+    // which is quadratic over a long history and runs on every
+    // submission check, including `check_entry_claims` without
+    // expectation flags. The result is identical: at or below the
+    // growth floor no drop is demanded, so a re-headed old entry
+    // in the prefix counts as added either way.
+    if added.len() <= growth {
+        return added;
+    }
     // Reconcile the candidates against the demonstrated growth:
     // while they exceed the growth, drop the bottom-most entry
     // whose body matches a target entry's body — a header-corrected
@@ -4138,7 +4162,43 @@ fn added_entries<'a>(file: &'a ParsedChanges<'a>, base: &ParsedChanges<'_>) -> V
     // above them survive past the growth floor and supply a
     // citation. The drop still scans from the bottom: entries
     // nearest the boundary are the edited old ones.
+    // Reserve the target entries retained in the local file
+    // before either drop pass: a local entry carrying a target
+    // entry's header already accounts for that entry, so the
+    // target must not also explain a candidate's drop — with
+    // target [A, B] and local [N, B], N repeating B's body is a
+    // genuinely new entry and its citation counts, not a
+    // re-headed B. One local entry accounts for at most one
+    // target entry, paired exact (same header and body) first,
+    // then header-only, so a retained entry with a typo-fixed
+    // body still reserves its target while two target entries
+    // sharing one header do not both reserve on one local entry.
     let mut used = vec![false; base.entries.len()];
+    let mut claimed = vec![false; file.entries.len()];
+    for (target_pos, target_entry) in base.entries.iter().enumerate() {
+        let exact = file.entries.iter().enumerate().find(|(local_pos, local)| {
+            !claimed[*local_pos]
+                && local.header.is_some()
+                && local.header == target_entry.header
+                && same_body(local, target_entry)
+        });
+        if let Some((local_pos, _)) = exact {
+            used[target_pos] = true;
+            claimed[local_pos] = true;
+        }
+    }
+    for (target_pos, target_entry) in base.entries.iter().enumerate() {
+        if used[target_pos] {
+            continue;
+        }
+        let header_only = file.entries.iter().enumerate().find(|(local_pos, local)| {
+            !claimed[*local_pos] && local.header.is_some() && local.header == target_entry.header
+        });
+        if let Some((local_pos, _)) = header_only {
+            used[target_pos] = true;
+            claimed[local_pos] = true;
+        }
+    }
     while added.len() > growth {
         let Some((pos, target_pos)) = added.iter().enumerate().rev().find_map(|(pos, entry)| {
             body_match_target_index(entry, base, &used).map(|target_pos| (pos, target_pos))
@@ -7120,6 +7180,189 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::ChangesFileFormat),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_repeated_in_a_new_entry_counts_when_the_old_entry_survives() {
+        // Plusky CR 6386233797 case 1: target [A, B], local [N, B],
+        // where B survives unchanged, N has a new header and
+        // repeats B's CVE-bearing body, and A has a different body.
+        // The prefix contains N alone. B is retained, so it must
+        // not also explain N's drop: N is a genuinely new entry
+        // and its repeated citation counts.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_repeated_in_a_new_entry_counts_when_the_old_entry_survives_typo_fixed() {
+        // Area-audit sibling of case 1: the retained entry's body
+        // is typo-fixed under its surviving header while a new
+        // entry repeats the original body. The header still
+        // accounts for the old entry, so the new entry's repeated
+        // citation counts — reservation is by header, not by
+        // identical body.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a heap overflow (CVE-2026-12345)\n  * Fix a typo in the the documentation\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a heap overflow (CVE-2026-12345)\n  * Fix a typo in the the documentation\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n  * Fix a heap overflow (CVE-2026-12345)\n  * Fix a typo in the documentation\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_reheaded_and_typo_fixed_old_entry_below_a_new_entry_does_not_satisfy() {
+        // Plusky CR 6386233797 case 2: a one-entry target whose
+        // entry is re-headed and typo-fixed in a separate bullet,
+        // CVE bullet untouched, with a new entry prepended that
+        // never mentions the CVE. Neither header survives, so both
+        // entries are candidates — but the near body match drops
+        // the edited old entry and the CVE is still reported
+        // missing, on the new entry's header line.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n- Fix a typo in the the documentation\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n\n{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n- Fix a typo in the documentation\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 2);
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn ordinary_prepend_over_a_long_history_counts_only_the_new_entry() {
+        // Plusky CR 6389700809 item 2, behaviour pin: an ordinary
+        // prepend (added.len() == growth) must count exactly the
+        // prepended entry — the reservation pass the early return
+        // skips cannot change the result, since neither drop loop
+        // can run at the growth floor.
+        let sep = "-".repeat(67);
+        let mut target_changes = String::new();
+        for i in 0..120 {
+            let h = i / 3600;
+            let m = (i / 60) % 60;
+            let s = i % 60;
+            target_changes.push_str(&format!(
+                "{sep}\nWed May 27 {h:02}:{m:02}:{s:02} UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix thing {i} (boo#{})\n",
+                1000 + i
+            ));
+        }
+        let mut local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        local_changes.push_str(&target_changes);
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
             "findings: {:?}",
             submitted.findings
         );

@@ -156,7 +156,7 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   body's lines, so a re-headed old entry with a typo fix in one
   bullet is dropped too and cannot supply a citation while a
   genuinely new entry past the growth still counts.
-  One target entry explains at most one dropped candidate, so duplicated bodies cannot shield a re-headed entry; a genuinely new entry whose body is identical to a target body's is dropped conservatively instead. Two entries
+  One target entry explains at most one dropped candidate, so duplicated bodies cannot shield a re-headed entry; a target entry retained in the local file is reserved before matching, so a genuinely new entry repeating its body counts instead of being dropped — a retained entry cannot also explain a drop. A genuinely new entry whose body is identical to a removed target entry's body is dropped conservatively instead. Two entries
   sharing one header can hide an added entry behind the boundary;
   the finding then lands at the fallback location instead of
   passing. In local-only mode the searched set is the newest
