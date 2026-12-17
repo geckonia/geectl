@@ -1329,6 +1329,12 @@ scenario_fresh_clone() {
     expect_rc 0 || return
     expect_out_contains "Cloning OBS source" || return
     [ -d "$CHECKOUT/src/api" ] || { fail "fresh clone did not materialise src/api"; return; }
+    # The published checkout must be traversable by the backend's
+    # non-root user: staging is mktemp 0700, and the rename must not
+    # publish that mode (CI: backend never came up, Permission
+    # denied on every backend file). A direct clone is 0755.
+    mode="$(stat -c %a "$CHECKOUT" 2>/dev/null || stat -f %Lp "$CHECKOUT")"
+    [ "$mode" = "755" ] || { fail "fresh clone published mode $mode, expected 755"; return; }
     pass
 }
 
