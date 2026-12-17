@@ -3067,38 +3067,23 @@ fn require_credentials_transport(url: &str, credentials: &Credentials) -> Result
 pub fn is_loopback_url(url: &str) -> bool {
     // The `://` counts only when it is the leading scheme
     // delimiter: a query-supplied loopback host is not the
-    // transport host (plusky CR on #1255).
-    let Some(after_scheme) = crate::url::after_leading_scheme(url) else {
+    // transport host (plusky CR on #1255), and a scheme-less
+    // string names no host (`127.0.0.1/x` is not loopback).
+    // An scp-like remote never reaches the HTTP transport guard.
+    // The library owns the bracket and userinfo cases the old
+    // split handled by hand (`http://[::1]evil.com` is not a
+    // bracketed host, an unterminated bracket is not a host).
+    if crate::url::after_leading_scheme(url).is_none() {
+        return false;
+    }
+    let Some(remote) = crate::remote_url::parse_remote_url(url) else {
         return false;
     };
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    // Strip any userinfo first: an `@` in it must not be mistaken for
-    // the host separator. Only a literal `@` separates userinfo from
-    // the host (RFC 3986): a percent-encoded separator (`%40`) is
-    // data inside the host name, not a delimiter — the transport
-    // host of `http://user%40127.0.0.1/x` is `user%40127.0.0.1`,
-    // not `127.0.0.1`. Decoding it here would classify a foreign
-    // host as loopback and let credentials travel over cleartext
-    // http to it (plusky CR on #1255). Userinfo ends at the last
-    // literal `@`, as in `url_has_userinfo`.
-    let without_userinfo = authority.rsplit('@').next().unwrap_or(authority);
-    // A bracketed host is only a bracketed host if the closing bracket
-    // is followed by the end of the authority or a `:port`: without
-    // that, `http://[::1]evil.com` would read as `::1` and be classified
-    // loopback while the real host is `[::1]evil.com`. An unterminated
-    // bracket is not a host at all.
-    let host = if let Some(bracketed) = without_userinfo.strip_prefix('[') {
-        match bracketed.split_once(']') {
-            Some((inside, rest)) if rest.is_empty() || rest.starts_with(':') => inside,
-            _ => "",
-        }
-    } else {
-        without_userinfo.split(':').next().unwrap_or("")
+    let Some(host) = remote.host else {
+        return false;
     };
-    if host.eq_ignore_ascii_case("localhost") {
+    // The parser lowercases the host, so the comparison is exact.
+    if host == "localhost" {
         return true;
     }
     matches!(host.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_loopback())
@@ -7608,6 +7593,17 @@ mod tests {
         assert!(!is_loopback_url("http://[::1/x"));
         // No scheme names no host.
         assert!(!is_loopback_url("127.0.0.1/x"));
+        // A `://` in the query or fragment is not the scheme
+        // delimiter: the leading scheme owns the dispatch, so a
+        // loopback string after a query-supplied `://` never
+        // counts — and an scp-like remote to a loopback host never
+        // reaches the HTTP transport guard.
+        assert!(!is_loopback_url("https:example.org/127.0.0.1?x=://abc"));
+        assert!(!is_loopback_url(
+            "http://example.com/?next=http://127.0.0.1/x"
+        ));
+        assert!(!is_loopback_url("127.0.0.1:owner/repo"));
+        assert!(!is_loopback_url("localhost:owner/repo"));
     }
 
     // --- POST tests (OBS submit-request filing) ---

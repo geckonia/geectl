@@ -106,6 +106,7 @@ pub mod person;
 pub mod ptf;
 pub mod pull_request;
 pub mod pull_request_handle;
+pub(crate) mod remote_url;
 pub mod rpm;
 pub mod spec;
 pub mod url;

@@ -230,6 +230,38 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
             format!("{source}: endpoint URL must not contain whitespace or control characters"),
         ));
     }
+    // Direct userinfo refuses before the nested check below:
+    // the nested detector reads the authority itself as a
+    // credentialed URL (`user:` scheme plus `@`), so a directly
+    // credentialed endpoint would otherwise report the nested
+    // refusal instead of this one. The authority ends at the first
+    // `/`, `?`, or `#`; a `@` inside it is userinfo.
+    {
+        let after_scheme = text.split("://").nth(1).unwrap_or("");
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        if authority_has_userinfo(&after_scheme[..authority_end]) {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("{source}: endpoint URL must not contain userinfo ('@')"),
+            ));
+        }
+    }
+    // The nested-credential refusal runs before the scheme/host
+    // validation below, for BOTH branches: it inspects the raw
+    // text, so an encoded nested credential behind a malformed
+    // authority (one the URL parser rejects outright) still
+    // reports the credential, not a generic parse failure - and
+    // a query-bearing endpoint reports the nested refusal
+    // instead of the query error it used to report first
+    // (OCR on the libraries redo).
+    if url_has_nested_credential_url(text) {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("{source}: endpoint URL must not contain a nested credentialed URL"),
+        ));
+    }
     // An http endpoint is allowed only to a loopback host — the same
     // rule the transport guard enforces before any credential is sent
     // (see require_credentials_transport): cleartext is safe only on
@@ -255,35 +287,10 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
             GeectlError::new(ErrorKind::ConfigError, format!("{source}: {}", e.context))
         })?;
     }
-    // The authority ends at the first `/`, `?`, or `#`. A `@` inside
-    // it is userinfo (a credential in the endpoint).
-    let after_scheme = text.split("://").nth(1).unwrap_or("");
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    if authority_has_userinfo(&after_scheme[..authority_end]) {
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("{source}: endpoint URL must not contain userinfo ('@')"),
-        ));
-    }
     if text.contains('?') || text.contains('#') {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!("{source}: endpoint URL must not contain '?' or '#'"),
-        ));
-    }
-    // The same nested-credential refusal as the instances table
-    // (OCR F1 on #1255): this endpoint is the merged render's
-    // first `api_url`, echoed verbatim like an `[instances]`
-    // entry, so a credentialed URL nested in a path segment — or
-    // behind an encoded `?` in the authority — echoes with it.
-    // A literal `?`/`#` is already refused above, so only
-    // encoded forms reach this check.
-    if url_has_nested_credential_url(text) {
-        return Err(GeectlError::new(
-            ErrorKind::ConfigError,
-            format!("{source}: endpoint URL must not contain a nested credentialed URL"),
         ));
     }
     Ok(text.to_string())
@@ -2034,6 +2041,31 @@ mod tests {
                 "{ok}"
             );
         }
+    }
+
+    #[test]
+    fn endpoint_url_refuses_nested_credential_url_on_http_loopback() {
+        // OCR on the libraries redo: the nested-credential refusal
+        // now runs before the loopback and query checks, so a
+        // nested credential in an http-loopback endpoint reports
+        // the nested refusal - the http-loopback twins of the
+        // https cases. (Previously the query-bearing shape
+        // reported the query error first.)
+        for bad in [
+            "http://127.0.0.1/r/https%3A%2F%2Fuser%3Apass%40evil.example%2Fx",
+            "http://127.0.0.1/r/https://user:pass@evil.example/x",
+            "http://127.0.0.1?next=https://user:pass@evil.example/x",
+        ] {
+            let err = validate_endpoint_url(bad, "obs_url").unwrap_err();
+            assert!(err.context.contains("nested"), "{bad}: {}", err.context);
+            assert!(!err.context.contains("MARKER"), "{bad}");
+        }
+        // A clean loopback endpoint still loads, nested URL or not.
+        assert!(validate_endpoint_url("http://127.0.0.1/owner/repo", "obs_url").is_ok());
+        assert!(
+            validate_endpoint_url("http://127.0.0.1/r/https://example.org/plain", "obs_url")
+                .is_ok()
+        );
     }
 
     #[test]
