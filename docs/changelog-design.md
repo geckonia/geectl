@@ -112,7 +112,7 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   entries vs the target; older
   entries match the target's up to the whole-file normalization
   `generate --write` applies (sanctioned exceptions are named in
-  the message for the human to judge). The lint also checks shape and
+  the message for the human to judge). They are matched from the end of the file, so a removed old entry is reported as removed rather than compared against a new one. The lint also checks shape and
   content, not just format: a version update's detail bullets nest as
   `* ` sub-bullets under the update line (a flat detail bullet after
   the update line and before its first sub-bullet is a finding; once
@@ -152,8 +152,11 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   the set is reconciled against the net growth (local count minus
   target count): while the candidates exceed the growth, the
   bottom-most entry whose body matches a target entry's body is
-  dropped, so a re-headed old entry cannot supply a citation while
-  a genuinely new entry past the growth still counts. Two entries
+  dropped — exactly, or near, keeping at least half of the shorter
+  body's lines, so a re-headed old entry with a typo fix in one
+  bullet is dropped too and cannot supply a citation while a
+  genuinely new entry past the growth still counts.
+  One target entry explains at most one dropped candidate, so duplicated bodies cannot shield a re-headed entry; a genuinely new entry whose body is identical to a target body's is dropped conservatively instead. Two entries
   sharing one header can hide an added entry behind the boundary;
   the finding then lands at the fallback location instead of
   passing. In local-only mode the searched set is the newest
@@ -189,7 +192,7 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   With no identity resolved the rule is skipped with a reason.
 - spec-change-coverage — spec-change coverage (target only): when the `Version:` tag
   is unchanged, a spec change that alters the built package needs
-  coverage in the new entries — a `Requires:`/`BuildRequires:`
+  coverage in the new entries (the reconciled added set: an entry past the net growth still counts when a target entry was removed) — a `Requires:`/`BuildRequires:`
   floor, a `%check` section, or `baselibs.conf` (by presence: the
   snapshot carries other files by name only, so a modified
   `baselibs.conf` is invisible). Covered when the new entries name
@@ -204,7 +207,7 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   a patch named with no verb must exist in the package directory
   or the spec. The CVE direction is out of scope: the snapshot
   carries patch files by name only, never content, so no
-  deterministic check can tell what a patch fixes.
+  deterministic check can tell what a patch fixes. The new entries are the reconciled added set: a claim past the net growth is still checked when a target entry was removed.
 
 Rules skipped for lack of a target are listed in the report with the reason, as is entry-author-matches-submitter when no submitter identity resolves. upstream-releases's upstream fetch runs only when a target is given and some pair needs a release list (a same-version, downgrade, or snapshot validate needs none); a failed fetch skips upstream-releases with the reason, never fails the validate. `validate` exits 0 with verdict
 `pass`, or 24 (`validation_failed`) with one

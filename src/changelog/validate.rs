@@ -2502,31 +2502,88 @@ fn check_target_rules(
                 ),
             });
         }
-        for (i, old_entry) in file.entries.iter().skip(new_entries).enumerate() {
-            let target_entry = &target_file.entries[i];
-            if !same_entry(
-                file,
-                old_entry,
-                target_file,
-                target_entry,
-                i + 1 == target_count,
-            ) {
+        // Suffix alignment, like `added_parsed_spans`: the
+        // surviving old entries are the trailing pairs that match
+        // after the whole-file normalization — never a positional
+        // slice. The old `skip(new_entries)` compared a new entry
+        // against a removed old one whenever a submission also
+        // removed a target entry (target [old], local [new1, new2]
+        // compared new2 against old) and spuriously flagged it as
+        // differing.
+        let mut matched = 0;
+        while matched < local_count && matched < target_count {
+            let local_entry = &file.entries[local_count - 1 - matched];
+            let target_entry = &target_file.entries[target_count - 1 - matched];
+            if !same_entry(file, local_entry, target_file, target_entry, matched == 0) {
+                break;
+            }
+            matched += 1;
+        }
+        // Every target entry above the matched suffix has no
+        // surviving twin: it was edited, re-headed, or removed.
+        // Match it against the local entries above the suffix —
+        // by header first, then by body — and report the first
+        // problem, one finding per file like before. A removed
+        // entry is reported as removed, not as differing: the
+        // removal is the finding, and no new entry is ever
+        // compared against it.
+        let local_prefix = &file.entries[..local_count - matched];
+        let target_prefix = &target_file.entries[..target_count - matched];
+        for (target_idx, target_entry) in target_prefix.iter().enumerate() {
+            let twin_idx = target_entry.header.as_ref().and_then(|header| {
+                local_prefix
+                    .iter()
+                    .position(|local_entry| local_entry.header.as_ref() == Some(header))
+            });
+            if let Some(twin_idx) = twin_idx {
+                let twin = &local_prefix[twin_idx];
+                let last = twin_idx + 1 == local_count && target_idx + 1 == target_count;
+                if !same_entry(file, twin, target_file, target_entry, last) {
+                    report.findings.push(Finding {
+                        rule: Rule::ChangesFileFormat,
+                        file: name.clone(),
+                        line: twin.separator_line,
+                        upper_line: None,
+                        message: "an older entry differs from the target beyond the whole-file normalization `generate --write` applies — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
+                            .to_string(),
+                    });
+                    break;
+                }
+                // The header twin matches, so this target entry
+                // survives unchanged — check the next one.
+                continue;
+            }
+            if let Some(twin) = local_prefix
+                .iter()
+                .find(|local_entry| same_body(local_entry, target_entry))
+            {
                 report.findings.push(Finding {
                     rule: Rule::ChangesFileFormat,
                     file: name.clone(),
-                    line: old_entry.separator_line,
+                    line: twin.separator_line,
                     upper_line: None,
                     message: "an older entry differs from the target beyond the whole-file normalization `generate --write` applies — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
                         .to_string(),
                 });
                 break;
             }
+            report.findings.push(Finding {
+                rule: Rule::ChangesFileFormat,
+                file: name.clone(),
+                line: 0,
+                upper_line: None,
+                message: "an older entry was removed vs the target — never alter or delete a previous entry"
+                    .to_string(),
+            });
+            break;
         }
     }
 }
 
 /// spec-change-coverage — spec-change coverage (target only): a spec change that
 /// alters the built package needs coverage in the new entries.
+/// The new entries are the reconciled added set (`added_entries`),
+/// not the first net-growth entries.
 /// The version bump itself is the coverage for a version change,
 /// so the check runs only when the `Version:` tag is unchanged —
 /// the spec-only change: a `Requires:`/`BuildRequires:` floor, a
@@ -2566,17 +2623,21 @@ fn check_spec_change_coverage(
             continue;
         };
         any_pair = true;
-        if file.entries.len() <= target_file.entries.len() {
+        // The new entries are the reconciled added set, not the
+        // first net-growth entries: a submission that also removes
+        // a target entry adds past the growth, and a Requires
+        // mention only in the (growth+1)th addition is coverage
+        // the old take(growth) prefix never saw. An empty added
+        // set still skips: with no new entries
+        // submission-carries-entry already reports the missing
+        // entry.
+        let new_entries: Vec<&Entry> = added_entries(file, target_file);
+        if new_entries.is_empty() {
             continue;
         }
         if !same_version(spec.version.as_deref(), target_spec.version.as_deref()) {
             continue;
         }
-        let new_entries: Vec<&Entry> = file
-            .entries
-            .iter()
-            .take(file.entries.len() - target_file.entries.len())
-            .collect();
         let text = entries_body_text(&new_entries).to_lowercase();
         let line = new_entries.first().map(|e| e.header_line).unwrap_or(1);
         baselibs_texts.push(text.clone());
@@ -2724,7 +2785,9 @@ fn entry_covers_requirement(text: &str, label: &str, dep: &str) -> bool {
 }
 
 /// entry-claims-match-diff — entry claims against the diff (target only): the new
-/// entries' claims must match what the diff does. An update line
+/// entries' claims must match what the diff does. The new entries
+/// are the reconciled added set (`added_entries`), not the first
+/// net-growth entries. An update line
 /// naming a version the spec does not carry, or a version bump
 /// with no `Version:` change behind it, is a finding; so is a
 /// patch the entry says is added or dropped when the file list
@@ -2757,14 +2820,18 @@ fn check_entry_claims(
             continue;
         };
         any_pair = true;
-        if file.entries.len() <= target_file.entries.len() {
+        // The new entries are the reconciled added set, not the
+        // first net-growth entries: a submission that also removes
+        // a target entry adds past the growth, and a bogus claim
+        // in the (growth+1)th addition went unchecked under the
+        // old take(growth) prefix — fail-open, the same direction
+        // as the CVE bug. An empty added set still skips: with no
+        // new entries submission-carries-entry already reports the
+        // missing entry.
+        let new_entries: Vec<&Entry> = added_entries(file, target_file);
+        if new_entries.is_empty() {
             continue;
         }
-        let new_entries: Vec<&Entry> = file
-            .entries
-            .iter()
-            .take(file.entries.len() - target_file.entries.len())
-            .collect();
         for entry in &new_entries {
             check_version_claim(
                 name,
@@ -3990,15 +4057,36 @@ fn check_expected_refs(
 /// the growth is one but both entries are new. The candidates are
 /// then reconciled against that growth: while they exceed the
 /// growth, the bottom-most entry whose body matches a target
-/// entry's body is dropped. A header edit to an old entry must not
-/// widen the set, or the edited entry would supply an old
-/// citation — a corrected header on the entry carrying the expected
-/// CVE would satisfy the expected-refs check with zero additions.
-/// What remains past the growth is explained by removed target
-/// entries, which hide no addition: both added entries count when
-/// one is removed. The edit itself is policed by
+/// entry's body that has not already explained a drop is dropped —
+/// one target entry explains at most one dropped candidate, so
+/// duplicated bodies cannot shield a re-headed entry past the
+/// growth floor. The match runs exact first, then near: a body
+/// that keeps at least half of the shorter body's lines still
+/// matches its target entry, so a header edit combined with a
+/// small body edit — a corrected header plus a typo fix in one
+/// bullet — is dropped like the header edit alone instead of
+/// supplying its old citation with zero additions. At the floor,
+/// where the candidates already number the growth, no drop is
+/// demanded, so a re-headed old entry in the prefix counts as
+/// added: the boundary and the growth agree, so there is no excess
+/// to reconcile. That needs a misplaced boundary (two entries
+/// sharing one header, see below) or a new entry below it; with
+/// the boundary placed right, a re-headed entry in the prefix
+/// always leaves the candidates above the growth. A header edit to
+/// an old entry must not widen the set, or the edited entry would
+/// supply an old citation — a corrected header on the entry
+/// carrying the expected CVE would satisfy the expected-refs check
+/// with zero additions. What remains past the growth is explained
+/// by removed target entries, which hide no addition: both added
+/// entries count when one is removed. The edit itself is policed by
 /// older-entries-unchanged, and a header the source validator
-/// rejects is a sanctioned fix. Known limit: two entries sharing
+/// rejects is a sanctioned fix. Body identity is the limit, exact
+/// first and then near: a genuinely new entry whose body is
+/// identical to — or shares at least half of the shorter body's
+/// lines with — a target entry's body is dropped conservatively
+/// when the growth demands it — the safe direction, a missing-ID
+/// finding, never a false pass except where every candidate
+/// matches a single target entry. Known limit: two entries sharing
 /// one header (same timestamp and author) can hide an added entry
 /// behind the boundary — the finding then lands at the fallback
 /// location instead of passing.
@@ -4043,38 +4131,129 @@ fn added_entries<'a>(file: &'a ParsedChanges<'a>, base: &ParsedChanges<'_>) -> V
     // whole file, so this is what keeps a re-headed old entry from
     // supplying a citation while a genuinely new entry past the
     // growth still counts.
+    // One target entry explains at most one dropped candidate:
+    // two local entries with bodies identical to one target entry
+    // cannot both be that entry, so the second is a genuine
+    // addition — dropping both would let a re-headed old entry
+    // above them survive past the growth floor and supply a
+    // citation. The drop still scans from the bottom: entries
+    // nearest the boundary are the edited old ones.
+    let mut used = vec![false; base.entries.len()];
     while added.len() > growth {
-        let Some(pos) = added
-            .iter()
-            .rposition(|entry| body_matches_target(entry, base))
-        else {
+        let Some((pos, target_pos)) = added.iter().enumerate().rev().find_map(|(pos, entry)| {
+            body_match_target_index(entry, base, &used).map(|target_pos| (pos, target_pos))
+        }) else {
             break;
         };
+        used[target_pos] = true;
+        added.remove(pos);
+    }
+    // Then the near pass: a header-corrected old entry whose body
+    // also carries a small edit — a typo fix, an added bug
+    // reference — matches no target body exactly, so the exact
+    // pass leaves it, and its old citation would satisfy the
+    // expected-refs check with zero additions. A body that keeps
+    // at least half of the shorter body's lines is the same entry
+    // edited, not a new one: drop it the same way, bottom-most
+    // first, one target entry per drop. Exact matches go first so
+    // a near match never consumes a target entry an exact match
+    // needs. A genuinely new entry that shares at least half its
+    // lines with a target entry is dropped too when the growth
+    // demands it — the same safe direction as the exact rule, a
+    // missing-ID finding, never a false pass.
+    while added.len() > growth {
+        let Some((pos, target_pos)) = added.iter().enumerate().rev().find_map(|(pos, entry)| {
+            near_body_match_target_index(entry, base, &used).map(|target_pos| (pos, target_pos))
+        }) else {
+            break;
+        };
+        used[target_pos] = true;
         added.remove(pos);
     }
     added
 }
 
-/// Whether `entry`'s body matches some target entry's body: the
-/// entry is a re-headed old entry, not an addition. Non-blank body
-/// lines only, trailing whitespace ignored — blank lines carry no
-/// content. A body-less entry never matches: it carries no citation
-/// either way, so there is nothing for the match to protect.
-fn body_matches_target(entry: &Entry, base: &ParsedChanges<'_>) -> bool {
-    let body: Vec<&str> = entry
+/// The entry's non-blank body lines, trailing whitespace
+/// ignored — blank lines carry no content. Empty for a body-less
+/// entry.
+fn entry_body_lines(entry: &Entry) -> Vec<&str> {
+    entry
         .body_nonblank()
         .iter()
         .map(|(_, line)| line.trim_end())
-        .collect();
-    !body.is_empty()
-        && base.entries.iter().any(|other| {
-            other
-                .body_nonblank()
-                .iter()
-                .map(|(_, line)| line.trim_end())
-                .collect::<Vec<&str>>()
-                == body
+        .collect()
+}
+
+/// Whether two entries carry the same (non-empty) body. A
+/// body-less entry never matches: it carries no citation either
+/// way, so there is nothing for the match to protect — and two
+/// empty bodies would match each other for no reason.
+fn same_body(a: &Entry, b: &Entry) -> bool {
+    let body = entry_body_lines(a);
+    !body.is_empty() && entry_body_lines(b) == body
+}
+
+/// Whether two entries carry near-identical (non-empty) bodies:
+/// the bodies share at least half of the shorter body's non-blank
+/// lines. A header-corrected old entry with a typo fix in one
+/// bullet keeps most of its lines, so it still matches its target
+/// entry; a genuinely new entry shares few lines with any target
+/// entry, so it does not. The half is a line count, not a
+/// similarity score: a one-line body matches only its identical
+/// twin, which the exact rule already drops. A body-less entry
+/// never matches, like `same_body`.
+fn near_same_body(a: &Entry, b: &Entry) -> bool {
+    let a_lines = entry_body_lines(a);
+    let b_lines = entry_body_lines(b);
+    if a_lines.is_empty() || b_lines.is_empty() {
+        return false;
+    }
+    // Multiset intersection: a line repeated in one body must be
+    // repeated in the other to count twice.
+    let mut b_remaining: Vec<&str> = b_lines.clone();
+    let mut shared = 0;
+    for line in &a_lines {
+        if let Some(pos) = b_remaining.iter().position(|other| other == line) {
+            b_remaining.remove(pos);
+            shared += 1;
+        }
+    }
+    let shorter = a_lines.len().min(b_lines.len());
+    shared * 2 >= shorter
+}
+
+/// The first target entry `entry`'s body matches whose body has
+/// not already explained a drop, if any — the index
+/// `added_entries` marks used when it drops the candidate.
+fn body_match_target_index(
+    entry: &Entry,
+    base: &ParsedChanges<'_>,
+    used: &[bool],
+) -> Option<usize> {
+    base.entries
+        .iter()
+        .enumerate()
+        .find(|(index, other)| {
+            used.get(*index).is_some_and(|used| !used) && same_body(entry, other)
         })
+        .map(|(index, _)| index)
+}
+
+/// The first target entry `entry`'s body near-matches whose body
+/// has not already explained a drop, if any — the near half of
+/// `body_match_target_index`, run only after the exact pass.
+fn near_body_match_target_index(
+    entry: &Entry,
+    base: &ParsedChanges<'_>,
+    used: &[bool],
+) -> Option<usize> {
+    base.entries
+        .iter()
+        .enumerate()
+        .find(|(index, other)| {
+            used.get(*index).is_some_and(|used| !used) && near_same_body(entry, other)
+        })
+        .map(|(index, _)| index)
 }
 
 /// Full `CVE-YYYY-NNNN` ids in a text (4+ digits in the second group).
@@ -6584,18 +6763,22 @@ mod tests {
     }
 
     #[test]
-    fn expected_cve_missing_from_both_added_entries_is_flagged_when_the_last_target_entry_is_removed(
-    ) {
-        // Control: the target's single entry is removed and both
-        // new entries omit the CVE — the wider candidate set must
-        // not pass the check by itself; the missing id is still
-        // reported once, on the newest entry's header line.
+    fn expected_cve_duplicate_bodies_do_not_shield_a_reheaded_old_entry() {
+        // Target [A(CVE), B]; the submission re-heads A (one
+        // second later) and adds two entries X and Y whose bodies
+        // are both identical to B's — and the duplicates predate
+        // the re-headed entry, so it sits above them. The growth
+        // is one, but one target entry explains at most one
+        // dropped candidate: the old bottom-most-first drop took
+        // Y then X on B's account and kept the re-headed A, which
+        // then supplied the citation. The CVE must still be
+        // reported missing.
         let sep = "-".repeat(67);
         let target_changes = format!(
-            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n"
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
         );
         let local_changes = format!(
-            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.2\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n"
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nMon May 25 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n\n{sep}\nSun May 24 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
         );
         let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
         let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
@@ -6613,17 +6796,55 @@ mod tests {
             &expected,
             true,
         );
-        let missing: Vec<&Finding> = submitted
-            .findings
-            .iter()
-            .filter(|f| {
-                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
-            })
-            .collect();
-        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
-        assert!(missing[0].message.contains("CVE-2026-12345"));
-        assert_eq!(missing[0].line, 2);
-        assert_eq!(missing[0].file, "foo.changes");
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_duplicate_bodies_still_drop_a_reheaded_old_entry_below_new_additions() {
+        // Guard for the same corner in the usual layout: the
+        // duplicates are newer than the re-headed entry, so it
+        // sits at the bottom and the old drop order already took
+        // it first. The per-target-use fix must not change that.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n\n{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::BugReferences
+                    && f.message.contains("do not mention expected CVE-2026-12345")),
+            "findings: {:?}",
+            submitted.findings
+        );
     }
 
     #[test]
@@ -6666,6 +6887,49 @@ mod tests {
             "findings: {:?}",
             submitted.findings
         );
+    }
+
+    #[test]
+    fn expected_cve_missing_from_both_added_entries_is_flagged_when_the_last_target_entry_is_removed(
+    ) {
+        // Control: the target's single entry is removed and both
+        // new entries omit the CVE — the wider candidate set must
+        // not pass the check by itself; the missing id is still
+        // reported once, on the newest entry's header line.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.2\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].line, 2);
+        assert_eq!(missing[0].file, "foo.changes");
     }
 
     #[test]
@@ -6746,6 +7010,116 @@ mod tests {
                 .iter()
                 .any(|f| f.rule == Rule::BugReferences
                     && f.message.contains("do not mention expected CVE-2026-12345")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_reheaded_and_typo_fixed_old_entry_does_not_satisfy() {
+        // Plusky CR on 6ea50b2: a one-entry target with a CVE
+        // bullet and a second unrelated bullet; the submission
+        // corrects the header and fixes a typo (a duplicated
+        // word) in the second bullet, leaving the CVE bullet
+        // untouched. No header
+        // survives, so the whole file is a candidate - but the
+        // edited entry is the old one with a one-line fix, not an
+        // addition: the CVE must still be reported missing, at the
+        // fallback location, independently of the history finding
+        // on the edited entry.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n- Fix a typo in the the documentation\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n- Fix a typo in the documentation\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 0);
+        // The missing id is reported independently of the history
+        // error: the edited old entry is flagged as well, and the
+        // missing-id finding does not depend on it.
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_reheaded_and_typo_fixed_old_entry_above_a_surviving_header_does_not_satisfy(
+    ) {
+        // Prefix sibling of the combined edit: the same
+        // re-headed, typo-fixed old entry sits above a surviving
+        // header, so the candidates are the prefix, not the whole
+        // file - the near body match must drop it there too.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n  * Fix a typo in the the documentation\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a heap overflow (CVE-2026-12345)\n  * Fix a typo in the documentation\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 0);
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat),
             "findings: {:?}",
             submitted.findings
         );
@@ -7216,6 +7590,113 @@ mod tests {
         assert!(report.findings.iter().any(
             |f| f.rule == Rule::ChangesFileFormat && f.message.contains("older entry differs")
         ));
+    }
+
+    #[test]
+    fn target_rules_old_entries_do_not_compare_a_new_entry_against_a_removed_old_entry() {
+        // The plusky shape: the target holds a single entry and
+        // the submission replaces it with two new entries. The
+        // removed entry is reported as removed — never by
+        // comparing a new entry against it, which spuriously
+        // flagged the second new entry as differing.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.2\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let report = validate(
+            &local,
+            Some(&target),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("older entry differs")),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("was removed")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn target_rules_old_entries_still_flag_an_edited_old_entry_above_the_matched_suffix() {
+        // Guard: suffix alignment must not lose edit detection.
+        // The submission adds one entry and edits the older entry
+        // above the surviving last entry — the edit still flags,
+        // compared against its own header twin, not positionally.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let local = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file_with_newest("- Update to 2.0")
+                    .replace("- Update to 1.0", "- Update to 1.0 (edited)"),
+            ),
+        ]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("older entry differs")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn target_rules_old_entries_flag_a_reheaded_old_entry_above_the_matched_suffix() {
+        // Guard: the submission adds one entry and corrects the
+        // header of the older entry above the surviving last entry
+        // (one second later). The re-head still flags — the edit
+        // is policed here, so the expected-refs check can rely on
+        // reconciliation dropping the re-headed entry.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+        ]);
+        let local_changes = changes_file_with_newest("- Update to 2.0").replace(
+            "Wed May 27 16:31:48 UTC 2026",
+            "Wed May 27 16:31:49 UTC 2026",
+        );
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("older entry differs")),
+            "findings: {:?}",
+            report.findings
+        );
     }
 
     #[test]
@@ -9055,6 +9536,107 @@ mod tests {
     }
 
     #[test]
+    fn spec_change_coverage_mentions_in_the_second_added_entry_count_when_one_is_removed() {
+        // The submission adds two entries and drops the target's
+        // newest: the net growth is one, but the Requires mention
+        // in the second addition still covers the spec change —
+        // the old take(growth) prefix never searched it and
+        // spuriously flagged the change uncovered.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local_spec = SPEC.replace(
+            "Patch0:         fix-crash.patch\n",
+            "Patch0:         fix-crash.patch\nRequires:       libfoo >= 2.0\n",
+        );
+        let sep = "-".repeat(67);
+        for (second_body, fires) in [
+            ("- Fix the crash on startup", true),
+            (
+                "- Fix the crash on startup\n  * Raise the libfoo requirement",
+                false,
+            ),
+        ] {
+            let local_changes = format!(
+                "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix the crash on startup\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n{second_body}\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+            );
+            let local = snapshot(&[
+                ("foo.spec", &local_spec),
+                ("foo.changes", &local_changes),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::SpecChangeCoverage),
+                fires,
+                "second body {second_body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn spec_change_coverage_checks_a_replacement_entry_at_zero_growth() {
+        // Guard decision: the old `len <= target.len -> skip`
+        // skipped a one-for-one replacement entirely, so a
+        // Requires change covered only by the replacement entry
+        // never counted. The added set is empty only when nothing
+        // was added — a replacement entry is added, so it is
+        // searched.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let local_spec = SPEC.replace(
+            "Patch0:         fix-crash.patch\n",
+            "Patch0:         fix-crash.patch\nRequires:       libfoo >= 2.0\n",
+        );
+        let sep = "-".repeat(67);
+        for (body, fires) in [
+            ("- Fix the crash on startup", true),
+            (
+                "- Fix the crash on startup\n  * Raise the libfoo requirement",
+                false,
+            ),
+        ] {
+            let local_changes = format!(
+                "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n{body}\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+            );
+            let local = snapshot(&[
+                ("foo.spec", &local_spec),
+                ("foo.changes", &local_changes),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::SpecChangeCoverage),
+                fires,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
     fn spec_change_coverage_flags_an_uncovered_check_section_and_baselibs() {
         // a %check addition and a baselibs.conf addition are
         // spec-only changes too. Mentioning the tests or baselibs
@@ -9555,6 +10137,90 @@ mod tests {
             let local = snapshot(&[
                 ("foo.spec", SPEC),
                 ("foo.changes", &changes_file_with_newest(body)),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryClaimsMatchDiff),
+                fires,
+                "body {body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn entry_claims_match_diff_checks_a_version_claim_in_the_second_added_entry_when_one_is_removed(
+    ) {
+        // Same removal shape for entry claims: a bogus version
+        // claim in the second addition went unchecked under
+        // take(growth) — fail-open, the same direction as the CVE
+        // bug — while an entry with no version claim passes.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let sep = "-".repeat(67);
+        for (second_body, fires) in [
+            ("- Update to 9.9", true),
+            ("- Fix the crash on startup", false),
+        ] {
+            let local_changes = format!(
+                "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix the crash on startup\n\n{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n{second_body}\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+            );
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &local_changes),
+                ("foo-2.0.tar.gz", "binary"),
+                ("fix-crash.patch", "diff"),
+            ]);
+            let report = validate(&local, Some(&target), &ValidateOptions::default());
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.rule == Rule::EntryClaimsMatchDiff),
+                fires,
+                "second body {second_body:?} findings: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn entry_claims_match_diff_checks_a_replacement_entry_at_zero_growth() {
+        // Same guard decision for entry claims: a bogus version
+        // claim in a one-for-one replacement entry went
+        // unchecked under the zero-growth skip.
+        let target = snapshot(&[
+            ("foo.spec", SPEC),
+            (
+                "foo.changes",
+                &changes_file("- Update to 1.0", "- Initial package"),
+            ),
+            ("foo-2.0.tar.gz", "binary"),
+            ("fix-crash.patch", "diff"),
+        ]);
+        let sep = "-".repeat(67);
+        for (body, fires) in [
+            ("- Update to 9.9", true),
+            ("- Fix the crash on startup", false),
+        ] {
+            let local_changes = format!(
+                "{sep}\nWed Jun  3 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n{body}\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+            );
+            let local = snapshot(&[
+                ("foo.spec", SPEC),
+                ("foo.changes", &local_changes),
                 ("foo-2.0.tar.gz", "binary"),
                 ("fix-crash.patch", "diff"),
             ]);
