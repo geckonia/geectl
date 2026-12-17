@@ -1452,7 +1452,10 @@ fn pr_base_instance_host(instance: &str) -> Result<String, GeectlError> {
     let key = url_host(instance).ok_or_else(|| {
         GeectlError::new(
             ErrorKind::ServerError,
-            format!("the pull request names an unparsable instance {instance:?}"),
+            format!(
+                "the pull request names an unparsable instance {:?}",
+                strip_url_userinfo(instance)
+            ),
         )
     })?;
     Ok(host_and_port(&key).0)
@@ -1548,7 +1551,8 @@ fn pr_base_origin_key(origin: &str, owner: &str, repo: &str) -> Result<String, G
         GeectlError::new(
             ErrorKind::ServerError,
             format!(
-                "the checkout origin {origin:?} names no host to fetch the pull-request base {owner}/{repo} from"
+                "the checkout origin {:?} names no host to fetch the pull-request base {owner}/{repo} from",
+                strip_url_userinfo(origin)
             ),
         )
     })
@@ -4065,7 +4069,9 @@ fn split_scmsync_url(url: &str) -> (&str, Option<&str>) {
 /// HTTPS — but the GIT_ALLOW_PROTOCOL allowlist matches
 /// case-sensitively, so the scheme is lowercased before the
 /// clone runs. An already-lowercase URL is borrowed, not copied.
-/// `Err` for any other scheme, naming the refused URL.
+/// `Err` for any other scheme, naming the refused URL without its
+/// userinfo: a scmsync URL can embed credentials, and those must
+/// never land in stderr or a pasted log.
 pub(crate) fn http_clone_url<'a>(
     label: &str,
     url: &'a str,
@@ -4091,9 +4097,15 @@ pub(crate) fn http_clone_url<'a>(
             &url["http://".len()..]
         )));
     }
+    // The URL is named without its userinfo: a scmsync URL can
+    // embed credentials, and those must never land in stderr or a
+    // pasted log.
     Err(GeectlError::new(
         ErrorKind::InvalidInput,
-        format!("refusing to clone a {label} that is not http(s): {url:?}"),
+        format!(
+            "refusing to clone a {label} that is not http(s): {:?}",
+            strip_url_userinfo(url)
+        ),
     ))
 }
 
@@ -34902,6 +34914,18 @@ mod tests {
         let err =
             http_clone_url("scmsync URL", "git@code.opensuse.org:owner/repo.git").unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // A refused URL is named without its userinfo: a scmsync
+        // URL can embed credentials, and those must never land in
+        // stderr or a pasted log.
+        let err = http_clone_url(
+            "scmsync URL",
+            "ftp://deploy:S3CRET-TOKEN@forge.example/owner/repo.git",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(!message.contains("S3CRET-TOKEN"));
+        assert!(message.contains("ftp://forge.example/owner/repo.git"));
     }
 
     #[test]
@@ -35124,6 +35148,28 @@ mod tests {
             pr_base_fetch_url(Some("/srv/git/alice/foo.git"), instance, "alice", "foo").unwrap(),
             "https://src.opensuse.org/alice/foo.git"
         );
+        // An unparsable instance is named without its userinfo:
+        // a credentialed instance URL must never leak its secret
+        // into the error.
+        let err = pr_base_fetch_url(
+            Some("https://codeberg.org/alice/foo.git"),
+            Some("https://user:S3CRET@/"),
+            "alice",
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(!err.to_string().contains("S3CRET"));
+        // An origin with no host is named without its userinfo.
+        let err = pr_base_fetch_url(
+            Some("https://user:S3CRET@/alice/foo.git"),
+            None,
+            "alice",
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(!err.to_string().contains("S3CRET"));
     }
 
     #[test]
