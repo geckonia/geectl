@@ -705,7 +705,11 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
 /// with no `:port` segment names the default. Bracketed IPv6 hosts
 /// keep their content, and a trailing numeric segment is a port
 /// only when what precedes it still names a host; the last segment
-/// of a bare IPv6 literal (`::1`) is not a port.
+/// of a bare IPv6 literal (`::1`, `2001:db8::1`) is not a port.
+/// A bare literal's tail only reads as a port when the part before
+/// it parses as an IPv6 address (`::1:3000` is host `::1`, port
+/// 3000, like the bracketed form) — a hex tail that does not
+/// parse (`2001:db8:`) stays part of the host.
 fn host_and_port(key: &str) -> (String, Option<String>) {
     let after_scheme = key.split_once("://").map_or(key, |(_, rest)| rest);
     if let Some(bracketed) = after_scheme.strip_prefix('[') {
@@ -721,7 +725,8 @@ fn host_and_port(key: &str) -> (String, Option<String>) {
         Some((host, port))
             if !port.is_empty()
                 && port.chars().all(|c| c.is_ascii_digit())
-                && host.chars().any(|c| c.is_ascii_alphanumeric()) =>
+                && host.chars().any(|c| c.is_ascii_alphanumeric())
+                && (!host.contains(':') || host.parse::<std::net::Ipv6Addr>().is_ok()) =>
         {
             (host.to_ascii_lowercase(), Some(normalize_port(port)))
         }
@@ -761,11 +766,19 @@ fn same_host_and_port(a: &str, b: &str) -> bool {
 /// for anything else — a local path, or a remote with any other
 /// number of segments. A trailing `.git` is stripped.
 fn parse_origin_repo(url: &str) -> Option<(String, String)> {
-    let path = if let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .or_else(|| url.strip_prefix("ssh://"))
-    {
+    // The scheme match is case-insensitive: git treats schemes
+    // case-insensitively, and url_host lowercases the scheme the
+    // same way.
+    let path = if let Some(rest) = url.split_once("://").and_then(|(scheme, rest)| {
+        if scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("ssh")
+        {
+            Some(rest)
+        } else {
+            None
+        }
+    }) {
         rest.split_once('/')?.1
     } else {
         split_scp_like(url)?.1
@@ -1428,6 +1441,196 @@ fn refuse_unsupported_push_destinations(
         }
     }
     Ok(())
+}
+
+/// The host of a Gitea instance base URL, lowercased, without its
+/// port: the pull request's instance names the host the base repo
+/// lives on. `Err` when the instance has no host to read — the
+/// reader validates it, so an unparsable one is a server-side
+/// inconsistency, not a fallback.
+fn pr_base_instance_host(instance: &str) -> Result<String, GeectlError> {
+    let key = url_host(instance).ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!("the pull request names an unparsable instance {instance:?}"),
+        )
+    })?;
+    Ok(host_and_port(&key).0)
+}
+
+/// The `user@` prefix of an scp-like `[user@]host:path` remote, if
+/// it names one: `git@host:path` contributes `git@`, `host:path`
+/// contributes nothing.
+fn scp_like_user(origin: &str) -> Option<&str> {
+    let left = origin.split_once(':')?.0;
+    let (user, _) = left.rsplit_once('@')?;
+    if user.is_empty() {
+        None
+    } else {
+        Some(user)
+    }
+}
+
+/// The explicit port of an `ssh://` authority, if it names one:
+/// `[::1]:2222` contributes `2222`, `host` contributes nothing.
+/// A non-empty non-numeric port is an error, not a silent
+/// default: an authority naming one is malformed, and fetching
+/// the base from the default port instead would fetch from the
+/// wrong server. An unclosed `[` or trailing garbage after `]`
+/// is an error the same way.
+fn ssh_authority_port(authority: &str) -> Result<Option<&str>, GeectlError> {
+    let port = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!("the SSH authority {authority:?} has an unclosed '['"),
+            ));
+        };
+        match bracketed[end + 1..].strip_prefix(':') {
+            Some(port) => port,
+            None => {
+                // Anything after ']' that is not ':port' is
+                // trailing garbage, not a missing port.
+                if bracketed[end + 1..].is_empty() {
+                    return Ok(None);
+                }
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    format!("the SSH authority {authority:?} has trailing characters after ']'"),
+                ));
+            }
+        }
+    } else {
+        // More than one ':' in an unbracketed authority is not a
+        // port: a bare IPv6 literal must be bracketed, and any
+        // other authority shaped that way is malformed.
+        if authority.matches(':').count() > 1 {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "the SSH authority {authority:?} has more than one ':' outside brackets; a bare IPv6 literal must be bracketed"
+                ),
+            ));
+        }
+        let Some((_host, port)) = authority.rsplit_once(':') else {
+            return Ok(None);
+        };
+        port
+    };
+    if port.is_empty() {
+        Ok(None)
+    } else if port.chars().all(|c| c.is_ascii_digit()) {
+        Ok(Some(port))
+    } else {
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("the SSH authority {authority:?} names a non-numeric port {port:?}"),
+        ))
+    }
+}
+
+/// A host as a URL authority segment: a bare IPv6 literal keeps its
+/// brackets, anything else passes through.
+fn bracketed_host(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// The `scheme://host[:port]` key of a remote URL, for the base
+/// fetch: the authority the fetch goes to, with the scheme's
+/// default port folded out. `Err` when the URL names no host —
+/// the caller names the base repo, so the failure names it too.
+fn pr_base_origin_key(origin: &str, owner: &str, repo: &str) -> Result<String, GeectlError> {
+    url_host(origin).ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "the checkout origin {origin:?} names no host to fetch the pull-request base {owner}/{repo} from"
+            ),
+        )
+    })
+}
+
+/// The git URL to fetch a pull request's base branch from: the base
+/// repo lives on the pull request's instance, reached the way the
+/// checkout's own origin is reached. An SSH origin fetches the base
+/// over SSH, in the origin's own spelling (scp-like stays scp-like,
+/// `ssh://` stays `ssh://`, with the origin's user and port); an
+/// http(s) origin fetches it over http(s) from the instance. The
+/// host comes from the instance when the checkout recorded one —
+/// the origin may name a mirror, but the base branch lives on the
+/// instance the pull request was filed on — else from the live
+/// origin's host. No transport credential is needed to build it: a
+/// fetch over a public http(s) URL needs none, and an SSH fetch
+/// runs with the agent or default keys unless the caller passes
+/// one. No origin, or an origin whose scheme is neither SSH nor
+/// http(s), falls back to the instance over http(s).
+fn pr_base_fetch_url(
+    origin_url: Option<&str>,
+    instance: Option<&str>,
+    owner: &str,
+    repo: &str,
+) -> Result<String, GeectlError> {
+    let repo_git = format!("{repo}.git");
+    let Some(origin) = origin_url else {
+        // No origin to take the scheme from: the base repo over
+        // http(s) from its instance.
+        let instance = instance.ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ServerError,
+                format!(
+                    "the pull request names no instance and the checkout has no origin to fetch its base {owner}/{repo} from"
+                ),
+            )
+        })?;
+        return Ok(build_url(instance, &[owner, &repo_git], &[]));
+    };
+    // The host the base repo lives on: the recorded instance when
+    // there is one, else the live origin's host.
+    let host = match instance {
+        Some(instance) => pr_base_instance_host(instance)?,
+        None => host_and_port(&pr_base_origin_key(origin, owner, repo)?).0,
+    };
+    // An scp-like origin fetches the base over SSH in the same
+    // spelling: the origin's user (when it names one) and the
+    // base host, the base repo as the path.
+    if split_scp_like(origin).is_some() {
+        let host = bracketed_host(&host);
+        let user = scp_like_user(origin).map_or(String::new(), |user| format!("{user}@"));
+        return Ok(format!("{user}{host}:{owner}/{repo_git}"));
+    }
+    // An `ssh://` origin fetches the base over SSH: the origin's
+    // user and port, the base host, the base repo as the path.
+    // The scheme match is case-insensitive: an uppercase SSH://
+    // origin is still an SSH origin, and the gate lowercases the
+    // scheme the same way.
+    if origin
+        .get(.."ssh://".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ssh://"))
+    {
+        let rest = &origin["ssh://".len()..];
+        let authority = rest.split('/').next().unwrap_or("");
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((user, hostport)) => (format!("{user}@"), hostport),
+            None => (String::new(), authority),
+        };
+        let host = bracketed_host(&host);
+        let port = ssh_authority_port(hostport)?.map_or(String::new(), |port| format!(":{port}"));
+        return Ok(format!("ssh://{userinfo}{host}{port}/{owner}/{repo_git}"));
+    }
+    // Anything else — http(s), a local path, an unknown scheme —
+    // fetches the base over http(s): from the instance when
+    // recorded, else from the origin's own scheme and authority.
+    match instance {
+        Some(instance) => Ok(build_url(instance, &[owner, &repo_git], &[])),
+        None => Ok(format!(
+            "{}/{owner}/{repo_git}",
+            pr_base_origin_key(origin, owner, repo)?
+        )),
+    }
 }
 
 /// The configured SSH key for a network operation against the
@@ -3343,6 +3546,12 @@ pub fn checkout(
         (Some(RevisionSpec::Sha(sha)), Some(_)) => Some(sha.as_str()),
         _ => None,
     };
+    // The clone gate runs before the dry-run plan, like the
+    // push/commit gates: a plan must refuse a clone live would
+    // refuse for a non-http(s) URL, not record one.
+    if let Some((url, _)) = &scmsync {
+        http_clone_url("scmsync URL", url)?;
+    }
     let revision = rev
         .map(|rev| format!(" (revision {rev})"))
         .unwrap_or_default();
@@ -3850,6 +4059,44 @@ fn split_scmsync_url(url: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// A clone URL with its scheme normalized to lowercase, when it
+/// names an http(s) transport: git treats schemes
+/// case-insensitively, so an uppercase HTTPS:// URL clones over
+/// HTTPS — but the GIT_ALLOW_PROTOCOL allowlist matches
+/// case-sensitively, so the scheme is lowercased before the
+/// clone runs. An already-lowercase URL is borrowed, not copied.
+/// `Err` for any other scheme, naming the refused URL.
+pub(crate) fn http_clone_url<'a>(
+    label: &str,
+    url: &'a str,
+) -> Result<std::borrow::Cow<'a, str>, GeectlError> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return Ok(std::borrow::Cow::Borrowed(url));
+    }
+    if url
+        .get(.."https://".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        return Ok(std::borrow::Cow::Owned(format!(
+            "https://{}",
+            &url["https://".len()..]
+        )));
+    }
+    if url
+        .get(.."http://".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    {
+        return Ok(std::borrow::Cow::Owned(format!(
+            "http://{}",
+            &url["http://".len()..]
+        )));
+    }
+    Err(GeectlError::new(
+        ErrorKind::InvalidInput,
+        format!("refusing to clone a {label} that is not http(s): {url:?}"),
+    ))
+}
+
 /// Clone a git repository over http(s) into `target`, checking
 /// out `branch` when one is named, and return the cloned HEAD:
 /// the base of the checkout the caller records. Only http(s) is
@@ -3868,18 +4115,9 @@ fn clone_git(
     dir: &Path,
     gitea_auth: Option<&GiteaAuth<'_>>,
 ) -> Result<String, GeectlError> {
-    if !(clone_url.starts_with("http://") || clone_url.starts_with("https://")) {
-        // The URL is named without its userinfo: a scmsync URL
-        // can embed credentials, and those must never land in
-        // stderr or a pasted log.
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "refusing to clone a {label} that is not http(s): {:?}",
-                strip_url_userinfo(clone_url)
-            ),
-        ));
-    }
+    // The scheme match is case-insensitive and the scheme is
+    // normalized to lowercase (see `http_clone_url`).
+    let clone_url = http_clone_url(label, clone_url)?;
     std::fs::create_dir_all(target.parent().unwrap_or(dir)).map_err(|e| {
         GeectlError::new(
             ErrorKind::InternalError,
@@ -3913,14 +4151,15 @@ fn clone_git(
     // this stops any other option-shaped value from being parsed
     // as one.
     args.push("--");
-    args.push(clone_url);
+    args.push(clone_url.as_ref());
     args.push(&target_str);
     git_network(
         dir,
         "clone",
         &args,
         &env,
-        gitea_auth.and_then(|auth| ssh_key_for_origin(auth.ssh_key, auth.url, Some(clone_url))),
+        gitea_auth
+            .and_then(|auth| ssh_key_for_origin(auth.ssh_key, auth.url, Some(clone_url.as_ref()))),
     )?;
     let head = git(target, "rev-parse", &["HEAD"], &[])?.trim().to_string();
     Ok(head)
@@ -5122,6 +5361,13 @@ pub fn adopt(
     check_osc_apiurl(&client.base, instances, &store)?;
     let classification = classify_osc_store(&store)?;
     let scmsync = discover_scmsync(client, &store.project, &store.package)?.map(|(url, _)| url);
+    // The clone gate runs before the dry-run plan, like the
+    // push/commit gates and checkout's: a plan must refuse a
+    // clone live would refuse for a non-http(s) URL, not record
+    // one.
+    if let Some(url) = &scmsync {
+        http_clone_url("scmsync URL", url)?;
+    }
     if !dry_run.allow(&format!(
         "adopt {} ({}/{})",
         dir.display(),
@@ -11362,6 +11608,11 @@ enum GitUpdateTarget {
         sha: String,
         repo: String,
         branch: String,
+        /// The instance the pull request was filed on, pinned at
+        /// submit time beside the handle: the base repo lives
+        /// there, so the fallback fetch needs no second read of
+        /// the record after the target resolved.
+        instance: Option<String>,
     },
     Pin {
         sha: String,
@@ -11481,6 +11732,10 @@ fn resolve_git_update_target(
                 sha,
                 repo: read.target.repository,
                 branch,
+                instance: record
+                    .provenance
+                    .as_ref()
+                    .map(|provenance| provenance.instance.clone()),
             });
         }
         // The pull request is no longer open: the checkout backs
@@ -11622,7 +11877,12 @@ fn update_git(
                 resolve_git_update_target(wc, client, instance_base, pr_target, checked_submitted)?;
             git_network(&wc.root, "fetch", &["origin"], &env, ssh_key)?;
             match resolution {
-                GitUpdateTarget::PrBase { sha, repo, branch } => {
+                GitUpdateTarget::PrBase {
+                    sha,
+                    repo,
+                    branch,
+                    instance,
+                } => {
                     if verify_commit_present(
                         wc,
                         &sha,
@@ -11633,23 +11893,19 @@ fn update_git(
                         // The base head is not on this checkout's
                         // origin: fetch the base branch from the
                         // pull request's target repo, then verify
-                        // again.
-                        // The base fetch is always an HTTPS fetch
-                        // under the configured instance URL, so only
-                        // a token authenticates it: a key-only
-                        // credential passes the origin gate (an SSH
-                        // origin takes the key) but cannot
-                        // authenticate the base fetch, which would
-                        // fail late with a raw 401 on a private base
-                        // repo. Require the token up front.
-                        let auth = gitea_auth
-                            .filter(|auth| auth.token.is_some())
-                            .ok_or_else(|| {
-                            GeectlError::new(
-                                ErrorKind::MissingCredentials,
-                                "updating a checkout backed by a pull request needs a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
-                            )
-                        })?;
+                        // again. The fetch needs no transport
+                        // credential of its own: the base repo
+                        // lives on the pull request's instance,
+                        // reached the way the checkout's origin is
+                        // reached, and the fetch runs with the
+                        // transport's own credentials — the
+                        // configured key when the origin is SSH,
+                        // the agent or default keys otherwise, no
+                        // header for a public http(s) fetch. A
+                        // caller whose reader already
+                        // authenticated the pull-request read
+                        // fetches the base the same way, without
+                        // a Gitea token configured.
                         let (base_owner, base_name) =
                             repo.split_once('/').ok_or_else(|| {
                                 GeectlError::new(
@@ -11662,14 +11918,29 @@ fn update_git(
                         validate_gitea_name(base_owner, "base owner")?;
                         validate_gitea_name(base_name, "base repo")?;
                         validate_git_branch_name_for_clone(&branch)?;
-                        let base_repo = format!("{base_name}.git");
-                        let base_url = build_url(auth.url, &[base_owner, &base_repo], &[]);
+                        // The instance the pull request was filed
+                        // on, pinned at submit time beside the
+                        // handle and carried on the resolved
+                        // target: the base repo lives there. A
+                        // checkout that recorded no provenance
+                        // falls back to the live origin's host.
+                        // No re-read of the record here: the
+                        // record may have moved since the
+                        // resolution, and pairing the resolved
+                        // pull request with a newer filing's
+                        // instance would fetch the wrong repo.
+                        let base_url = pr_base_fetch_url(
+                            live_origin_url(wc, OriginUrlKind::Fetch)?.as_deref(),
+                            instance.as_deref(),
+                            base_owner,
+                            base_name,
+                        )?;
                         // The full ref, never the bare branch: the
                         // branch is server-named, and a leading `-`
                         // would parse as a git option (`--upload-pack=...`
                         // runs a command on a local transport).
                         let base_ref = format!("refs/heads/{branch}");
-                        git_network(&wc.root, "fetch", &[&base_url, &base_ref], &env, None)?;
+                        git_network(&wc.root, "fetch", &[&base_url, &base_ref], &env, ssh_key)?;
                         verify_commit_present(
                             wc,
                             &sha,
@@ -12607,6 +12878,7 @@ mod tests {
         HOME_ENV_LOCK,
     };
     use crate::pull_request::PullRequestClient;
+    use crate::pull_request_handle::PullRequestEndpoint;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -22918,6 +23190,23 @@ mod tests {
             ("::1".to_string(), Some("3000".to_string()))
         );
         assert_eq!(host_and_port("http://::1"), ("::1".to_string(), None));
+        // A bare IPv6 literal with hex digits is not a port
+        // either: the last segment of `2001:db8::1` is part of
+        // the host, and a truncated host would build the base
+        // fetch URL against the wrong host.
+        assert_eq!(
+            host_and_port("http://2001:db8::1"),
+            ("2001:db8::1".to_string(), None)
+        );
+        assert_eq!(
+            host_and_port("http://2001:db8::1:3000"),
+            ("2001:db8::1".to_string(), Some("3000".to_string()))
+        );
+        // The same literal bracketed or bare names one host.
+        assert!(same_host_and_port(
+            "http://[2001:db8::1]:3000",
+            "http://2001:db8::1"
+        ));
         assert_eq!(url_host("/tmp/origin"), None);
         assert_eq!(url_host("relative/path"), None);
         assert_eq!(url_host(""), None);
@@ -24932,6 +25221,35 @@ mod tests {
             "https://src.opensuse.org/xmpp/libstrophe",
             "https://src.opensuse.org/xmpp/libstrophe2"
         ));
+    }
+
+    #[test]
+    fn checkout_dry_run_refuses_a_non_http_scmsync_url() {
+        // The clone gate runs before the dry-run plan, like the
+        // push/commit gates: a dry run must refuse a clone live
+        // would refuse, not record a plan for it.
+        let dir = TempDirGuard::new("git-checkout-dry-scheme");
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:alice/foo/_meta",
+            "<package name=\"foo\" project=\"home:alice\"><scmsync>ssh://git@code.opensuse.org/home/alice/foo#main</scmsync></package>",
+        );
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let dry_run = DryRun::new(true);
+        let err = checkout(
+            &client,
+            "home:alice",
+            "foo",
+            None,
+            &dir.path,
+            None,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not http(s)"), "message: {err}");
+        assert!(dry_run.plan().is_empty(), "{:?}", dry_run.plan());
+        assert!(!dir.path.join("home%3Aalice").join("foo").exists());
+        let _ = dir;
     }
 
     #[test]
@@ -34431,6 +34749,15 @@ mod tests {
             parse_origin_repo("ssh://git@code.opensuse.org:2222/owner/repo"),
             Some(("owner".to_string(), "repo".to_string()))
         );
+        // Schemes match case-insensitively: git treats them so.
+        assert_eq!(
+            parse_origin_repo("HTTPS://code.opensuse.org/owner/repo"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+        assert_eq!(
+            parse_origin_repo("SSH://git@code.opensuse.org/owner/repo.git"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
         assert_eq!(parse_origin_repo("git@code.opensuse.org:owner"), None);
         assert_eq!(
             parse_origin_repo("git@code.opensuse.org:owner/repo/extra"),
@@ -34438,6 +34765,261 @@ mod tests {
         );
         assert_eq!(parse_origin_repo("code.opensuse.org:/abs/path"), None);
         assert_eq!(parse_origin_repo("/tmp/origin"), None);
+    }
+
+    #[test]
+    fn http_clone_url_cases() {
+        // An already-lowercase URL is borrowed unchanged.
+        assert_eq!(
+            http_clone_url("scmsync URL", "https://code.opensuse.org/owner/repo.git")
+                .unwrap()
+                .into_owned(),
+            "https://code.opensuse.org/owner/repo.git"
+        );
+        // An uppercase scheme is accepted and normalized to
+        // lowercase: git treats schemes case-insensitively, but
+        // the GIT_ALLOW_PROTOCOL allowlist does not.
+        assert_eq!(
+            http_clone_url("scmsync URL", "HTTPS://code.opensuse.org/owner/repo.git")
+                .unwrap()
+                .into_owned(),
+            "https://code.opensuse.org/owner/repo.git"
+        );
+        assert_eq!(
+            http_clone_url("scmsync URL", "Http://code.opensuse.org/owner/repo.git")
+                .unwrap()
+                .into_owned(),
+            "http://code.opensuse.org/owner/repo.git"
+        );
+        // Any other scheme is refused.
+        let err = http_clone_url("scmsync URL", "ssh://git@code.opensuse.org/owner/repo.git")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err =
+            http_clone_url("scmsync URL", "git@code.opensuse.org:owner/repo.git").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn pr_base_fetch_url_cases() {
+        // The base repo lives on the pull request's instance,
+        // reached the way the checkout's origin is reached: an SSH
+        // origin fetches the base over SSH, an http(s) origin over
+        // http(s). The host comes from the instance when recorded,
+        // else from the origin.
+        let instance = Some("https://src.opensuse.org");
+        // scp-like origin, with and without a user.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("git@src.opensuse.org:alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "git@src.opensuse.org:alice/foo.git"
+        );
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("src.opensuse.org:alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "src.opensuse.org:alice/foo.git"
+        );
+        // An scp-like origin on a mirror host still fetches the
+        // base from the instance host.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("git@mirror.local:alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "git@src.opensuse.org:alice/foo.git"
+        );
+        // A bracketed IPv6 host keeps its brackets.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("git@[::1]:alice/foo.git"),
+                Some("https://[::1]:3000"),
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "git@[::1]:alice/foo.git"
+        );
+        // ssh:// origin: the origin's user and port, the
+        // instance's host.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("ssh://git@src.opensuse.org:2222/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://git@src.opensuse.org:2222/alice/foo.git"
+        );
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("ssh://src.opensuse.org/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://src.opensuse.org/alice/foo.git"
+        );
+        // http(s) origin: the instance over http(s).
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("https://src.opensuse.org/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "https://src.opensuse.org/alice/foo.git"
+        );
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("http://127.0.0.1:3000/alice/foo.git"),
+                Some("http://127.0.0.1:3000"),
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "http://127.0.0.1:3000/alice/foo.git"
+        );
+        // No recorded instance: the origin's own host and scheme.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("https://codeberg.org/alice/foo.git"),
+                None,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "https://codeberg.org/alice/foo.git"
+        );
+        assert_eq!(
+            pr_base_fetch_url(Some("git@codeberg.org:alice/foo.git"), None, "alice", "foo")
+                .unwrap(),
+            "git@codeberg.org:alice/foo.git"
+        );
+        // ssh:// with a non-default port and no recorded
+        // instance: the port comes from the origin, the host too.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("ssh://git@codeberg.org:2222/alice/foo.git"),
+                None,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://git@codeberg.org:2222/alice/foo.git"
+        );
+        // http(s) with a non-default port and no instance: the
+        // origin's own scheme and authority.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("https://codeberg.org:8443/alice/foo.git"),
+                None,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "https://codeberg.org:8443/alice/foo.git"
+        );
+        // scp-like IPv6 with no instance: the origin's host.
+        assert_eq!(
+            pr_base_fetch_url(Some("git@[::1]:alice/foo.git"), None, "alice", "foo").unwrap(),
+            "git@[::1]:alice/foo.git"
+        );
+        // An uppercase SSH:// scheme is still an SSH origin.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("SSH://git@src.opensuse.org:2222/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://git@src.opensuse.org:2222/alice/foo.git"
+        );
+        // A bare IPv6 authority is an error, not a port.
+        let err = pr_base_fetch_url(
+            Some("ssh://git@::1/alice/foo.git"),
+            instance,
+            "alice",
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // A non-numeric SSH port is an error, not a silent
+        // default port — bracketed and bare authorities alike.
+        let err = pr_base_fetch_url(
+            Some("ssh://git@src.opensuse.org:abc/alice/foo.git"),
+            instance,
+            "alice",
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = pr_base_fetch_url(
+            Some("ssh://git@[::1]:abc/alice/foo.git"),
+            instance,
+            "alice",
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // A malformed bracketed authority is an error, not a
+        // silent default port: an unclosed '[' drops the named
+        // port, and trailing garbage after ']' is not a port.
+        let err = pr_base_fetch_url(
+            Some("ssh://git@[::1:2222/alice/foo.git"),
+            instance,
+            "alice",
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let err = pr_base_fetch_url(
+            Some("ssh://git@[::1]xyz/alice/foo.git"),
+            instance,
+            "alice",
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // A non-IPv6 authority with more than one ':' is an
+        // error too: the message names the condition, not a
+        // misdiagnosed IPv6 literal.
+        let err = pr_base_fetch_url(
+            Some("ssh://git@host:22:/alice/foo.git"),
+            instance,
+            "alice",
+            "foo",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        // No origin at all: the instance over http(s).
+        assert_eq!(
+            pr_base_fetch_url(None, instance, "alice", "foo").unwrap(),
+            "https://src.opensuse.org/alice/foo.git"
+        );
+        // Neither an instance nor an origin: no URL to build.
+        assert!(pr_base_fetch_url(None, None, "alice", "foo").is_err());
+        // A local-path origin falls back to the instance.
+        assert_eq!(
+            pr_base_fetch_url(Some("/srv/git/alice/foo.git"), instance, "alice", "foo").unwrap(),
+            "https://src.opensuse.org/alice/foo.git"
+        );
     }
 
     #[test]
@@ -38304,6 +38886,232 @@ mod tests {
         let _ = origin;
     }
 
+    /// A second bare repo beside the checkout's origin, carrying a
+    /// `factory` branch the origin never sees: the pull request's
+    /// base repo for the fallback-fetch tests. Returns the repo
+    /// path and the factory head.
+    fn pr_base_repo(dir: &Path) -> (std::path::PathBuf, String) {
+        std::fs::create_dir_all(dir.join("alice")).unwrap();
+        git(dir, "init", &["--bare", "-b", "main", "alice/foo.git"], &[]).unwrap();
+        let work = dir.join("base-work");
+        git(
+            dir,
+            "clone",
+            &["--quiet", "alice/foo.git", "base-work"],
+            &[],
+        )
+        .unwrap();
+        git(&work, "config", &["--local", "user.name", "geectl"], &[]).unwrap();
+        git(
+            &work,
+            "config",
+            &["--local", "user.email", "geectl@localhost"],
+            &[],
+        )
+        .unwrap();
+        write_file(&work, "foo.spec", "Name: foo\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "initial"]);
+        git_ok(&work, &["push", "--quiet", "origin", "main"]);
+        git_ok(&work, &["checkout", "-q", "-b", "factory"]);
+        write_file(&work, "foo.spec", "Name: factory\n");
+        git_ok(&work, &["add", "-A"]);
+        git_ok(&work, &["commit", "--quiet", "-m", "factory change"]);
+        git_ok(&work, &["push", "--quiet", "origin", "factory"]);
+        let head = git(&work, "rev-parse", &["HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        (dir.join("alice").join("foo.git"), head)
+    }
+
+    #[test]
+    fn update_git_fetches_the_pr_base_without_transport_auth() {
+        // A caller whose reader already authenticated the pull
+        // request read fetches the base without a transport
+        // credential: the base repo lives on the pull request's
+        // instance, reached over http(s) from the recorded
+        // provenance, and the public fetch needs no header.
+        let dir = TempDirGuard::new("git-update-pr-base-no-auth");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let (_base_path, factory_head) = pr_base_repo(&dir.path);
+        let instance = origin.url.strip_suffix("/origin").unwrap().to_string();
+        let provenance = SubmittedProvenance {
+            source_repo: "alice/foo".to_string(),
+            source_branch: "work".to_string(),
+            base_repo: "alice/foo".to_string(),
+            base_branch: "factory".to_string(),
+            instance,
+        };
+        record_submitted_pull_request(
+            &wc.root,
+            &"gitea:alice/foo#7".parse().unwrap(),
+            Some(&provenance),
+        )
+        .unwrap();
+        let reader = |_: &PullRequestRef| {
+            Ok(PullRequestTarget {
+                status: PullRequestStatus::Open,
+                target: PullRequestEndpoint {
+                    repository: "alice/foo".to_string(),
+                    branch: Some("factory".to_string()),
+                    commit: Some(factory_head.clone()),
+                },
+            })
+        };
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let report = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            None,
+            &DryRun::new(false),
+            &reader,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git().unwrap(), factory_head);
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: factory\n");
+        let _ = origin;
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin() {
+        run_test_in_subprocess(
+            "working_copy::tests::update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin_subprocess_helper",
+            &[("GEectl_GUARD_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin`:
+    /// the stub `ssh` is installed on PATH, and PATH is process
+    /// state — setting it in-process would change what other
+    /// tests in the shared process resolve `ssh` to. Run directly
+    /// it does nothing.
+    ///
+    /// #1242 preserves key-only updates, and the fallback fetch
+    /// is no exception: the base repo is fetched over SSH from
+    /// the pull request's instance, with the configured key —
+    /// the transport stub records its argv, so the test pins
+    /// the key riding on the base fetch, not just the origin
+    /// fetch. Anything but the expected local transports fails
+    /// loudly instead of delegating to a real ssh.
+    #[test]
+    #[cfg(unix)]
+    fn update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDirGuard::new("git-update-pr-base-ssh-key");
+        let origin = git_origin(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let mut wc = do_git_checkout(&http, &dir);
+        let (base_path, factory_head) = pr_base_repo(&dir.path);
+        let provenance = SubmittedProvenance {
+            source_repo: "alice/foo".to_string(),
+            source_branch: "work".to_string(),
+            base_repo: "alice/foo".to_string(),
+            base_branch: "factory".to_string(),
+            instance: "https://src.opensuse.org".to_string(),
+        };
+        record_submitted_pull_request(
+            &wc.root,
+            &"gitea:alice/foo#7".parse().unwrap(),
+            Some(&provenance),
+        )
+        .unwrap();
+        let reader = |_: &PullRequestRef| {
+            Ok(PullRequestTarget {
+                status: PullRequestStatus::Open,
+                target: PullRequestEndpoint {
+                    repository: "alice/foo".to_string(),
+                    branch: Some("factory".to_string()),
+                    commit: Some(factory_head.clone()),
+                },
+            })
+        };
+        // The live origin is SSH on the Gitea host: the key is
+        // scoped to it. The recorded scmsync URL stays HTTP — the
+        // key decision judges the live remote, not the record.
+        let ssh_url = format!("ssh://git@src.opensuse.org{}", origin.path.display());
+        git_ok(&wc.root, &["remote", "set-url", "origin", &ssh_url]);
+        let bin = dir.path.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let record = dir.path.join("ssh-argv.log");
+        let origin_path = origin.path.display().to_string();
+        let base_path_display = base_path.display().to_string();
+        let stub = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{record}'
+host=""
+cmd=""
+skip_next=0
+for arg in "$@"; do
+  if [ "$skip_next" = 1 ]; then skip_next=0; continue; fi
+  case "$arg" in
+    -o) skip_next=1 ;;
+    -*) ;;
+    *) if [ -z "$host" ]; then host="$arg"; else cmd="$arg"; fi ;;
+  esac
+done
+case "$cmd" in
+  *'alice/foo.git'*) eval "git-upload-pack '{base_path_display}'" ;;
+  *'{origin_path}'*) eval "$cmd" ;;
+  *) printf 'unexpected ssh call: %s\n' "$*" >&2; exit 1 ;;
+esac
+"#,
+            record = record.display(),
+            origin_path = origin_path,
+            base_path_display = base_path_display,
+        );
+        let stub_path = bin.join("ssh");
+        std::fs::write(&stub_path, stub).unwrap();
+        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", bin.display(), old_path.to_string_lossy());
+        std::env::set_var("PATH", &new_path);
+        let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
+        let auth = key_only_auth();
+        let report = update_checked(
+            &mut wc,
+            Some(&client),
+            &client.base,
+            None,
+            Some(&auth),
+            &DryRun::new(false),
+            &reader,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(report.updated);
+        assert_eq!(report.new_base.as_git().unwrap(), factory_head);
+        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: factory\n");
+        let argv = std::fs::read_to_string(&record).unwrap();
+        // The stub logs one line per ssh invocation, so the
+        // identity is checked on the base-fetch line itself, and
+        // the origin fetch cannot satisfy the assertion.
+        let base_fetch = argv.lines().find(|line| line.contains("alice/foo.git"));
+        assert!(
+            base_fetch.is_some(),
+            "the base fetch must run over SSH; argv: {argv}"
+        );
+        let base_fetch = base_fetch.unwrap();
+        assert!(
+            base_fetch.contains("IdentityFile=/home/user/.ssh/id_example"),
+            "the base fetch must ride with the key; base fetch argv: {base_fetch}"
+        );
+        let _ = origin;
+    }
+
     #[test]
     fn update_git_refuses_a_pin_that_never_arrived() {
         let dir = TempDirGuard::new("git-update-pin-absent");
@@ -38924,6 +39732,26 @@ mod tests {
                 },
             ]
         );
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_dry_run_refuses_a_non_http_scmsync_url() {
+        // The clone gate runs before the dry-run plan, like
+        // checkout's: a dry run must refuse a clone live would
+        // refuse, not record a plan for it.
+        let dir = TempDirGuard::new("adopt-dry-scheme");
+        let http = git_checkout_http("ssh://git@code.opensuse.org/home/alice/foo");
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let client = adopt_client(&http);
+        let dry_run = DryRun::new(true);
+        let err = adopt(&client, &[], &pkg, None, &dry_run).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not http(s)"), "message: {err}");
+        assert!(dry_run.plan().is_empty(), "{:?}", dry_run.plan());
+        assert!(pkg.join(".osc").exists());
         let _ = dir;
     }
 
