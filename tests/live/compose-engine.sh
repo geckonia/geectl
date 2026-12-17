@@ -186,15 +186,18 @@ other_engine_command() {
 # compose_project_containers — print the ids of ALL of a project's
 # containers on an engine, running or stopped (empty when the engine
 # has no container for the project). Returns 1 when no listing
-# succeeded: the all-containers listing failed and the engine still
-# answers the plain listing (the stopped state is then unknown),
-# or the engine answered neither listing at all (a present provider
-# failing to list is not an empty project). The caller must refuse
-# instead of trusting an empty result. A missing provider is told
+# succeeded: the all-containers listing failed and no fallback
+# listing that answers the all-containers question succeeded.
+# A failed listing is not an empty project, whether the engine
+# still answers the plain listing or answers neither listing. The caller must refuse
+# instead of trusting an empty result, unless its storage check
+# proves the engine empty (podman). A missing provider is told
 # apart by the caller, not here: teardown probes the provider with
-# `--help` (and the binary's presence) before calling, so an engine
-# that answers neither listing here is a present provider failing
-# to list, never a missing one.
+# `--help` (and the binary's presence) before calling, and when the
+# listing fails it consults the engine's storage (podman) to tell
+# an engine holding nothing from one that cannot be verified — so
+# a return of 1 here means 'cannot verify', and the caller decides
+# whether that refuses or proceeds.
 # $1 is the compose command, $2 the compose file.
 # All, not running-only: teardown refuses when the other engine
 # holds the project at all, and a stopped stack there still owns
@@ -215,17 +218,19 @@ other_engine_command() {
 # podman-compose prints it, getopt's `invalid option -- 'a'`, Go's
 # `flag provided but not defined: -a`, clap's `unexpected argument
 # '-a' found`). Any other `-a` failure is transient — the stopped
-# state is unknown — so the function fails (exit 1) when the engine
-# still answers the plain listing, instead of trusting its
-# running-only result. A bare word such as `unrecognized` in an
+# state is unknown — so the function fails (exit 1) without
+# consulting the plain listing at all: its running-only result
+# would not answer the all-containers question. A bare word such as `unrecognized` in an
 # unrelated daemon error is not a rejection, nor is the word and the
 # flag on one line with the flag only in an echoed command (e.g.
 # `unrecognized response from daemon: compose ps -a -q`), nor the
 # word on one line and the flag only on the next. An engine that
-# answers neither listing holds nothing provable, so it reads as
-# empty (the CI runner
-# ships Podman but no compose provider, and a missing binary reads
-# as empty too). Listings are captured, not streamed: a provider
+# answers neither listing fails (return 1): a present provider
+# failing to list is not an empty project. A missing provider
+# never reaches this function (the caller probes first), and an
+# engine holding nothing is proven empty by the caller's storage
+# check, not by this function. Listings are captured, not
+# streamed: a provider
 # that prints ids and then fails (a dying engine can fail
 # mid-listing) must not leak partial ids into the result. A service
 # argument is refused: no listing can prove one service is up (see
@@ -279,10 +284,10 @@ compose_project_containers() {
         # only for a podman-family provider, whose plain listing
         # already lists stopped containers. A docker-family plain
         # listing is running-only, so a rejection there proves
-        # nothing about the stopped state: fall through to the
-        # transient probe below instead, which fails when the
-        # engine still answers. A failed fallback means the engine
-        # did not answer at all: the listing failed, so return 1
+        # nothing about the stopped state: fail below instead, as
+        # no listing that answers the all-containers question
+        # succeeded. A failed fallback means the engine answered
+        # neither listing: the listing failed, so return 1
         # and let the caller refuse rather than trust an empty
         # result from a present provider.
         if compose_is_podman "$compose"; then
@@ -301,7 +306,8 @@ compose_project_containers() {
     # listing still answers (a transient failure) or the engine
     # answers neither listing (a present provider failing to
     # list). Fail so the caller refuses instead of trusting an
-    # empty result. The caller tells a missing provider apart
+    # empty result, unless its storage check proves the engine
+    # empty (podman). The caller tells a missing provider apart
     # before calling, with the `--help` probe.
     return 1
 }

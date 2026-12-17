@@ -596,11 +596,15 @@ expect_eq "$(compose_project_containers "podman-compose" "$LIVE_DIR/docker-compo
 # plain neither-answers failure, not a rejection fallback. (An
 # earlier both-fail-returns-1 reddened CI on 6cf45fe and 17e9f30
 # because then the helper was the only thing telling a missing
-# provider apart; teardown now probes the provider with `--help`
+# provider apart. Teardown now probes the provider with `--help`
 # before calling, so a missing provider never reaches the helper
-# -- see scenario_other_engine_no_provider in test_teardown.sh.
-# CI pins `docker compose`, so its other engine is podman compose
-# and the `--help` probe fails there.)
+# -- see scenario_other_engine_no_provider in test_teardown.sh --
+# and when the listing fails on a podman other-engine it proves
+# emptiness from podman storage instead: the runner's podman
+# discovers the docker-compose plugin, so `--help` passes there,
+# but no socket answers, so both listings fail -- see
+# scenario_other_engine_podman_storage_empty in test_teardown.sh.
+# CI pins `docker compose`, so its other engine is podman compose.)
 export STUB_DOCKER_PS_EXIT=1 STUB_DOCKER_PS_ALL_EXIT=1
 unset STUB_DOCKER_PS_ALL_ERR
 : > "$STUB_DOCKER_PS"; : > "$STUB_DOCKER_PS_ALL"

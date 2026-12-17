@@ -108,12 +108,28 @@ acquire_provision_lock
 # check — its binary cannot have provisioned a stack this
 # teardown could mistake — so the check is skipped with a note,
 # and the same holds when the binary is there but no Compose
-# provider answers behind it (`--help` fails: the CI runner ships
-# Podman but no compose provider, so its other-engine listing
-# cannot succeed). `--help` is daemon-independent, so it probes
-# the provider, not the engine's liveness; when the provider is
-# present but the listing fails, the teardown refuses rather than
-# proceed on an unverified other engine.
+# provider answers behind it (`--help` fails). `--help` probes
+# the provider, not the engine's liveness: it passes whenever a
+# provider is discoverable, even when the engine behind it cannot
+# list — the CI runner's Podman discovers the docker-compose
+# plugin, so `--help` passes, but no podman socket answers, so
+# both listings fail. A failed listing after a passed `--help`
+# therefore does not by itself prove a stack exists; it proves
+# the compose path cannot verify. For a podman other-engine the
+# second witness is podman storage: `podman ps -a` reads local
+# storage without a socket, so a listing filtered by the compose
+# project label proves whether the project lives there. Empty
+# storage proves the other engine holds nothing, so teardown
+# proceeds — that is what lets CI proceed, where the runner's
+# podman storage is empty. A project container in storage, or a
+# storage listing that itself fails, refuses. Docker has no
+# daemonless storage listing, so a docker other-engine that
+# fails to list refuses outright. The project name for the
+# filter is COMPOSE_PROJECT_NAME when set, else the compose
+# file's directory basename, lowercased with characters outside
+# [a-z0-9_-] stripped — compose's own derivation for an unset
+# name (a set name is used verbatim: compose rejects an invalid
+# one rather than normalising it).
 other="$(other_engine_command "$COMPOSE")"
 other_bin="${other%% *}"
 read -ra other_cmd <<<"$other"
@@ -122,8 +138,27 @@ if ! command -v "$other_bin" >/dev/null 2>&1; then
 elif ! "${other_cmd[@]}" --help >/dev/null 2>&1; then
     echo "note: $other has no Compose provider; cannot check whether the project lives on the other engine — proceeding with $COMPOSE"
 elif ! other_containers="$(compose_project_containers "$other" "$COMPOSE_FILE")"; then
-    echo "cannot list containers on $other; refusing to tear down a project that cannot be verified against the other engine" >&2
-    exit 1
+    # The compose path cannot verify the other engine. A podman
+    # other-engine gets a second chance from storage (see above);
+    # any other engine, or a storage check that cannot prove
+    # emptiness, refuses.
+    if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+        project_name="$COMPOSE_PROJECT_NAME"
+    else
+        project_name="$(basename "$(dirname "$COMPOSE_FILE")" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+    fi
+    if [ "$other_bin" = "podman" ] && [ -n "$project_name" ] \
+        && storage_containers="$(podman ps -a -q --filter "label=com.docker.compose.project=${project_name}" 2>/dev/null)"; then
+        if [ -z "$storage_containers" ]; then
+            echo "note: $other cannot list containers, but podman storage holds no container for project $project_name; proceeding with $COMPOSE"
+        else
+            echo "project $project_name has containers in podman storage, but $other cannot list them; refusing to tear down a project that cannot be verified against the other engine" >&2
+            exit 1
+        fi
+    else
+        echo "cannot list containers on $other; refusing to tear down a project that cannot be verified against the other engine" >&2
+        exit 1
+    fi
 elif [ -n "$other_containers" ]; then
     echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
     exit 1
