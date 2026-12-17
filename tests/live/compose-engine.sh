@@ -17,12 +17,13 @@
 #      proves the engine answers. `compose version` only prints the
 #      provider version, and a provider binary on PATH proves nothing
 #      about the engine, so neither selects an engine. `compose ls`
-#      is NOT the probe: the standalone providers (`podman-compose`,
-#      `docker-compose`) have no `ls` subcommand, so it fails on a
-#      live engine. Plain `ps` (no flags) is the probe every provider
-#      implements. Prefer podman when it answers, else docker; when
-#      neither answers, fall back to `docker compose` and let the
-#      caller's prerequisite check fail loudly.
+#      is NOT the probe: `podman-compose` 1.6.0 has no `ls`
+#      subcommand (main gained one after 1.6.0), so it fails on a
+#      live engine for providers the scripts support. Plain `ps`
+#      (no flags) is the probe every provider implements. Prefer
+#      podman when it answers, else docker; when neither answers,
+#      fall back to `docker compose` and let the caller's
+#      prerequisite check fail loudly.
 #   3. provision records the resolved engine for the project
 #      (tests/live/.compose-engine-<project>); teardown and the
 #      fixture reuse the record instead of re-selecting. When there
@@ -41,9 +42,9 @@
 # though the binary exists. $1 is the compose command (a word list,
 # split on purpose, as in compose_project_containers); $2 is a
 # compose file that exists. Plain `ps` (no flags) is used because
-# it is the probe every provider implements: the standalone
-# providers have no `ls` subcommand, and `-q`/`-a` flags are not
-# assumed for all of them.
+# it is the probe every provider implements: `ls` is not
+# (`podman-compose` 1.6.0 has none), and `-a` is rejected by
+# `podman-compose`.
 compose_engine_probe() {
     local compose="$1" compose_file="$2"
     # shellcheck disable=SC2086
@@ -74,9 +75,9 @@ resolve_compose_command() {
 # compose_engine_probe): it fails when the engine is down even
 # though the binary exists, and every provider implements it,
 # including the standalone `podman-compose`/`docker-compose`
-# binaries that have no `ls` subcommand. Used by provision.sh's
-# fail-fast check: an explicit COMPOSE naming a dead engine must
-# fail before the clone, not at the first `up`.
+# binaries (the probe needs no `ls` subcommand). Used by
+# provision.sh's fail-fast check: an explicit COMPOSE naming a dead
+# engine must fail before the clone, not at the first `up`.
 compose_engine_answers() {
     compose_engine_probe "$1" "$2"
 }
@@ -149,26 +150,57 @@ other_engine_command() {
     fi
 }
 
-# compose_project_containers — print the ids of a project's RUNNING
-# containers on an engine (empty when the engine has no running
-# container for the project, or when the engine is unavailable).
-# $1 is the compose command, $2 the compose file, $3 an optional
-# service: with a service, only that service's running containers
-# (exec needs a running container); without one, the project's
-# running containers. Only running containers are listed: a stopped
-# leftover must not mask a running stack on the other engine
-# (teardown checks the other engine unconditionally), and plain
-# `ps -q` is the running-only listing every provider implements —
-# `-q -a` (all containers) is not assumed for all of them.
+# compose_project_containers — print the ids of ALL of a project's
+# containers on an engine, running or stopped (empty when the engine
+# has no container for the project, or when the engine is
+# unavailable). $1 is the compose command, $2 the compose file.
+# All, not running-only: teardown refuses when the other engine
+# holds the project at all, and a stopped stack there still owns
+# the project's volumes, so it must be seen. No provider offers a
+# single running-only listing: `podman-compose` runs `podman ps -a`
+# underneath, so its plain `ps -q` already lists stopped containers,
+# and it rejects both `-a` and a service argument outright. The
+# docker-family providers list all containers with `ps -a -q`, so
+# try that first and fall back to plain `ps -q` — the fallback is
+# the all-containers listing under `podman-compose`, including when
+# it hides behind `podman compose` as the selected provider. A
+# failure of both listings means the engine is unavailable, and the
+# result is empty, as before. Listings are captured, not streamed:
+# a provider that prints ids and then fails (a dying engine can fail
+# mid-listing) must not leak partial ids into the result. A service
+# argument is refused: no listing can prove one service is up (see
+# compose_service_running).
 compose_project_containers() {
+    local compose="$1" compose_file="$2" listing
+    if [ -n "${3:-}" ]; then
+        echo "compose_project_containers no longer takes a service; use compose_service_running to check one service" >&2
+        return 1
+    fi
+    # The compose command is a word list (e.g. `podman compose`),
+    # so it is deliberately unquoted here, as in the scripts.
+    # shellcheck disable=SC2086
+    if listing="$($compose -f "$compose_file" ps -a -q 2>/dev/null)"; then
+        [ -n "$listing" ] && printf '%s\n' "$listing"
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    if listing="$($compose -f "$compose_file" ps -q 2>/dev/null)"; then
+        [ -n "$listing" ] && printf '%s\n' "$listing"
+    fi
+    return 0
+}
+
+# compose_service_running — true when a service's container is
+# running on an engine: `compose exec -T <service> true` succeeds
+# only then. exec is the portable per-service probe: `ps -q
+# <service>` is rejected by `podman-compose`, and `ps -q` lists
+# stopped containers there too, so no listing can prove a service
+# is up. $1 is the compose command, $2 the compose file, $3 the
+# service. Runs `true` in the container; it has no other effect.
+compose_service_running() {
     local compose="$1" compose_file="$2" service="${3:-}"
     # The compose command is a word list (e.g. `podman compose`),
     # so it is deliberately unquoted here, as in the scripts.
     # shellcheck disable=SC2086
-    if [ -n "$service" ]; then
-        $compose -f "$compose_file" ps -q "$service" 2>/dev/null || true
-    else
-        # shellcheck disable=SC2086
-        $compose -f "$compose_file" ps -q 2>/dev/null || true
-    fi
+    $compose -f "$compose_file" exec -T "$service" true >/dev/null 2>&1
 }
