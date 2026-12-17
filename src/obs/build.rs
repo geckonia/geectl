@@ -456,16 +456,23 @@ fn url_host(url: &str) -> Option<String> {
 pub fn parse_build_log_url(url: &str, api_base: &str) -> Result<BuildLogCoordinates, GeectlError> {
     let expected = "expected http(s)://<api-host>/build/<project>/<repository>/<arch>/<package>/_log \
         or http(s)://build.opensuse.org/package/live_build_log/<project>/<package>/<repository>/<arch>";
+    // The errors below name the pasted URL, so they name its
+    // sanitized form: a pasted URL may carry userinfo (or a
+    // credential-named query value), and the raw URL must never
+    // reach an error message. The checks still run on the raw
+    // input; only the rendering is sanitized, the same way
+    // `sanitize_url_for_error` strips credentials elsewhere.
+    let safe_url = crate::url::sanitize_url_for_error(url);
     let malformed = || {
         GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("not a build-log URL: {url:?}; {expected}"),
+            format!("not a build-log URL: {safe_url:?}; {expected}"),
         )
     };
     if url.contains('?') || url.contains('#') {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            format!("build-log URL takes no query string or fragment: {url:?}; {expected}"),
+            format!("build-log URL takes no query string or fragment: {safe_url:?}; {expected}"),
         ));
     }
     let Some(host) = url_host(url) else {
@@ -12402,6 +12409,53 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn parse_build_log_url_never_echoes_credentials_in_errors() {
+        // L4 (#1257 follow-up): the error paths echoed the raw
+        // pasted URL, so a credential-bearing build-log URL that
+        // fails parsing leaked its userinfo into the error. The
+        // error names the sanitized URL - host and path, never the
+        // userinfo - the same way `sanitize_url_for_error` strips
+        // credentials elsewhere.
+        let api = "https://api.opensuse.org";
+        for url in [
+            // Userinfo on a well-formed URL, wrong path shape.
+            "https://user:s3cret@api.opensuse.org/not-a-build-log",
+            // Userinfo on a well-formed URL, refused query string.
+            "https://user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log?start=100",
+            // Userinfo on a well-formed URL, refused fragment.
+            "https://user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log#top",
+            // Userinfo with a credential-named query value.
+            "https://user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log?token=s3cret",
+            // Userinfo on a URL the library cannot parse (bad port).
+            "https://user:s3cret@api.opensuse.org:badport/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            // Userinfo on a URL with no `://` delimiter.
+            "https:/user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            // Userinfo on a URL pointing at another host.
+            "https://user:s3cret@evil.example.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            // Userinfo on a non-special scheme spelled with one
+            // slash: the sanitizer's single-slash strip must cover
+            // it too, not only http(s).
+            "ssh:/user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+        ] {
+            let err = parse_build_log_url(url, api).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{url}");
+            let text = err.to_string();
+            assert!(
+                !text.contains("s3cret"),
+                "credential leaked; url: {url}; error: {text}"
+            );
+            assert!(
+                !text.contains("user:"),
+                "userinfo leaked; url: {url}; error: {text}"
+            );
+            assert!(
+                text.contains("api.opensuse.org") || text.contains("evil.example.org"),
+                "error still names the resource; url: {url}; error: {text}"
+            );
+        }
     }
 
     #[test]

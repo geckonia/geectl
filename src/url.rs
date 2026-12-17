@@ -239,7 +239,16 @@ pub fn sanitize_url_for_error(url: &str) -> String {
             Err(_) => strip_scheme_userinfo(url),
         }
     } else {
-        match crate::remote_url::parse_remote_url(url) {
+        // A special-scheme URL spelled with one slash
+        // (`https:/user@host/...`, which WHATWG still reads as a
+        // scheme URL) never reaches the `://` branch above, and the
+        // scp strip below never looks past the first `/` - so its
+        // userinfo would pass through unstripped. Strip it first;
+        // anything without a `scheme:/` prefix passes through
+        // unchanged, so scp-like remotes and local paths keep
+        // their existing handling below.
+        let url = strip_single_slash_scheme_userinfo(url);
+        match crate::remote_url::parse_remote_url(&url) {
             Some(remote) if remote.scheme == crate::remote_url::RemoteScheme::Ssh => {
                 let host = remote.host.unwrap_or_default();
                 let host = if host.contains(':') {
@@ -249,7 +258,7 @@ pub fn sanitize_url_for_error(url: &str) -> String {
                 };
                 format!("{host}:{}", remote.path)
             }
-            _ => strip_scp_like_user(url),
+            _ => strip_scp_like_user(&url),
         }
     };
     redact_credential_query_values(&stripped)
@@ -274,6 +283,120 @@ fn strip_scheme_userinfo(url: &str) -> String {
             out.push_str(&rest[at + 1..]);
             out
         }
+        None => url.to_string(),
+    }
+}
+/// Whether `scheme` is a WHATWG special scheme (`http`, `https`,
+/// `ws`, `wss`, `ftp`, `file`): only those read a single `/` after
+/// the scheme as the authority slashes, so only those can carry
+/// userinfo in a `scheme:/user@host/...` spelling. The comparison
+/// ignores the characters WHATWG normalizes away in a scheme (tab,
+/// newline, carriage return anywhere; a leading/trailing C0 control
+/// or space), so a smuggled spelling cannot dodge the check; the
+/// input itself is never rewritten, only compared.
+fn is_special_scheme(scheme: &str) -> bool {
+    let cleaned: String = scheme
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let cleaned = cleaned.trim_matches(|c: char| c <= ' ');
+    ["http", "https", "ws", "wss", "ftp", "file"]
+        .iter()
+        .any(|special| cleaned.eq_ignore_ascii_case(special))
+}
+
+/// Strip userinfo from a URL spelled with a single slash
+/// (`https:/user:pass@host/...`): the `://` branch in
+/// `sanitize_url_for_error` never sees the spelling, and the scp
+/// strip never looks past the first `/`, so its userinfo would pass
+/// through unstripped. A one-letter scheme is a Windows drive path
+/// (`C:/...`), not a URL, so it never strips. A special scheme
+/// reads the segment after the slash as an authority, so any
+/// userinfo in it strips; any other scheme reads it as a path, so
+/// only a `user:pass@` spelling - a colon before the userinfo
+/// separator - strips, and a bare `user@` stays (it is path data,
+/// as in `ssh:/user@host/...`). The segment ends at the first `/`,
+/// `?`, or `#`, and userinfo ends at the LAST `@` in it, as in
+/// `strip_scheme_userinfo`.
+fn strip_single_slash_scheme_userinfo(url: &str) -> String {
+    let Some(colon) = url.find(':') else {
+        return url.to_string();
+    };
+    let scheme = &url[..colon];
+    if scheme.chars().count() == 1 {
+        return url.to_string();
+    }
+    let rest = &url[colon + 1..];
+    let slashes = rest.len() - rest.trim_start_matches('/').len();
+    if slashes == 0 {
+        return url.to_string();
+    }
+    let after_slashes = &rest[slashes..];
+    let authority_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
+    let segment = &after_slashes[..authority_end];
+    let Some(at) = segment.rfind('@') else {
+        return url.to_string();
+    };
+    if !is_special_scheme(scheme) && !segment[..at].contains(':') {
+        return url.to_string();
+    }
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&url[..colon + 1 + slashes]);
+    out.push_str(&after_slashes[at + 1..]);
+    out
+}
+
+/// Strip only the password from a URL spelled with a single slash
+/// (`https:/user:pass@host/...` becomes `https:/user@host/...`):
+/// the display counterpart of `strip_single_slash_scheme_userinfo`.
+/// Only a `user:pass@` spelling strips - the inner logic already
+/// keeps a bare username - and a one-letter scheme is a Windows
+/// drive path (`C:/...`), not a URL, so it never strips. The
+/// empty-username rule matches `strip_scheme_password`: an empty
+/// username drops the whole userinfo rather than leaving a
+/// dangling `@`.
+fn strip_single_slash_scheme_password(url: &str) -> String {
+    let Some(colon) = url.find(':') else {
+        return url.to_string();
+    };
+    if url[..colon].chars().count() == 1 {
+        return url.to_string();
+    }
+    let rest = &url[colon + 1..];
+    let slashes = rest.len() - rest.trim_start_matches('/').len();
+    if slashes == 0 {
+        return url.to_string();
+    }
+    let after_slashes = &rest[slashes..];
+    let authority_end = after_slashes
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slashes.len());
+    match after_slashes[..authority_end].rfind('@') {
+        Some(at) => match after_slashes[..at].find(':') {
+            Some(userinfo_colon) => {
+                let mut out = String::with_capacity(url.len());
+                out.push_str(&url[..colon + 1 + slashes]);
+                if userinfo_colon == 0 {
+                    out.push_str(&after_slashes[at + 1..]);
+                } else {
+                    out.push_str(&after_slashes[..userinfo_colon]);
+                    out.push_str(&after_slashes[at..]);
+                }
+                out
+            }
+            None => {
+                if at == 0 {
+                    let mut out = String::with_capacity(url.len());
+                    out.push_str(&url[..colon + 1 + slashes]);
+                    out.push_str(&after_slashes[at + 1..]);
+                    out
+                } else {
+                    url.to_string()
+                }
+            }
+        },
         None => url.to_string(),
     }
 }
@@ -322,7 +445,10 @@ pub fn sanitize_url_for_display(url: &str) -> String {
             Err(_) => strip_scheme_password(url),
         }
     } else {
-        url.to_string()
+        // As in `sanitize_url_for_error`: a URL spelled with one
+        // slash still carries a password, and the scp-like forms
+        // below have none to strip.
+        strip_single_slash_scheme_password(url)
     };
     redact_credential_query_values(&stripped)
 }
@@ -859,6 +985,89 @@ mod tests {
         assert_eq!(
             sanitize_url_for_error("example.com:pool/repo.git"),
             "example.com:pool/repo.git"
+        );
+    }
+
+    #[test]
+    fn userinfo_is_stripped_from_single_slash_scheme_urls() {
+        // WHATWG reads a single `/` after a special scheme as the
+        // authority slashes, so `https:/user:secret@host/...` carries
+        // userinfo even without `://` - and the `://` branch never
+        // sees it. The error form strips the whole userinfo; the
+        // display form keeps the username and strips the password.
+        assert_eq!(
+            sanitize_url_for_error("https:/user:secret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log"),
+            "https:/api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:/user:p@ss@example.com/path"),
+            "https:/example.com/path"
+        );
+        // A mixed-case scheme normalizes the same way the plain
+        // spelling does (the single-slash form is read as an
+        // scp-like remote downstream): the credentialed form
+        // sanitizes to exactly the plain form.
+        assert_eq!(
+            sanitize_url_for_error("HTTPS:/user:secret@example.com/path"),
+            sanitize_url_for_error("HTTPS:/example.com/path")
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:/user:secret@example.com/path"),
+            "https:/user@example.com/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:/:secret@example.com/path"),
+            "https:/example.com/path"
+        );
+        // An `@` past the first `/` is path data, not userinfo.
+        assert_eq!(
+            sanitize_url_for_error("https:/example.com/path@x"),
+            "https:/example.com/path@x"
+        );
+        // A single-letter scheme is a Windows drive path, not a
+        // URL authority: the `user@host` directory keeps its name
+        // (the drive letter case normalizes the same way the plain
+        // spelling does, as with the mixed-case scheme above).
+        assert_eq!(
+            sanitize_url_for_error("C:/user@host/path"),
+            "c:/user@host/path"
+        );
+        // A non-special scheme reads the segment as a path, so only
+        // a `user:pass@` spelling strips - and the build-log error
+        // path that pastes one never echoes the password.
+        assert_eq!(
+            sanitize_url_for_error(
+                "ssh:/user:secret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log"
+            ),
+            "ssh:/api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log"
+        );
+        assert_eq!(
+            sanitize_url_for_error("git:/user:secret@host:path"),
+            "git:/host:path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("unknown-scheme:/user:secret@host/path"),
+            "unknown-scheme:/host/path"
+        );
+        // A bare `user@` in a non-special scheme is path data, not
+        // userinfo: it stays, as does a one-letter scheme's whole
+        // segment - a local path is echoed as a path, never
+        // rewritten into a URL.
+        assert_eq!(
+            sanitize_url_for_error("ssh:/user@host/path"),
+            "ssh:/user@host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("C:/user:secret@host/path"),
+            "c:/user:secret@host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("ssh:/user:secret@host/path"),
+            "ssh:/user@host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("C:/user:secret@host/path"),
+            "C:/user:secret@host/path"
         );
     }
 
