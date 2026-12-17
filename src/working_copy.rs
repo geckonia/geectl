@@ -2063,17 +2063,26 @@ fn pr_base_fetch_url(
         let user = scp_like_user(origin).map_or(String::new(), |user| format!("{user}@"));
         return Ok(format!("{user}{host}:{owner}/{repo_git}"));
     }
-    // An `ssh://` origin fetches the base over SSH: the origin's
-    // user and port, the base host, the base repo as the path.
-    // The scheme match is case-insensitive: an uppercase SSH://
-    // origin is still an SSH origin, and the gate lowercases the
-    // scheme the same way.
-    if origin
-        .get(.."ssh://".len())
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ssh://"))
-    {
-        let rest = &origin["ssh://".len()..];
-        let authority = rest.split('/').next().unwrap_or("");
+    // A scheme-SSH origin (`ssh://`, `git+ssh://`, `ssh+git://`)
+    // fetches the base over SSH: the origin's user and port, the
+    // base host, the base repo as the path. The scheme match is
+    // the shared parser's (`remote_url`): its `is_ssh_scheme_url`
+    // is the one place that knows the SSH aliases — the literal
+    // `ssh://` check here refused both aliases, sending them
+    // down the HTTP fallback when an instance is recorded (plusky
+    // CR on #1264). The spelling normalizes to `ssh://`: git
+    // invokes the same transport for all three spellings, with
+    // the same user, port, and path. The scheme reading — not the
+    // parser's full parse — is deliberate: the parser also
+    // validates the authority, and a malformed SSH spelling (a
+    // bare IPv6 authority, a non-numeric port) must error in the
+    // authority validation below, not fall through to HTTP. The
+    // scp-like arm above already returned for scp-like
+    // spellings. The `split_once` cannot fail: the helper only
+    // returns true when a `://` delimits the scheme.
+    if crate::remote_url::is_ssh_scheme_url(origin) {
+        let rest = origin.split_once("://").map_or("", |(_, rest)| rest);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         let (userinfo, hostport) = match authority.rsplit_once('@') {
             Some((user, hostport)) => (format!("{user}@"), hostport),
             None => (String::new(), authority),
@@ -12733,10 +12742,28 @@ fn update_git(
                             None => {
                                 let origin_url = live_origin_url(wc, OriginUrlKind::Fetch)?;
                                 let origin = origin_url.as_deref().unwrap_or("");
+                                // The SSH reading is the shared
+                                // parser's (`remote_url`): its
+                                // `is_ssh_scheme_url` is the one
+                                // place that knows the SSH aliases
+                                // (`git+ssh://`, `ssh+git://`) —
+                                // the literal `ssh://` check here
+                                // refused both aliases, so a
+                                // key-only checkout over an alias
+                                // origin failed the base-fetch gate
+                                // with MissingCredentials (plusky CR
+                                // on #1264). The scheme reading —
+                                // not the parser's full parse — is
+                                // deliberate: the parser also
+                                // validates the authority, and a
+                                // malformed SSH spelling (a bare
+                                // IPv6 authority, a non-numeric
+                                // port) must reach the fetch-URL
+                                // validation below and error there,
+                                // not refuse here as a credential
+                                // problem.
                                 let ssh_origin = split_scp_like(origin).is_some()
-                                    || origin.get(.."ssh://".len()).is_some_and(|scheme| {
-                                        scheme.eq_ignore_ascii_case("ssh://")
-                                    });
+                                    || crate::remote_url::is_ssh_scheme_url(origin);
                                 if !ssh_origin {
                                     return Err(GeectlError::new(
                                         ErrorKind::MissingCredentials,
@@ -36433,8 +36460,8 @@ mod tests {
         // `git+ssh://` and `ssh+git://` are SSH aliases the shared
         // parser classifies as SSH (plusky CR on #1264): the host
         // key is the `ssh://` one, with the default port folded.
-        // The lookup refuses them today — its separate scheme match
-        // only knows `https`/`http`/`ssh`.
+        // The PR-base lookup takes them over SSH too: its scheme
+        // match is the shared `is_ssh_scheme_url`.
         assert_eq!(
             url_host("git+ssh://git@example.org/owner/repo.git"),
             Some("ssh://example.org".to_string())
@@ -36822,6 +36849,78 @@ mod tests {
             )
             .unwrap(),
             "ssh://git@src.opensuse.org:2222/alice/foo.git"
+        );
+        // The SSH aliases (`git+ssh://`, `ssh+git://`) fetch the
+        // base over SSH too, normalized to `ssh://`: git invokes
+        // the same transport for all three spellings, with the
+        // same user, port, and path (plusky CR on #1264).
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("git+ssh://git@src.opensuse.org:2222/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://git@src.opensuse.org:2222/alice/foo.git"
+        );
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("ssh+git://git@src.opensuse.org/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://git@src.opensuse.org/alice/foo.git"
+        );
+        // An alias origin with no recorded instance: the origin's
+        // own host and port.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("git+ssh://git@codeberg.org:2222/alice/foo.git"),
+                None,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://git@codeberg.org:2222/alice/foo.git"
+        );
+        // An uppercase alias scheme normalizes the same way.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("GIT+SSH://git@src.opensuse.org/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://git@src.opensuse.org/alice/foo.git"
+        );
+        // `git://` is not SSH: it stays on the HTTP fallback.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("git://src.opensuse.org/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "https://src.opensuse.org/alice/foo.git"
+        );
+        // An empty port still fetches over SSH: the port folds
+        // out, as before — the scheme reading decides the
+        // transport, and the authority validation below keeps its
+        // old behavior for a port that names none.
+        assert_eq!(
+            pr_base_fetch_url(
+                Some("ssh://git@src.opensuse.org:/alice/foo.git"),
+                instance,
+                "alice",
+                "foo"
+            )
+            .unwrap(),
+            "ssh://git@src.opensuse.org/alice/foo.git"
         );
         // A bare IPv6 authority is an error, not a port.
         let err = pr_base_fetch_url(
@@ -41292,8 +41391,35 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn update_git_pr_base_fetch_rides_the_key_on_a_git_plus_ssh_origin() {
+        run_test_in_subprocess(
+            "working_copy::tests::update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin_subprocess_helper",
+            &[
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+                ("GEectl_PR_BASE_ORIGIN_SCHEME", "git+ssh"),
+            ],
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn update_git_pr_base_fetch_rides_the_key_on_an_ssh_plus_git_origin() {
+        run_test_in_subprocess(
+            "working_copy::tests::update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin_subprocess_helper",
+            &[
+                ("GEectl_GUARD_SUBPROCESS", "1"),
+                ("GEectl_PR_BASE_ORIGIN_SCHEME", "ssh+git"),
+            ],
+        );
+    }
+
     /// Helper run only as a subprocess by
-    /// `update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin`:
+    /// `update_git_pr_base_fetch_rides_the_key_on_an_ssh_origin`
+    /// and its `git+ssh` / `ssh+git` variants (the origin scheme
+    /// comes from `GEectl_PR_BASE_ORIGIN_SCHEME`, `ssh` by
+    /// default):
     /// the stub `ssh` is installed on PATH, and PATH is process
     /// state — setting it in-process would change what other
     /// tests in the shared process resolve `ssh` to. Run directly
@@ -41344,7 +41470,13 @@ mod tests {
         // The live origin is SSH on the Gitea host: the key is
         // scoped to it. The recorded scmsync URL stays HTTP — the
         // key decision judges the live remote, not the record.
-        let ssh_url = format!("ssh://git@src.opensuse.org{}", origin.path.display());
+        // The origin spelling is the scheme under test: `ssh` by
+        // default, `git+ssh` / `ssh+git` for the alias variants —
+        // git invokes the same transport for all three, with the
+        // same user, port, and path (plusky CR on #1264).
+        let scheme =
+            std::env::var("GEectl_PR_BASE_ORIGIN_SCHEME").unwrap_or_else(|_| "ssh".to_string());
+        let ssh_url = format!("{scheme}://git@src.opensuse.org{}", origin.path.display());
         git_ok(&wc.root, &["remote", "set-url", "origin", &ssh_url]);
         let bin = dir.path.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
