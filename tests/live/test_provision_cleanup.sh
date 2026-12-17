@@ -426,7 +426,11 @@ if [ "${1:-}" = "clone" ]; then
     if [ -f "$SCENARIO_DIR/git.clone-race" ] && [ -n "${FIXTURE_CHECKOUT:-}" ]; then
         # The destination appears while the clone is in flight:
         # an operator (or another process) created it mid-clone.
+        # It is private (0700): a racing destination must keep its
+        # mode — provision must never chmod a directory it does
+        # not own.
         mkdir -p "$FIXTURE_CHECKOUT"
+        chmod 0700 "$FIXTURE_CHECKOUT"
     fi
     dest=""
     for arg in "$@"; do
@@ -445,7 +449,49 @@ if [ "${1:-}" = "clone" ]; then
 fi
 exec /usr/bin/git "$@"
 STUB_EOF
-    chmod +x "$STUBS/podman" "$STUBS/docker" "$STUBS/curl" "$STUBS/git"
+    cat > "$STUBS/mv" <<'STUB_EOF'
+#!/usr/bin/env bash
+# Stub mv: delegates to /bin/mv, except that the first rename of a
+# stale lock file pauses when the scenario arms it
+# ($SCENARIO_DIR/mv.pause-on-stale-rename): the rename waits until
+# $SCENARIO_DIR/mv.resume appears (bounded, so a test that never
+# resumes it still finishes). That forces the interleaving the
+# lock race needs: a second waiter validates the same dead pid and
+# acquires the live lock while the first waiter's rename is held.
+# The pause fires once per scenario (mv.pause-count records it).
+set -uo pipefail
+# The last non-option argument is the rename destination: the
+# stale-lock rename is recognised by its `.stale.<pid>` suffix.
+last_arg=""
+for arg in "$@"; do
+    case "$arg" in
+        -*) ;;
+        *) last_arg="$arg" ;;
+    esac
+done
+if [ -n "$last_arg" ] && [ -n "${SCENARIO_DIR:-}" ] && [ -f "$SCENARIO_DIR/mv.pause-on-stale-rename" ]; then
+    case "$last_arg" in
+        *.stale.*)
+            count_file="$SCENARIO_DIR/mv.pause-count"
+            count=0
+            if [ -f "$count_file" ]; then
+                count="$(cat "$count_file" 2>/dev/null || echo 0)"
+            fi
+            if [ "$count" -eq 0 ]; then
+                printf '1\n' > "$count_file"
+                : > "$SCENARIO_DIR/mv.paused"
+                waited=0
+                while [ ! -f "$SCENARIO_DIR/mv.resume" ] && [ "$waited" -lt 300 ]; do
+                    sleep 0.1
+                    waited=$((waited + 1))
+                done
+            fi
+            ;;
+    esac
+fi
+exec /bin/mv "$@"
+STUB_EOF
+    chmod +x "$STUBS/podman" "$STUBS/docker" "$STUBS/curl" "$STUBS/git" "$STUBS/mv"
 }
 
 # --- scenario setup ------------------------------------------------
@@ -654,8 +700,12 @@ run_provision() {
         CALL_LOG="$CALL_LOG" UNSHARE_MODE="$UNSHARE_MODE" \
         STUB_UP_DELAY="${STUB_UP_DELAY:-0}" \
         STUB_CURL_DELAY="${STUB_CURL_DELAY:-0}" \
-        "$@" timeout 120 bash "$PROVISION_SH" > "$PROVISION_OUT" 2>&1 || PROVISION_RC=$?
+        "$@" "$timeout_bin" 120 bash "$PROVISION_SH" > "$PROVISION_OUT" 2>&1 || PROVISION_RC=$?
 }
+# run_provision invokes the timeout binary verified by the
+# prerequisite probe above ($timeout_bin), never a bare `timeout`
+# resolved again through PATH: a stub or a different timeout
+# earlier in PATH must not stand in for the verified one.
 
 # --- assertions ------------------------------------------------------
 
@@ -1167,16 +1217,16 @@ scenario_daemon_down_podman() {
     make_stale_state
     # Real podman 6.2.1 output for a dead socket (probed live):
     # the capital-C line plus the socket line. The listing fails,
-    # but the daemon is provably down, so provision warns and skips
-    # the check instead of refusing — and still cleans the stale
-    # state. (The docker listing fails with the same stub output;
-    # it is skipped the same way.)
+    # and a failed listing does not establish absence: containers
+    # can outlive the API service, so provision refuses and the
+    # stale state is preserved. (The docker listing fails with the
+    # same stub output; the podman listing is reached first.)
     printf 'Cannot connect to Podman. Please verify your connection to the Podman service.\nError: unable to connect to Podman socket: dial unix /run/user/1000/podman/podman.sock: connect: no such file or directory\n' > "$SCENARIO_DIR/containers.ps-fail"
     run_provision
-    expect_rc 0 || return
-    expect_all_gone "$(stale_files)" || return
-    expect_log_contains "up -d backend frontend" || return
-    expect_out_contains "podman daemon is down" || return
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "cannot list running podman containers" || return
+    expect_log_lacks "up -d backend frontend" || return
     pass
 }
 
@@ -1185,13 +1235,14 @@ scenario_daemon_down_docker() {
     make_stale_state
     # Real docker output for a down daemon. Provision runs under
     # docker here; the podman listing fails with the same stub
-    # output and is skipped the same way.
+    # output. A failed listing does not establish absence, so
+    # provision refuses and the stale state is preserved.
     printf 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n' > "$SCENARIO_DIR/containers.ps-fail"
     run_provision COMPOSE="docker compose"
-    expect_rc 0 || return
-    expect_all_gone "$(stale_files)" || return
-    expect_log_contains "up -d backend frontend" || return
-    expect_out_contains "docker daemon is down" || return
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "cannot list running docker containers" || return
+    expect_log_lacks "up -d backend frontend" || return
     pass
 }
 
@@ -1210,6 +1261,11 @@ scenario_production_sentinel_symlink() {
 }
 
 scenario_newline_filename() {
+    # A filename with a newline in it: the NUL-delimited cleanup
+    # must still handle it, but it must survive — its stem is the
+    # index name followed by a control character, which is a
+    # different name, not the index's state (a backup file such as
+    # package<tab>backup.meta survives the same way).
     setup_scenario newline-filename
     make_stale_state
     make_chunk_files
@@ -1219,7 +1275,7 @@ scenario_newline_filename() {
     run_provision
     expect_rc 0 || return
     reopen_checkout
-    expect_gone "$newline_file" || return
+    expect_present "$newline_file" || return
     expect_all_gone "$(stale_files)" || return
     expect_all_gone "$(chunk_files)" || return
     expect_log_contains "podman unshare find" || return
@@ -1410,22 +1466,69 @@ scenario_fresh_clone_inaccessible_parent() {
 }
 
 scenario_staging_leftover() {
-    # A leftover staging directory from an interrupted run is
-    # removed and the clone retried: the destination is published
-    # from fresh staging, and the leftover's files never land in it.
+    # An unknown sibling directory matching the staging prefix
+    # (no ownership marker) is never removed: the run proceeds
+    # with a fresh clone, and the unknown directory's files never
+    # land in the published checkout.
     setup_scenario staging-leftover
     rm -rf "$CHECKOUT"
     mkdir -p "$WORK/$(staging_prefix)oldjunk"
     printf 'junk\n' > "$WORK/$(staging_prefix)oldjunk/sentinel.txt"
     run_provision
     expect_rc 0 || return
-    expect_gone "$WORK/$(staging_prefix)oldjunk/sentinel.txt" || return
+    expect_present "$WORK/$(staging_prefix)oldjunk/sentinel.txt" || return
+    [ -d "$CHECKOUT/src/api" ] || { fail "$SCENARIO_NAME: staged clone was not published"; return; }
+    expect_log_contains "git clone" || return
+    pass
+}
+
+scenario_staging_leftover_marked() {
+    # A leftover staging directory from an interrupted run is
+    # owned — its marker file names it — so it is removed and the
+    # clone retried: the destination is published from fresh
+    # staging, and the leftover's files never land in it.
+    setup_scenario staging-leftover-marked
+    rm -rf "$CHECKOUT"
+    leftover="$WORK/$(staging_prefix)oldjunk"
+    mkdir -p "$leftover"
+    printf 'junk\n' > "$leftover/sentinel.txt"
+    printf '%s\n' "${leftover##*/}" > "$WORK/.geectl-live-staging-marker-${leftover##*/}"
+    run_provision
+    expect_rc 0 || return
+    expect_gone "$leftover/sentinel.txt" || return
+    expect_gone "$WORK/.geectl-live-staging-marker-${leftover##*/}" || return
     for d in "$WORK"/.geectl-live-staging-*; do
         if [ -e "$d" ] || [ -L "$d" ]; then
             fail "$SCENARIO_NAME: staging directory $d left behind"
             return
         fi
     done
+    [ -d "$CHECKOUT/src/api" ] || { fail "$SCENARIO_NAME: staged clone was not published"; return; }
+    expect_log_contains "git clone" || return
+    pass
+}
+
+scenario_staging_orphan_marker_unrelated() {
+    # An orphan marker this run did not write is never removed:
+    # a marker with an unrelated name, a marker with this
+    # checkout's prefix but contents that do not name its staging
+    # directory, and a marker that is a symlink are all
+    # unverified, so all three survive the run. The fourth marker
+    # is a genuine orphan — this checkout's prefix, contents
+    # naming its (gone) staging directory — and it is removed.
+    setup_scenario staging-orphan-marker-unrelated
+    rm -rf "$CHECKOUT"
+    printf 'operator note\n' > "$WORK/.geectl-live-staging-marker-operator-note"
+    printf 'wrong-contents\n' > "$WORK/.geectl-live-staging-marker-$(staging_prefix)orphan"
+    ln -s "$WORK/nonexistent-target" "$WORK/.geectl-live-staging-marker-symlink"
+    orphan_ours="$(staging_prefix)gone"
+    printf '%s\n' "$orphan_ours" > "$WORK/.geectl-live-staging-marker-$orphan_ours"
+    run_provision
+    expect_rc 0 || return
+    expect_present "$WORK/.geectl-live-staging-marker-operator-note" || return
+    expect_present "$WORK/.geectl-live-staging-marker-$(staging_prefix)orphan" || return
+    expect_present "$WORK/.geectl-live-staging-marker-symlink" || return
+    expect_gone "$WORK/.geectl-live-staging-marker-$orphan_ours" || return
     [ -d "$CHECKOUT/src/api" ] || { fail "$SCENARIO_NAME: staged clone was not published"; return; }
     expect_log_contains "git clone" || return
     pass
@@ -1453,13 +1556,17 @@ scenario_clone_fails() {
 scenario_clone_race_destination() {
     # The destination appearing while a clone is in flight is
     # refused, not published over: the staged checkout is removed
-    # and the destination left in place.
+    # and the destination left in place — with its mode untouched:
+    # the racing directory was created 0700, and provision must
+    # never chmod a directory it does not own.
     setup_scenario clone-race-destination
     rm -rf "$CHECKOUT"
     : > "$SCENARIO_DIR/git.clone-race"
     run_provision
     expect_rc 1 || return
     expect_present "$CHECKOUT" || return
+    mode="$(stat -c %a "$CHECKOUT" 2>/dev/null || stat -f %Lp "$CHECKOUT")"
+    [ "$mode" = "700" ] || { fail "racing destination mode $mode, expected 700"; return; }
     for d in "$WORK"/.geectl-live-staging-*; do
         if [ -e "$d" ] || [ -L "$d" ]; then
             fail "$SCENARIO_NAME: staging directory $d left behind"
@@ -1680,6 +1787,61 @@ scenario_volume_type_none_no_bind() {
     pass
 }
 
+scenario_volume_bind_type_none_rbind() {
+    # A recursive bind volume (type=none, o=rbind) mounts a host
+    # path just as a plain bind does: when its device is the
+    # checkout, the run refuses. The old `*,bind,*` match skipped
+    # `,rbind,` (no trailing comma before the option list's end).
+    setup_scenario volume-bind-type-none-rbind
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 volrbind\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volrbind %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volrbind none\n' > "$SCENARIO_DIR/containers.volume-types"
+    printf 'volrbind rbind\n' > "$SCENARIO_DIR/containers.volume-o"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "is in use by running container abc123" || return
+    pass
+}
+
+scenario_volume_bind_type_none_rbind_ro() {
+    # A recursive bind volume with further options (o=rbind,ro)
+    # is a bind volume too: the run refuses.
+    setup_scenario volume-bind-type-none-rbind-ro
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 volrbindro\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volrbindro %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volrbindro none\n' > "$SCENARIO_DIR/containers.volume-types"
+    printf 'volrbindro rbind,ro\n' > "$SCENARIO_DIR/containers.volume-o"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "is in use by running container abc123" || return
+    pass
+}
+
+scenario_volume_bind_type_nfs_rbind() {
+    # A bind option wins over the filesystem type: Linux ignores
+    # the type on a bind mount, so a volume with type=nfs but
+    # o=rbind still bind-mounts its device — when the device is
+    # the checkout, the run refuses.
+    setup_scenario volume-bind-type-nfs-rbind
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 volnfsbind\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volnfsbind %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volnfsbind nfs\n' > "$SCENARIO_DIR/containers.volume-types"
+    printf 'volnfsbind rbind\n' > "$SCENARIO_DIR/containers.volume-o"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "is in use by running container abc123" || return
+    pass
+}
+
 scenario_engine_context_flags() {
     # The guard lists and inspects through the compose engine with
     # its flags: COMPOSE="docker --context work compose" must list
@@ -1700,27 +1862,82 @@ scenario_engine_context_flags() {
 scenario_concurrent_three_waiters() {
     # Three runs racing a stale lock: all succeed, and no two
     # backend/frontend starts overlap — the losers wait for the
-    # winner instead of deleting the winner's lock.
+    # winner instead of deleting the winner's lock. The interleaving
+    # is forced, not left to timing: the first stale-lock rename
+    # pauses (see the mv stub) while the other two waiters validate
+    # the same dead pid, so the race the reclamation mutex closes
+    # is exercised on every run — without the mutex, a second
+    # waiter renames the first waiter's live lock away and a third
+    # enters before it is moved back. The reclamation mutex itself
+    # is aged but live: a holder paused mid-steal leaves an old
+    # mutex behind a live pid, and the waiters must wait for that
+    # holder to exit instead of removing the mutex by age.
     setup_scenario concurrent-three-waiters
     make_stale_state
-    LOCK_TIMEOUT=30
+    LOCK_TIMEOUT=45
     STUB_UP_DELAY=2
     mkdir -p "/tmp/$(lock_name)"
     sleep 1 &
     dead_pid=$!
     wait "$dead_pid" 2>/dev/null || true
     printf '%s\n' "$dead_pid" > "/tmp/$(lock_name)/pid"
+    : > "$SCENARIO_DIR/mv.pause-on-stale-rename"
+    # An aged but live reclamation mutex: its mtime predates the
+    # grace period the old code removed by, and its pid file names
+    # a sleeper that is alive for the first 8s of the run.
+    mutex="/tmp/$(lock_name).reclaim"
+    sleep 8 &
+    mutex_pid=$!
+    mkdir -p "$mutex"
+    printf '%s\n' "$mutex_pid" > "$mutex/pid"
+    touch -d '10 minutes ago' "$mutex"
     (PROVISION_OUT="$WORK/provision1.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc1") &
     p1=$!
     (PROVISION_OUT="$WORK/provision2.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc2") &
     p2=$!
     (PROVISION_OUT="$WORK/provision3.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc3") &
     p3=$!
+    # The aged mutex must still be held while its holder lives:
+    # no waiter may have removed it by age. The waiters reach the
+    # mutex within seconds of launch, so a removal by age would
+    # already have happened here.
+    sleep 3
+    if [ ! -d "$mutex" ] || [ "$(cat "$mutex/pid" 2>/dev/null)" != "$mutex_pid" ]; then
+        fail "$SCENARIO_NAME: aged live reclamation mutex was removed while its holder lived"
+        kill "$p1" "$p2" "$p3" "$mutex_pid" 2>/dev/null || true
+        wait "$p1" 2>/dev/null || true
+        wait "$p2" 2>/dev/null || true
+        wait "$p3" 2>/dev/null || true
+        rm -rf "$mutex" "/tmp/$(lock_name)"
+        return
+    fi
+    # Wait until one waiter's rename is paused (bounded: if it
+    # never pauses, the runs still finish and the assertions
+    # below fail), hold it long enough for the other two waiters
+    # to reach the same stale lock, then let it go. The bound
+    # covers the 8s the aged mutex's holder lives: no rename can
+    # pause until a waiter takes the mutex over from it.
+    waited=0
+    while [ ! -f "$SCENARIO_DIR/mv.paused" ] && [ "$waited" -lt 400 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    if [ ! -f "$SCENARIO_DIR/mv.paused" ]; then
+        fail "$SCENARIO_NAME: stale-lock rename never paused"
+        kill "$p1" "$p2" "$p3" 2>/dev/null || true
+        wait "$p1" 2>/dev/null || true
+        wait "$p2" 2>/dev/null || true
+        wait "$p3" 2>/dev/null || true
+        return
+    fi
+    sleep 2
+    : > "$SCENARIO_DIR/mv.resume"
     wait "$p1"; wait "$p2"; wait "$p3"
+    wait "$mutex_pid" 2>/dev/null || true
     rc1="$(cat "$WORK/rc1")"
     rc2="$(cat "$WORK/rc2")"
     rc3="$(cat "$WORK/rc3")"
-    rm -rf "/tmp/$(lock_name)"
+    rm -rf "/tmp/$(lock_name)" "$mutex"
     if [ "$rc1" != 0 ]; then
         fail "$SCENARIO_NAME: first run exited $rc1, expected 0 (see $WORK/provision1.out)"
         return
@@ -1762,6 +1979,398 @@ scenario_concurrent_three_waiters() {
     done
     reopen_checkout
     expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_reclaim_mutex_release_keeps_replacement() {
+    # Release must not remove a replacement mutex: if another
+    # waiter took over this holder's mutex and mkdir'd a fresh one
+    # at the same path while this holder was paused, releasing by
+    # pathname would delete the new holder's mutex. The release
+    # verifies the pid file still names this process, and renames
+    # aside before removing, so a replacement survives — while a
+    # normal release still removes the mutex this process holds.
+    # The mutex functions are exercised directly (the lock
+    # functions are sourced, not run through provision.sh).
+    setup_scenario reclaim-mutex-release-keeps-replacement
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'source "$0"
+lock_file="$1"
+deadline=$((SECONDS + 30))
+_acquire_reclaim_mutex "$lock_file" "$deadline" || exit 1
+[ -d "$lock_file.reclaim" ] || exit 1
+_release_reclaim_mutex
+[ ! -e "$lock_file.reclaim" ] || exit 1
+_acquire_reclaim_mutex "$lock_file" "$deadline" || exit 1
+rm -rf -- "$lock_file.reclaim"
+mkdir -- "$lock_file.reclaim" || exit 1
+_release_reclaim_mutex
+[ -d "$lock_file.reclaim" ] || exit 1
+rm -rf -- "$lock_file.reclaim"
+_acquire_reclaim_mutex "$lock_file" "$deadline" || exit 1
+rm -rf -- "$lock_file.reclaim"
+mkdir -- "$lock_file.reclaim" || exit 1
+printf "%s\n" "999999" > "$lock_file.reclaim/pid" || exit 1
+_release_reclaim_mutex
+[ -d "$lock_file.reclaim" ] || exit 1
+[ "$(cat "$lock_file.reclaim/pid")" = "999999" ] || exit 1
+rm -rf -- "$lock_file.reclaim"' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/mutex-test.lock"; then
+        fail "$SCENARIO_NAME: mutex release removed a replacement mutex, or a normal release failed"
+        return
+    fi
+    pass
+}
+
+scenario_reclaim_mutex_takeover_keeps_replacement() {
+    # A waiter that read a dead mutex-holder pid must never rename
+    # aside a replacement mutex: the mutex may have changed hands
+    # between the pid read and the takeover, and moving the renamed
+    # mutex back can fail under contention (a third waiter takes
+    # the freed canonical name on every retry), leaving the live
+    # holder's mutex as garbage while the holder proceeds
+    # unserialized. The takeover claims the mutex by renaming its
+    # pid file aside instead of the directory, so a replacement
+    # mutex is never displaced. The handover is injected
+    # deterministically, not left to timing: a kill shim swaps the
+    # dead holder's mutex for a live holder's just after the pid
+    # read, and an mv shim plants a third waiter's mutex on the
+    # freed name just after a mutex-directory rename. On the old
+    # code the replacement mutex is displaced and the scenario
+    # fails; on the fixed code no mutex-directory rename happens
+    # at all and the replacement mutex survives untouched. The
+    # mutex functions are exercised directly (the lock functions
+    # are sourced, not run through provision.sh).
+    setup_scenario reclaim-mutex-takeover-keeps-replacement
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+lock_file="$1"
+mutex="$lock_file.reclaim"
+sleep 0.05 & dead_pid=$!
+wait "$dead_pid" 2>/dev/null || true
+mkdir -- "$mutex" || exit 1
+printf "%s\n" "$dead_pid" > "$mutex/pid" || exit 1
+sleep 60 & repl_pid=$!
+sleep 60 & w2_pid=$!
+trap "kill $repl_pid $w2_pid 2>/dev/null || true" EXIT
+injected=0
+kill() {
+    if [ "$injected" -eq 0 ] && [ "${2:-}" = "$dead_pid" ]; then
+        injected=1
+        command rm -rf -- "$mutex"
+        command mkdir -- "$mutex"
+        printf "%s\n" "$repl_pid" > "$mutex/pid"
+    fi
+    command kill "$@"
+}
+mv() {
+    if [ "${1:-}" = "$mutex" ]; then
+        command mv "$@"
+        command mkdir -- "$mutex"
+        printf "%s\n" "$w2_pid" > "$mutex/pid"
+        return 0
+    fi
+    command mv "$@"
+}
+deadline=$((SECONDS + 8))
+if _acquire_reclaim_mutex "$lock_file" "$deadline"; then
+    echo "takeover unexpectedly acquired a live-held mutex" >&2
+    exit 1
+fi
+[ "$(cat "$mutex/pid" 2>/dev/null || true)" = "$repl_pid" ] || exit 1
+[ -z "$(ls -d "$mutex".stale.* 2>/dev/null || true)" ] || exit 1
+rm -rf -- "$mutex"' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/mutex-test.lock"; then
+        fail "$SCENARIO_NAME: takeover displaced the replacement mutex"
+        return
+    fi
+    pass
+}
+
+scenario_reclaim_mutex_takeover_never_displaces_live_holder() {
+    # Two reclaimers observe the same dead mutex owner. A reads the
+    # dead pid, is paused before its move, and B removes the stale
+    # mutex and takes it; A then renames B's live pid file aside,
+    # leaving B's mutex without a pid until A moves it back. In that
+    # window B's pid-checked release cannot recognise its own mutex,
+    # so it leaks: every later reclaimer waits on a live pid that
+    # will never release it. The takeover is serialized by a
+    # takeover lock (see _acquire_takeover_lock), so A re-reads the
+    # owner under the lock and never moves a live holder's pid file.
+    # The interleaving is injected deterministically, not left to
+    # timing: a kill shim lets B take the mutex over just after A's
+    # pid read, and an mv shim pauses A just after it moves the pid
+    # file aside, while B attempts its release. B records whether
+    # its release removed the mutex; that file is the verdict, not
+    # A's return value (A waits the live holder out either way). On
+    # the old code B's release misfires and the scenario fails; on
+    # the fixed code A never moves B's pid file and B's release
+    # succeeds. The mutex functions are exercised directly (the lock
+    # functions are sourced, not run through provision.sh).
+    setup_scenario reclaim-mutex-takeover-never-displaces-live-holder
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+lock_file="$1"
+mutex="$lock_file.reclaim"
+gates="$2"
+mkdir -p "$gates" || exit 1
+sleep 0.05 & dead_pid=$!
+wait "$dead_pid" 2>/dev/null || true
+mkdir -- "$mutex" || exit 1
+printf "%s\n" "$dead_pid" > "$mutex/pid" || exit 1
+cat > "$gates/b.sh" <<"B_EOF"
+set -uo pipefail
+source "$1"
+lock_file="$2"
+gates="$3"
+mutex="$lock_file.reclaim"
+waited=0
+while [ ! -f "$gates/a-read-pid" ] && [ "$waited" -lt 20 ]; do sleep 0.5; waited=$((waited + 1)); done
+if [ ! -f "$gates/a-read-pid" ]; then
+    printf "%s\n" "b-a-read-timeout" > "$gates/b-result"
+    : > "$gates/b-released"
+    exit 1
+fi
+deadline=$((SECONDS + 30))
+if ! _acquire_reclaim_mutex "$lock_file" "$deadline"; then
+    printf "%s\n" "b-acquire-failed" > "$gates/b-result"
+    : > "$gates/b-released"
+    exit 1
+fi
+: > "$gates/b-holds"
+waited=0
+while [ ! -f "$gates/a-displaced" ] && [ "$waited" -lt 10 ]; do sleep 0.5; waited=$((waited + 1)); done
+_release_reclaim_mutex
+if [ -e "$mutex" ]; then
+    printf "%s\n" "release-misfired" > "$gates/b-result"
+else
+    printf "%s\n" "released-ok" > "$gates/b-result"
+fi
+: > "$gates/b-released"
+sleep 30
+B_EOF
+env -i PATH="/usr/bin:/bin" HOME="$HOME" OBS_SOURCE_DIR="$OBS_SOURCE_DIR" bash "$gates/b.sh" "$0" "$lock_file" "$gates" &
+b_pid=$!
+trap "kill $b_pid 2>/dev/null || true; rm -rf -- \"$mutex\" \"$mutex.takeover\"" EXIT
+injected=0
+injected_mv=0
+kill() {
+    if [ "$injected" -eq 0 ] && [ "${2:-}" = "$dead_pid" ]; then
+        injected=1
+        : > "$gates/a-read-pid"
+        waited=0
+        while [ ! -f "$gates/b-holds" ] && [ "$waited" -lt 20 ]; do sleep 0.5; waited=$((waited + 1)); done
+    fi
+    command kill "$@"
+}
+mv() {
+    if [ "$injected_mv" -eq 0 ] && [ "${1:-}" = "$mutex/pid" ]; then
+        injected_mv=1
+        command mv "$@"
+        : > "$gates/a-displaced"
+        waited=0
+        while [ ! -f "$gates/b-released" ] && [ "$waited" -lt 12 ]; do sleep 0.5; waited=$((waited + 1)); done
+        return 0
+    fi
+    command mv "$@"
+}
+deadline=$((SECONDS + 8))
+_acquire_reclaim_mutex "$lock_file" "$deadline" || true
+[ -f "$gates/b-result" ] || exit 1
+[ "$(cat "$gates/b-result")" = "released-ok" ] || exit 1' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/mutex-test.lock" "$WORK/gates"; then
+        fail "$SCENARIO_NAME: takeover displaced the live holder's pid file (B's release: $(cat "$WORK/gates/b-result" 2>/dev/null || echo "no result"))"
+        return
+    fi
+    pass
+}
+
+scenario_takeover_lock_pid_write_failure() {
+    # A pid write that fails after the file was opened must not
+    # wedge the takeover lock: the redirect creates the pid file
+    # on open even when the write itself fails (a full /tmp), so
+    # the empty file left behind blocks the rmdir that releases
+    # the failed attempt, and every later caller reads an empty
+    # pid as uncertain ownership and waits forever. The failed
+    # writer removes its own pid file before the rmdir, so the
+    # next caller can acquire. The failure is a real write(2)
+    # failure, not a stub: SIGXFSZ is ignored so the write fails
+    # with EFBIG instead of killing the shell, and ulimit -f 0
+    # makes every write fail. The lock functions are exercised
+    # directly (the lock functions are sourced, not run through
+    # provision.sh).
+    setup_scenario takeover-lock-pid-write-failure
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+mutex="$1"
+takeover="$mutex.takeover"
+deadline=$((SECONDS + 5))
+trap "" XFSZ
+ulimit -f 0
+if _acquire_takeover_lock "$mutex" "$deadline"; then
+    echo "takeover lock acquired despite the pid write failing" >&2
+    exit 1
+fi
+[ ! -e "$takeover" ] || exit 1' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/mutex-test.lock.reclaim"; then
+        fail "$SCENARIO_NAME: failed pid write left the takeover lock behind"
+        return
+    fi
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+mutex="$1"
+takeover="$mutex.takeover"
+deadline=$((SECONDS + 10))
+_acquire_takeover_lock "$mutex" "$deadline" || exit 1
+[ "$(cat "$takeover/pid" 2>/dev/null || true)" = "$$" ] || exit 1
+_release_takeover_lock
+[ ! -e "$takeover" ] || exit 1' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/mutex-test.lock.reclaim"; then
+        fail "$SCENARIO_NAME: the next caller could not acquire after a failed pid write"
+        return
+    fi
+    pass
+}
+
+scenario_reclaim_mutex_pid_write_failure() {
+    # Same shape as the takeover lock, on the reclamation mutex
+    # itself: the mutex pid write uses the same mkdir-then-write
+    # with an rmdir release, so a write failure after open leaves
+    # an empty pid file that blocks the rmdir, and the pid-less
+    # mutex is never removed by waiters (uncertain ownership by
+    # design). The failed writer removes its own pid file before
+    # the rmdir, so the next caller can acquire.
+    setup_scenario reclaim-mutex-pid-write-failure
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+lock_file="$1"
+mutex="$lock_file.reclaim"
+deadline=$((SECONDS + 5))
+trap "" XFSZ
+ulimit -f 0
+if _acquire_reclaim_mutex "$lock_file" "$deadline"; then
+    echo "reclamation mutex acquired despite the pid write failing" >&2
+    exit 1
+fi
+[ ! -e "$mutex" ] || exit 1' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/mutex-test.lock"; then
+        fail "$SCENARIO_NAME: failed pid write left the reclamation mutex behind"
+        return
+    fi
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+lock_file="$1"
+mutex="$lock_file.reclaim"
+deadline=$((SECONDS + 10))
+_acquire_reclaim_mutex "$lock_file" "$deadline" || exit 1
+[ "$(cat "$mutex/pid" 2>/dev/null || true)" = "$$" ] || exit 1
+_release_reclaim_mutex
+[ ! -e "$mutex" ] || exit 1' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/mutex-test.lock"; then
+        fail "$SCENARIO_NAME: the next caller could not acquire after a failed pid write"
+        return
+    fi
+    pass
+}
+
+scenario_takeover_lock_displaced_pidless_removed() {
+    # A stale-lock remover that displaces a fresh holder's takeover
+    # lock must not put a pid-less directory back: the fresh
+    # holder's pid write targets the canonical path, which the
+    # rename moved away, so the write fails and the holder retries
+    # its mkdir — but a restored pid-less directory reads as
+    # uncertain ownership to every later caller and is never
+    # removed, wedging the takeover lock until /tmp is cleaned by
+    # hand. The remover drops a moved directory with no pid at all
+    # instead of putting it back; a moved directory WITH a pid is
+    # still put back (a live holder took over in the window). The
+    # displacement is injected deterministically, not left to
+    # timing: an mv shim drops the pid file just before the stale
+    # rename, so the re-check sees the pid-less moved directory
+    # the four-way interleave produces. The lock functions are
+    # exercised directly.
+    setup_scenario takeover-lock-displaced-pidless-removed
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+mutex="$1"
+takeover="$mutex.takeover"
+sleep 0.05 & dead_pid=$!
+wait "$dead_pid" 2>/dev/null || true
+mkdir -- "$takeover" || exit 1
+printf "%s\n" "$dead_pid" > "$takeover/pid" || exit 1
+injected=0
+mv() {
+    if [ "$injected" -eq 0 ] && [ "${1:-}" = "$takeover" ]; then
+        injected=1
+        command rm -f -- "$takeover/pid"
+    fi
+    command mv "$@"
+}
+deadline=$((SECONDS + 8))
+_acquire_takeover_lock "$mutex" "$deadline" || exit 1
+[ "$(cat "$takeover/pid" 2>/dev/null || true)" = "$$" ] || exit 1
+_release_takeover_lock
+[ ! -e "$takeover" ] || exit 1' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/mutex-test.lock.reclaim"; then
+        fail "$SCENARIO_NAME: displaced pid-less takeover lock was put back instead of removed"
+        return
+    fi
+    pass
+}
+
+scenario_try_link_acquire_pid_write_failure() {
+    # A failed pid write in the link-acquire path must not link an
+    # empty pid file as the canonical lock: the write is unchecked
+    # today, so the link succeeds, the pid verification fails, and
+    # the empty canonical lock is left behind for the bounded 60s
+    # pid-less wait before it can be stolen. The write is checked
+    # and the attempt fails fast instead, leaving no lock behind.
+    # The failure is a real write(2) failure (see
+    # scenario_takeover_lock_pid_write_failure).
+    setup_scenario try-link-acquire-pid-write-failure
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+lock_file="$1"
+trap "" XFSZ
+ulimit -f 0
+if _try_link_acquire "$lock_file"; then
+    echo "link acquire succeeded despite the pid write failing" >&2
+    exit 1
+fi
+[ ! -e "$lock_file" ] || exit 1' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/link-test.lock"; then
+        fail "$SCENARIO_NAME: failed pid write left an empty canonical lock behind"
+        return
+    fi
+    if ! env -i PATH="/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        OBS_SOURCE_DIR="$CHECKOUT" \
+        bash -c 'set -uo pipefail
+source "$0"
+lock_file="$1"
+_try_link_acquire "$lock_file" || exit 1
+[ "$(cat "$lock_file" 2>/dev/null || true)" = "$$" ] || exit 1
+rm -f -- "$lock_file"' \
+        "$SCRIPT_DIR/provision-lock.sh" "$WORK/link-test.lock"; then
+        fail "$SCENARIO_NAME: the next caller could not acquire after a failed pid write"
+        return
+    fi
     pass
 }
 
@@ -1874,20 +2483,35 @@ scenario_project_lock_normalized() {
 scenario_config_index_names() {
     # Index names come from the generated development config: a
     # custom index listed there is cleaned, while a non-index name
-    # sharing a suffix survives.
+    # sharing a suffix survives. Ownership is exact: a file whose
+    # name starts with an index name followed by punctuation
+    # (package-backup.meta, package-backup.1.spa for index
+    # package; package_core-backup.2.spa for index package_core)
+    # is not an index file and survives — the old punctuation
+    # wildcard deleted those backups as if they were index state.
     setup_scenario config-index-names
     mkdir -p "$CHECKOUT/src/api/config"
-    printf 'index custom_core\nindex package_core\n' > "$CHECKOUT/src/api/config/development.sphinx.conf"
+    printf 'index custom_core\nindex package_core\nindex package\n' > "$CHECKOUT/src/api/config/development.sphinx.conf"
     printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/custom_core.meta"
     printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/custom_core.ram"
     printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/package_core.meta"
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/package.meta"
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.meta"
+    printf 'backup\n' > "$CHECKOUT/src/api/db/sphinx/development/package-backup.meta"
+    printf 'backup\n' > "$CHECKOUT/src/api/db/sphinx/development/package"$'\t'"backup.meta"
+    printf 'backup\n' > "$CHECKOUT/src/api/db/sphinx/development/package-backup.1.spa"
+    printf 'backup\n' > "$CHECKOUT/src/api/db/sphinx/development/package_core-backup.2.spa"
     run_provision
     expect_rc 0 || return
     expect_gone "$CHECKOUT/src/api/db/sphinx/development/custom_core.meta" || return
     expect_gone "$CHECKOUT/src/api/db/sphinx/development/custom_core.ram" || return
     expect_gone "$CHECKOUT/src/api/db/sphinx/development/package_core.meta" || return
+    expect_gone "$CHECKOUT/src/api/db/sphinx/development/package.meta" || return
     expect_present "$CHECKOUT/src/api/db/sphinx/development/notes.meta" || return
+    expect_present "$CHECKOUT/src/api/db/sphinx/development/package-backup.meta" || return
+    expect_present "$CHECKOUT/src/api/db/sphinx/development/package"$'\t'"backup.meta" || return
+    expect_present "$CHECKOUT/src/api/db/sphinx/development/package-backup.1.spa" || return
+    expect_present "$CHECKOUT/src/api/db/sphinx/development/package_core-backup.2.spa" || return
     pass
 }
 
@@ -1935,6 +2559,8 @@ for scenario in \
     scenario_fresh_clone \
     scenario_fresh_clone_inaccessible_parent \
     scenario_staging_leftover \
+    scenario_staging_leftover_marked \
+    scenario_staging_orphan_marker_unrelated \
     scenario_clone_fails \
     scenario_clone_race_destination \
     scenario_destination_partial \
@@ -1946,9 +2572,19 @@ for scenario in \
     scenario_mount_source_unresolvable \
     scenario_inspect_unterminated \
     scenario_volume_bind_type_none \
+    scenario_volume_bind_type_none_rbind \
+    scenario_volume_bind_type_none_rbind_ro \
+    scenario_volume_bind_type_nfs_rbind \
     scenario_volume_type_none_no_bind \
     scenario_engine_context_flags \
     scenario_concurrent_three_waiters \
+    scenario_reclaim_mutex_release_keeps_replacement \
+    scenario_reclaim_mutex_takeover_keeps_replacement \
+    scenario_reclaim_mutex_takeover_never_displaces_live_holder \
+    scenario_takeover_lock_pid_write_failure \
+    scenario_reclaim_mutex_pid_write_failure \
+    scenario_takeover_lock_displaced_pidless_removed \
+    scenario_try_link_acquire_pid_write_failure \
     scenario_lock_held_through_readiness \
     scenario_project_lock_normalized \
     scenario_config_index_names \

@@ -239,7 +239,7 @@ case "\${1:-}" in
         esac
         ;;
     ps)
-        # Bare `<engine> ps -q`: the in-use listing provision.sh runs
+        # Bare <engine> ps -q: the in-use listing provision.sh runs
         # against the engine directly (not through compose). Its exit
         # code is separate from the compose probe's: a failed compose
         # probe must not fail this listing (B4).
@@ -248,7 +248,7 @@ case "\${1:-}" in
         exit "\${STUB_${upper}_ENGINE_PS_EXIT:-0}"
         ;;
     inspect)
-        # Bare `<engine> inspect`: teardown's label and mounts
+        # Bare <engine> inspect: teardown's label and mounts
         # verification. The label query answers the checkout the
         # container was started from; the mounts query answers one
         # /obs bind source as a single NUL-terminated record.
@@ -324,6 +324,11 @@ case "${1:-}" in
         if [ "${2:-}" = "-T" ] && [ -z "${3:-}" ]; then exit 1; fi
         exit "${STUB_PODMANCOMPOSE_EXEC_EXIT:-0}" ;;
     version) printf 'podman-compose version 1.6.0\n'; exit 0 ;;
+    # A standalone provider has no engine-only subcommands: inspect
+    # and volume are engine commands, not compose subcommands, so
+    # reaching them here means the caller used the provider binary
+    # instead of the native engine — fail loudly, never answer.
+    inspect|volume) echo "podman-compose: unknown subcommand: $1" >&2; exit 1 ;;
     *) : ;;
 esac
 EOF
@@ -485,6 +490,22 @@ expect_eq "$(compose_engine "docker compose")" "docker" "A7d engine docker"
 expect_eq "$(compose_engine "/usr/bin/docker compose")" "docker" "A7e engine docker path"
 expect_eq "$(compose_engine "docker-compose")" "docker" "A7f engine docker-compose"
 
+scenario "A9 inspect command is the native engine, never the provider"
+# inspect is an engine command, not a compose subcommand: the
+# command for it drops the trailing "compose" word (flags kept),
+# and a standalone provider binary (podman-compose) maps to its
+# native engine — it has no inspect subcommand of its own.
+expect_eq "$(compose_inspect_command "podman compose")" "podman" "A9a podman compose"
+expect_eq "$(compose_inspect_command "docker --context work compose")" "docker --context work" "A9b docker context flags"
+expect_eq "$(compose_inspect_command "podman-compose")" "podman" "A9c standalone podman-compose"
+expect_eq "$(compose_inspect_command "docker-compose")" "docker" "A9d standalone docker-compose"
+expect_eq "$(compose_inspect_command "/usr/bin/podman compose")" "/usr/bin/podman" "A9e podman path"
+expect_eq "$(compose_inspect_command "/usr/bin/podman-compose")" "/usr/bin/podman" "A9f standalone podman-compose path"
+expect_eq "$(compose_inspect_command "podman")" "podman" "A9g bare engine"
+if compose_inspect_command "" >/dev/null 2>&1; then
+    fail "A9h empty input must fail"
+fi
+
 scenario "A8 record and read back per project"
 reset_scenario_env
 export COMPOSE_PROJECT_NAME=geectl-live-test-a8
@@ -519,7 +540,14 @@ expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compo
 expect_eq "$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml")" "" "A10b podman empty"
 printf 'def456\n' > "$STUB_PODMAN_PS_ALL"
 expect_eq "$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml")" "def456" "A10c podman -a lists"
-expect_eq "$(compose_project_containers "no-such-engine compose" "$LIVE_DIR/docker-compose.yml")" "" "A10d missing engine is empty, not fatal"
+# A missing engine prints nothing, and the listing fails: the
+# caller tells an empty project from an engine it could not
+# reach (teardown skips the other-engine check when the binary
+# is missing, and refuses when a present engine fails to list).
+expect_eq "$(compose_project_containers "no-such-engine compose" "$LIVE_DIR/docker-compose.yml")" "" "A10d missing engine prints nothing"
+if compose_project_containers "no-such-engine compose" "$LIVE_DIR/docker-compose.yml" >/dev/null 2>&1; then
+    fail "A10d a missing engine must fail the listing"
+fi
 # A service argument is no longer accepted: the listing cannot
 # prove one service is up (podman-compose rejects it), so the
 # helper refuses it loudly instead of silently ignoring it.
@@ -537,6 +565,15 @@ expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compo
 make_standalone_podman_compose
 printf 'c0ffee\n' > "$STUB_PODMANCOMPOSE_PS"
 expect_eq "$(compose_project_containers "podman-compose" "$LIVE_DIR/docker-compose.yml")" "c0ffee" "A10g podman-compose lists all"
+# Both listings failing means the engine is unavailable: the
+# helper prints nothing and fails, so a caller can tell an
+# empty project from a listing it could not perform.
+export STUB_DOCKER_PS_EXIT=1 STUB_DOCKER_PS_ALL_EXIT=1
+: > "$STUB_DOCKER_PS"; : > "$STUB_DOCKER_PS_ALL"
+expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml")" "" "A10h both listings failing prints nothing"
+if compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" >/dev/null 2>&1; then
+    fail "A10h both listings failing must fail the listing"
+fi
 
 scenario "A11 podman override bounds keep-id (gh-1252)"
 # An unbounded keep-id consumes the whole subuid range, so a second
@@ -648,7 +685,8 @@ export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
 # The container proves itself with a label naming this checkout.
 export STUB_PODMAN_INSPECT_LABEL="$SCENARIO_DIR/checkout"
 # The container is running, so it appears in both listings — and
-# teardown verifies with `ps -a -q`, which the stub answers from
+# teardown verifies through compose_project_containers
+# (`ps -a -q` first, which the stub answers from
 # STUB_PODMAN_PS_ALL, so it must be listed there too.
 printf 'abc123\n' > "$STUB_PODMAN_PS"
 printf 'abc123\n' > "$STUB_PODMAN_PS_ALL"
@@ -836,6 +874,15 @@ scenario "B11 provision under standalone podman-compose records it, loads keep-i
 reset_scenario_env
 make_standalone_podman_compose
 export COMPOSE="podman-compose"
+# Force the guard to inspect a running container: the bare podman
+# listing answers one container whose mounts point elsewhere, so
+# the run proceeds — but the inspect must go to the native engine
+# (`podman inspect`), never to the standalone provider, which has
+# no inspect subcommand (its stub fails loudly on it).
+printf 'abc123\n' > "$SCENARIO_DIR/podman.engine.ps"
+export STUB_PODMAN_ENGINE_PS="$SCENARIO_DIR/podman.engine.ps"
+printf 'unrelated\n' > "$SCENARIO_DIR/unrelated"
+export STUB_PODMAN_INSPECT_MOUNT="$SCENARIO_DIR/unrelated"
 make_fake_checkout "$SCENARIO_DIR/checkout"
 run_provision geectl-live-test-b11
 prov_status=$?
@@ -844,6 +891,8 @@ if [ "$prov_status" -ne 0 ]; then
 fi
 expect_eq "$(provision_record geectl-live-test-b11)" "podman-compose" "B11 record"
 expect_contains "$(cat "$CALL_LOG")" "docker-compose.podman.yml" "B11 keep-id override loaded"
+expect_contains "$(cat "$CALL_LOG")" "podman inspect" "B11 inspect uses the native engine"
+expect_not_contains "$(cat "$CALL_LOG")" "podman-compose inspect" "B11 inspect must not hit the standalone provider"
 
 scenario "B12 teardown refuses when the other engine runs the stack even if this engine has a leftover"
 reset_scenario_env
