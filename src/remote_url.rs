@@ -147,6 +147,19 @@ fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
     if crate::url::raw_authority_has_ignored_characters(authority) {
         return None;
     }
+    // An empty port refuses: the `url` crate folds `https://host:/`
+    // to the default port, but an empty port names no port — the
+    // host key refused it, hiding behind a path, query, or fragment
+    // the same way (the authority above already ends at those).
+    // An encoded userinfo separator is NOT stripped here: `%40` is
+    // data inside the host name for the transport guard (see
+    // `is_loopback_url`: `http://user%40127.0.0.1/x` is not
+    // loopback, plusky CR on #1255), so the host this parser
+    // returns is the raw library host — credential hygiene for the
+    // host key lives in `url_host`'s pre-strip, not here.
+    if authority.ends_with(':') {
+        return None;
+    }
     let parsed = url::Url::parse(url).ok()?;
     // The raw scheme must be the scheme the `url` crate parsed:
     // the split above takes the FIRST `://`, which may sit in the
@@ -272,6 +285,11 @@ fn parse_scp_like(url: &str) -> Option<ParsedRemote> {
         gix_url::Scheme::File => RemoteScheme::Local,
         _ => RemoteScheme::Other,
     };
+    // The host is the raw library host: an encoded separator
+    // (`user%40host:path`) stays encoded here, as in the scheme
+    // branch — `%40` is data for the transport guard, and the
+    // decode-aware strip belongs to the host-key caller, not to
+    // this parser.
     let host = parsed.host_unbracketed().map(str::to_string);
     let mut path = parsed.path.to_string();
     if was_rewritten {
@@ -314,6 +332,42 @@ mod tests {
         assert_eq!(
             parsed("git@host:/srv/repo.git").path,
             "/srv/repo.git".to_string()
+        );
+    }
+
+    #[test]
+    fn scheme_url_keeps_an_encoded_userinfo_separator_raw() {
+        // Plusky CR on #1264: routing `url_host` through this
+        // parser first regressed the decode-aware userinfo strip
+        // by stripping here — but `%40` is data inside the host
+        // name for the transport guard (`is_loopback_url`:
+        // `http://user%40127.0.0.1/x` is not loopback, plusky CR
+        // on #1255), so this parser keeps the raw library host
+        // and the credential hygiene lives in `url_host`'s
+        // pre-strip. An encoded separator fails the parse
+        // outright here: the `url` crate reads no host for it.
+        for bad in [
+            "https://user:s3cr3t-token%40codeberg.org:443/owner/repo",
+            "https://user:s3cr3t-token%40codeberg.org:8443/owner/repo",
+            "https://user%40codeberg.org:443/owner/repo",
+            "https://user:s3cr3t-token%2540codeberg.org:443/owner/repo",
+            "https://user:pass%40[::1]:3000/owner/repo",
+        ] {
+            assert_eq!(parse_remote_url(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn scp_like_keeps_an_encoded_userinfo_separator_raw() {
+        // The scp-like branch reads the host from `gix-url`, which
+        // likewise only splits userinfo at a literal `@` — the
+        // encoded separator stays in the raw host here, and the
+        // decode-aware strip belongs to the host-key caller.
+        assert_eq!(
+            parsed("user%40code.opensuse.org:owner/repo.git")
+                .host
+                .as_deref(),
+            Some("user%40code.opensuse.org")
         );
     }
 

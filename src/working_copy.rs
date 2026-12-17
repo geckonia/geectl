@@ -309,6 +309,35 @@ fn strip_url_userinfo(url: &str) -> String {
     crate::url::sanitize_url_for_error(url)
 }
 
+/// A `scheme://` URL with its authority's userinfo stripped
+/// decode-aware, for the host key; anything else passes through
+/// unchanged. The shared parser reads the host as the libraries
+/// parse it, and an encoded separator (`%40`, `%2540`) is data to
+/// them — so a credentialed spelling either fails the parse or
+/// keeps the password in the host. The strip runs here, on the
+/// host-key caller, not in the parser: `%40` is data inside the
+/// transport guard's host name (`is_loopback_url`), so the parser
+/// keeps the raw host. Only a `scheme://` spelling strips: an
+/// scp-like remote keeps its literal user for classification
+/// (`git@host::cmd` is SSH because of the user), and its host
+/// strips after parsing instead.
+fn strip_scheme_authority_userinfo(url: &str) -> String {
+    let Some(pos) = url.find("://") else {
+        return url.to_string();
+    };
+    if url[..pos].contains(['/', '?', '#']) {
+        return url.to_string();
+    }
+    let after = &url[pos + 3..];
+    let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..authority_end];
+    let stripped = crate::url::sanitize_authority_for_error(authority);
+    if stripped == authority {
+        return url.to_string();
+    }
+    format!("{}://{}{}", &url[..pos], stripped, &after[authority_end..])
+}
+
 /// The scheme plus host of a URL, lowercased, with the default port
 /// for its scheme folded in: `https://host` and `https://host:443`
 /// are the same instance, and so are `http://127.0.0.1:80` and
@@ -357,81 +386,63 @@ fn url_host(url: &str) -> Option<String> {
             _ => break,
         }
     }
-    // An scp-like remote has no `://`: its key is the `ssh://` host.
-    // A `<helper>::` remote is refused by the split below — it is a
-    // helper transport, not an scp-like remote — so it never keys as
-    // `ssh://ext` (see `split_scp_like`).
-    if !url.contains("://") {
-        let (host, _) = split_scp_like(url)?;
-        let host = host.to_ascii_lowercase();
-        let host = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host
-        };
-        return Some(format!("ssh://{host}"));
-    }
-    let (scheme, rest) = url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    // `git+ssh://` and `ssh+git://` are aliases git invokes SSH
-    // for: they key as `ssh://`, with SSH's default port.
-    let scheme = match scheme.as_str() {
-        "git+ssh" | "ssh+git" => "ssh",
-        _ => scheme.as_str(),
-    };
-    let default_port = match scheme {
-        "https" => "443",
-        "http" => "80",
-        "ssh" => "22",
+    // A `scheme://` spelling strips its authority's userinfo
+    // decode-aware before parsing (see
+    // `strip_scheme_authority_userinfo`); an scp-like remote
+    // keeps its literal user for classification and strips its
+    // host after parsing instead.
+    let is_scheme = url
+        .find("://")
+        .is_some_and(|pos| !url[..pos].contains(['/', '?', '#']));
+    let url = strip_scheme_authority_userinfo(url);
+    // The rest routes through the shared parser (`remote_url`):
+    // its scheme match is the one place that knows the SSH aliases
+    // (`git+ssh://`, `ssh+git://`), and its scp-like branch is the
+    // one place that classifies scp-like remotes — the separate
+    // scheme match here used to refuse both aliases before
+    // repository parsing (plusky CR on #1264). The
+    // transport-prefix handling above stays: the shared parser
+    // does not strip `<transport>::` prefixes.
+    let remote = crate::remote_url::parse_remote_url(&url)?;
+    let (scheme, default_port) = match remote.scheme {
+        crate::remote_url::RemoteScheme::Ssh => ("ssh", 22),
+        crate::remote_url::RemoteScheme::Http => ("http", 80),
+        crate::remote_url::RemoteScheme::Https => ("https", 443),
+        // A local path or a `file://` URL names no host, and any
+        // other transport (`git://`, `ftp://`, `ext::`, unknown)
+        // is not a forge remote geectl speaks.
         _ => return None,
     };
-    // The authority ends at the first `/`, `?`, or `#`, as in
-    // `debug::url_host`: a query or fragment after it is not part
-    // of the host, so a credential-named query value never lands
-    // in the host key (OCR on the libraries redo).
-    let authority = rest.split(['/', '?', '#']).next()?;
-    // The userinfo strip is the shared decode-aware one: a
-    // percent-encoded separator (`%40`, `%2540`) strips the same way
-    // a literal `@` does, so the key never carries a password into
-    // the mismatch error — an encoded separator with a port parses,
-    // and a literal-only strip leaves the password in the key.
-    let hostport = crate::url::sanitize_authority_for_error(authority);
-    let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
-        let end = bracketed.find(']')?;
-        let host = &bracketed[..end];
-        let after = &bracketed[end + 1..];
-        let port = match after {
-            "" => None,
-            _ => {
-                let port = after.strip_prefix(':')?;
-                if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                Some(port)
-            }
-        };
-        (host, port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
-            Some(_) => return None,
-            None => (hostport, None),
-        }
-    };
+    let host = remote.host?;
     if host.is_empty() {
         return None;
     }
-    let port = port.unwrap_or(default_port);
+    // An scp-like remote's host strips decode-aware after parsing:
+    // the literal user stays for classification, but an encoded
+    // separator in the host (`user%40host:path`) is a credential
+    // separator for the key. A scheme URL's authority already
+    // stripped before parsing.
+    let host = if is_scheme {
+        host
+    } else {
+        crate::url::sanitize_authority_for_error(&host).to_string()
+    };
     let host = host.to_ascii_lowercase();
     let host = if host.contains(':') {
         format!("[{host}]")
     } else {
         host
     };
-    if port == default_port {
-        Some(format!("{scheme}://{host}"))
+    // An scp-like remote names no port: the key never carried one.
+    // A scheme URL folds its default port and keeps any other.
+    let port = if is_scheme {
+        remote.port.filter(|&port| port != default_port)
     } else {
-        Some(format!("{scheme}://{host}:{port}"))
+        None
+    };
+    match port {
+        Some(port) => Some(format!("{scheme}://{host}:{port}")),
+        None => Some(format!("{scheme}://{host}")),
     }
 }
 
@@ -776,15 +787,18 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
     }
     // A `<helper>::` remote is not an scp-like remote: git invokes
     // the helper for it, so `ext::command` must never split as host
-    // `ext` with path `:command` (plusky CR6). gix-url classifies
-    // the transport; only its SSH reading falls through to the
-    // split below. When the library cannot parse the input at all
-    // — a bracketed-IPv6 scp-like host, which it rejects — the
-    // split below still decides, as before.
-    if let Ok(parsed) = gix_url::parse(url.as_bytes()) {
-        if !matches!(parsed.scheme, gix_url::Scheme::Ssh) {
-            return None;
-        }
+    // `ext` with path `:command` (plusky CR6). Classification comes
+    // from the shared parser, not from a direct `gix-url` call
+    // here; only its SSH reading falls through to the split below
+    // (plusky CR on #1264). The shared parser rewrites a
+    // bracketed-IPv6 scp-like host before parsing, so the split
+    // below no longer rescues inputs the library cannot parse — a
+    // `None` here names a genuinely unparsable remote (a Windows
+    // drive path, a malformed bracket, leading junk), and it
+    // refuses rather than splitting it by hand.
+    match crate::remote_url::parse_remote_url(url) {
+        Some(remote) if remote.scheme == crate::remote_url::RemoteScheme::Ssh => {}
+        _ => return None,
     }
     let (host, path) = match url.find('[') {
         // The bracket must sit in the authority, before the first
@@ -35947,6 +35961,57 @@ mod tests {
     }
 
     #[test]
+    fn origin_repo_reads_a_git_plus_ssh_remote() {
+        // Plusky CR on #1264: the shared parser classifies
+        // `git+ssh://` as SSH and `parse_origin_repo` accepts it,
+        // but the checkout lookup called `url_host` first and its
+        // separate scheme match refused the alias before repository
+        // parsing. The alias must read through the lookup, not
+        // only through the parser.
+        let dir = TempDirGuard::new("submit-origin-git-plus-ssh");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "git+ssh://git@example.org/owner/repo.git",
+            ],
+        );
+        assert_eq!(
+            origin_repo(&wc, "https://example.org").unwrap(),
+            ("owner".to_string(), "repo".to_string())
+        );
+        let _ = origin;
+    }
+
+    #[test]
+    fn origin_repo_reads_an_ssh_plus_git_remote() {
+        // The `ssh+git://` sibling of the alias above.
+        let dir = TempDirGuard::new("submit-origin-ssh-plus-git");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "ssh+git://git@example.org/owner/repo.git",
+            ],
+        );
+        assert_eq!(
+            origin_repo(&wc, "https://example.org").unwrap(),
+            ("owner".to_string(), "repo".to_string())
+        );
+        let _ = origin;
+    }
+
+    #[test]
     fn origin_repo_refuses_a_foreign_ssh_host() {
         // An scp-like origin on another host: same shape, wrong
         // instance — the host check applies to SSH remotes too.
@@ -36365,6 +36430,23 @@ mod tests {
             url_host("git@[::1]:owner/repo"),
             Some("ssh://[::1]".to_string())
         );
+        // `git+ssh://` and `ssh+git://` are SSH aliases the shared
+        // parser classifies as SSH (plusky CR on #1264): the host
+        // key is the `ssh://` one, with the default port folded.
+        // The lookup refuses them today — its separate scheme match
+        // only knows `https`/`http`/`ssh`.
+        assert_eq!(
+            url_host("git+ssh://git@example.org/owner/repo.git"),
+            Some("ssh://example.org".to_string())
+        );
+        assert_eq!(
+            url_host("ssh+git://git@example.org/owner/repo.git"),
+            Some("ssh://example.org".to_string())
+        );
+        assert_eq!(
+            url_host("git+ssh://git@example.org:2222/owner/repo.git"),
+            Some("ssh://example.org:2222".to_string())
+        );
         // `git+ssh://` and `ssh+git://` are aliases git invokes
         // SSH for: they key as `ssh://`, folding port 22.
         assert_eq!(
@@ -36505,6 +36587,17 @@ mod tests {
         );
         assert_eq!(
             parse_origin_repo("ssh://git@code.opensuse.org:2222/owner/repo"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+        // The shared parser already classifies the SSH aliases as
+        // SSH, so repository parsing accepts them; the checkout
+        // lookup refused them earlier, in `url_host`.
+        assert_eq!(
+            parse_origin_repo("git+ssh://git@example.org/owner/repo.git"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+        assert_eq!(
+            parse_origin_repo("ssh+git://git@example.org/owner/repo.git"),
             Some(("owner".to_string(), "repo".to_string()))
         );
         // Schemes match case-insensitively: git treats them so.
