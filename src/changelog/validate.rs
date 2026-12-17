@@ -31,7 +31,9 @@ use crate::changelog::changes::{
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
 use crate::error::{ErrorKind, GeectlError};
-use crate::text::{canonical_ref_id, has_suffix_ci, mentions_standalone_id};
+use crate::text::{
+    canonical_ref_id, canonicalize_ref_tokens, has_suffix_ci, mentions_standalone_id,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One validation rule.
@@ -4328,8 +4330,10 @@ fn line_ids(text: &str) -> BTreeSet<String> {
 
 /// Whether two non-blank body lines are near-identical: equal, or
 /// carrying the same CVE/bug ids — leading zeros stripped, so
-/// `CVE-2026-012345` is `CVE-2026-12345` — while differing in at
-/// most one word in either direction. A typo fix on the sole CVE-bearing
+/// `CVE-2026-012345` is `CVE-2026-12345`, and reference tokens
+/// normalized before the word overlap, so a padding-only change
+/// on two ids in one line still near-matches — while differing in
+/// at most one word in either direction. A typo fix on the sole CVE-bearing
 /// bullet keeps its ids and changes one word, so it still matches
 /// its target entry; a version-bump replacement line
 /// ("- Update to 9.9" vs "- Update to 1.0") shares no id and never
@@ -4347,8 +4351,14 @@ fn near_same_line(a: &str, b: &str) -> bool {
     if a_ids.is_empty() || a_ids != b_ids {
         return false;
     }
-    let a_words: Vec<&str> = a.split_whitespace().collect();
-    let b_words: Vec<&str> = b.split_whitespace().collect();
+    // Reference tokens are normalized before the overlap: a
+    // zero-padded id names the same id, so a line that changes
+    // only the padding of its ids still counts the same words —
+    // without this, two padded ids on one bullet differ in two
+    // raw words and the one-word threshold fails. Anything that
+    // is not a reference token compares as written.
+    let a_words: Vec<String> = a.split_whitespace().map(canonicalize_ref_tokens).collect();
+    let b_words: Vec<String> = b.split_whitespace().map(canonicalize_ref_tokens).collect();
     if a_words.is_empty() || b_words.is_empty() {
         return false;
     }
@@ -4359,7 +4369,7 @@ fn near_same_line(a: &str, b: &str) -> bool {
     // and not an appended clause: a line that keeps the old line's
     // words and adds more differs by more than one word on its own
     // side, so it is a new mention.
-    let mut b_remaining: Vec<&str> = b_words.clone();
+    let mut b_remaining: Vec<String> = b_words.clone();
     let mut shared = 0;
     for word in &a_words {
         if let Some(pos) = b_remaining.iter().position(|other| other == word) {
@@ -7770,6 +7780,103 @@ mod tests {
     }
 
     #[test]
+    fn expected_cve_and_bug_with_only_padding_changed_on_a_reheaded_entry_are_missing() {
+        // Plusky CR 6395130621: the CVE padding case and the bug
+        // padding case combined — both ids on one bullet, both
+        // re-padded. The canonical id sets agree, but two of the
+        // four raw words differ, so the one-word threshold fails
+        // and the edited entry counts as new, supplying both
+        // historical citations. With reference tokens normalized
+        // before the word overlap, the entry drops in
+        // reconciliation and both ids are reported missing at zero
+        // growth.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix CVE-2026-12345 boo#123\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix CVE-2026-012345 boo#00123\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, bugs) = expected_sets(&["CVE-2026-12345"], &["boo#123"]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            bugs: Some(&bugs),
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 2, "findings: {:?}", submitted.findings);
+        assert!(missing.iter().any(|f| f.message.contains("CVE-2026-12345")));
+        assert!(missing.iter().any(|f| f.message.contains("boo#123")));
+        assert!(missing
+            .iter()
+            .all(|f| f.file == "foo.changes" && f.line == 0));
+    }
+
+    #[test]
+    fn expected_cve_and_bug_with_only_case_changed_on_a_reheaded_entry_are_missing() {
+        // OCR NO-GO on 099a5cc: same failure mode as the padding
+        // case, on the case axis — the id sets compare
+        // case-insensitively (full_cve_ids uppercases, bug_refs
+        // lowercases) but the word overlap did not, so a re-headed
+        // entry with both ids re-cased counted as new and supplied
+        // both historical citations. With the prefix emitted in
+        // canonical lowercase, the entry drops in reconciliation
+        // and both ids are reported missing at zero growth.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix CVE-2026-12345 boo#123\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix cve-2026-12345 BOO#123\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, bugs) = expected_sets(&["CVE-2026-12345"], &["boo#123"]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            bugs: Some(&bugs),
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 2, "findings: {:?}", submitted.findings);
+        assert!(missing.iter().any(|f| f.message.contains("CVE-2026-12345")));
+        assert!(missing.iter().any(|f| f.message.contains("boo#123")));
+        assert!(missing
+            .iter()
+            .all(|f| f.file == "foo.changes" && f.line == 0));
+    }
+
+    #[test]
     fn near_same_line_treats_zero_padded_ids_as_the_same_id() {
         // Plusky CR 6389700809 item 1, at the comparison: padding
         // is insignificant, so only the padding changing must still
@@ -7789,6 +7896,29 @@ mod tests {
         assert!(!near_same_line(
             "- Fix crash (boo#00123)",
             "- Fix crash (boo#124)"
+        ));
+        // Plusky CR 6395130621: two ids padded on one bullet —
+        // both raw words differ, so only the padding changing
+        // must still near-match.
+        assert!(near_same_line(
+            "- Fix CVE-2026-12345 boo#123",
+            "- Fix CVE-2026-012345 boo#00123"
+        ));
+        assert!(near_same_line(
+            "- Fix CVE-2026-012345 boo#00123",
+            "- Fix CVE-2026-12345 boo#123"
+        ));
+        // OCR NO-GO on 099a5cc: case is normalized for the id
+        // sets but not for the words — a re-cased id must still
+        // near-match, and it must not consume the one-word budget
+        // a genuine typo fix needs.
+        assert!(near_same_line(
+            "- Fix CVE-2026-12345 boo#123",
+            "- Fix cve-2026-12345 BOO#123"
+        ));
+        assert!(near_same_line(
+            "- Fixes CVE-2026-12345 boo#123",
+            "- Fix cve-2026-12345 BOO#123"
         ));
     }
 

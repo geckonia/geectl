@@ -269,7 +269,10 @@ pub(crate) fn has_suffix_ci(file: &str, suffix: &str) -> bool {
 /// need only the prefix. This is the same token shape
 /// `full_cve_ids` scans for, not a new parser.
 fn ref_digit_run(rest: &[u8]) -> Option<(usize, usize)> {
-    if rest.len() > 9 && rest.starts_with(b"cve-") {
+    // Prefixes match case-insensitively: a citation may spell the
+    // id `CVE-2026-012345` or `cve-2026-012345`, and the digit run
+    // is the same either way.
+    if rest.len() > 9 && rest[..4].eq_ignore_ascii_case(b"cve-") {
         let year = &rest[4..8];
         if year.iter().all(|b| b.is_ascii_digit()) && rest[8] == b'-' {
             let run = rest[9..].iter().take_while(|b| b.is_ascii_digit()).count();
@@ -281,7 +284,7 @@ fn ref_digit_run(rest: &[u8]) -> Option<(usize, usize)> {
     }
     for prefix in [b"boo#".as_slice(), b"bsc#", b"bnc#", b"gh#"] {
         if rest.len() > prefix.len()
-            && rest.starts_with(prefix)
+            && rest[..prefix.len()].eq_ignore_ascii_case(prefix)
             && rest[prefix.len()].is_ascii_digit()
         {
             let run = rest[prefix.len()..]
@@ -294,21 +297,28 @@ fn ref_digit_run(rest: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Strip leading zeros from CVE/bug ids in lowercased text, so a
+/// Strip leading zeros from CVE/bug ids in text, so a
 /// zero-padded citation (`CVE-2026-012345`, `boo#00123`) names the
 /// canonical id. Only digit runs directly after a `cve-YYYY-` or
 /// `boo#`/`bsc#`/`bnc#`/`gh#` prefix are rewritten; anything else passes
-/// through untouched, so the boundary rule is unchanged. The scan
-/// only copies or drops ASCII bytes, so the output is valid UTF-8
-/// whenever the input is.
-fn canonicalize_ref_tokens(text: &str) -> String {
+/// through untouched, so the boundary rule is unchanged. The prefix
+/// itself matches case-insensitively and is emitted in canonical
+/// lowercase, so a re-cased id compares equal as a word — the id
+/// sets already compare case-insensitively (`full_cve_ids`
+/// uppercases, `bug_refs` lowercases), and the words must too.
+/// The scan only copies or drops ASCII bytes, so the output is
+/// valid UTF-8 whenever the input is.
+pub(crate) fn canonicalize_ref_tokens(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match ref_digit_run(&bytes[i..]) {
             Some((prefix, run)) => {
-                out.extend_from_slice(&bytes[i..i + prefix]);
+                // Emit the prefix in canonical lowercase: a
+                // re-cased id (`BOO#00123`) names the same word as
+                // its usual spelling (`boo#123`).
+                out.extend(bytes[i..i + prefix].iter().map(|b| b.to_ascii_lowercase()));
                 let mut digits = &bytes[i + prefix..i + prefix + run];
                 while digits.len() > 1 && digits[0] == b'0' {
                     digits = &digits[1..];
@@ -415,6 +425,23 @@ mod tests {
         assert_eq!(canonical_ref_id("gh#007"), "gh#7");
         assert_eq!(canonical_ref_id("CVE-2026-0000"), "CVE-2026-0");
         assert_eq!(canonical_ref_id("not-an-id"), "not-an-id");
+    }
+
+    #[test]
+    fn canonicalize_ref_tokens_emits_the_prefix_in_canonical_lowercase() {
+        // OCR NO-GO on 099a5cc: the prefix is emitted lowercase
+        // so a re-cased id compares equal as a word, matching the
+        // id sets (full_cve_ids uppercases, bug_refs lowercases).
+        // Anything that is not a reference token passes through
+        // with its case untouched.
+        assert_eq!(
+            canonicalize_ref_tokens("Fix CVE-2026-012345 BOO#00123."),
+            "Fix cve-2026-12345 boo#123."
+        );
+        assert_eq!(
+            canonicalize_ref_tokens("nothing to rewrite here"),
+            "nothing to rewrite here"
+        );
     }
 
     #[test]
