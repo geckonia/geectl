@@ -532,7 +532,7 @@ fn url_source_json(report: &UrlSourceReport) -> Value {
     let mut object = json!({
         "source": source,
         "url": url,
-        "file": report.file,
+        "file": report.display_file(),
         "status": report.status.as_str(),
     });
     if let Some(reason) = &report.reason {
@@ -1631,6 +1631,80 @@ mod tests {
             err.to_string().contains("1 outcome(s) for 2 URL(s)"),
             "error names both counts: {err}"
         );
+    }
+
+    #[test]
+    fn url_source_json_derives_the_displayed_file_from_the_sanitized_url() {
+        // A pathless credentialed Source: URL derives its file name
+        // from the authority (`user:MARKER@example.org`): the JSON
+        // must carry the fallback derived from the sanitized URL
+        // (`example.org`), never the credential — while an explicit
+        // `#/` rename is a packager-chosen plain name and stays
+        // verbatim. The whole payload and text are asserted, not
+        // one field: the leak is the complete output reaching
+        // stdout (plusky CR on #1255).
+        let downloader = FakeDownloader::with(vec![]);
+        let entries = vec![
+            SourceEntry {
+                spec: "foo.spec".to_string(),
+                kind: "Source",
+                value: "https://user:MARKER@example.org".to_string(),
+                name: None,
+                version: None,
+            },
+            SourceEntry {
+                spec: "foo.spec".to_string(),
+                kind: "Source",
+                value: "https://example.org/foo-2.0.tar.gz#/renamed-2.0.tar.gz".to_string(),
+                name: None,
+                version: None,
+            },
+            SourceEntry {
+                spec: "foo.spec".to_string(),
+                kind: "Source",
+                value: "https://example.org/bar-2.0.tar.gz".to_string(),
+                name: None,
+                version: None,
+            },
+            // OCR sibling of the pathless case: the non-http(s)
+            // construction branch derives the same fallback from
+            // the sanitized URL. The encoded pathless cases live
+            // with the macro-expansion fix: the expander eats
+            // `%40` without it, so they cannot pass here.
+            SourceEntry {
+                spec: "foo.spec".to_string(),
+                kind: "Source",
+                value: "ftp://user:MARKER@example.org".to_string(),
+                name: None,
+                version: None,
+            },
+        ];
+        let committed: HashMap<String, String> = HashMap::new();
+        let names: HashSet<String> = HashSet::new();
+        let listing = ListingCommitted::new(&committed, &names);
+        let reports = check_url_sources(&downloader, &entries, &listing).unwrap();
+        assert_eq!(reports.len(), 4);
+        let (payload, text) = finish_url_sources(
+            "project: home:alice package: foo",
+            "home:alice/foo",
+            json!({"project": "home:alice", "package": "foo"}),
+            &["foo.spec".to_string()],
+            reports,
+        )
+        .unwrap();
+        let rendered = serde_json::to_string(&payload).unwrap();
+        assert!(
+            !rendered.contains("MARKER"),
+            "complete JSON leaks the credential: {rendered}"
+        );
+        assert!(
+            !text.contains("MARKER"),
+            "complete text leaks the credential: {text}"
+        );
+        assert_eq!(payload["sources"][0]["file"], "example.org");
+        assert_eq!(payload["sources"][1]["file"], "renamed-2.0.tar.gz");
+        assert_eq!(payload["sources"][2]["file"], "bar-2.0.tar.gz");
+        assert_eq!(payload["sources"][3]["file"], "example.org");
     }
 
     #[test]

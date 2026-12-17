@@ -124,13 +124,16 @@ pub fn startup_line_osc(argv: &[String]) -> String {
 
 /// True when the value looks like a URL carrying userinfo
 /// (`scheme://user...@host...`): the debug line must never print
-/// those bytes, whatever flag smuggled them in.
+/// those bytes, whatever flag smuggled them in. An encoded
+/// separator (`%40`) counts: the authority is decoded before the
+/// check, so an encoded userinfo cannot smuggle its password into
+/// the line.
 fn has_userinfo(value: &str) -> bool {
     let Some(after_scheme) = value.split_once("://").map(|(_, rest)| rest) else {
         return false;
     };
     let host_part = after_scheme.split('/').next().unwrap_or("");
-    host_part.contains('@')
+    crate::url::authority_has_userinfo(host_part)
 }
 
 /// One translated step: the geectl argv to parse and run (argv[0]
@@ -2779,6 +2782,12 @@ mod tests {
         let masked = line(&["osc", "--apiurl=https://user:pass@host", "st"]);
         assert!(masked.contains("--apiurl=<apiurl>"), "{masked}");
         assert!(!masked.contains("pass"));
+        // An encoded separator counts as userinfo too: a bare URL
+        // value carrying one must redact, not print with the
+        // password in it.
+        let masked = line(&["osc", "https://user:pass%40host", "st"]);
+        assert!(masked.contains("<url>"), "{masked}");
+        assert!(!masked.contains("pass"), "{masked}");
         // A trailing -A with no value still masks, never leaks.
         let masked = line(&["osc", "-A"]);
         assert!(masked.ends_with("-A <apiurl>"), "{masked}");

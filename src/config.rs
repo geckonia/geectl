@@ -37,7 +37,10 @@ use crate::auth::{
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::is_loopback_url;
-use crate::url::{sanitize_url_for_error, UrlBuilder};
+use crate::url::{
+    authority_has_userinfo, sanitize_authority_for_error, sanitize_url_for_error,
+    url_has_credential_pair, url_has_nested_credential_url, url_text_has_userinfo, UrlBuilder,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Environment variable overriding the OBS endpoint URL.
@@ -258,7 +261,7 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
     let authority_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
-    if after_scheme[..authority_end].contains('@') {
+    if authority_has_userinfo(&after_scheme[..authority_end]) {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!("{source}: endpoint URL must not contain userinfo ('@')"),
@@ -268,6 +271,19 @@ fn validate_endpoint_url(text: &str, source: &str) -> Result<String, GeectlError
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
             format!("{source}: endpoint URL must not contain '?' or '#'"),
+        ));
+    }
+    // The same nested-credential refusal as the instances table
+    // (OCR F1 on #1255): this endpoint is the merged render's
+    // first `api_url`, echoed verbatim like an `[instances]`
+    // entry, so a credentialed URL nested in a path segment — or
+    // behind an encoded `?` in the authority — echoes with it.
+    // A literal `?`/`#` is already refused above, so only
+    // encoded forms reach this check.
+    if url_has_nested_credential_url(text) {
+        return Err(GeectlError::new(
+            ErrorKind::ConfigError,
+            format!("{source}: endpoint URL must not contain a nested credentialed URL"),
         ));
     }
     Ok(text.to_string())
@@ -891,17 +907,57 @@ fn as_instances_table(
         // can never resolve, and the loaded string would echo in
         // full through the merged results render. The URL itself
         // is never echoed here: the part before the `@` is a
-        // credential. The authority ends at the first `/`, `?`,
-        // or `#`, as in `validate_endpoint_url`.
-        let after_scheme = text.split("://").nth(1).unwrap_or("");
-        let authority_end = after_scheme
-            .find(['/', '?', '#'])
-            .unwrap_or(after_scheme.len());
-        if after_scheme[..authority_end].contains('@') {
+        // credential. The check covers every authority-like
+        // position, not just `scheme://authority`: a
+        // scheme-relative `//` authority, and — when the authority
+        // is empty — the first path segment
+        // (`https:///user:pass@host`); see
+        // [`crate::url::url_text_has_userinfo`].
+        if url_text_has_userinfo(&text) {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
                     "{}: '[instances] {alias}' URL must not contain userinfo ('@')",
+                    path.display()
+                ),
+            ));
+        }
+        // The same refusal for a credential in the query or
+        // fragment (`?token=...`, `#token=...`): the loaded
+        // string would echo in full through the merged results
+        // render, the same leak class as the userinfo refusal
+        // above (OCR M1 on #1255). The name check is
+        // decode-aware (`%74oken` counts); a non-credential
+        // name (`?next=bar`) still loads. The URL itself is
+        // never echoed here: the value after the `=` is a
+        // credential. The write path already refuses any `?`
+        // or `#` via `validate_endpoint_url`, so the file-load
+        // path was the hole.
+        if url_has_credential_pair(&text) {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "{}: '[instances] {alias}' URL must not contain a credential in its query or fragment",
+                    path.display()
+                ),
+            ));
+        }
+        // The same refusal for a credentialed URL nested inside a
+        // value (`?next=https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER`,
+        // OCR F1 on #1255): the name check above only sees the
+        // outer name, so a non-credential name still loads — and
+        // the render prints the loaded string verbatim, so the
+        // nested credential echoes with it. The check covers the
+        // authority, every query/fragment pair value, and every
+        // `/`-separated segment after the authority (see
+        // [`crate::url::url_has_nested_credential_url`]); a nested
+        // URL with no credential (`?next=https://example.org/x`)
+        // still loads. The URL itself is never echoed here.
+        if url_has_nested_credential_url(&text) {
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "{}: '[instances] {alias}' URL must not contain a nested credentialed URL",
                     path.display()
                 ),
             ));
@@ -1478,13 +1534,8 @@ pub fn alias_from_url(url: &str) -> Result<String, GeectlError> {
     // there in the payload, the env-var names, and the config.
     // Userinfo ends at the LAST `@` (RFC 3986), as in the
     // sanitizers, so a password containing `@` strips fully.
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("");
+    let authority =
+        sanitize_authority_for_error(after_scheme.split(['/', '?', '#']).next().unwrap_or(""));
     let host = if let Some(rest) = authority.strip_prefix('[') {
         // Bracketed host (IPv6): up to the closing bracket.
         rest.split(']').next().unwrap_or("")
@@ -1872,6 +1923,120 @@ mod tests {
     }
 
     #[test]
+    fn instances_query_credential_url_is_a_config_error() {
+        // The same refusal as the userinfo one, for a credential
+        // in the query or fragment: the loaded string would echo
+        // in full through the merged results render (OCR M1 on
+        // #1255). The failure names the file and the alias,
+        // never the URL itself. The name check is decode-aware
+        // and case-insensitive; a non-credential name still loads.
+        for bad in [
+            "https://api.example.org?token=MARKER",
+            "https://api.example.org?TOKEN=MARKER",
+            "https://api.example.org?api_key=MARKER",
+            "https://api.example.org?secret=MARKER",
+            "https://api.example.org#token=MARKER",
+            "https://api.example.org?%74oken=MARKER",
+            "https://api.example.org?token=MARKER&next=bar",
+        ] {
+            let text = format!("[instances]\nalpha = \"{bad}\"\n");
+            let err = parse_config(&text, &config_path()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{bad}");
+            assert!(err.context.contains("/x/geectl/config.toml"), "{bad}");
+            assert!(err.context.contains("alpha"), "{bad}");
+            assert!(err.context.contains("credential"), "{bad}");
+            assert!(!err.context.contains("MARKER"), "{bad}");
+        }
+        // A non-credential query name still loads, with or
+        // without a value.
+        for ok in [
+            "https://api.example.org?next=bar",
+            "https://api.example.org?x=1",
+            "https://api.example.org#section",
+        ] {
+            let text = format!("[instances]\nalpha = \"{ok}\"\n");
+            let config = parse_config(&text, &config_path()).unwrap();
+            assert_eq!(
+                config.instances,
+                vec![("alpha".to_string(), ok.to_string())],
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn instances_nested_credential_url_is_a_config_error() {
+        // F1 (OCR on #1255, head 17b1be3): a credential nested in a
+        // percent-encoded value under a non-credential name loads
+        // and echoes verbatim through the merged results render
+        // (text, JSON payload, Gitea build comment). The refusal
+        // covers every position the load path accepts: query and
+        // fragment pair values, literal or encoded, one layer or
+        // many; `/`-separated segments after the authority; and the
+        // authority itself (an encoded `?` there hides a whole
+        // nested query). The failure names the file and the alias,
+        // never the URL itself.
+        for bad in [
+            // F1 probe inputs: encoded nested credentialed URL.
+            "https://api.example.org?next=https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER",
+            "https://api.example.org#next=https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER",
+            // Doubly encoded: one decode still leaves an encoded
+            // credentialed URL, so a single decode misses it.
+            "https://api.example.org?next=https%253A%252F%252Fevil%252F%253Ftoken%253DMARKER",
+            "https://api.example.org#next=https%253A%252F%252Fevil%252F%253Ftoken%253DMARKER",
+            // Literal nested credentialed URL: no `%` at all, but
+            // the value stays whole as one pair value and echoes
+            // verbatim the same way.
+            "https://api.example.org?next=https://evil/?token=MARKER",
+            "https://api.example.org#next=https://evil/?token=MARKER",
+            // Nested userinfo, encoded and literal, and
+            // scheme-relative.
+            "https://api.example.org?next=https%3A%2F%2Fuser%3AMARKER%40evil%2Fx",
+            "https://api.example.org?next=https://user:MARKER@evil/x",
+            "https://api.example.org?next=%2F%2Fuser%3AMARKER%40evil%2Fx",
+            // A credentialed URL in a path segment, encoded and
+            // doubly encoded, and as a bare fragment.
+            "https://api.example.org/r/https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER",
+            "https://api.example.org/r/https%253A%252F%252Fevil%252F%253Ftoken%253DMARKER",
+            "https://api.example.org#https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER",
+            // A literal userinfo in a later path segment: path data
+            // to the URL reader, but the render echoes it verbatim.
+            "https://api.example.org/https://user:MARKER@evil/x",
+            // Encoded credential name inside the nested URL.
+            "https://api.example.org?next=https%3A%2F%2Fevil%2F%3F%74oken%3DMARKER",
+            // An encoded `?` in the authority hides a whole nested
+            // query where no pair or segment scan looks.
+            "https://api.example.org%3Fnext%3Dhttps%253A%252F%252Fevil%252F%253Ftoken%253DMARKER",
+        ] {
+            let text = format!("[instances]\nalpha = \"{bad}\"\n");
+            let err = parse_config(&text, &config_path()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{bad}");
+            assert!(err.context.contains("/x/geectl/config.toml"), "{bad}");
+            assert!(err.context.contains("alpha"), "{bad}");
+            assert!(err.context.contains("credential"), "{bad}");
+            assert!(!err.context.contains("MARKER"), "{bad}");
+        }
+        // A nested URL with no credential still loads, literal or
+        // encoded, as a pair value or a path segment.
+        for ok in [
+            "https://api.example.org?next=bar",
+            "https://api.example.org?next=https://example.org/plain",
+            "https://api.example.org?next=https%3A%2F%2Fexample.org%2Fplain",
+            "https://api.example.org/r/https%3A%2F%2Fexample.org%2Fplain",
+            "https://api.example.org?x=1",
+            "https://api.example.org#section",
+        ] {
+            let text = format!("[instances]\nalpha = \"{ok}\"\n");
+            let config = parse_config(&text, &config_path()).unwrap();
+            assert_eq!(
+                config.instances,
+                vec![("alpha".to_string(), ok.to_string())],
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
     fn instances_userinfo_url_is_a_config_error() {
         // One shape is refused at load, not tolerated like the
         // other malformed shapes: a userinfo-bearing URL can
@@ -1883,6 +2048,20 @@ mod tests {
             "https://user:secret@api.example.org",
             "https://user@api.example.org",
             "http://user:secret@127.0.0.1:3001",
+            "https://user:secret%40api.example.org",
+            "https://user%3Asecret%2540api.example.org",
+            // A credential outside the `scheme://` authority: a
+            // scheme-relative authority, or an empty authority
+            // with the credential in the first path segment
+            // (plusky CR on #1255). Encoded separators count
+            // the same way, and so does a run of extra slashes.
+            "//user:MARKER@example.org",
+            "https:///user:MARKER@example.org",
+            "//user:MARKER%40example.org",
+            "https:///user:MARKER%40example.org",
+            "https:///user%3AMARKER%2540example.org",
+            "https:////user:MARKER@example.org",
+            "///user:MARKER@example.org",
         ] {
             let text = format!("[instances]\nalpha = \"{bad}\"\n");
             let err = parse_config(&text, &config_path()).unwrap_err();
@@ -1891,6 +2070,7 @@ mod tests {
             assert!(err.context.contains("alpha"), "{bad}");
             assert!(err.context.contains("userinfo"), "{bad}");
             assert!(!err.context.contains("secret"), "{bad}");
+            assert!(!err.context.contains("MARKER"), "{bad}");
         }
         // An `@` outside the authority is data, not userinfo:
         // a path carrying one still loads.
@@ -2246,6 +2426,8 @@ mod tests {
         for bad in [
             "https://user:secret@api.opensuse.org",
             "https://user@api.opensuse.org",
+            "https://user:secret%40api.opensuse.org",
+            "https://user%3Asecret%2540api.opensuse.org",
             "https://api.opensuse.org?x=1",
             "https://api.opensuse.org#frag",
             "https://api.opensuse.org/path?x=1",
@@ -2301,6 +2483,34 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::ConfigError, "url {bad:?}");
             assert!(err.context.contains("whitespace"), "{}", err.context);
         }
+    }
+
+    #[test]
+    fn endpoint_url_refuses_nested_credential_url() {
+        // The default instance's URL is the merged render's first
+        // `api_url`, echoed verbatim like an `[instances]` entry, so
+        // the single-endpoint path refuses the same nested shapes
+        // the instances table does (F1 on #1255): an encoded
+        // credentialed URL in a path segment, or an encoded `?`
+        // in the authority hiding a nested query. A nested URL
+        // with no credential still loads.
+        for bad in [
+            "https://api.example.org/r/https%3A%2F%2Fevil%2F%3Ftoken%3DMARKER",
+            "https://api.example.org%3Fnext%3Dhttps%253A%252F%252Fevil%252F%253Ftoken%253DMARKER",
+        ] {
+            let err = validate_endpoint_url(bad, "obs_url").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "url {bad}");
+            assert!(err.context.contains("credential"), "{}", err.context);
+            assert!(!err.context.contains("MARKER"), "{}", err.context);
+        }
+        assert_eq!(
+            validate_endpoint_url(
+                "https://api.example.org/r/https%3A%2F%2Fexample.org%2Fplain",
+                "obs_url"
+            )
+            .unwrap(),
+            "https://api.example.org/r/https%3A%2F%2Fexample.org%2Fplain"
+        );
     }
 
     #[test]
@@ -2930,6 +3140,16 @@ mod tests {
         );
         assert_eq!(
             alias_from_url("https://user:p@ss@api.example.org").unwrap(),
+            "api_example_org"
+        );
+        // An encoded separator counts as userinfo too: the alias
+        // derives from the host alone, never from the password.
+        assert_eq!(
+            alias_from_url("https://user:MARKER%40api.example.org").unwrap(),
+            "api_example_org"
+        );
+        assert_eq!(
+            alias_from_url("https://user%3AMARKER%2540api.example.org").unwrap(),
             "api_example_org"
         );
         assert!(alias_from_url("https://").is_err());

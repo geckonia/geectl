@@ -739,7 +739,7 @@ pub(crate) fn split_api_url(url: &str) -> Result<(String, String, Option<u16>), 
     if rest[authority.len()..].contains(['?', '#']) {
         return Err(invalid("must not contain a query or fragment"));
     }
-    if authority.contains('@') {
+    if crate::url::authority_has_userinfo(authority) {
         // The URL is not echoed here: the authority before the `@`
         // is a credential, and the error must never carry one.
         return Err(GeectlError::new(
@@ -2464,6 +2464,8 @@ mod tests {
             "ftp://user:secret@api.opensuse.org",
             "https://",
             "https://user:secret@api.opensuse.org",
+            "https://user:secret%40api.opensuse.org",
+            "https://user%3Asecret%2540api.opensuse.org",
             "https://api.opensuse.org:0",
             "https://api.opensuse.org:notaport",
             "https://[::1",
