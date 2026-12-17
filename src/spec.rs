@@ -635,6 +635,14 @@ pub(crate) fn source_value_matches(value: &str, file: &str) -> bool {
 /// version drift. A macro name runs to the first character that
 /// cannot be part of one, so `%name_suffix` is one unknown macro,
 /// never `%name` plus a suffix.
+/// A `%` followed by two hex digits starting with a digit is a
+/// percent-escape (`%40`, `%3A`, `%2F`), not a macro, and stays
+/// literal: the escape's first digit can never start a macro name
+/// the expander knows, while a letter-first pair (`%ab`) stays a
+/// bare macro, as before. Without this the expander eats the escape
+/// and hands the check layer a value whose `@` is gone, so the
+/// credential sanitizer cannot see the userinfo and the credential
+/// echoes in the report.
 fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -> String {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
@@ -668,6 +676,17 @@ fn expand_known_macros(value: &str, name: Option<&str>, version: Option<&str>) -
                 }
             }
         } else {
+            // A percent-escape is URL data, not a macro (see the
+            // doc comment above): emit it literally and move past
+            // it, so `%40example` stays `%40example` instead of
+            // becoming `*example`.
+            let bytes = after.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_hexdigit() {
+                out.push('%');
+                out.push_str(&after[..2]);
+                rest = &after[2..];
+                continue;
+            }
             let len: usize = after
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -1315,6 +1334,54 @@ mod tests {
                 Some("2.0")
             ),
             "https://example.com/foo-%{upstream}.tar.gz"
+        );
+    }
+
+    #[test]
+    fn expand_source_value_keeps_percent_escapes_literal() {
+        // A percent-escape is URL data, not a macro: `%40` is the
+        // `@` of a credentialed authority, and eating it hands the
+        // check layer a value whose `@` is gone, so the credential
+        // sanitizer cannot see the userinfo (plusky CR on #1255,
+        // OCR probe). Digit-first pairs cover the escapes that
+        // matter in a URL; a letter-first pair stays a bare macro.
+        assert_eq!(
+            expand_source_value("https://user:MARKER%40example.org", None, None),
+            "https://user:MARKER%40example.org"
+        );
+        assert_eq!(
+            expand_source_value("https://example.org/foo%20bar-%3A.tar.gz", None, None),
+            "https://example.org/foo%20bar-%3A.tar.gz"
+        );
+        assert_eq!(
+            expand_source_value("https://example.org/foo%2Fbar.tar.gz", None, None),
+            "https://example.org/foo%2Fbar.tar.gz"
+        );
+        // ...and a percent-encoded value is resolvable, not an
+        // unresolved macro: it can be downloaded as-is.
+        assert!(!has_unresolved_macro(
+            "https://user:MARKER%40example.org",
+            None,
+            None
+        ));
+        // A letter-first pair is still a bare macro, and a
+        // digit-first non-hex pair is still one too.
+        assert_eq!(
+            expand_source_value("https://example.org/%ab.tar.gz", None, None),
+            "https://example.org/*.tar.gz"
+        );
+        assert_eq!(
+            expand_source_value("https://example.org/%4g.tar.gz", None, None),
+            "https://example.org/*.tar.gz"
+        );
+        // Known macros still expand around an escape.
+        assert_eq!(
+            expand_source_value(
+                "https://example.org/%{name}-%version%40x.tar.gz",
+                Some("foo"),
+                Some("2.0")
+            ),
+            "https://example.org/foo-2.0%40x.tar.gz"
         );
     }
 
