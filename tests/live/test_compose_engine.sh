@@ -554,14 +554,14 @@ expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compo
 expect_eq "$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml")" "" "A10b podman empty"
 printf 'def456\n' > "$STUB_PODMAN_PS_ALL"
 expect_eq "$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml")" "def456" "A10c podman -a lists"
-# A missing engine prints nothing and reads as empty: the binary
-# cannot have provisioned a stack, so there is nothing to list
-# (teardown skips the other-engine check when the binary is
-# missing, and refuses on an empty project listing for its own
-# engine; a present engine that fails to list transiently still
-# fails the listing, see A18).
-if ! out="$(compose_project_containers "no-such-engine compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
-    fail "A10d a missing engine must read as empty"
+# A missing engine fails the listing: no listing ever succeeded,
+# so there is nothing trustworthy to report. Teardown tells a
+# missing binary apart before calling, with the `command -v` and
+# `--help` probes, and refuses on a failed listing for its own
+# engine; a present engine that fails to list still fails, see
+# A18 and A10h.
+if out="$(compose_project_containers "no-such-engine compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A10d a missing engine must fail the listing"
 fi
 expect_eq "$out" "" "A10d missing engine prints nothing"
 # A service argument is no longer accepted: the listing cannot
@@ -589,21 +589,35 @@ expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose
 make_standalone_podman_compose
 printf 'c0ffee\n' > "$STUB_PODMANCOMPOSE_PS"
 expect_eq "$(compose_project_containers "podman-compose" "$LIVE_DIR/docker-compose.yml")" "c0ffee" "A10g podman-compose lists all"
-# Both listings failing with the engine answering neither means no
-# provider is there to hold a stack, so the helper prints nothing
-# and reads as empty: a caller tells that apart from a transient
-# failure (which fails, see A18) by the exit status. The all-listing
-# stderr is cleared here so this is a plain neither-answers failure,
-# not a rejection fallback. (Both-fail-returns-1 reddened CI on
-# 6cf45fe and 17e9f30: the runner ships Podman but no compose
-# provider, so the other-engine listing cannot succeed there.)
+# Both listings failing with the engine answering neither is a
+# failed listing, not an empty project: a present provider that
+# fails to list must refuse, exactly like a transient failure
+# (see A18). The all-listing stderr is cleared here so this is a
+# plain neither-answers failure, not a rejection fallback. (An
+# earlier both-fail-returns-1 reddened CI on 6cf45fe and 17e9f30
+# because then the helper was the only thing telling a missing
+# provider apart; teardown now probes the provider with `--help`
+# before calling, so a missing provider never reaches the helper
+# -- see scenario_other_engine_no_provider in test_teardown.sh.
+# CI pins `docker compose`, so its other engine is podman compose
+# and the `--help` probe fails there.)
 export STUB_DOCKER_PS_EXIT=1 STUB_DOCKER_PS_ALL_EXIT=1
 unset STUB_DOCKER_PS_ALL_ERR
 : > "$STUB_DOCKER_PS"; : > "$STUB_DOCKER_PS_ALL"
-if ! out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
-    fail "A10h both listings failing must read as empty"
+if out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A10h both listings failing must fail the listing"
 fi
 expect_eq "$out" "" "A10h both listings failing prints nothing"
+# A podman-family provider that rejects `-a` and then fails the
+# plain fallback has no successful listing either: it fails, like
+# the both-failures case above -- the fallback succeeding is what
+# makes the `-a` rejection survivable (see A10f/A24/A25).
+export STUB_PODMAN_PS_ALL_EXIT=1 STUB_PODMAN_PS_EXIT=1
+export STUB_PODMAN_PS_ALL_ERR="unknown shorthand flag: 'a' in -a"
+if out="$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A10i -a rejection with a failing fallback must fail the listing"
+fi
+expect_eq "$out" "" "A10i no output on failure"
 
 scenario "A18 transient all-listing failure fails instead of trusting the running-only listing"
 reset_scenario_env

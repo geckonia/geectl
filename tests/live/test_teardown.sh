@@ -701,20 +701,21 @@ scenario_other_engine_listing_fails() {
 }
 
 scenario_other_engine_answers_neither() {
-    # When the other engine answers neither listing, the helper
-    # reads it as empty — no compose provider there to hold a stack
-    # (the CI runner ships Podman but no compose provider) — so
-    # teardown proceeds instead of refusing on an unverifiable
-    # engine. Only a transient failure refuses, see
-    # scenario_other_engine_listing_fails.
+    # When the other engine answers neither listing after its
+    # `--help` passed, the provider IS there but the listing
+    # failed: that is not an empty project, so teardown refuses
+    # rather than proceed on an unverified engine. (A missing
+    # provider is told apart by the `--help` probe itself, see
+    # scenario_other_engine_no_provider.)
     setup_scenario other-engine-answers-neither
     set_containers db cache backend frontend
     printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
     printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
     : > "$SCENARIO_DIR/containers.docker-ps-fail"
     run_teardown
-    expect_rc 0 || return
-    expect_log_contains "down -v" || return
+    expect_rc 1 || return
+    expect_out_contains "cannot list containers on docker compose" || return
+    expect_log_absent "down -v" || return
     pass
 }
 
