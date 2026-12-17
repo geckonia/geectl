@@ -496,8 +496,8 @@ impl ErrorKind {
             ErrorKind::ResultLimitExceeded => 23,
             ErrorKind::SearchTooBroad => 39,
             // Exit 48 and 49 are the forward-check outcome codes
-            // (see the reserve test below) and 17, 29 and 55
-            // belonged to removed kinds and are never reused.
+            // (see the reserve test below) and 17 and 29 belonged
+            // to removed kinds and are never reused.
             ErrorKind::ContentTooLarge => 54,
             ErrorKind::NetworkError => 7,
             ErrorKind::TlsError => 8,
