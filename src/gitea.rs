@@ -1639,7 +1639,8 @@ impl ScmHead for GiteaClient<'_> {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
-                    "the scmsync URL {scmsync:?} is on another Gitea host; this client is configured for {}",
+                    "the scmsync URL {:?} is on another Gitea host; this client is configured for {}",
+                    crate::url::sanitize_url_for_error(scmsync),
                     self.base
                 ),
             ));
@@ -6078,7 +6079,8 @@ impl<'a> GiteaClient<'a> {
             return Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
-                    "the scmsync URL {scmsync:?} is on another Gitea host; this client is configured for {}",
+                    "the scmsync URL {:?} is on another Gitea host; this client is configured for {}",
+                    crate::url::sanitize_url_for_error(&scmsync),
                     self.base
                 ),
             ));
@@ -14277,6 +14279,32 @@ mod tests {
     }
 
     #[test]
+    fn expected_head_for_scmsync_other_host_refuses_without_echoing_a_credentialed_url() {
+        // OCR on #1255: the foreign-host refusal echoes the stored
+        // scmsync verbatim, so a pre-existing credentialed value
+        // echoes even though new writes refuse it.
+        let http = FakeHttp::new();
+        let err = client(&http)
+            .expected_head_for_scmsync("https://user:MARKER@code.opensuse.org/pool/systemd#factory")
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        let text = err.to_string();
+        assert!(
+            text.contains("another Gitea host"),
+            "unexpected error: {text}"
+        );
+        assert!(
+            !text.contains("MARKER"),
+            "the refusal must not echo the credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://code.opensuse.org/pool/systemd#factory"),
+            "the refusal must still name the sanitized repo; error: {text}"
+        );
+        assert!(http.get_calls().is_empty());
+    }
+
+    #[test]
     fn scm_head_resolver_malformed_config_fails() {
         // A malformed `gitea_url` fails the resolver: the config
         // read runs on every call, so the failure surfaces here —
@@ -20653,6 +20681,46 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ConfigError);
         assert!(format!("{err}").contains("https://src.opensuse.org"));
+    }
+
+    #[test]
+    fn branch_refuses_a_repo_on_another_host_without_echoing_a_credentialed_scmsync() {
+        // OCR on #1255: the fork-path foreign-host refusal echoes
+        // the stored scmsync verbatim — the same stored-URL echo
+        // as the convert refusals, from the meta read.
+        let gitea_http = FakeHttp::new();
+        let obs_http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/openSUSE:Factory/systemd/_meta",
+            &package_meta(
+                "openSUSE:Factory",
+                "systemd",
+                Some("https://user:MARKER@codeberg.org/other/foo#main"),
+                None,
+            ),
+        );
+        let err = client(&gitea_http)
+            .branch(
+                &obs_client(&obs_http),
+                "openSUSE:Factory",
+                "systemd",
+                &ForkOptions::default(),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        let text = err.to_string();
+        assert!(
+            text.contains("another Gitea host"),
+            "unexpected error: {text}"
+        );
+        assert!(
+            !text.contains("MARKER"),
+            "the refusal must not echo the credential; error: {text}"
+        );
+        assert!(
+            text.contains("https://codeberg.org/other/foo#main"),
+            "the refusal must still name the sanitized repo; error: {text}"
+        );
     }
 
     #[test]

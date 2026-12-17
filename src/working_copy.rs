@@ -5002,7 +5002,8 @@ pub fn adopt(
     )) {
         match &scmsync {
             Some(url) => dry_run.note(&format!(
-                "would clone {url} and adopt {} as {}/{} (git-backed)",
+                "would clone {} and adopt {} as {}/{} (git-backed)",
+                strip_url_userinfo(url),
                 dir.display(),
                 store.project,
                 store.package
@@ -37336,6 +37337,41 @@ mod tests {
         // The checkout opens again: the record round-trips.
         let reopened = open(&wc.root).unwrap();
         assert_eq!(reopened, *wc);
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_dry_run_note_sanitizes_a_credentialed_stored_scmsync() {
+        // OCR on #1255: the adopt dry-run note echoes the discovered
+        // stored scmsync verbatim, so a pre-existing credentialed
+        // obsinfo URL echoes in the plan.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_meta",
+                "<package name=\"foo\" project=\"home:alice\"></package>",
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://user:MARKER@example.org/pool/foo\nrevision: main\n",
+            );
+        let dir = TempDirGuard::new("adopt-dry-run-credentialed");
+        osc_checkout(
+            &dir.path,
+            &[("foo.spec", "Name: foo\n"), ("foo.tar.gz", "")],
+        );
+        let client = adopt_client(&http);
+        let dry_run = DryRun::new(true);
+        let report = adopt(&client, &[], &dir.path, None, &dry_run).unwrap();
+        assert!(report.is_none(), "a dry-run adopts nothing");
+        let plan = dry_run.plan().join("\n");
+        assert!(
+            !plan.contains("MARKER"),
+            "the dry-run note must not echo the credential; plan: {plan}"
+        );
+        assert!(
+            plan.contains("https://example.org/pool/foo#main"),
+            "the note must still name the sanitized repo; plan: {plan}"
+        );
         let _ = dir;
     }
 
