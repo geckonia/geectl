@@ -223,14 +223,21 @@ pub fn sanitize_url_for_error(url: &str) -> String {
             let authority_end = after_slashes
                 .find(['/', '?', '#', '\\'])
                 .unwrap_or(after_slashes.len());
+            // As in the `://` branch: the tail normalizes even
+            // when nothing strips, so a credential after the
+            // backslash (`//example.org\user:pass@evil/path`)
+            // reaches the nested scan as a path segment and
+            // redacts there, instead of passing through raw
+            // with the credential in place.
+            let tail = normalize_backslash_path(&after_slashes[authority_end..]);
             let stripped = match strip_userinfo_from_authority(&after_slashes[..authority_end]) {
-                Some(host) => format!(
+                Some(host) => format!("//{}{}{}", &rest[..slash_run], host, tail),
+                None => format!(
                     "//{}{}{}",
                     &rest[..slash_run],
-                    host,
-                    &after_slashes[authority_end..]
+                    &after_slashes[..authority_end],
+                    tail
                 ),
-                None => url.to_string(),
             };
             return redact_credential_query_values(&sanitize_nested_path_urls(&stripped));
         }
@@ -335,12 +342,6 @@ fn is_special_scheme(scheme: &str) -> bool {
         .any(|special| cleaned.eq_ignore_ascii_case(special))
 }
 
-/// The separator run after a scheme's `:` in a single-slash (or
-/// no-slash, or backslash) spelling: `(slashes, consumed)` — how
-/// many real slashes (`/`, and `\\` for a special scheme) the run
-/// holds, and how many bytes it spans. WHATWG-ignored tab/CR/LF
-/// inside the run do not hide the separator, and a run of ignored
-/// characters alone is no separator at all.
 /// Whether `url` spells a one-letter scheme (`C:/...`): a
 /// Windows drive path, not a URL. The nested scans use it to tell
 /// a local path's segments from a URL's: a `user:pass@host`
@@ -368,6 +369,12 @@ fn normalize_backslash_path(tail: &str) -> String {
     out
 }
 
+/// The separator run after a scheme's `:` in a single-slash (or
+/// no-slash, or backslash) spelling: `(slashes, consumed)` — how
+/// many real slashes (`/`, and `\\` for a special scheme) the run
+/// holds, and how many bytes it spans. WHATWG-ignored tab/CR/LF
+/// inside the run do not hide the separator, and a run of ignored
+/// characters alone is no separator at all.
 fn scheme_slash_run(rest: &str, special: bool) -> (usize, usize) {
     let mut slashes = 0;
     let mut consumed = 0;
@@ -608,7 +615,29 @@ fn strip_single_slash_scheme_user(url: &str) -> String {
             out.push_str(&after_slashes[authority_end..]);
             out
         }
-        None => url.to_string(),
+        None => {
+            // As in the `://` branch: for a special scheme the
+            // tail normalizes even when nothing strips, so a
+            // credential after the backslash
+            // (`https:/example.org\user:pass@evil/path`) reaches
+            // the nested scan as a path segment with the host
+            // intact, instead of redacting the host along with
+            // it. For any other scheme a backslash is path data
+            // and stays. The strip arm above keeps the raw tail:
+            // a backslash separator run (`https:\\host\path`)
+            // stays spelled that way, and normalizing only the
+            // path would mix the spellings.
+            let tail = if special {
+                normalize_backslash_path(&after_slashes[authority_end..])
+            } else {
+                after_slashes[authority_end..].to_string()
+            };
+            let mut out = String::with_capacity(url.len());
+            out.push_str(&url[..colon + 1 + consumed]);
+            out.push_str(segment);
+            out.push_str(&tail);
+            out
+        }
     }
 }
 
@@ -971,12 +1000,17 @@ fn sanitize_nested_path_urls(url: &str) -> String {
 /// and its segments are not nested URLs.
 /// The index where the path starts in a head (scheme + authority +
 /// path): the first `/` after the outer authority — after the scheme
-/// (or after `//`, or the first `/` of a schemeless URL). Shared by
-/// the error and display nested scans, so both agree on where the
-/// authority ends.
+/// (or after `//`, where a `\` ends the authority the same way, or
+/// the first `/` of a schemeless URL). Shared by the error and
+/// display nested scans, so both agree on where the authority ends.
 fn nested_path_start(url: &str) -> usize {
     if let Some(rest) = url.strip_prefix("//") {
-        rest.find('/').map(|i| i + 2).unwrap_or(url.len())
+        // A backslash ends the authority after `//` the same way a
+        // slash does (the scheme-relative branch reads the run as a
+        // special scheme's), so a credential after it
+        // (`//example.org\user:pass@evil/path`) is path to scan,
+        // not head to skip.
+        rest.find(['/', '\\']).map(|i| i + 2).unwrap_or(url.len())
     } else if let Some(pos) = url
         .find("://")
         // A `://` only delimits the outer scheme when it appears
@@ -1118,7 +1152,25 @@ fn strip_single_slash_scheme_password(url: &str) -> String {
             out.push_str(&after_slash[authority_end..]);
             out
         }
-        None => url.to_string(),
+        None => {
+            // As in the `://` branch: for a special scheme the
+            // tail normalizes even when no password strips, so a
+            // credential after the backslash reaches the nested
+            // scan as a path segment with the host intact. For
+            // any other scheme a backslash is path data and
+            // stays. The strip arm above keeps the raw tail,
+            // as in the error path.
+            let tail = if special {
+                normalize_backslash_path(&after_slash[authority_end..])
+            } else {
+                after_slash[authority_end..].to_string()
+            };
+            let mut out = String::with_capacity(url.len());
+            out.push_str(&url[..colon + 1 + consumed]);
+            out.push_str(&after_slash[..authority_end]);
+            out.push_str(&tail);
+            out
+        }
     }
 }
 
@@ -1239,14 +1291,20 @@ fn strip_scheme_relative_password(url: &str) -> String {
     let authority_end = after_slashes
         .find(['/', '?', '#', '\\'])
         .unwrap_or(after_slashes.len());
+    // As in the `://` branch: the tail normalizes even when no
+    // password strips, so a credential after the backslash
+    // (`//example.org\user:pass@evil/path`) reaches the nested
+    // scan as a path segment and strips there, instead of passing
+    // through raw with the password in place.
+    let tail = normalize_backslash_path(&after_slashes[authority_end..]);
     match strip_password_from_authority(&after_slashes[..authority_end]) {
-        Some(authority) => format!(
+        Some(authority) => format!("//{}{}{}", &rest[..slash_run], authority, tail),
+        None => format!(
             "//{}{}{}",
             &rest[..slash_run],
-            authority,
-            &after_slashes[authority_end..]
+            &after_slashes[..authority_end],
+            tail
         ),
-        None => url.to_string(),
     }
 }
 
@@ -1760,8 +1818,11 @@ pub(crate) fn build_url(base: &str, segments: &[&str], query: &[(&str, &str)]) -
 /// `[]` carries no host at all. A bracketed host is only a bracketed
 /// host if the closing bracket is followed by the end of the authority
 /// or a `:port`: without that, `[::1]evil.com` is not a host at all.
-/// A `:port`, when present, must be a decimal port number (see
-/// `port_is_valid`). An `@` inside it is userinfo, and so is a
+/// A `:port`, when present, must be a decimal port number the
+/// `url` crate accepts (an empty port means the default port):
+/// the parse below rejects a non-decimal or out-of-range port,
+/// so no separate check is needed. An `@` inside it is userinfo,
+/// and so is a
 /// percent-encoded one: the authority is decoded before the check,
 /// so `user:pass%40host` is refused the same way `user:pass@host`
 /// is.
@@ -2513,6 +2574,32 @@ mod tests {
             sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"),
             "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"
         );
+        // A backslash ends the authority for a scheme-relative URL
+        // the same way a slash does: the credential after it redacts
+        // in error form, and `evil` never becomes the host — with
+        // and without a later path. A credential-free backslash path
+        // normalizes to a slash, as after a scheme.
+        assert_eq!(
+            sanitize_url_for_error("//example.org\\user:MARKER@evil/path"),
+            "//example.org/[redacted]/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("//example.org\\user:MARKER@evil"),
+            "//example.org/[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("//example.org\\path"),
+            "//example.org/path"
+        );
+        assert!(url_has_credentials("//example.org\\user:MARKER@evil/path"));
+        assert!(url_has_credentials("//example.org\\user:MARKER@evil"));
+        // Audit sibling: the schemeless spelling takes the scp-like
+        // strip instead, which reads the head up to the `/` and
+        // strips at the last `@` — the credential goes with it.
+        assert_eq!(
+            sanitize_url_for_error("example.org\\user:MARKER@evil/path"),
+            "evil/path"
+        );
     }
 
     #[test]
@@ -2550,6 +2637,18 @@ mod tests {
         assert_eq!(
             sanitize_url_for_error("https:/example.com/path@x"),
             "https:/example.com/path@x"
+        );
+        // Sibling of the scheme-relative backslash shape: a
+        // backslash after the single-slash authority is a path
+        // boundary too, so the credential after it redacts in
+        // error form and keeps only the username for display.
+        assert_eq!(
+            sanitize_url_for_error("https:/example.org\\user:MARKER@evil/path"),
+            "https:/example.org/[redacted]/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:/example.org\\user:MARKER@evil/path"),
+            "https:/example.org/user@evil/path"
         );
         // A single-letter scheme is a Windows drive path, not a
         // URL authority: the `user@host` directory keeps its name,
@@ -3702,6 +3801,20 @@ mod tests {
             redact_credentials_in_text("//example.com/p?next=https://user:pass@evil.example/x"),
             "//example.com/p?next=https://evil.example/x"
         );
+        // A backslash after the authority hides nothing: the
+        // credential after it redacts, with and without a later path.
+        assert_eq!(
+            redact_credentials_in_text(
+                "fatal: unable to access '//example.org\\user:MARKER@evil/path': The requested URL returned error: 403"
+            ),
+            "fatal: unable to access '//example.org/[redacted]/path': The requested URL returned error: 403"
+        );
+        assert_eq!(
+            redact_credentials_in_text(
+                "fatal: unable to access '//example.org\\user:MARKER@evil': The requested URL returned error: 403"
+            ),
+            "fatal: unable to access '//example.org/[redacted]': The requested URL returned error: 403"
+        );
     }
 
     #[test]
@@ -4450,6 +4563,12 @@ mod tests {
             sanitize_url_for_display("user:MARKER@host/repo"),
             "user@host/repo"
         );
+        // Audit sibling: the schemeless backslash spelling strips
+        // the password the same way, through the scp-like strip.
+        assert_eq!(
+            sanitize_url_for_display("example.org\\user:MARKER@evil/path"),
+            "example.org\\user@evil/path"
+        );
         assert_eq!(
             sanitize_url_for_display("user:MARKER@host:path"),
             "user@host:path"
@@ -4457,6 +4576,22 @@ mod tests {
         assert_eq!(
             sanitize_url_for_display("//user@host/repo"),
             "//user@host/repo"
+        );
+        // A backslash ends the authority for a scheme-relative URL
+        // the same way a slash does: only the password strips, the
+        // username stays — with and without a later path. A
+        // credential-free backslash path normalizes to a slash.
+        assert_eq!(
+            sanitize_url_for_display("//example.org\\user:MARKER@evil/path"),
+            "//example.org/user@evil/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("//example.org\\user:MARKER@evil"),
+            "//example.org/user@evil"
+        );
+        assert_eq!(
+            sanitize_url_for_display("//example.org\\path"),
+            "//example.org/path"
         );
         assert_eq!(
             sanitize_url_for_display("git@github.com:owner/repo.git"),
