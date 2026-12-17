@@ -10212,26 +10212,19 @@ fn check_gitea_auth_for_origin<'a, 'b>(
             None => false,
         };
         // A raw path that sits under the scope but normalizes
-        // outside it is not covered, even though the byte-level
-        // coverage check above reads it as under the scope:
-        // `resolve_dot_segments` splits on `/` only, so a
-        // backslash-delimited `..` never resolves there — while
-        // git treats a literal backslash as an ordinary character
-        // and matches nothing under the scope for such a URL
-        // (plusky CR7). The escape check fires only where the
-        // coverage check would clear the origin: a
-        // slash-delimited escape is already refused as missing
-        // credentials by the coverage check, and the escape
-        // refusal must not change that kind — it exists for the
-        // backslash class, which coverage reads as covered.
-        // Loopback origins are exempt, like the coverage check.
-        if covers
-            && origin_key
-                .as_ref()
-                .is_some_and(|key| !is_loopback_host(key))
-            && origin
-                .is_some_and(|origin| url_path_escapes_scope_by_normalization(origin, auth.url))
-        {
+        // outside it is a scope escape, not a missing
+        // credential: `resolve_dot_segments` splits on `/`
+        // only, so a backslash-delimited `..` never resolves
+        // there — while git treats a literal backslash as an
+        // ordinary character and matches nothing under the
+        // scope for such a URL (plusky CR7) — and a
+        // slash-delimited `..` (or its `%2e%2e` spelling)
+        // that leaves the scope is the same class. The check
+        // runs before coverage, like main's helper: coverage
+        // failing is MissingCredentials only once the origin
+        // does not smuggle, and the escape is not evidence
+        // the token is missing.
+        if origin.is_some_and(|origin| url_path_escapes_scope_by_normalization(origin, auth.url)) {
             return Err(refuse_normalized_scope_escape(operation));
         }
         if !covers {
@@ -11324,8 +11317,14 @@ pub(crate) fn update_needs_obs_client(wc: &WorkingCopy) -> bool {
 /// returns the same error live and dry — and in `update_git` and
 /// `record_update_plan` before the pending cleanup and the plan
 /// notes, so each path refuses the same way on its own. The order
-/// is the live order. A rebase in progress refuses first; then
-/// unmerged files — a parked target with unmerged files is not
+/// is the live order. When a credential is configured, its
+/// gate runs first — before the revision parses — so a key-only
+/// credential against an http(s) origin fails as
+/// MissingCredentials, not InvalidInput, when the revision is
+/// malformed too. The revision shape is validated next, so a
+/// checkout mid-rebase reports the bad revision, not the rebase.
+/// A rebase in progress refuses next; then unmerged files — a
+/// parked target with unmerged files is not
 /// stale, so the refusal runs before any clearing, and the parked
 /// target survives. A pinned checkout reads its pinned revision
 /// from the server, so the matched client is proven next: a
@@ -11333,7 +11332,8 @@ pub(crate) fn update_needs_obs_client(wc: &WorkingCopy) -> bool {
 /// before the transport credential, so a pinned checkout with a
 /// mismatched OBS client and no Git credentials refuses
 /// ConfigError in both modes instead of ConfigError live and
-/// MissingCredentials dry. The transport credential is last: the
+/// MissingCredentials dry. The transport credential is last when
+/// none is configured: the
 /// origin fetch needs it, like the commit and push fetches, and a
 /// refused update leaves the pending state and the refs intact.
 /// Because the preflight runs before the plan's recorded-PR
@@ -11349,20 +11349,24 @@ fn preflight_git_update<'a, 'b>(
     gitea_auth: Option<&'a GiteaAuth<'b>>,
     rev: Option<&str>,
 ) -> Result<&'a GiteaAuth<'b>, GeectlError> {
-    // The credential gate runs first: a key-only credential
+    // When a credential is configured, its gate runs first —
+    // before the revision parses — so a key-only credential
     // against an http(s) origin fails as MissingCredentials,
-    // not InvalidInput, when the revision is malformed too —
-    // the gate is what `update` runs before the revision
-    // parses. The revision shape is still validated before
-    // the rebase and unmerged checks below, so a checkout
-    // mid-rebase reports the bad revision, not the rebase,
-    // and a dry run refuses it with an empty plan.
-    let auth = require_gitea_auth_for_origin(
-        gitea_auth,
-        || live_origin_url(wc, OriginUrlKind::Fetch),
-        "update",
-        "the fetch authenticates",
-    )?;
+    // not InvalidInput, when the revision is malformed too.
+    // The revision shape is validated next, so a checkout
+    // mid-rebase reports the bad revision, not the rebase, and
+    // a dry run refuses it with an empty plan.
+    let configured = gitea_auth.is_some_and(|auth| auth.token.is_some() || auth.ssh_key.is_some());
+    let early_auth = if configured {
+        Some(require_gitea_auth_for_origin(
+            gitea_auth,
+            || live_origin_url(wc, OriginUrlKind::Fetch),
+            "update",
+            "the fetch authenticates",
+        )?)
+    } else {
+        None
+    };
     if let Some(rev) = rev {
         match RevisionSpec::parse(rev)? {
             RevisionSpec::Sha(_) => {}
@@ -11379,7 +11383,21 @@ fn preflight_git_update<'a, 'b>(
     if scmsync_pinned_sha(wc).is_some() {
         require_matched_obs_client(client, instance_base)?;
     }
-    Ok(auth)
+    // The transport credential is last when none is
+    // configured: a credential-less update refuses
+    // MissingCredentials here, after the local refusals —
+    // everything must be authenticated, so there is no
+    // anonymous fetch. A configured credential was already
+    // gated above, so this re-proves nothing.
+    match early_auth {
+        Some(auth) => Ok(auth),
+        None => require_gitea_auth_for_origin(
+            gitea_auth,
+            || live_origin_url(wc, OriginUrlKind::Fetch),
+            "update",
+            "the fetch authenticates",
+        ),
+    }
 }
 
 /// The seven-argument entry point v0.4.0 shipped: a caller
@@ -41717,8 +41735,9 @@ esac
         // scoped header: an origin under `/gitea/../other` is not
         // under `/gitea`, and neither is its `%2e%2e` spelling —
         // so a token for the forge under `/gitea` never reaches
-        // the fetch. The gate refuses both spellings in dry-run
-        // and live before any pending cleanup, so the pending
+        // the fetch. The gate refuses both spellings as a scope
+        // escape (ConfigError), not as a missing credential, in
+        // dry-run and live before any pending cleanup, so the pending
         // state and the refs stay exactly as they were.
         let dir = TempDirGuard::new("git-update-token-dot-segment");
         let origin = git_origin(&dir.path);
@@ -41766,7 +41785,8 @@ esac
                 &no_pr_target,
             )
             .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::MissingCredentials, "{label}");
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{label}");
+            assert!(err.context.contains("escapes"), "{label}: {}", err.context);
             assert!(dry_run.plan().is_empty(), "{label}");
             let err = update(
                 &mut wc,
@@ -41778,7 +41798,8 @@ esac
                 &no_pr_target,
             )
             .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::MissingCredentials, "{label}");
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{label}");
+            assert!(err.context.contains("escapes"), "{label}: {}", err.context);
             assert_eq!(
                 pending_base_rev(&wc.root).unwrap().as_deref(),
                 Some(parked_base),
