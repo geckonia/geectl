@@ -907,11 +907,17 @@ fn same_host_and_port(a: &str, b: &str) -> bool {
 fn is_loopback_host(key: &str) -> bool {
     let (host, _) = host_and_port(key);
     let host = host.trim_end_matches('.');
-    if host == "localhost" || host.ends_with(".localhost") || host == "::1" {
+    if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
-    let octets: Vec<&str> = host.split('.').collect();
-    octets.len() == 4 && octets[0] == "127" && octets.iter().all(|o| o.parse::<u8>().is_ok())
+    // The address forms are judged by `std::net::IpAddr`, not by
+    // hand-parsed octets: the dotted-quad `127/8` range and `::1`,
+    // including its expanded spelling. A form that does not parse
+    // as an address — a non-quad shorthand (`127.1`) or a
+    // leading-zero quad (`127.0.0.01`) — is not loopback:
+    // fail-closed, the token must cover it like any other host.
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether a byte is an RFC 3986 reserved character — a
@@ -42355,6 +42361,7 @@ esac
             "http://127.255.255.255",
             "ssh://::1",
             "https://::1:8443",
+            "http://[0:0:0:0:0:0:0:1]",
             "http://foo.localhost",
         ] {
             assert!(is_loopback_host(key), "{key}");
@@ -42366,6 +42373,12 @@ esac
             "http://10.0.0.1",
             "https://example.com",
             "ssh://src.opensuse.org",
+            // A form that does not parse as an address is not
+            // loopback: a non-quad shorthand (`127.1`) or a
+            // leading-zero quad (`127.0.0.01`) — fail-closed, the
+            // token must cover it like any other host.
+            "http://127.1",
+            "http://127.0.0.01",
         ] {
             assert!(!is_loopback_host(key), "{key}");
         }
