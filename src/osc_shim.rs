@@ -129,11 +129,21 @@ pub fn startup_line_osc(argv: &[String]) -> String {
 /// check, so an encoded userinfo cannot smuggle its password into
 /// the line.
 fn has_userinfo(value: &str) -> bool {
-    let Some(after_scheme) = value.split_once("://").map(|(_, rest)| rest) else {
-        return false;
+    // A `--flag=<url>` value carries its flag prefix: check the
+    // value after `=`, so a single-slash scheme still reads. Only
+    // a leading `--flag` prefix is stripped — a bare URL with a
+    // query pair (`?token=x`) keeps its `=`, so its userinfo
+    // still reads. The check itself is the shared one: a `://`
+    // in the query or fragment is not the scheme delimiter, so a
+    // query-supplied delimiter cannot hide the original userinfo
+    // (plusky CR on #1255).
+    let value = match value.split_once('=') {
+        Some((flag, rest)) if flag.starts_with("--") && !flag.contains(['/', '?', '#', ':']) => {
+            rest
+        }
+        _ => value,
     };
-    let host_part = after_scheme.split('/').next().unwrap_or("");
-    crate::url::authority_has_userinfo(host_part)
+    crate::url::url_text_has_userinfo(value)
 }
 
 /// One translated step: the geectl argv to parse and run (argv[0]
@@ -2788,6 +2798,24 @@ mod tests {
         let masked = line(&["osc", "https://user:pass%40host", "st"]);
         assert!(masked.contains("<url>"), "{masked}");
         assert!(!masked.contains("pass"), "{masked}");
+        // A `://` in the query must not stand in for the scheme:
+        // the query supplies the delimiter, so the check looks at
+        // the nested host instead of the original userinfo
+        // (plusky CR on #1255).
+        let masked = line(&[
+            "osc",
+            "--other=https:/user:MARKER@example.org/path?next=https://other.example.org",
+            "st",
+        ]);
+        assert!(masked.contains("<url>"), "{masked}");
+        assert!(!masked.contains("MARKER"), "{masked}");
+        let masked = line(&[
+            "osc",
+            "https:/user:MARKER@example.org/path?next=https://other.example.org",
+            "st",
+        ]);
+        assert!(masked.contains("<url>"), "{masked}");
+        assert!(!masked.contains("MARKER"), "{masked}");
         // A trailing -A with no value still masks, never leaks.
         let masked = line(&["osc", "-A"]);
         assert!(masked.ends_with("-A <apiurl>"), "{masked}");

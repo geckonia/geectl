@@ -2065,6 +2065,9 @@ mod tests {
             // A malformed single-slash scheme: the authority
             // sits after the one slash (plusky CR on #1255).
             "https:/user:MARKER@example.org/path",
+            // A `://` in the query must not stand in for the
+            // scheme (plusky CR on #1255).
+            "https:/user:MARKER@example.org/path?next=https://other.example.org",
         ] {
             let text = format!("[instances]\nalpha = \"{bad}\"\n");
             let err = parse_config(&text, &config_path()).unwrap_err();

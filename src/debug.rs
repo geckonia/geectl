@@ -173,9 +173,14 @@ pub fn install() {
 /// The host of `url`: the authority with any userinfo and any port
 /// stripped, brackets stripped from an IPv6 literal. Empty when the
 /// URL has no usable host. Only a host is ever printed — never a
-/// username, never a value.
+/// username, never a value. A `://` in the query or fragment is not
+/// the scheme delimiter (see `crate::url::after_leading_scheme`).
 pub fn url_host(url: &str) -> &str {
-    let Some(after_scheme) = url.split("://").nth(1) else {
+    // The `://` counts only when it is the leading scheme
+    // delimiter: a query-supplied one belongs to the nested URL,
+    // and splitting on it names the nested host instead of no host
+    // at all (plusky CR on #1255).
+    let Some(after_scheme) = crate::url::after_leading_scheme(url) else {
         return "";
     };
     let authority_end = after_scheme
@@ -1207,6 +1212,13 @@ Host: api.opensuse.org";
         );
         assert_eq!(url_host("http://[::1]:8080/test"), "::1");
         assert_eq!(url_host("not-a-url"), "");
+        // A `://` in the query is not the scheme: the host is not
+        // the nested URL's host, and a malformed URL with no
+        // leading scheme names no host (plusky CR on #1255).
+        assert_eq!(
+            url_host("https:/user:MARKER@example.org/path?next=https://other.example.org"),
+            ""
+        );
     }
 
     #[test]
