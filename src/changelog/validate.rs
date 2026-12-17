@@ -4792,7 +4792,12 @@ fn check_release_range(
     // header; a re-headed top keeps only its header for the
     // finding location, with coverage empty.
     let mut fresh: Vec<&Entry> = added_entries(file, target_file);
-    let mut amended: Option<&str> = None;
+    // Whether the amended-top fallback restored the top entry.
+    // The amendment is recognized by parsed header equality, so
+    // the exclusion below follows the same decision — it skips
+    // exactly the target's first entry — rather than filtering by
+    // raw header text, which a re-spaced header would survive.
+    let mut amended_top = false;
     // A fallback location for a nonempty prefix reconciled down
     // to zero: the top entry is a re-headed old entry, not a new
     // one, so it must not supply coverage — but the findings
@@ -4820,7 +4825,7 @@ fn check_release_range(
                     .is_some_and(|e| e.header == top.header)
             {
                 fresh.push(top);
-                amended = Some(top.header_raw.as_str());
+                amended_top = true;
             } else {
                 location = Some(top.header_line);
             }
@@ -4836,11 +4841,14 @@ fn check_release_range(
     // `REPEATED`: a version heading the new entries describe that
     // the target's `.changes` already does. The target headings
     // exclude the amended top entry, whose version moved — its
-    // heading is the new one, not a repeat.
+    // heading is the new one, not a repeat. Skip exactly the first
+    // target entry when the amendment branch succeeded: the branch
+    // matched it by parsed header, and older entries sharing the
+    // same header stay in `known`.
     let known: BTreeMap<VersionKey, String> = target_file
         .entries
         .iter()
-        .filter(|e| Some(e.header_raw.as_str()) != amended)
+        .skip(usize::from(amended_top))
         .flat_map(|e| heading_versions(&entry_text(e)))
         .collect();
     let mut repeated: Vec<(VersionKey, String)> = heading_versions(&entries_text(&fresh))
@@ -5346,15 +5354,20 @@ mod tests {
         format!("{day} - Jane Packager <jane@example.com>")
     }
 
-    fn changes_file(newest_body: &str, older: &str) -> String {
+    /// A `.changes` file whose top entry carries the given header
+    /// line verbatim. The spacing variant below exercises the
+    /// parsed-header comparison: a double space after the weekday
+    /// parses to the same header but keeps a different raw string.
+    fn changes_file_top(newest_header: &str, newest_body: &str, older: &str) -> String {
         let sep = "-".repeat(67);
         format!(
-            "{sep}\n{}\n\n{}\n\n{sep}\n{}\n\n{}\n",
-            header("Wed May 27 16:31:48 UTC 2026"),
-            newest_body,
+            "{sep}\n{newest_header}\n\n{newest_body}\n\n{sep}\n{}\n\n{older}\n",
             header("Tue May 26 10:00:00 UTC 2026"),
-            older
         )
+    }
+
+    fn changes_file(newest_body: &str, older: &str) -> String {
+        changes_file_top(&header("Wed May 27 16:31:48 UTC 2026"), newest_body, older)
     }
 
     /// A `.changes` file with one newer top entry than
@@ -12629,34 +12642,48 @@ mod tests {
         // is the amended one. Its `- Version 1.1:` heading would
         // read as REPEATED against the target's top entry describing
         // 1.1 — unless the amended header is excluded from `known`.
-        let local = snapshot(&[
-            ("foo.spec", &spec_with("1.2")),
-            (
-                "foo.changes",
-                &changes_file("- Update to 1.2\n- Version 1.1:", "- Initial package"),
-            ),
-        ]);
-        let target = snapshot(&[
-            ("foo.spec", &spec_with("1.0")),
-            (
-                "foo.changes",
-                &changes_file("- Update to 1.1", "- Initial package"),
-            ),
-        ]);
-        let options = ValidateOptions {
-            releases: Some(fetched(vec![
-                release("1.0", Some("2026-01-01T00:00:00+00:00")),
-                release("1.1", Some("2026-03-01T00:00:00+00:00")),
-                release("1.2", Some("2026-05-20T00:00:00+00:00")),
-            ])),
-            ..ValidateOptions::default()
-        };
-        let report = validate(&local, Some(&target), &options);
-        assert!(
-            upstream_releases_findings(&report).is_empty(),
-            "findings: {:?}",
-            report.findings
-        );
+        // The amendment is recognized by parsed header equality, so
+        // the variant with a double space after the weekday parses
+        // to the same header and must exclude the target top the
+        // same way — the raw strings differ, so a raw-text filter
+        // would leave it in `known` and report 1.1 as REPEATED.
+        for local_header in [
+            "Wed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+            "Wed  May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>",
+        ] {
+            let local = snapshot(&[
+                ("foo.spec", &spec_with("1.2")),
+                (
+                    "foo.changes",
+                    &changes_file_top(
+                        local_header,
+                        "- Update to 1.2\n- Version 1.1:",
+                        "- Initial package",
+                    ),
+                ),
+            ]);
+            let target = snapshot(&[
+                ("foo.spec", &spec_with("1.0")),
+                (
+                    "foo.changes",
+                    &changes_file("- Update to 1.1", "- Initial package"),
+                ),
+            ]);
+            let options = ValidateOptions {
+                releases: Some(fetched(vec![
+                    release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                    release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                    release("1.2", Some("2026-05-20T00:00:00+00:00")),
+                ])),
+                ..ValidateOptions::default()
+            };
+            let report = validate(&local, Some(&target), &options);
+            assert!(
+                upstream_releases_findings(&report).is_empty(),
+                "header {local_header}: findings: {:?}",
+                report.findings
+            );
+        }
     }
 
     #[test]
