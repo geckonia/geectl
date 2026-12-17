@@ -24899,6 +24899,9 @@ mod tests {
         assert!(is_http_origin(Some(
             "https::https://forge.example.org/owner/repo"
         )));
+        // An uppercase scheme is still http(s): git treats
+        // `HTTPS://...` as `https`, so the clone gate must too.
+        assert!(is_http_origin(Some("HTTPS://forge.example.org/owner/repo")));
         assert!(is_http_origin(Some(
             "http::http://127.0.0.1:3000/owner/repo"
         )));
