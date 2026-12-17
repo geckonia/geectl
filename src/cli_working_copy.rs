@@ -31,6 +31,7 @@ use crate::obs::{DevelGuardBypass, DryRun, ObsClient, RevisionSpec};
 use crate::plan::mutation_result;
 use crate::pull_request::{PullRequestClient, PullRequestRef, PullRequestTarget};
 use crate::table::with_header;
+use crate::url::build_url;
 use crate::working_copy::{
     self, Backend, Base, CheckoutProjectReport, CommitReport, MetaSync, PullReport, PushReport,
     StatusCode, UpdateReport, WorkingCopy,
@@ -266,7 +267,14 @@ impl GateLeaf {
 /// required-client set depends on the checkout (a pull-request
 /// checkout has no OBS side; an unpinned git-backed checkout
 /// needs no OBS client); no validation, planning, mutation, or
-/// network runs before the gate resolves. `checkout`,
+/// network runs before the gate resolves. The update leaf
+/// preflights its recorded pull request inside the gate, between
+/// credential resolution and the scheme check below, so a
+/// token-less refusal names the pull request instead of failing
+/// with the generic credential error. The preflight reads the
+/// record and checks the token only - no network, no mutation -
+/// so it runs before the scheme check without weakening it.
+/// `checkout`,
 /// `checkout-pr`, and `adopt` create checkouts rather than
 /// opening one, so they resolve their clients directly — the OBS
 /// client strictly, the transport credential leniently (a public
@@ -285,8 +293,10 @@ struct WorkingCopyGate<'a> {
     obs_base: String,
     client: Option<ObsClient<'a>>,
     auth: Option<GiteaCredentials>,
+    checked_submitted: Option<Option<working_copy::SubmittedRecord>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gate_working_copy<'a>(
     http: &'a UreqClient,
     endpoints: &Endpoints,
@@ -295,6 +305,7 @@ fn gate_working_copy<'a>(
     obs_need: ObsNeed,
     gitea_need: GiteaNeed,
     leaf: GateLeaf,
+    pr_preflight_rev: Option<Option<&str>>,
 ) -> Result<WorkingCopyGate<'a>, GeectlError> {
     let wc = open_working_copy(live, None)?;
     let (obs_base, _) = crate::cli_build::obs_endpoint(endpoints.instance.as_deref())?;
@@ -331,6 +342,23 @@ fn gate_working_copy<'a>(
         }
         GiteaNeed::Never => None,
     };
+    // The update preflights its recorded pull request here,
+    // between credential resolution and the scheme check: a
+    // recorded pull request without a token refuses naming
+    // the pull request, before the plan names the PR base or
+    // live clears pending state, and before the generic
+    // credential refusal below would hide which pull request
+    // needs the token. Only the update leaf passes a revision
+    // (`Some(rev)`); the other leaves pass `None` and take no
+    // preflight. The checked record returns on the gate, so the
+    // leaf uses that value instead of reading the record again.
+    let checked_submitted =
+        match pr_preflight_rev {
+            Some(rev) if matches!(wc.backend, Backend::Git) => Some(
+                working_copy::require_pr_token(&wc, rev, gitea_auth_ref(&auth).as_ref())?,
+            ),
+            _ => None,
+        };
     // The credential must suit the checkout's live origin, not
     // merely exist: an http(s) origin authenticates with the
     // token header only, so a key-only credential fails closed
@@ -380,6 +408,7 @@ fn gate_working_copy<'a>(
         obs_base,
         client,
         auth,
+        checked_submitted,
     })
 }
 
@@ -863,7 +892,7 @@ pub fn checkout_pr(
     if live {
         checkout_pr_with(&obs_base, &gitea, &reference, &dir, auth.as_ref())
     } else {
-        checkout_pr_dry_run(&reference, &dir, &dry_run)
+        checkout_pr_dry_run(&reference, gitea.base_url(), &dir, &dry_run)
     }
 }
 
@@ -898,9 +927,14 @@ pub(crate) fn checkout_pr_with(
 /// The dry-run `checkout-pr`: the plan names the reference and the
 /// target. The head repo and branch are known only after `pr_get`,
 /// so they are live-only detail — the plan stays honest about what
-/// a dry-run knows.
+/// a dry-run knows. The scheme is known without the read, though:
+/// the live checkout clones the head from this base and refuses a
+/// non-http(s) scheme there, so the dry-run refuses the same way,
+/// before the plan is recorded — a plan for a checkout that cannot
+/// land is a lie.
 fn checkout_pr_dry_run(
     reference: &PullRequestRef,
+    gitea_base: &str,
     dir: &Path,
     dry_run: &DryRun,
 ) -> Result<(Value, String), GeectlError> {
@@ -908,6 +942,10 @@ fn checkout_pr_dry_run(
         PullRequestRef::Gitea { owner, repo, .. } => (owner.as_str(), repo.as_str()),
         PullRequestRef::Obs(id) => return Err(obs_reference_error(*id)),
     };
+    working_copy::http_clone_url(
+        "pull-request head URL",
+        &build_url(gitea_base, &[owner, &format!("{repo}.git")], &[]),
+    )?;
     let target = working_copy::checkout_target(dir, owner, repo)?;
     // The live checkout refuses an existing target before the
     // pull-request read; the dry-run refuses here, before the plan
@@ -1028,6 +1066,7 @@ pub fn update(
         ObsNeed::IfObsBackedOrPinned,
         GiteaNeed::IfGitBacked,
         GateLeaf::UPDATE,
+        Some(rev),
     )?;
     // The revision parses after the gate: a bad --rev fails as
     // InvalidInput once credentials resolve. The update itself
@@ -1039,22 +1078,16 @@ pub fn update(
     // A recorded pull request names the update target, and the
     // reader below reads it with the gate-resolved token — the SSH
     // key authenticates the git transport only, never the API.
-    // Prove the token before the plan names the PR base or live
-    // clears pending state, so a token-less refusal leaves both
-    // exactly as they were. A caller with an independently
+    // The gate proves the token before the plan names the PR base
+    // or live clears pending state, so a token-less refusal leaves
+    // both exactly as they were. A caller with an independently
     // authenticated reader preflights its own credential instead.
     // The preflight returns the checked record, so the plan and
     // the live update use that value instead of reading the record
     // again: one `git config` read per update, not one per step.
-    let checked_submitted = if matches!(gate.wc.backend, Backend::Git) {
-        Some(working_copy::require_pr_token(
-            &gate.wc,
-            rev,
-            auth.as_ref(),
-        )?)
-    } else {
-        None
-    };
+    // The checked record comes from the gate, which preflighted
+    // it before the scheme check; see gate_working_copy.
+    let checked_submitted = gate.checked_submitted;
     // The pull-request target read for the update: built from the
     // gate-resolved Gitea credentials, and read only when the
     // checkout backs a recorded pull request — a checkout without
@@ -1479,6 +1512,7 @@ pub fn commit(
         ObsNeed::UnlessPr,
         GiteaNeed::IfGitBacked,
         GateLeaf::COMMIT,
+        None,
     )?;
     // Refused after the gate: an empty message aborts the git
     // commit and sends an empty comment on the OBS path.
@@ -1611,6 +1645,7 @@ pub fn pull(
         ObsNeed::Always,
         GiteaNeed::Never,
         GateLeaf::PULL,
+        None,
     )?;
     let client = gate.client.as_ref().expect("pull gate resolves OBS");
     let report = working_copy::pull(&mut gate.wc, client, &dry_run)?;
@@ -1789,6 +1824,7 @@ pub fn push(
         ObsNeed::UnlessPr,
         GiteaNeed::Strict,
         GateLeaf::PUSH,
+        None,
     )?;
     // The preflight refuses after the gate: an OBS-native
     // checkout or a detached HEAD. The recorded-instance check
@@ -2848,7 +2884,9 @@ mod tests {
         // target as the platform spells it.
         let target_text = dir.join("alice").join("foo").display().to_string();
         let dry_run = DryRun::new(true);
-        let (payload, text) = checkout_pr_dry_run(&pr_reference(), &dir, &dry_run).unwrap();
+        let (payload, text) =
+            checkout_pr_dry_run(&pr_reference(), "https://src.opensuse.org", &dir, &dry_run)
+                .unwrap();
         assert_eq!(payload["reference"], json!("gitea:alice/foo#7"));
         assert_eq!(payload["dry_run"], json!(true));
         assert_eq!(
@@ -2861,6 +2899,27 @@ mod tests {
         assert!(text.contains(&format!(
             "dry-run: would check out gitea:alice/foo#7 into {target_text}"
         )));
+    }
+
+    #[test]
+    fn checkout_pr_dry_run_refuses_a_non_http_gitea_base() {
+        // The live checkout clones the head over http(s) and
+        // refuses any other scheme; the dry-run refuses the same
+        // way instead of planning a checkout that cannot land.
+        let dir = PathBuf::from("/tmp");
+        let dry_run = DryRun::new(true);
+        let err = checkout_pr_dry_run(
+            &pr_reference(),
+            "ssh://git@src.opensuse.org",
+            &dir,
+            &dry_run,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("pull-request head URL"),
+            "refusal names the head URL: {err}"
+        );
     }
 
     #[test]

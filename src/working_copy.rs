@@ -11911,19 +11911,18 @@ fn update_git(
                         // The base head is not on this checkout's
                         // origin: fetch the base branch from the
                         // pull request's target repo, then verify
-                        // again. The fetch needs no transport
-                        // credential of its own: the base repo
-                        // lives on the pull request's instance,
-                        // reached the way the checkout's origin is
-                        // reached, and the fetch runs with the
-                        // transport's own credentials — the
-                        // configured key when the origin is SSH,
-                        // the agent or default keys otherwise, no
-                        // header for a public http(s) fetch. A
-                        // caller whose reader already
-                        // authenticated the pull-request read
-                        // fetches the base the same way, without
-                        // a Gitea token configured.
+                        // again. The fetch authenticates with the
+                        // token when one is configured: always an
+                        // HTTPS fetch under the credential's
+                        // instance, so a token-only credential
+                        // fetches a private base repo. Without a
+                        // token only an SSH origin fetches, over
+                        // SSH with the key; an http(s) fetch
+                        // without a token refuses up front,
+                        // instance or not - everything must be
+                        // authenticated, and a token-less fetch
+                        // would fail late with a raw 401 on a
+                        // private base repo.
                         let (base_owner, base_name) =
                             repo.split_once('/').ok_or_else(|| {
                                 GeectlError::new(
@@ -11947,18 +11946,60 @@ fn update_git(
                         // resolution, and pairing the resolved
                         // pull request with a newer filing's
                         // instance would fetch the wrong repo.
-                        let base_url = pr_base_fetch_url(
-                            live_origin_url(wc, OriginUrlKind::Fetch)?.as_deref(),
-                            instance.as_deref(),
-                            base_owner,
-                            base_name,
-                        )?;
+                        // The base URL follows the credential: a token
+                        // fetches over HTTPS under the credential's
+                        // instance, an SSH origin without a token
+                        // fetches over SSH with the key, and an
+                        // http(s) fetch without a token refuses up
+                        // front, instance or not (see the comment
+                        // above).
+                        let (base_url, base_ssh_key) = match gitea_auth
+                            .filter(|auth| auth.token.is_some())
+                        {
+                            Some(auth) => (
+                                build_url(
+                                    auth.url,
+                                    &[base_owner, &format!("{base_name}.git")],
+                                    &[],
+                                ),
+                                None,
+                            ),
+                            None => {
+                                let origin_url = live_origin_url(wc, OriginUrlKind::Fetch)?;
+                                let origin = origin_url.as_deref().unwrap_or("");
+                                let ssh_origin = split_scp_like(origin).is_some()
+                                    || origin.get(.."ssh://".len()).is_some_and(|scheme| {
+                                        scheme.eq_ignore_ascii_case("ssh://")
+                                    });
+                                if !ssh_origin {
+                                    return Err(GeectlError::new(
+                                        ErrorKind::MissingCredentials,
+                                        "updating a checkout backed by a pull request needs a Gitea token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)",
+                                    ));
+                                }
+                                (
+                                    pr_base_fetch_url(
+                                        origin_url.as_deref(),
+                                        instance.as_deref(),
+                                        base_owner,
+                                        base_name,
+                                    )?,
+                                    if ssh_origin { ssh_key } else { None },
+                                )
+                            }
+                        };
                         // The full ref, never the bare branch: the
                         // branch is server-named, and a leading `-`
                         // would parse as a git option (`--upload-pack=...`
                         // runs a command on a local transport).
                         let base_ref = format!("refs/heads/{branch}");
-                        git_network(&wc.root, "fetch", &[&base_url, &base_ref], &env, ssh_key)?;
+                        git_network(
+                            &wc.root,
+                            "fetch",
+                            &[&base_url, &base_ref],
+                            &env,
+                            base_ssh_key,
+                        )?;
                         verify_commit_present(
                             wc,
                             &sha,
@@ -38855,12 +38896,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn update_git_separate_reader_merged_pr_falls_back_to_upstream() {
-        // A caller with an SSH origin, an SSH key, and an
-        // independently authenticated pull-request reader is not
-        // gated on the reader's credential: a reader reporting the
-        // recorded PR merged clears the record and the update falls
-        // back to the upstream, like before the token preflight.
+        run_test_in_subprocess(
+            "working_copy::tests::update_git_separate_reader_merged_pr_falls_back_to_upstream_subprocess_helper",
+            &[("GEectl_GUARD_SUBPROCESS", "1")],
+        );
+    }
+
+    /// Helper run only as a subprocess by
+    /// `update_git_separate_reader_merged_pr_falls_back_to_upstream`: the
+    /// stub `ssh` is installed on PATH, and PATH is process state -
+    /// setting it in-process would change what other tests in the
+    /// shared process resolve `ssh` to. Run directly it does
+    /// nothing.
+    ///
+    /// A caller with an SSH origin, an SSH key, and an
+    /// independently authenticated pull-request reader is not
+    /// gated on the reader's credential: a reader reporting the
+    /// recorded PR merged clears the record and the update falls
+    /// back to the upstream, like before the token preflight.
+    /// The live origin is SSH on the Gitea host, so the scheme
+    /// gate clears the key-only credential; the fallback fetch
+    /// runs over SSH through the stub, which runs
+    /// `git-upload-pack` against the origin directory.
+    #[test]
+    #[cfg(unix)]
+    fn update_git_separate_reader_merged_pr_falls_back_to_upstream_subprocess_helper() {
+        if std::env::var("GEectl_GUARD_SUBPROCESS").as_deref() != Ok("1") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
         let dir = TempDirGuard::new("git-update-separate-reader-merged-pr");
         let origin = git_origin(&dir.path);
         let http = git_checkout_http(&origin.url);
@@ -38876,6 +38942,26 @@ mod tests {
             .to_string();
         record_submitted_pull_request(&wc.root, &"gitea:alice/foo#7".parse().unwrap(), None)
             .unwrap();
+        // The live origin is SSH on the Gitea host: the key is
+        // scoped to it. The recorded scmsync URL stays HTTP — the
+        // key decision judges the live remote, not the record.
+        let ssh_url = format!("ssh://git@src.opensuse.org{}", origin.path.display());
+        git_ok(&wc.root, &["remote", "set-url", "origin", &ssh_url]);
+        let bin = dir.path.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let _record = dir.path.join("ssh-argv.log");
+        let origin_path = origin.path.display().to_string();
+        let stub = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{record}'\nhost=\"\"\ncmd=\"\"\nskip_next=0\nfor arg in \"$@\"; do\n  if [ \"$skip_next\" = 1 ]; then skip_next=0; continue; fi\n  case \"$arg\" in\n    -o) skip_next=1 ;;\n    -*) ;;\n    *) if [ -z \"$host\" ]; then host=\"$arg\"; else cmd=\"$arg\"; fi ;;\n  esac\ndone\ncase \"$cmd\" in\n  *'{origin_path}'*) eval \"$cmd\" ;;\n  *) printf 'unexpected ssh call: %s\\n' \"$*\" >&2; exit 1 ;;\nesac\n",
+            record = _record.display(),
+            origin_path = origin_path,
+        );
+        let stub_path = bin.join("ssh");
+        std::fs::write(&stub_path, stub).unwrap();
+        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", bin.display(), old_path.to_string_lossy());
+        std::env::set_var("PATH", &new_path);
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
         let auth = key_only_auth();
         let merged = |_: &PullRequestRef| {
@@ -39038,12 +39124,12 @@ mod tests {
     }
 
     #[test]
-    fn update_git_fetches_the_pr_base_without_transport_auth() {
-        // A caller whose reader already authenticated the pull
-        // request read fetches the base without a transport
-        // credential: the base repo lives on the pull request's
-        // instance, reached over http(s) from the recorded
-        // provenance, and the public fetch needs no header.
+    fn update_git_pr_base_fetch_without_a_token_refuses() {
+        // Everything must be authenticated: a caller with no token
+        // refuses the base fetch up front, even when the pull
+        // request recorded an instance - a token-less http(s)
+        // fetch would fail late with a raw 401 on a private base
+        // repo, and a public one must not be fetched anonymously.
         let dir = TempDirGuard::new("git-update-pr-base-no-auth");
         let origin = git_origin(&dir.path);
         let http = git_checkout_http(&origin.url);
@@ -39074,7 +39160,7 @@ mod tests {
             })
         };
         let client = ObsClient::with_credentials(&http, basic_credentials()).unwrap();
-        let report = update_checked(
+        let err = update_checked(
             &mut wc,
             Some(&client),
             &client.base,
@@ -39084,11 +39170,12 @@ mod tests {
             &reader,
             None,
         )
-        .unwrap()
-        .unwrap();
-        assert!(report.updated);
-        assert_eq!(report.new_base.as_git().unwrap(), factory_head);
-        assert_eq!(read_file(&wc.root, "foo.spec"), "Name: factory\n");
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        assert!(
+            err.to_string().contains("needs a Gitea token"),
+            "message: {err}"
+        );
         let _ = origin;
     }
 
