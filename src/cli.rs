@@ -492,13 +492,22 @@ pub struct ParsedFlags {
 /// (`--expect-cve` / `--expect-bug` for `changelog validate`) are
 /// parsed by [`try_parse_cli_with_flags`] instead: this signature
 /// keeps the pre-existing `(Cli, Vec<String>)` result, so a
-/// downstream caller binding that tuple keeps compiling.
+/// downstream caller binding that tuple keeps compiling — and this
+/// entry point rejects those flags when they are given, because it
+/// cannot return them: a caller binding the old tuple would
+/// otherwise silently run without the requested checks.
 pub fn try_parse_cli<I, T>(args: I) -> Result<(Cli, Vec<String>), clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
     let (cli, flags) = parse_cli(args)?;
+    if !flags.expect_cve.is_empty() || !flags.expect_bug.is_empty() {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::ValueValidation,
+            "--expect-cve/--expect-bug cannot be returned by try_parse_cli; use try_parse_cli_with_flags",
+        ));
+    }
     Ok((cli, flags.reviewer_group))
 }
 

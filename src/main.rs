@@ -1657,6 +1657,34 @@ mod tests {
     }
 
     #[test]
+    fn expect_flags_on_the_changelog_validate_leaf_are_rejected_by_try_parse_cli() {
+        // Plusky CR 6387535655 case 3: the legacy entry point
+        // accepts --expect-cve/--expect-bug through the shared
+        // parser but cannot return them in its (Cli, Vec<String>)
+        // tuple — a caller binding that tuple would silently run
+        // without the requested checks. Reject them here and
+        // point at try_parse_cli_with_flags.
+        let err = geectl::cli::try_parse_cli([
+            "geectl",
+            "changelog",
+            "validate",
+            "--expect-cve",
+            "CVE-2026-12345",
+        ])
+        .expect_err("expect-cve through the legacy entry point is rejected");
+        assert!(err.to_string().contains("try_parse_cli_with_flags"));
+        let err = geectl::cli::try_parse_cli([
+            "geectl",
+            "changelog",
+            "validate",
+            "--expect-bug",
+            "boo#1234567",
+        ])
+        .expect_err("expect-bug through the legacy entry point is rejected");
+        assert!(err.to_string().contains("try_parse_cli_with_flags"));
+    }
+
+    #[test]
     fn no_subcommand_prints_version_payload() {
         let cli = Cli::parse_from(["geectl"]);
         assert!(run(
