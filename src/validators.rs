@@ -677,11 +677,23 @@ impl SourceValidator for SourceFilesValidator {
                     &file_names,
                 ));
             if !resolves {
+                // A URL Source: value is sanitized like the
+                // source-urls findings: a credentialed download URL
+                // must never reach the diagnostic. A plain file name
+                // carries no `://` and passes through verbatim — the
+                // error sanitizer would otherwise strip a `user@`
+                // from a bare file name as if it were scp-like
+                // userinfo.
+                let value = if entry.value.contains("://") {
+                    crate::url::sanitize_url_for_error(&entry.value)
+                } else {
+                    entry.value.clone()
+                };
                 findings.push(Finding::error(
                     "source-entry-unresolved",
                     format!(
                         "{}: {} {} resolves to no file in the package",
-                        entry.spec, entry.kind, entry.value
+                        entry.spec, entry.kind, value
                     ),
                 ));
             }
@@ -1726,6 +1738,11 @@ impl SourceValidator for SourceUrlValidator {
                 )];
             }
         };
+        // The source is sanitized at the Finding boundary, like the
+        // `check source-urls` renders: the report keeps the original
+        // — the downloader fetches it — and only the diagnostics
+        // redact, so a credentialed Source: URL never reaches the
+        // precommit-gate error, the text, or the JSON payload.
         let mut findings = Vec::new();
         for report in reports {
             match report.status {
@@ -1733,20 +1750,26 @@ impl SourceValidator for SourceUrlValidator {
                     "source-url-mismatch",
                     format!(
                         "{}: differs — {}",
-                        report.source,
+                        crate::url::sanitize_url_for_error(&report.source),
                         report.detail.as_deref().unwrap_or("")
                     ),
                 )),
                 UrlSourceStatus::Unreachable => findings.push(Finding::error(
                     "source-url-unreachable",
-                    format!("{}: unreachable", report.source),
+                    format!(
+                        "{}: unreachable",
+                        crate::url::sanitize_url_for_error(&report.source)
+                    ),
                 )),
                 UrlSourceStatus::Skipped
                     if report.reason.as_deref() == Some("exceeds size cap") =>
                 {
                     findings.push(Finding::warning(
                         "source-url-skipped",
-                        format!("{}: skipped — exceeds size cap", report.source),
+                        format!(
+                            "{}: skipped — exceeds size cap",
+                            crate::url::sanitize_url_for_error(&report.source)
+                        ),
                     ))
                 }
                 _ => {}
@@ -1980,6 +2003,71 @@ mod tests {
                 && findings[0].message.contains(DOWNLOADED_MD5),
             "the message carries both md5s: {}",
             findings[0].message
+        );
+    }
+
+    #[test]
+    fn source_url_validator_never_echoes_a_credentialed_source_url() {
+        // The sibling of the #1255 L2: a spec Source: URL carrying
+        // userinfo for a private download host reached the Finding
+        // message verbatim — the precommit gate and the filing check
+        // render findings into the error, the text, and the JSON
+        // payload. The report keeps the original — the downloader
+        // fetches it — and only the diagnostics redact.
+        const CREDENTIALED_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: https://user:MARKER@files.example.com/foo-2.0.tar.gz\n";
+        let committed =
+            MapCommitted::new(&[("foo-2.0.tar.gz", COMMITTED_MD5)], &["foo-2.0.tar.gz"]);
+        let view = url_view(CREDENTIALED_SPEC);
+        // The differs path: the download's md5 does not match.
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: DOWNLOADED_MD5.to_string(),
+            size: 23,
+        }]);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert_eq!(findings.len(), 1, "one mismatch finding: {findings:?}");
+        assert_eq!(findings[0].rule, "source-url-mismatch");
+        assert!(
+            !findings[0].message.contains("MARKER"),
+            "{}",
+            findings[0].message
+        );
+        assert!(
+            !findings[0].render().contains("MARKER"),
+            "{}",
+            findings[0].render()
+        );
+        assert!(
+            findings[0]
+                .message
+                .contains("https://files.example.com/foo-2.0.tar.gz"),
+            "{}",
+            findings[0].message
+        );
+        // The unreachable path renders the same way.
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Unreachable]);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert_eq!(findings.len(), 1, "one unreachable finding: {findings:?}");
+        assert_eq!(findings[0].rule, "source-url-unreachable");
+        assert!(
+            !findings[0].message.contains("MARKER"),
+            "{}",
+            findings[0].message
+        );
+        // The size-cap warning path too.
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::TooLarge]);
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert_eq!(findings.len(), 1, "one cap warning: {findings:?}");
+        assert_eq!(findings[0].rule, "source-url-skipped");
+        assert!(
+            !findings[0].message.contains("MARKER"),
+            "{}",
+            findings[0].message
+        );
+        // The download itself keeps the credential: only the
+        // diagnostics redact.
+        assert_eq!(
+            downloader.seen(),
+            vec!["https://user:MARKER@files.example.com/foo-2.0.tar.gz".to_string()],
         );
     }
 
@@ -2809,6 +2897,43 @@ mod tests {
             findings[1].message.contains("foo-1.0.tar.gz"),
             "finding names the file: {}",
             findings[1].message
+        );
+    }
+
+    #[test]
+    fn source_files_validator_never_echoes_a_credentialed_source_url() {
+        // The source-urls sibling, one validator over: an unresolved
+        // URL Source: names the entry value verbatim in the finding,
+        // so a credentialed download URL would reach the diagnostic
+        // the same way.
+        let new = source_pair(
+            &["Source0: https://user:MARKER@files.example.com/foo-2.0.tar.gz"],
+            &["foo-1.0.tar.gz"],
+        );
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].rule, "source-entry-unresolved");
+        assert!(
+            !findings[0].message.contains("MARKER"),
+            "{}",
+            findings[0].message
+        );
+        assert!(
+            findings[0]
+                .message
+                .contains("https://files.example.com/foo-2.0.tar.gz"),
+            "{}",
+            findings[0].message
+        );
+        // A plain file name with an `@` is not a URL and renders
+        // verbatim — the sanitizer must not strip it as userinfo.
+        let new = source_pair(&["Source0: foo@bar-2.0.tar.gz"], &["foo-1.0.tar.gz"]);
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert_eq!(findings[0].rule, "source-entry-unresolved");
+        assert!(
+            findings[0].message.contains("foo@bar-2.0.tar.gz"),
+            "{}",
+            findings[0].message
         );
     }
 

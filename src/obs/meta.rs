@@ -763,23 +763,43 @@ fn validate_build_flags(
     Ok(())
 }
 
-/// Validate a meta URL: it needs a scheme, by the shared URL check — the one URL validator for meta fields.
+/// Validate a meta URL: it needs a scheme, by the shared URL check — the one URL validator for meta fields — and it must not carry credentials: a credentialed URL would be stored on the server verbatim and echoed back in the set-meta result, so the write refuses it instead of redacting the echo.
 pub(crate) fn validate_meta_url(url: &str) -> Result<(), GeectlError> {
-    if has_url_scheme(url) {
-        Ok(())
-    } else {
-        Err(GeectlError::new(
+    if !has_url_scheme(url) {
+        return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
                 "URL {:?} has no scheme",
                 crate::url::sanitize_url_for_error(url)
             ),
-        ))
+        ));
     }
+    if crate::url::url_has_credentials(url) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "URL {:?} carries credentials; a meta URL must not embed userinfo or a credential query value",
+                crate::url::sanitize_url_for_error(url)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a meta scmsync URL: it must name a repo URL (scheme, host, path), not the owner/repo shape `parse_scmsync_url` demands — the server stores single-segment paths too.
 pub(crate) fn validate_meta_scmsync(scmsync: &str) -> Result<(), GeectlError> {
+    // Refused before the normaliser: `normalize_repo_url` strips
+    // userinfo for comparison, so a credentialed scmsync would
+    // otherwise pass validation and be stored verbatim.
+    if crate::url::url_has_credentials(scmsync) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "invalid scmsync URL {}: carries credentials; a scmsync URL must not embed userinfo or a credential query value",
+                crate::url::sanitize_url_for_error(scmsync)
+            ),
+        ));
+    }
     let sanitized = crate::url::sanitize_url_for_error(scmsync);
     normalize_repo_url(scmsync).map_err(|err| {
         let reason = err
@@ -2314,6 +2334,46 @@ mod tests {
         let err = validate_meta_url("host/path?token=s3cret").unwrap_err();
         assert!(!err.context.contains("s3cret"), "{}", err.context);
         assert!(err.context.contains("token=[redacted]"), "{}", err.context);
+    }
+
+    #[test]
+    fn validate_meta_url_refuses_a_credentialed_url() {
+        // GO verdict L2 on #1255: the set-meta result echoed a raw
+        // credentialed --url in the JSON payload and the text line.
+        // The write refuses it at validation instead.
+        for url in [
+            "https://user:s3cret@example.com/foo",
+            "https://user@example.com/foo",
+            "https://user%3As3cret@example.com/foo",
+            "https://example.com/foo?token=s3cret",
+        ] {
+            let err = validate_meta_url(url).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(!err.context.contains("s3cret"), "{}", err.context);
+            assert!(!err.context.contains("user@"), "{}", err.context);
+        }
+        assert!(validate_meta_url("https://example.com/foo").is_ok());
+        assert!(validate_meta_url("https://example.com/foo?next=bar").is_ok());
+    }
+
+    #[test]
+    fn validate_meta_scmsync_refuses_a_credentialed_url() {
+        // Same L2, the --scmsync half: `normalize_repo_url` strips
+        // userinfo for comparison, so a credentialed scmsync would
+        // otherwise pass validation and be stored verbatim.
+        for scmsync in [
+            "https://user:s3cret@github.com/openSUSE/foo.git",
+            "https://user%3As3cret@github.com/openSUSE/foo.git",
+            "https://github.com/openSUSE/foo?token=s3cret",
+        ] {
+            let err = validate_meta_scmsync(scmsync).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(!err.context.contains("s3cret"), "{}", err.context);
+        }
+        assert!(validate_meta_scmsync("https://github.com/openSUSE/foo.git").is_ok());
+        // A malformed scmsync still refuses as invalid, not as
+        // credentialed.
+        assert!(validate_meta_scmsync("not a scmsync url").is_err());
     }
 
     const PROJECT_META: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><description>Old description</description><lock><enable/></lock><person userid=\"alice\" role=\"maintainer\"/><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><build><disable/></build></project>";

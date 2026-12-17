@@ -221,6 +221,18 @@ pub fn sanitize_url_for_error(url: &str) -> String {
     redact_credential_query_values(&sanitize_nested_path_urls(&stripped))
 }
 
+/// True when a URL carries credentials — userinfo, a credential-named
+/// query value, or a nested credentialed URL — by the same definition
+/// `sanitize_url_for_error` redacts by: the sanitizer changes exactly
+/// the credentialed parts, so a URL it leaves byte-identical carries
+/// none. A bare username counts: a meta or scmsync URL never needs
+/// userinfo at all, and a password may hide behind a percent-encoded
+/// colon (`user%3Apass@host`) the literal-`:` check would miss — the
+/// authority strip keys on `@`, not `:`, so it is caught here too.
+pub fn url_has_credentials(url: &str) -> bool {
+    sanitize_url_for_error(url) != url
+}
+
 /// The authority of a URL with userinfo stripped (`user:pass@host:port`
 /// becomes `host:port`): the host a `url_host` result carries for error
 /// context. Userinfo ends at the LAST `@` (RFC 3986), as in
@@ -1315,6 +1327,40 @@ pub(crate) fn percent_decode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_has_credentials_spots_userinfo_and_credential_queries() {
+        // The detector is the sanitizer's own definition: a URL it
+        // leaves byte-identical carries no credential.
+        assert!(!url_has_credentials("https://example.com/foo"));
+        assert!(!url_has_credentials("https://example.com/foo?next=bar"));
+        assert!(url_has_credentials("https://user:s3cret@example.com/foo"));
+        // A bare username is userinfo too: a meta or scmsync URL
+        // never needs it.
+        assert!(url_has_credentials("https://user@example.com/foo"));
+        // An encoded colon hides the password from a literal-`:`
+        // check, not from the authority strip, which keys on `@`.
+        assert!(url_has_credentials("https://user%3As3cret@example.com/foo"));
+        // A credential-named query value counts, even when the name
+        // is the only credential-shaped part.
+        assert!(url_has_credentials("https://example.com/foo?token=s3cret"));
+        assert!(!url_has_credentials(
+            "https://example.com/foo?next=bar&lang=en"
+        ));
+        // An scp-like URL carries its user the same way.
+        assert!(url_has_credentials("git@example.com:owner/repo.git"));
+        // A doubly encoded credentialed URL as a query value.
+        assert!(url_has_credentials(
+            "https://example.com/foo?next=https%253A%252F%252Fuser%253As3cret%2540evil.example%252Fx"
+        ));
+        // A nested credentialed URL in the path.
+        assert!(url_has_credentials(
+            "https://example.com/next/https://user:s3cret@evil.example/x"
+        ));
+        // A fragment `token=` is not a credential: the redactor
+        // redacts query values only.
+        assert!(!url_has_credentials("https://example.com/foo#token=s3cret"));
+    }
 
     #[test]
     fn slash_in_segment_produces_one_encoded_element() {
