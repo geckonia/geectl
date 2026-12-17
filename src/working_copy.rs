@@ -5387,8 +5387,12 @@ pub fn adopt(
         store.package
     )) {
         match &scmsync {
+            // The URL is named without its userinfo: a
+            // scmsync URL can embed credentials, and a plan line
+            // must never print them.
             Some(url) => dry_run.note(&format!(
-                "would clone {url} and adopt {} as {}/{} (git-backed)",
+                "would clone {} and adopt {} as {}/{} (git-backed)",
+                strip_url_userinfo(url),
                 dir.display(),
                 store.project,
                 store.package
@@ -39997,6 +40001,34 @@ esac
         assert!(err.to_string().contains("not http(s)"), "message: {err}");
         assert!(dry_run.plan().is_empty(), "{:?}", dry_run.plan());
         assert!(pkg.join(".osc").exists());
+        let _ = dir;
+    }
+
+    #[test]
+    fn adopt_dry_run_plan_names_the_scmsync_url_without_its_userinfo() {
+        // The plan names the scmsync URL without its userinfo, like
+        // checkout's: a scmsync URL can embed credentials, and a plan
+        // line must never print them.
+        let dir = TempDirGuard::new("adopt-dry-plan-url");
+        let http =
+            git_checkout_http("https://deploy:S3CRET-TOKEN@code.opensuse.org/home/alice/foo");
+        let pkg = dir.path.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        osc_checkout(&pkg, &[("foo.spec", "Name: foo\n")]);
+        let client = adopt_client(&http);
+        let dry_run = DryRun::new(true);
+        let report = adopt(&client, &[], &pkg, None, &dry_run).unwrap();
+        assert!(report.is_none());
+        let plan = dry_run.plan();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("would clone https://code.opensuse.org/home/alice/foo")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("S3CRET-TOKEN")),
+            "{plan:?}"
+        );
         let _ = dir;
     }
 
