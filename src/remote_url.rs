@@ -117,6 +117,36 @@ fn has_leading_known_scheme(url: &str) -> bool {
     )
 }
 
+/// Whether `scheme` names an SSH transport (`ssh`, `git+ssh`,
+/// `ssh+git`, case-insensitive): the one place that knows the SSH
+/// aliases. `parse_remote_url` uses it for its scheme match, and
+/// the working-copy base fetch uses `is_ssh_scheme_url` for its
+/// gate and URL building — both need the scheme reading without
+/// the authority validation the parser adds, so a malformed SSH
+/// spelling errors in the caller's own authority check instead of
+/// falling through to another transport (plusky CR on #1264).
+pub(crate) fn is_ssh_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("ssh")
+        || scheme.eq_ignore_ascii_case("git+ssh")
+        || scheme.eq_ignore_ascii_case("ssh+git")
+}
+
+/// Whether `url` is an SSH-transport spelling by its scheme
+/// (`ssh://`, `git+ssh://`, `ssh+git://`, case-insensitive) —
+/// the scheme reading only, without the authority validation
+/// `parse_remote_url` adds. The `://` must delimit the scheme
+/// (before any `/`, `?`, or `#`): a later `://` in the path or
+/// query is not the scheme.
+pub(crate) fn is_ssh_scheme_url(url: &str) -> bool {
+    let Some(pos) = url.find("://") else {
+        return false;
+    };
+    if url[..pos].contains(['/', '?', '#']) {
+        return false;
+    }
+    is_ssh_scheme(&url[..pos])
+}
+
 fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
     // An empty authority names no host — and the `url` crate
     // accepts `https:///owner/repo` by reading `owner` as the host,
@@ -173,7 +203,7 @@ fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
         return None;
     }
     let scheme = match parsed.scheme() {
-        "ssh" | "git+ssh" | "ssh+git" => RemoteScheme::Ssh,
+        s if is_ssh_scheme(s) => RemoteScheme::Ssh,
         "http" => RemoteScheme::Http,
         "https" => RemoteScheme::Https,
         "file" => RemoteScheme::Local,
@@ -311,6 +341,29 @@ mod tests {
 
     fn parsed(url: &str) -> ParsedRemote {
         parse_remote_url(url).unwrap_or_else(|| panic!("{url} should parse"))
+    }
+
+    #[test]
+    fn is_ssh_scheme_url_cases() {
+        // The three SSH spellings, any case.
+        assert!(is_ssh_scheme_url("ssh://git@host/owner/repo"));
+        assert!(is_ssh_scheme_url("git+ssh://git@host/owner/repo"));
+        assert!(is_ssh_scheme_url("ssh+git://git@host/owner/repo"));
+        assert!(is_ssh_scheme_url("SSH://git@host/owner/repo"));
+        assert!(is_ssh_scheme_url("GIT+SSH://git@host/owner/repo"));
+        // A malformed SSH spelling still names SSH: the caller,
+        // not the parser, decides what to do with it.
+        assert!(is_ssh_scheme_url("ssh://git@::1/owner/repo"));
+        assert!(is_ssh_scheme_url("ssh://git@host:abc/owner/repo"));
+        // Anything else is not an SSH spelling.
+        assert!(!is_ssh_scheme_url("https://host/owner/repo"));
+        assert!(!is_ssh_scheme_url("git://host/owner/repo"));
+        assert!(!is_ssh_scheme_url("git@host:owner/repo"));
+        assert!(!is_ssh_scheme_url("/srv/repo.git"));
+        assert!(!is_ssh_scheme_url("ssh:foo"));
+        // A `://` in the path or query is not the scheme.
+        assert!(!is_ssh_scheme_url("host/path/ssh://git@evil/x"));
+        assert!(!is_ssh_scheme_url("host/path?x=ssh://git@evil/x"));
     }
 
     #[test]
