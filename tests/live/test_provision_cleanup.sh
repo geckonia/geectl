@@ -2422,16 +2422,21 @@ scenario_lock_held_through_readiness() {
 
 scenario_project_lock_normalized() {
     # The project lock is keyed by the compose-normalized project
-    # name: COMPOSE_PROJECT_NAME=Foo and =foo must mint the same
-    # lock file, or two spellings of one project run unsynchronised.
+    # name: COMPOSE_PROJECT_NAME=Foo-<pid> and =foo-<pid> must mint
+    # the same lock file, or two spellings of one project run
+    # unsynchronised. The name is unique per run: clearing the
+    # lock for a fixed name (foo) would delete another process's
+    # live lock if it runs a provision for that project at the
+    # same time, so the fixture mints — and clears — only its own.
     setup_scenario project-lock-normalized
     make_stale_state
     LOCK_TIMEOUT=30
     STUB_CURL_DELAY=5
-    local expected_lock
-    expected_lock="/tmp/geectl-live-project-$(printf '%s' 'foo' | cksum | awk '{print $1}').lock"
+    local expected_lock unique_name
+    unique_name="foo-$$"
+    expected_lock="/tmp/geectl-live-project-$(printf '%s' "$unique_name" | cksum | awk '{print $1}').lock"
     rm -f "$expected_lock"
-    (PROVISION_OUT="$WORK/provision.out"; run_provision COMPOSE_PROJECT_NAME="Foo"; printf '%s' "$PROVISION_RC" > "$WORK/rc") &
+    (PROVISION_OUT="$WORK/provision.out"; run_provision COMPOSE_PROJECT_NAME="Foo-$$"; printf '%s' "$PROVISION_RC" > "$WORK/rc") &
     p=$!
     # Wait until the run holds the project lock for the normalized
     # name, then prove it is still running under it.
