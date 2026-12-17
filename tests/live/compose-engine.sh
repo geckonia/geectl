@@ -191,7 +191,7 @@ other_engine_command() {
 # must refuse instead of trusting the running-only result. When the
 # engine answers neither listing it holds nothing provable, so the
 # helper prints nothing and succeeds with an empty result — a
-# missing compose provider (or binary) reads as empty, as before.
+# missing compose provider (or binary) reads as empty.
 # $1 is the compose command, $2 the compose file.
 # All, not running-only: teardown refuses when the other engine
 # holds the project at all, and a stopped stack there still owns
@@ -220,7 +220,7 @@ other_engine_command() {
 # `unrecognized response from daemon: compose ps -a -q`), nor the
 # word on one line and the flag only on the next. An engine that
 # answers neither listing holds nothing provable, so it reads as
-# empty, as before (the CI runner
+# empty (the CI runner
 # ships Podman but no compose provider, and a missing binary reads
 # as empty too). Listings are captured, not streamed: a provider
 # that prints ids and then fails (a dying engine can fail
@@ -279,7 +279,7 @@ compose_project_containers() {
         # nothing about the stopped state: fall through to the
         # transient probe below instead, which fails when the
         # engine still answers. A failed fallback means the engine
-        # did not answer, so the listing stays empty, as before.
+        # did not answer, so the listing stays empty.
         if compose_is_podman "$compose"; then
             rm -f "$err_file"
             # shellcheck disable=SC2086

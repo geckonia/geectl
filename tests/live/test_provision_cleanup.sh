@@ -2449,7 +2449,7 @@ scenario_project_lock_normalized() {
         waited=$((waited + 1))
     done
     if [ ! -e "$expected_lock" ]; then
-        fail "$SCENARIO_NAME: project lock for normalized name 'foo' never appeared"
+        fail "$SCENARIO_NAME: project lock for normalized name '$unique_name' never appeared"
         kill "$p" 2>/dev/null || true
         wait "$p" 2>/dev/null || true
         return
