@@ -926,7 +926,7 @@ fn redact_credential_pairs(section: &str) -> String {
             out.push('&');
         }
         match pair.split_once('=') {
-            Some((name, _)) if is_credential_name(name) => {
+            Some((name, _)) if is_encoded_credential_name(name) => {
                 out.push_str(name);
                 out.push_str("=[redacted]");
             }
@@ -999,7 +999,7 @@ fn url_has_pair(url: &str, is_credential: impl Fn(&str, &str) -> bool) -> bool {
 /// credentialed URL is therefore not a gate here; the rescan
 /// catches it.
 pub(crate) fn url_has_credential_pair(url: &str) -> bool {
-    url_has_pair(url, |name, _| is_credential_name(name))
+    url_has_pair(url, |name, _| is_encoded_credential_name(name))
 }
 
 /// Split `url` into its authority and the rest: after `://`, or
@@ -1164,7 +1164,7 @@ fn value_decodes_to_credential_url(value: &str) -> bool {
     // query value), so it terminates.
     if (decoded.contains("://") || decoded.starts_with("//"))
         && url_has_pair(&decoded, |name, value| {
-            is_credential_name(name) || decodes_to_credential_url(value)
+            is_encoded_credential_name(name) || decodes_to_credential_url(value)
         })
     {
         return true;
@@ -1286,6 +1286,39 @@ pub(crate) fn is_credential_name(name: &str) -> bool {
     ]
     .iter()
     .any(|candidate| normalized.contains(candidate))
+}
+
+/// True when `name` is credential-bearing after percent-decoding
+/// every layer: a query/fragment pair name may itself be
+/// percent-encoded (`%74oken`, doubly `%2574oken`), and the literal
+/// comparison misses it, so the secret under it leaks verbatim
+/// through both sanitizers (OCR GO verdict geectl-1255-a7c9576.json,
+/// MEDIUM). Decoding peels one layer at a time until a fixed
+/// point; each layer that changes the name strictly shortens it
+/// once the name is valid UTF-8 - a `%XX` sequence becomes one
+/// byte, and only `%25` can mint a new `%`. The first decode may
+/// expand raw invalid bytes to U+FFFD, but only once: its output
+/// is valid UTF-8, so every later changing layer shortens, and
+/// the walk terminates. A name that decodes to no
+/// credential stem (`%63ontent` -> `content`) still passes
+/// through unchanged. Used at every URL pair-name check, so the
+/// query redactor, the fragment sanitizers, the free-text `//`
+/// gate, and the decoded-nested-URL predicate all agree; the
+/// structured-name checks in `debug.rs` keep the literal
+/// `is_credential_name` - their names carry no percent-encoding
+/// layer to peel.
+fn is_encoded_credential_name(name: &str) -> bool {
+    let mut current = name.to_string();
+    loop {
+        if is_credential_name(&current) {
+            return true;
+        }
+        let decoded = percent_decode(&current);
+        if decoded == current {
+            return false;
+        }
+        current = decoded;
+    }
 }
 
 /// Build a request URL from a base, path segments, and query pairs,
@@ -2871,6 +2904,112 @@ mod tests {
             sanitize_url_for_error("https://example.com/search?q=token"),
             "https://example.com/search?q=token"
         );
+    }
+
+    #[test]
+    fn encoded_credential_pair_names_redact() {
+        // OCR GO verdict (geectl-1255-a7c9576.json, MEDIUM): a
+        // percent-encoded credential pair NAME leaks verbatim - the
+        // pair check compares the raw name, so `%74oken` never
+        // matches `token` and the secret survives both sanitizers.
+        // The name must be compared decode-aware, at the shared
+        // pair check, so every spelling below redacts its value
+        // while keeping the (encoded) name.
+        // Query, scheme-relative and scheme URLs, singly encoded.
+        assert_eq!(
+            sanitize_url_for_error("//host/r?%74oken=MARKER"),
+            "//host/r?%74oken=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r?%74oken=MARKER"),
+            "https://host/r?%74oken=[redacted]"
+        );
+        // Fragment pairs redact the same way as query pairs.
+        assert_eq!(
+            sanitize_url_for_error("//host/r#%74oken=MARKER"),
+            "//host/r#%74oken=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r#%74oken=MARKER"),
+            "https://host/r#%74oken=[redacted]"
+        );
+        // Doubly encoded name: `%2574oken` peels to `%74oken`,
+        // then to `token`.
+        assert_eq!(
+            sanitize_url_for_error("//host/r?%2574oken=MARKER"),
+            "//host/r?%2574oken=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r?%2574oken=MARKER"),
+            "https://host/r?%2574oken=[redacted]"
+        );
+        // Mixed-case hex and another stem (`secret`) decode the
+        // same way.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r?%74OKen=MARKER"),
+            "https://host/r?%74OKen=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r?%73ecret=MARKER"),
+            "https://host/r?%73ecret=[redacted]"
+        );
+        // Only the credential-named pair redacts; the neighbour
+        // passes through unchanged.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r?%74oken=MARKER&next=bar"),
+            "https://host/r?%74oken=[redacted]&next=bar"
+        );
+        // The detector the meta validators use must see the same
+        // credential, or validate_meta_url/scmsync would accept it.
+        assert!(url_has_credentials("//host/r?%74oken=MARKER"));
+        assert!(url_has_credentials("https://host/r?%74oken=MARKER"));
+        // Free text: the `//` gate and the scheme arm must both
+        // sanitize the span instead of copying it verbatim.
+        assert_eq!(
+            redact_credentials_in_text("see //host/r?%74oken=MARKER end"),
+            "see //host/r?%74oken=[redacted] end"
+        );
+        assert_eq!(
+            redact_credentials_in_text("see //host/r#%74oken=MARKER end"),
+            "see //host/r#%74oken=[redacted] end"
+        );
+        assert_eq!(
+            redact_credentials_in_text("see https://host/r?%74oken=MARKER end"),
+            "see https://host/r?%74oken=[redacted] end"
+        );
+        // Display shares the pair check, so it redacts too.
+        assert_eq!(
+            sanitize_url_for_display("https://host/r?%74oken=MARKER"),
+            "https://host/r?%74oken=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_display("//host/r?%74oken=MARKER"),
+            "//host/r?%74oken=[redacted]"
+        );
+        // Boundaries the OCR probed as already redacting (D8, D5):
+        // an encoded name over an encoded credentialed value, and
+        // an encoded name inside a decoded nested URL.
+        assert_eq!(
+            sanitize_url_for_error(
+                "//host/r?%74oken=https%253A%252F%252Fuser%253As3cret%2540evil.example%252Fx"
+            ),
+            "//host/r?%74oken=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER"),
+            "https://host/r/[redacted]"
+        );
+        // Controls: a plain query and an encoded name that decodes
+        // to no credential stem pass through unchanged.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r?next=bar"),
+            "https://host/r?next=bar"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r?%63ontent=hello"),
+            "https://host/r?%63ontent=hello"
+        );
+        assert!(!url_has_credentials("https://host/r?%63ontent=hello"));
     }
 
     #[test]
