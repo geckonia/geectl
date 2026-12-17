@@ -709,14 +709,34 @@ fn strip_single_slash_scheme_password(url: &str) -> String {
 /// whole segment for error context. Display keeps the username (the
 /// display contract), so `user:pass@host` becomes `user@host`.
 /// A segment with no `:` before its `@` passes through unchanged.
-/// An encoded segment is left alone: re-encoding a decoded
-/// credential for display risks mangling the URL, and the error
-/// path already redacts it where it matters.
+/// A segment that percent-decodes to a credentialed URL is decoded,
+/// stripped the display way, and re-encoded as one segment: the
+/// password is trivially recoverable from the encoded form, so
+/// passing it through leaks it into display output. The re-encoded
+/// form decodes to the same nested URL minus the password, so the
+/// segment keeps its shape and username; a segment that decodes to
+/// a credential-free URL passes through unchanged. Decoding peels
+/// one layer at a time, so a doubly encoded segment is reduced
+/// layer by layer until the credential is gone.
 fn strip_passwords_from_segments(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for (index, segment) in path.split('/').enumerate() {
         if index > 0 {
             out.push('/');
+        }
+        if percent_decode(segment) != segment && decodes_to_credential_url(segment) {
+            let decoded = percent_decode(segment);
+            // The decoded value is sanitized as a URL; if it is
+            // itself still an encoded credentialed segment (a doubly
+            // encoded input decodes one layer at a time, and the
+            // display sanitizer never sees a segment without URL
+            // structure), reduce it as a segment as well. Each
+            // layer peeled shortens the value or reaches a fixed
+            // point, so this terminates.
+            let stripped = sanitize_url_for_display(&decoded);
+            let stripped = strip_passwords_from_segments(&stripped);
+            out.push_str(&encode_path_segment(&stripped));
+            continue;
         }
         match segment.rfind('@') {
             Some(at) => match segment[..at].find(':') {
@@ -737,8 +757,9 @@ fn strip_passwords_from_segments(path: &str) -> String {
 /// for display: the display counterpart of `sanitize_nested_path_urls`.
 /// Each nested span is sanitized with `sanitize_url_for_display`
 /// (password only, username kept), and each path or fragment segment
-/// carrying a bare credential has its password stripped. The query is
-/// not scanned here — credential query values are redacted separately.
+/// carrying a bare or percent-encoded credential has its password
+/// stripped. The query is not scanned here — credential query values
+/// are redacted separately.
 fn sanitize_display_nested_urls(url: &str) -> String {
     let frag_at = url.find('#').unwrap_or(url.len());
     let query_at = url[..frag_at].find('?').unwrap_or(frag_at);
@@ -865,12 +886,13 @@ fn redact_credential_query_values(url: &str) -> String {
                 out.push_str(name);
                 out.push_str("=[redacted]");
             }
-            Some((name, value)) if value_decodes_to_credential_url(value) => {
+            Some((name, value)) if decodes_to_credential_url(value) => {
                 // The value is itself a credential-bearing URL,
                 // percent-encoded (search expressions embed scmsync
-                // URLs in a `match` parameter): redact the whole
-                // value, or the credential survives inside the
-                // encoding where the outer sanitizer cannot see it.
+                // URLs in a `match` parameter), possibly more than
+                // once: redact the whole value, or the credential
+                // survives inside the encoding where the outer
+                // sanitizer cannot see it.
                 out.push_str(name);
                 out.push_str("=[redacted]");
             }
@@ -892,6 +914,27 @@ fn redact_credential_query_values(url: &str) -> String {
 /// (`//user:pass@host/repo`, `user:pass@host/repo`). Both forms
 /// redact the same way — the whole value, at the diagnostic
 /// boundary only; the request itself is never modified.
+/// True when `value` percent-decodes — one layer at a time,
+/// until no `%XX` sequence remains — to a credentialed URL. A
+/// doubly encoded value decodes once to a still-encoded
+/// credentialed URL, so a single decode misses it; a layer that
+/// finds a valid `%XX` shortens the value, and a layer with none
+/// is a fixed point (an invalid sequence decodes to U+FFFD, which
+/// holds no `%XX` to peel), so the walk terminates.
+fn decodes_to_credential_url(segment: &str) -> bool {
+    let mut current = segment.to_string();
+    loop {
+        if value_decodes_to_credential_url(&current) {
+            return true;
+        }
+        let decoded = percent_decode(&current);
+        if decoded == current {
+            return false;
+        }
+        current = decoded;
+    }
+}
+
 fn value_decodes_to_credential_url(value: &str) -> bool {
     let decoded = percent_decode(value);
     // A `scheme://` URL whose authority carries userinfo.
@@ -1446,6 +1489,13 @@ mod tests {
         // credential inside the encoded value otherwise.
         assert_eq!(
             sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fuser%3As3cret-pw%40github.com%2FopenSUSE%2F%27%29&limit=1"),
+            "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
+        );
+        // A doubly encoded value redacts the same way (OCR NO-GO
+        // Low 1 on 59b42c9): one decode leaves a still-encoded
+        // credentialed URL, so a single-layer check misses it.
+        assert_eq!(
+            sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%2528scmsync%252C%2527https%253A%252F%252Fuser%253As3cret-pw%2540github.com%252FopenSUSE%252F%2527%2529&limit=1"),
             "https://api.opensuse.org/search/project/id?match=[redacted]&limit=1"
         );
         // The same shape without userinfo passes through unchanged.
@@ -2313,6 +2363,92 @@ mod tests {
         assert_eq!(
             sanitize_url_for_display("user:MARKER@host/path?next=https://example.org"),
             "user@host/path?next=https://example.org"
+        );
+    }
+
+    #[test]
+    fn display_sanitizer_strips_password_from_encoded_nested_segments() {
+        // GO verdict L1 on #1255 (head 76614ff): the display
+        // sanitizer passed percent-encoded nested credentialed URLs
+        // in the path/fragment through unchanged — the password is
+        // trivially recoverable from the encoded form. The segment
+        // is decoded, stripped the display way (username kept),
+        // and re-encoded as one segment, so it still decodes to
+        // the same nested URL minus the password.
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/https%3A%2F%2Fuser%3As3cret-pw%40evil.example%2Fx"
+            ),
+            "https://api.example.org/r/https:%2F%2Fuser%40evil.example%2Fx"
+        );
+        // The fragment gets the same treatment.
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/x#https%3A%2F%2Fuser%3As3cret-pw%40evil.example%2Fy"
+            ),
+            "https://api.example.org/r/x#https:%2F%2Fuser%40evil.example%2Fy"
+        );
+        // Scheme-relative and schemeless forms strip the same way.
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/%2F%2Fuser%3As3cret-pw%40evil.example%2Fx"
+            ),
+            "https://api.example.org/r/%2F%2Fuser%40evil.example%2Fx"
+        );
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/user%3As3cret-pw%40evil.example%2Fx"
+            ),
+            "https://api.example.org/r/user%40evil.example%2Fx"
+        );
+        // A password holding encoded characters is gone too, and a
+        // credential query value inside the nested URL redacts.
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/https%3A%2F%2Fuser%3As3%2540cret%40evil.example%2Fx"
+            ),
+            "https://api.example.org/r/https:%2F%2Fuser%40evil.example%2Fx"
+        );
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/https%3A%2F%2Fuser%3As3cret-pw%40evil.example%2Fx%3Ftoken%3Dabc"
+            ),
+            "https://api.example.org/r/https:%2F%2Fuser%40evil.example%2Fx%3Ftoken%3D%5Bredacted%5D"
+        );
+        // A doubly encoded segment is reduced layer by layer: the
+        // result still decodes (twice) to the nested URL minus the
+        // password, and no layer retains it.
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/https%253A%252F%252Fuser%253As3cret-pw%2540evil.example%252Fx"
+            ),
+            "https://api.example.org/r/https:%252F%252Fuser%2540evil.example%252Fx"
+        );
+        // A doubly encoded credentialed URL as a query value
+        // redacts too (the query check peels layers the same way).
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://host/p?next=https%253A%252F%252Fuser%253As3cret-pw%2540evil.example%252Fx"
+            ),
+            "https://host/p?next=[redacted]"
+        );
+        // A userinfo whose colon is percent-encoded is a username,
+        // not a credential: RFC 3986 section 3.2.1 splits userinfo
+        // on the raw `:`, so `user%3As3cret-pw` decodes to the
+        // username `user:s3cret-pw` with no password — and no
+        // in-tree consumer splits a decoded userinfo. The display
+        // contract keeps usernames, so it passes through unchanged.
+        assert_eq!(
+            sanitize_url_for_display("https://user%3As3cret-pw@host/repo"),
+            "https://user%3As3cret-pw@host/repo"
+        );
+        // An encoded nested URL without credentials still passes
+        // through unchanged.
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://api.example.org/r/https%3A%2F%2Fgithub.com%2FopenSUSE%2Fx"
+            ),
+            "https://api.example.org/r/https%3A%2F%2Fgithub.com%2FopenSUSE%2Fx"
         );
     }
 }
