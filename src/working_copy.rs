@@ -592,37 +592,6 @@ fn path_is_under_scope_path(url_p: &str, scope_p: &str) -> bool {
         && scope_p.ends_with('/')
 }
 
-/// True when `url` is under the token scope `scope`: the same
-/// scheme, host, and port key, and a path that is the scope path
-/// or under it once normalized. The token header is sent only to
-/// URLs under the configured instance URL, path included, so a
-/// destination outside the scope would push without the token.
-/// The comparison follows Git's path normalization (see
-/// [`normalize_url_path`]): a path that only looks under the
-/// scope through `.` or `..` segments, literal or percent-encoded,
-/// is outside it. Repeated separators in the scope are kept, not
-/// collapsed (see [`path_is_under_scope_path`]): a `/team//`
-/// scope covers `/team//repo`, not `/team/repo`, and the bare
-/// `/team/` and `/team` destinations, the scope minus exactly one
-/// trailing separator (with or without the destination's own
-/// trailing slash). `false` when
-/// either URL has no host to read.
-fn url_is_under_scope(url: &str, scope: &str) -> bool {
-    let (Some(url_key), Some(scope_key)) = (url_host(url), url_host(scope)) else {
-        return false;
-    };
-    if url_key != scope_key {
-        return false;
-    }
-    let Some(url_p) = normalize_url_path(&http_url_path(url).unwrap_or_default()) else {
-        return false;
-    };
-    let Some(scope_p) = normalize_url_path(&http_url_path(scope).unwrap_or_default()) else {
-        return false;
-    };
-    path_is_under_scope_path(url_p.as_str(), scope_p.as_str())
-}
-
 /// True when `url` only looks under the token scope `scope`: its
 /// raw path is under the scope path, but its normalized path is
 /// not. Git matches the scoped token header against the
@@ -676,6 +645,16 @@ fn refuse_normalized_scope_escape(operation: &str) -> GeectlError {
 /// as one would treat the path as the host and skip the real one.
 fn host_bracket_at(url: &str) -> Option<usize> {
     url.find('[').filter(|&at| !url[..at].contains(':'))
+}
+
+/// True when `left` — the part before the first `:` — is a Windows
+/// drive prefix: a single ASCII letter. On Windows only: on Unix
+/// the same spelling is an scp-like remote with a one-letter host,
+/// so the check stays Windows-gated. Shared by `split_scp_like`
+/// and `scp_like_host` so the two classifiers cannot disagree
+/// about a drive-relative path (`c:repo`).
+fn is_windows_drive_prefix(left: &str) -> bool {
+    cfg!(windows) && left.len() == 1 && left.as_bytes()[0].is_ascii_alphabetic()
 }
 
 /// The host of an scp-like `[user@]host:path` remote, or `None`
@@ -739,20 +718,19 @@ fn scp_like_host(url: &str) -> Option<&str> {
     if path.starts_with(':') && !left.contains('@') {
         return None;
     }
-    // A single-letter drive prefix with a slash-led path
-    // (`C:/repo`, `C:\\repo`) is a Windows path, not an scp-like
+    // A single-letter drive prefix (`C:/repo` as well as the
+    // relative `c:repo`) is a Windows path, not an scp-like
     // remote with a one-letter host — on Windows only. On Unix
     // git invokes SSH for `x:/srv/repo.git`, so the same
     // spelling is a one-letter host there. The test applies to
     // the whole prefix before the colon (`left`), before the
     // userinfo is stripped: `git@x:/srv/repo.git` has a
     // one-letter host but its prefix is `git@x`, so it is an SSH
-    // remote on either platform.
-    if cfg!(windows)
-        && left.len() == 1
-        && left.as_bytes()[0].is_ascii_alphabetic()
-        && (path.starts_with('/') || path.starts_with('\\'))
-    {
+    // remote on either platform. Shared with `split_scp_like`
+    // (see `is_windows_drive_prefix`) so a drive-relative path
+    // cannot read as SSH in one classifier and local in the
+    // other.
+    if is_windows_drive_prefix(left) {
         return None;
     }
     let host = left.rsplit('@').next()?;
@@ -769,7 +747,9 @@ fn scp_like_host(url: &str) -> Option<&str> {
 /// scp-like destination (`host:/srv/repo.git`), not a local path:
 /// git accepts it. A single-letter drive prefix with a slash path
 /// (`C:\repo`, `C:/repo`) is a Windows path, not an scp-like
-/// remote with a one-letter host.
+/// remote with a one-letter host — on Windows only. On Unix git
+/// invokes SSH for `x:/srv/repo.git`, so the same spelling is a
+/// one-letter host there.
 /// A bracketed host (`git@[::1]:owner/repo`) keeps its colons inside
 /// the brackets; the user part, when present, is dropped — the host
 /// is what the instance check needs.
@@ -785,11 +765,9 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
     // split below would never see it — the check here states the
     // platform rule explicitly instead of relying on the library's
     // classification (plusky CR7).
-    if cfg!(windows) {
-        if let Some((left, _)) = url.split_once(':') {
-            if left.len() == 1 && left.as_bytes()[0].is_ascii_alphabetic() {
-                return None;
-            }
+    if let Some((left, _)) = url.split_once(':') {
+        if is_windows_drive_prefix(left) {
+            return None;
         }
     }
     // A `<helper>::` remote is not an scp-like remote: git invokes
@@ -827,18 +805,6 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
         _ => {
             let (left, path) = url.split_once(':')?;
             if left.is_empty() || left.contains('/') {
-                return None;
-            }
-            // A single-letter drive prefix with a slash path
-            // (`C:/repo`, `C:\\repo`) is a Windows path, not an
-            // scp-like remote with a one-letter host — on Windows
-            // only. On Unix git invokes SSH for `x:/srv/repo.git`,
-            // so the same spelling is a one-letter host there.
-            if cfg!(windows)
-                && left.len() == 1
-                && left.as_bytes()[0].is_ascii_alphabetic()
-                && (path.starts_with('\\') || path.starts_with('/'))
-            {
                 return None;
             }
             // The user strip is the shared decode-aware one, as in
@@ -1038,6 +1004,11 @@ fn resolve_dot_segments(path: &[u8]) -> Option<Vec<u8>> {
     Some(joined)
 }
 
+/// A split http(s) URL for the token-scope matcher: (scheme,
+/// userinfo, authority, path), with the userinfo and path
+/// byte-normalized — see `split` inside `token_url_covers_origin`.
+type SplitUrl = (String, Option<Vec<u8>>, String, Vec<u8>);
+
 /// Whether a token issued for `token_url` (the Gitea instance base)
 /// authenticates requests to `origin_url`: git scopes the
 /// `http.<url>.extraHeader` carrying the token to the configured
@@ -1076,11 +1047,6 @@ fn resolve_dot_segments(path: &[u8]) -> Option<Vec<u8>> {
 /// `/gitea/foo/../gitea` still matches.
 /// Non-http(s) URLs never match: the caller only applies this to
 /// http(s) origins.
-/// A split http(s) URL for the token-scope matcher: (scheme,
-/// userinfo, authority, path), with the userinfo and path
-/// byte-normalized — see `split` inside `token_url_covers_origin`.
-type SplitUrl = (String, Option<Vec<u8>>, String, Vec<u8>);
-
 fn token_url_covers_origin(token_url: &str, origin_url: &str) -> bool {
     /// Split an http(s) URL into (scheme, userinfo, authority,
     /// path), normalizing the way git matches config URLs. The
@@ -1883,7 +1849,7 @@ fn refuse_unsupported_push_destinations(
                 }
             };
             if (key.starts_with("http://") || key.starts_with("https://"))
-                && !url_is_under_scope(url, scope)
+                && !token_url_covers_origin(scope, url)
             {
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
@@ -2116,9 +2082,6 @@ fn configured_remote_url(wc: &WorkingCopy, remote: &str) -> Result<Option<String
     }
 }
 
-/// Whether a URL names a local path: no scheme, and not
-/// scp-like (`host:path`). A local transport carries no forge
-/// identity to judge — see `named_remote_repo`.
 /// Whether `url` is a bare `host::cmd` transport-helper form:
 /// a `::` separator with no user@ and no bracketed host. Git runs
 /// a transport helper named `remote-<host>` for it (or refuses
@@ -2138,6 +2101,9 @@ fn is_bare_double_colon_transport(url: &str) -> bool {
     }
 }
 
+/// Whether a URL names a local path: no scheme, and not
+/// scp-like (`host:path`). A local transport carries no forge
+/// identity to judge — see `named_remote_repo`.
 fn is_local_path_url(url: &str) -> bool {
     // A bare `host::cmd` transport-helper form is a remote
     // transport, not a local path: it must not fall through here
@@ -25008,172 +24974,6 @@ mod tests {
     }
 
     #[test]
-    fn url_is_under_scope_cases() {
-        assert!(url_is_under_scope(
-            "https://src.opensuse.org/gitea/bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(url_is_under_scope(
-            "https://src.opensuse.org/gitea",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(url_is_under_scope(
-            "https://src.opensuse.org/gitea/bob/foo.git",
-            "https://src.opensuse.org/gitea/"
-        ));
-        // A scope without a path covers the whole host, and the
-        // default port folds in.
-        assert!(url_is_under_scope(
-            "https://src.opensuse.org:443/bob/foo.git",
-            "https://src.opensuse.org"
-        ));
-        assert!(!url_is_under_scope(
-            "https://src.opensuse.org/other/bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        // A path that merely starts with the scope path is not
-        // under it: `/gitea-evil` is a different path.
-        assert!(!url_is_under_scope(
-            "https://src.opensuse.org/gitea-evil/bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(!url_is_under_scope(
-            "https://other.example.org/gitea/bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(!url_is_under_scope(
-            "https://src.opensuse.org:8443/gitea/bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(!url_is_under_scope(
-            "git@src.opensuse.org:bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        // A path that only looks under the scope does not pass:
-        // Git normalizes dot segments before matching the scoped
-        // header, so `/gitea/../other` is `/other`, and an encoded
-        // `%2e%2e` normalizes the same way.
-        assert!(!url_is_under_scope(
-            "https://src.opensuse.org/gitea/../other/repo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(!url_is_under_scope(
-            "https://src.opensuse.org/gitea/%2e%2e/other/repo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(!url_is_under_scope(
-            "https://src.opensuse.org/gitea/%2E%2E/other/repo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        // Dot segments that stay under the scope normalize to a
-        // path that is still under it.
-        assert!(url_is_under_scope(
-            "https://src.opensuse.org/gitea/./bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(url_is_under_scope(
-            "https://src.opensuse.org/gitea/sub/../bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        // A `..` above the root is not under any scope: Git exits
-        // 128 on it (invalid path segment) instead of clamping it
-        // under the scope (plusky CR6).
-        assert!(!url_is_under_scope(
-            "https://src.opensuse.org/gitea/../../gitea/repo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(!url_is_under_scope(
-            "https://src.opensuse.org/%2e%2e/repo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        // The reverse mismatch: Git matches an unreserved escape
-        // under the scope, so the gate must too.
-        assert!(url_is_under_scope(
-            "https://src.opensuse.org/%67itea/bob/foo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        assert!(url_is_under_scope(
-            "https://src.opensuse.org/gitea/bob/%66oo.git",
-            "https://src.opensuse.org/gitea"
-        ));
-        // A literal backslash is an ordinary character in a Git
-        // URL path, not a separator: WHATWG parsing would turn it
-        // into one and resolve `/outside\..\team` to `/team`,
-        // while Git matches nothing there (plusky CR7, probed with
-        // `git config --get-urlmatch`, exit 1). The destination is
-        // not under the scope, raw-under or not.
-        assert!(!url_is_under_scope(
-            "https://scope.invalid/outside\\..\\team/repo",
-            "https://scope.invalid/team"
-        ));
-        assert!(!url_is_under_scope(
-            "https://scope.invalid/team\\..\\other/repo",
-            "https://scope.invalid/team"
-        ));
-
-        // A scope ending in repeated separators covers only
-        // destinations that keep them: Git withholds the header
-        // from `/team/repo` under a `/team//` scope (`git config
-        // --get-urlmatch` exits 1) while matching `/team//repo`.
-        assert!(url_is_under_scope(
-            "https://forge.example/team//repo.git",
-            "https://forge.example/team//"
-        ));
-        assert!(!url_is_under_scope(
-            "https://forge.example/team/repo.git",
-            "https://forge.example/team//"
-        ));
-        // A destination that is the scope minus its single
-        // trailing separator still passes: its requests append
-        // `/info/refs` under the scope.
-        assert!(url_is_under_scope(
-            "https://forge.example/team",
-            "https://forge.example/team/"
-        ));
-        // The bare destination under a double-slash scope passes
-        // too: it is the scope minus exactly one trailing
-        // separator, and Git matches the configured remote before
-        // issuing the request, so the header is sent on GET
-        // `/team/info/refs` (plusky CR, loopback `git ls-remote`
-        // probe with an `X-Review-Probe` header scoped to
-        // `/team//`).
-        assert!(url_is_under_scope(
-            "https://forge.example/team/",
-            "https://forge.example/team//"
-        ));
-        // Exactly one separator is removed: under a `/team///`
-        // scope the `/team//` destination passes and `/team/`
-        // does not.
-        assert!(url_is_under_scope(
-            "https://forge.example/team//",
-            "https://forge.example/team///"
-        ));
-        assert!(!url_is_under_scope(
-            "https://forge.example/team/",
-            "https://forge.example/team///"
-        ));
-        // The bare destination without its own trailing slash
-        // passes too: Git sends the header for a bare `/team`
-        // origin under a `/team//` scope (loopback `git ls-remote`
-        // probe, git 2.53.1 and 2.56.1), even though `git config
-        // --get-urlmatch` on the bare URL exits 1.
-        assert!(url_is_under_scope(
-            "https://forge.example/team",
-            "https://forge.example/team//"
-        ));
-        assert!(url_is_under_scope(
-            "https://forge.example/team/repo",
-            "https://forge.example/team/repo//"
-        ));
-        // The bare arm is exact: `/team/repo/` under
-        // `/team/repo///` does not pass.
-        assert!(!url_is_under_scope(
-            "https://forge.example/team/repo/",
-            "https://forge.example/team/repo///"
-        ));
-    }
-
-    #[test]
     fn refuse_unsupported_push_destinations_rejects_a_helper_mixed_pair_in_both_orders() {
         // Plusky CR6: `ext::command` fell through to SCP parsing as
         // host `ext` and passed the same-transport check alongside
@@ -25569,6 +25369,21 @@ mod tests {
                 "https://src.opensuse.org/other/bob/foo.git".to_string(),
             ],
             None,
+            "push",
+        )
+        .is_ok());
+        // A reserved escape with different hex case is the same
+        // scope: git matches `%2f` and `%2F` spellings, so a token
+        // for `foo%2fbar` covers destinations under `foo%2Fbar/`
+        // (mimi1vx CR 6398596579, B5: the older matcher compared
+        // the raw spellings and refused the set).
+        let pct_scope = Some("https://forge.example/foo%2fbar");
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "https://forge.example/foo%2Fbar/a.git".to_string(),
+                "https://forge.example/foo%2Fbar/b.git".to_string(),
+            ],
+            pct_scope,
             "push",
         )
         .is_ok());
@@ -37075,13 +36890,17 @@ mod tests {
         }
         // A single-letter drive path is not SSH — on Windows
         // only. On Unix git invokes SSH for `x:/repo`, so the
-        // same spelling is an SSH destination there.
+        // same spelling is an SSH destination there. The relative
+        // path (`c:repo`) is a drive-relative Windows path too:
+        // `scp_like_host` used to read it as host `c` while
+        // `split_scp_like` refused it, so the URL classified as
+        // SSH (mimi1vx CR 6398596579, B4).
         if cfg!(windows) {
-            for url in ["C:/repo", "C:\\repo"] {
+            for url in ["C:/repo", "C:\\repo", "c:repo"] {
                 assert!(!is_ssh_remote_url(url), "{url} is not SSH");
             }
         } else {
-            for url in ["C:/repo", "C:\\repo", "x:/srv/repo.git"] {
+            for url in ["C:/repo", "C:\\repo", "x:/srv/repo.git", "c:repo"] {
                 assert!(is_ssh_remote_url(url), "{url} is SSH");
             }
         }
@@ -42716,6 +42535,27 @@ esac
                 "https://forge.example",
                 "https://user:secret@forge.example/alice/foo.git",
             ),
+            // The default port folds in: a `:443` origin is under
+            // a bare token URL.
+            (
+                "https://src.opensuse.org",
+                "https://src.opensuse.org:443/bob/foo.git",
+            ),
+            // A literal `.` segment that stays under the scope
+            // still matches.
+            (
+                "https://forge.example/gitea",
+                "https://forge.example/gitea/./bob/foo.git",
+            ),
+            // A destination that is the scope minus its single
+            // trailing separator still passes.
+            ("https://forge.example/team/", "https://forge.example/team"),
+            // Exactly one separator is removed: under a `/team///`
+            // scope the `/team//` destination passes.
+            (
+                "https://forge.example/team///",
+                "https://forge.example/team//",
+            ),
         ] {
             assert!(
                 token_url_covers_origin(token, origin),
@@ -42917,6 +42757,19 @@ esac
             ("https://forge.example/team", "https://forge.example"),
             ("https://forge.example/team//", "https://forge.example"),
             ("https://forge.example/team//", "https://forge.example/"),
+            // A literal backslash is an ordinary character in a
+            // Git URL path, not a separator: `outside\..\team` is
+            // a path outside the scope, and `team\..\other` never
+            // reaches `/other` either (plusky CR7; verified
+            // against `git config --get-urlmatch`).
+            (
+                "https://scope.invalid/team",
+                "https://scope.invalid/outside\\..\\team/repo",
+            ),
+            (
+                "https://scope.invalid/team",
+                "https://scope.invalid/team\\..\\other/repo",
+            ),
         ] {
             assert!(
                 !token_url_covers_origin(token, origin),
