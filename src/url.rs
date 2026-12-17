@@ -673,9 +673,22 @@ pub fn sanitize_url_for_display(url: &str) -> String {
         // bare username (`user@host:path`) passes through unchanged.
         // Either way, nested credentialed URLs in the path or fragment
         // have their passwords stripped too.
+        // When the single-slash arm strips, it owns the `scheme:`
+        // form: the result already carries its username
+        // (`ssh:user:pass@host` -> `ssh:user@host`), and the
+        // scp-like arm must not re-read that scheme as a username
+        // and drop it. Only a string the single-slash arm left
+        // untouched reaches the scp-like arm, so a bare
+        // `git:MARKER@host` still strips there instead (plusky CR
+        // on #1264).
         let stripped = strip_single_slash_scheme_password(url);
+        let single_slash_stripped = stripped != url;
         let stripped = strip_scheme_relative_password(&stripped);
-        let stripped = strip_scp_like_password(&stripped);
+        let stripped = if single_slash_stripped {
+            stripped
+        } else {
+            strip_scp_like_password(&stripped)
+        };
         return redact_credential_query_values(&sanitize_display_nested_urls(&stripped));
     };
     let after_scheme = scheme_end + 3;
@@ -1315,21 +1328,22 @@ fn strip_scheme_relative_password(url: &str) -> String {
 /// (`user@host:path`) has no password and passes through unchanged.
 fn strip_scp_like_password(url: &str) -> String {
     let head_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-    // A leading `scheme:` is not scp-like userinfo: the
-    // single-slash strip already owns `scheme:` forms — a special
-    // scheme keeps the username there, a non-special one is an
-    // opaque path — so re-reading the scheme as a username here
-    // drops it (`https:user@host` became `https@host`, and
-    // `ssh:user:SECRET@host/path` lost its path data). The schemes
-    // are the special schemes plus the transports the codebase
-    // names; a bare `user:pass@host` head has no scheme to confuse
-    // it with, so it still strips.
+    // A leading `scheme:` on a WHATWG special scheme is not
+    // scp-like userinfo: the single-slash strip already owns
+    // `scheme:` forms, and re-reading the scheme as a username
+    // here drops it (`https:user@host` became `https@host`). Only
+    // the special schemes are exempt: for a non-special scheme the
+    // `X:BARE@host` spelling is ambiguous between a scheme with a
+    // bare username and a user with a password, and the
+    // conservative reading strips (`git:MARKER@host` ->
+    // `git@host`, plusky CR on #1264). The single-slash arm runs
+    // first and claims `scheme:user:pass@` forms, so a password
+    // stripped there still keeps its username — this arm only sees
+    // strings it left untouched. A bare `user:pass@host` head has
+    // no scheme to confuse it with, so it still strips.
     if let Some(colon) = url[..head_end].find(':') {
         let scheme = &url[..colon];
-        if matches!(
-            scheme.to_ascii_lowercase().as_str(),
-            "http" | "https" | "ws" | "wss" | "ftp" | "ftps" | "file" | "ssh" | "git"
-        ) {
+        if is_special_scheme(scheme) {
             return url.to_string();
         }
     }
@@ -3304,14 +3318,63 @@ mod tests {
             assert_eq!(sanitize_url_for_display(input), display, "{input}");
             assert_eq!(sanitize_url_for_error(input), "host/path", "{input}");
         }
-        // A bare username has no password to strip and stays.
+        // A bare username on a non-special scheme has the same
+        // ambiguous shape as the credential above, so it strips
+        // conservatively (plusky CR on #1264): only a username the
+        // single-slash arm kept — because it stripped a password
+        // there — stays, as in the `user:MARKER@` rows above. A
+        // special scheme's bare username still stays; see
+        // `zero_slash_and_backslash_special_scheme_spellings_strip_userinfo`.
         assert_eq!(
             sanitize_url_for_display("ssh:user@host/path"),
-            "ssh:user@host/path"
+            "ssh@host/path"
         );
         assert_eq!(
             sanitize_url_for_display("git:user@host/path"),
-            "git:user@host/path"
+            "git@host/path"
+        );
+    }
+
+    #[test]
+    fn display_strips_bare_git_credential_and_keeps_explicit_git_control() {
+        // Plusky CR on #1264: a bare username that happens to be a
+        // scheme name (`git:MARKER@example.org/owner/repo`) exposed
+        // the credential — the first pass finds no password
+        // separator after the colon, and the scp-like pass exempted
+        // the `git` prefix. The ambiguous form strips
+        // conservatively; the explicit `git://` control is a real
+        // authority URL and stays.
+        assert_eq!(
+            sanitize_url_for_display("git:MARKER@example.org/owner/repo"),
+            "git@example.org/owner/repo"
+        );
+        assert_eq!(
+            sanitize_url_for_display("git://git@example.org/owner/repo"),
+            "git://git@example.org/owner/repo"
+        );
+        // A bare username on a non-special scheme strips the same
+        // way: `ssh:user@host` and `git:user@host` have the same
+        // ambiguous shape as the credential above, so they lose the
+        // username rather than risk exposing one. The single-slash
+        // pass still owns the `scheme:user:pass@` form, so a
+        // password stripped there keeps its username.
+        assert_eq!(
+            sanitize_url_for_display("ssh:user@host/path"),
+            "ssh@host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("git:user@host/path"),
+            "git@host/path"
+        );
+        // The error path already strips the identical string, and
+        // free text redacts it too.
+        assert_eq!(
+            sanitize_url_for_error("git:MARKER@example.org/owner/repo"),
+            "example.org/owner/repo"
+        );
+        assert_eq!(
+            redact_credentials_in_text("see git:MARKER@example.org/owner/repo here"),
+            "see example.org/owner/repo here"
         );
     }
 
