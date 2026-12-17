@@ -3028,7 +3028,14 @@ pub fn is_loopback_url(url: &str) -> bool {
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
     // Strip any userinfo first: an `@` in it must not be mistaken for
-    // the host separator.
+    // the host separator. Only a literal `@` separates userinfo from
+    // the host (RFC 3986): a percent-encoded separator (`%40`) is
+    // data inside the host name, not a delimiter — the transport
+    // host of `http://user%40127.0.0.1/x` is `user%40127.0.0.1`,
+    // not `127.0.0.1`. Decoding it here would classify a foreign
+    // host as loopback and let credentials travel over cleartext
+    // http to it (plusky CR on #1255). Userinfo ends at the last
+    // literal `@`, as in `url_has_userinfo`.
     let without_userinfo = authority.rsplit('@').next().unwrap_or(authority);
     // A bracketed host is only a bracketed host if the closing bracket
     // is followed by the end of the authority or a `:port`: without
@@ -7492,6 +7499,18 @@ mod tests {
         assert!(is_loopback_url("http://LOCALHOST:8080/x"));
         assert!(is_loopback_url("http://[::1]:8080/x"));
         assert!(is_loopback_url("http://user:pass@127.0.0.1/x"));
+        // An encoded separator is not a delimiter: `%40` is
+        // data inside the host name, so the transport host of
+        // `user%40127.0.0.1` is not loopback, and neither is
+        // `user:pass%40127.0.0.1:8080` (plusky CR on #1255).
+        // A literal `@` still separates userinfo from the host:
+        // `user%40evil@127.0.0.1` is a userinfo plus a loopback
+        // host.
+        assert!(!is_loopback_url("http://user%40127.0.0.1/x"));
+        assert!(!is_loopback_url("http://user:pass%40127.0.0.1:8080/x"));
+        assert!(!is_loopback_url("http://user%2540127.0.0.1/x"));
+        assert!(is_loopback_url("http://user%40evil@127.0.0.1/x"));
+        assert!(!is_loopback_url("http://127.0.0.1%40evil.com/"));
         assert!(!is_loopback_url("http://example.com/"));
         // A DNS name that merely starts with "127." is not loopback.
         assert!(!is_loopback_url("http://127.0.0.1.evil.com/"));

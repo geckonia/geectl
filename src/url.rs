@@ -981,10 +981,7 @@ fn url_has_pair(url: &str, is_credential: impl Fn(&str, &str) -> bool) -> bool {
             return true;
         }
     }
-    if frag_at < url.len() && has_pair(&url[frag_at + 1..]) {
-        return true;
-    }
-    false
+    frag_at < url.len() && has_pair(&url[frag_at + 1..])
 }
 
 /// True when the query or fragment of `url` holds a credential-named

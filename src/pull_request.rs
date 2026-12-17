@@ -1214,7 +1214,11 @@ pub fn package_repo_scmsync(
 fn url_authority(url: &str) -> &str {
     let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let host = rest.split('/').next().unwrap_or(rest);
-    host.rsplit('@').next().unwrap_or(host)
+    // The userinfo strip is the shared decode-aware one: an encoded
+    // separator strips the same way a literal `@` does, so the
+    // mismatch error in `open_gitea_submissions` cannot echo a
+    // credentialed base URL.
+    crate::url::sanitize_authority_for_error(host)
 }
 
 /// The open pull requests on the repo a scmsync names, as open
@@ -13113,6 +13117,26 @@ Mon Nov 16 00:00:00 UTC 2026 - Jane Packager <jane@example.com>
             PullRequestRef::Obs(1398493)
         );
         assert!(submissions.from_package.is_empty());
+    }
+
+    #[test]
+    fn url_authority_strips_encoded_userinfo() {
+        // The authority names the host, never the userinfo — an
+        // encoded separator strips the same way a literal one does,
+        // so the mismatch error in `open_gitea_submissions` cannot
+        // echo a credentialed base URL.
+        assert_eq!(
+            url_authority("https://user:s3cr3t-token%40src.opensuse.org:443/owner/repo"),
+            "src.opensuse.org:443"
+        );
+        assert_eq!(
+            url_authority("https://user@src.opensuse.org/owner/repo"),
+            "src.opensuse.org"
+        );
+        assert_eq!(
+            url_authority("https://src.opensuse.org:443/owner/repo"),
+            "src.opensuse.org:443"
+        );
     }
 
     #[test]
