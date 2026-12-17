@@ -185,10 +185,14 @@ other_engine_command() {
 
 # compose_project_containers — print the ids of ALL of a project's
 # containers on an engine, running or stopped (empty when the engine
-# has no container for the project). Returns 1 when the engine is
-# unavailable (both listings failed), printing nothing, so the
-# caller can tell an empty project from a listing it could not
-# perform. $1 is the compose command, $2 the compose file.
+# has no container for the project). Returns 1 only when the
+# all-containers listing failed and the engine still answers the
+# plain listing: the stopped state is then unknown, so the caller
+# must refuse instead of trusting the running-only result. When the
+# engine answers neither listing it holds nothing provable, so the
+# helper prints nothing and succeeds with an empty result — a
+# missing compose provider (or binary) reads as empty, as before.
+# $1 is the compose command, $2 the compose file.
 # All, not running-only: teardown refuses when the other engine
 # holds the project at all, and a stopped stack there still owns
 # the project's volumes, so it must be seen. No provider offers a
@@ -198,37 +202,99 @@ other_engine_command() {
 # docker-family providers list all containers with `ps -a -q`, so
 # try that first and fall back to plain `ps -q` — the fallback is
 # the all-containers listing under `podman-compose`, including when
-# it hides behind `podman compose` as the selected provider. A
-# failure of both listings means the engine is unavailable:
-# nothing is printed and the helper fails (see above). Listings
-# are captured, not streamed:
-# a provider that prints ids and then fails (a dying engine can fail
+# it hides behind `podman compose` as the selected provider. The
+# fallback runs only when the provider rejects `-a`: a failure whose
+# stderr matches a specific rejection form with the flag in the
+# rejected-argument position (`unknown flag: -a`, cobra's `unknown
+# shorthand flag: 'a' in -a`, `unrecognized arguments: -a` as
+# podman-compose prints it, getopt's `invalid option -- 'a'`, Go's
+# `flag provided but not defined: -a`, clap's `unexpected argument
+# '-a' found`). Any other `-a` failure is transient — the stopped
+# state is unknown — so the function fails (exit 1) when the engine
+# still answers the plain listing, instead of trusting its
+# running-only result. A bare word such as `unrecognized` in an
+# unrelated daemon error is not a rejection, nor is the word and the
+# flag on one line with the flag only in an echoed command (e.g.
+# `unrecognized response from daemon: compose ps -a -q`), nor the
+# word on one line and the flag only on the next. An engine that
+# answers neither listing holds nothing provable, so it reads as
+# empty, as before (the CI runner
+# ships Podman but no compose provider, and a missing binary reads
+# as empty too). Listings are captured, not streamed: a provider
+# that prints ids and then fails (a dying engine can fail
 # mid-listing) must not leak partial ids into the result. A service
 # argument is refused: no listing can prove one service is up (see
 # compose_service_running).
 compose_project_containers() {
-    local compose="$1" compose_file="$2" listing
+    local compose="$1" compose_file="$2" listing err_file diag_lines
     if [ -n "${3:-}" ]; then
         echo "compose_project_containers no longer takes a service; use compose_service_running to check one service" >&2
         return 1
     fi
+    # mktemp is checked explicitly: the caller uses this function in
+    # a conditional, so errexit cannot be relied on, and an empty
+    # redirection target would prevent the all-containers probe from
+    # running — the plain probe failing too would then report success
+    # for a listing that was never performed.
+    err_file="$(mktemp)" || return 1
     # The compose command is a word list (e.g. `podman compose`),
     # so it is deliberately unquoted here, as in the scripts.
     # shellcheck disable=SC2086
-    if listing="$($compose -f "$compose_file" ps -a -q 2>/dev/null)"; then
+    if listing="$($compose -f "$compose_file" ps -a -q 2>"$err_file")"; then
+        rm -f "$err_file"
         [ -n "$listing" ] && printf '%s\n' "$listing"
         return 0
     fi
+    # The provider rejects `-a` only when one stderr line matches a
+    # specific rejection form with the flag in the rejected-argument
+    # position: the diagnostic phrase names the flag directly
+    # (`unknown flag: -a`, cobra's `unknown shorthand flag: 'a' in
+    # -a`, `unrecognized arguments: -a` as podman-compose prints it,
+    # getopt's `invalid option -- 'a'`, Go's `flag provided but not
+    # defined: -a`, clap's `unexpected argument '-a' found`). The
+    # match requires the COMPLETE rejected argument: a longer
+    # argument that merely starts with it (`-a-long`, `another`) is
+    # a different argument, so the argument must be followed by an
+    # actual argument boundary — end of line, whitespace, or a single
+    # trailing punctuation mark (`, . ; : ! ? ) ] }`) followed by
+    # whitespace or end of line (`-a.foo` is a different argument:
+    # the dot continues it, so punctuation alone is not a boundary)
+    # — and quotes must match where the form quotes the argument
+    # (`'-a` or `'a"` is not a rejection). Two independent substrings
+    # on one line are not a rejection: a daemon error such as
+    # `unrecognized response from daemon: compose ps -a -q` carries
+    # the word and the flag, but the flag sits in the echoed command,
+    # not in the rejected argument — and a bare word names no flag at
+    # all. The match is case-sensitive on the flag, so `-A` is not
+    # `-a` (the phrases allow a capital initial); `|| true` keeps the
+    # assignment safe under `set -e`.
+    diag_lines="$(grep -E '(unknown|Unknown) flag: -a([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(unknown|Unknown) shorthand flag: ('\''a'\''|"a")([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(unrecognized|Unrecognized) arguments?: ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(unrecognized|Unrecognized) option:? ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(invalid|Invalid) option -- ('\''a'\''|"a"|a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(invalid|Invalid) option: ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(flag|Flag) provided but not defined: ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(no|No) such option: ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(unexpected|Unexpected) argument ('\''-a'\''|"-a"|-a) found' "$err_file" || true)"
+    if [ -n "$diag_lines" ]; then
+        # The provider rejects `-a`: fall back to its plain listing,
+        # which for such providers lists stopped containers by
+        # default. A failed fallback means the engine did not
+        # answer, so the listing stays empty, as before.
+        rm -f "$err_file"
+        # shellcheck disable=SC2086
+        if listing="$($compose -f "$compose_file" ps -q 2>/dev/null)"; then
+            [ -n "$listing" ] && printf '%s\n' "$listing"
+        fi
+        return 0
+    fi
+    rm -f "$err_file"
+    # The all-containers listing failed for another reason. If the
+    # engine still answers the plain listing, the failure was
+    # transient and the stopped state is unknown: fail so the caller
+    # refuses instead of trusting the running-only result. If the
+    # engine answers neither listing, it holds nothing provable and
+    # reads as empty.
     # shellcheck disable=SC2086
-    if listing="$($compose -f "$compose_file" ps -q 2>/dev/null)"; then
-        [ -n "$listing" ] && printf '%s\n' "$listing"
-        return 0
+    if $compose -f "$compose_file" ps -q >/dev/null 2>&1; then
+        return 1
     fi
-    # Both listings failed: the engine is unavailable. Print
-    # nothing and fail, so the caller does not read the failure
-    # as an empty project.
-    return 1
+    return 0
 }
+
 
 # compose_service_running — true when a service's container is
 # running on an engine: `compose exec -T <service> true` succeeds

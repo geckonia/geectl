@@ -201,9 +201,11 @@ STUB_EOF
     # Stub docker: the other engine for the teardown fixtures.
     # `compose ps` answers from containers.docker-ps (empty by
     # default: the other engine holds nothing), and fails when
-    # containers.docker-ps-fail exists, so a failed other-engine
-    # listing is exercisable. `compose down` logs the call;
-    # teardown never runs it on docker.
+    # containers.docker-ps-fail exists (both listings: the engine
+    # answers neither), or only the `-a` listing when
+    # containers.docker-ps-all-fail exists (a transient failure:
+    # the plain listing still answers). `compose down` logs the
+    # call; teardown never runs it on docker.
     cat > "$STUBS/docker" <<'STUB_EOF'
 #!/usr/bin/env bash
 # Stub docker for test_teardown.sh: see the test header.
@@ -219,6 +221,14 @@ case "${1:-}" in
         done
         case "$sub" in
             ps)
+                case "$*" in
+                    *-a*)
+                        if [ -f "$SCENARIO_DIR/containers.docker-ps-all-fail" ]; then
+                            echo "stub docker compose: simulated ps -a failure" >&2
+                            exit 1
+                        fi
+                        ;;
+                esac
                 if [ -f "$SCENARIO_DIR/containers.docker-ps-fail" ]; then
                     echo "stub docker compose: simulated ps failure" >&2
                     exit 1
@@ -255,7 +265,7 @@ case "${1:-}" in
         # every container, stopped ones included. A caller that
         # requires `ps -a -q` fails against this provider.
         case "$*" in
-            *-a*) echo "podman-compose: ps does not accept -a" >&2; exit 1 ;;
+            *-a*) echo "podman-compose: error: unrecognized arguments: -a" >&2; exit 1 ;;
             *) cat "$SCENARIO_DIR/containers.ps" 2>/dev/null || true ;;
         esac
         ;;
@@ -646,20 +656,39 @@ scenario_standalone_podman_compose() {
 }
 
 scenario_other_engine_listing_fails() {
-    # A failed other-engine listing must refuse explicitly, not
-    # look empty: the listing status is checked before down -v, so
-    # only a teardown that handles the failure refuses. The docker
-    # stub fails `ps` here; with the status discarded the listing
-    # would read as empty and the teardown would proceed.
+    # A transiently failed other-engine listing must refuse
+    # explicitly, not look empty: the all-containers listing fails
+    # while the plain listing still answers, so the stopped state
+    # is unknown and the listing status is checked before down -v.
+    # (An engine answering neither listing reads as empty instead,
+    # see scenario_other_engine_answers_neither.)
     setup_scenario other-engine-listing-fails
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    : > "$SCENARIO_DIR/containers.docker-ps-all-fail"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "cannot list containers on docker compose" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_other_engine_answers_neither() {
+    # When the other engine answers neither listing, the helper
+    # reads it as empty — no compose provider there to hold a stack
+    # (the CI runner ships Podman but no compose provider) — so
+    # teardown proceeds instead of refusing on an unverifiable
+    # engine. Only a transient failure refuses, see
+    # scenario_other_engine_listing_fails.
+    setup_scenario other-engine-answers-neither
     set_containers db cache backend frontend
     printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
     printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
     : > "$SCENARIO_DIR/containers.docker-ps-fail"
     run_teardown
-    expect_rc 1 || return
-    expect_out_contains "cannot list containers on docker compose" || return
-    expect_log_absent "down -v" || return
+    expect_rc 0 || return
+    expect_log_contains "down -v" || return
     pass
 }
 
@@ -684,6 +713,7 @@ for scenario in \
     scenario_volume_bind_type_nfs_rbind \
     scenario_standalone_podman_compose \
     scenario_other_engine_listing_fails \
+    scenario_other_engine_answers_neither \
 ; do
     # setup_scenario resets FAILED, so after a run FAILED != 0 means
     # this scenario recorded a failure; a non-zero exit with FAILED
