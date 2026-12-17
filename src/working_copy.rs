@@ -300,6 +300,8 @@ fn strip_url_userinfo(url: &str) -> String {
 /// fetch's token header, so it must not pass the host check. An SSH
 /// remote keys as `ssh://host` instead: scp-like (`git@host:owner/repo`)
 /// has no scheme or port, and `ssh://` folds its default port 22.
+/// Userinfo strips decode-aware, via the shared helper, so the key
+/// never carries a credential into the mismatch error.
 /// `None` when the URL has no host to read, its scheme is unknown,
 /// or the authority is malformed (trailing garbage after a bracketed
 /// host, an empty port, a non-numeric port).
@@ -357,7 +359,12 @@ fn url_host(url: &str) -> Option<String> {
         _ => return None,
     };
     let authority = rest.split('/').next()?;
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    // The userinfo strip is the shared decode-aware one: a
+    // percent-encoded separator (`%40`, `%2540`) strips the same way
+    // a literal `@` does, so the key never carries a password into
+    // the mismatch error — an encoded separator with a port parses,
+    // and a literal-only strip leaves the password in the key.
+    let hostport = crate::url::sanitize_authority_for_error(authority);
     let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
         let end = bracketed.find(']')?;
         let host = &bracketed[..end];
@@ -695,7 +702,10 @@ fn split_scp_like(url: &str) -> Option<(&str, &str)> {
             {
                 return None;
             }
-            (left.rsplit('@').next()?, path)
+            // The user strip is the shared decode-aware one, as in
+            // `url_host`: an encoded separator (`user%40host:path`)
+            // names the host, not the user.
+            (crate::url::sanitize_authority_for_error(left), path)
         }
     };
     if host.is_empty() || path.is_empty() {
@@ -34634,6 +34644,35 @@ mod tests {
     }
 
     #[test]
+    fn origin_repo_strips_encoded_credentials_from_its_errors() {
+        // The same shape as
+        // `origin_repo_strips_credentials_from_its_errors`, with the
+        // separator percent-encoded and a port present: the host key
+        // must not carry the password, and the mismatch error must
+        // not echo it.
+        let dir = TempDirGuard::new("submit-origin-secret-encoded");
+        let origin = git_origin_namespaced(&dir.path);
+        let http = git_checkout_http(&origin.url);
+        let wc = do_git_checkout(&http, &dir);
+        git_ok(
+            &wc.root,
+            &[
+                "config",
+                "--local",
+                "remote.origin.url",
+                "https://user:s3cr3t-token%40codeberg.org:443/owner/repo",
+            ],
+        );
+        let err = origin_repo(&wc, "https://src.opensuse.org").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        let message = err.to_string();
+        assert!(message.contains("codeberg.org"), "message: {message}");
+        assert!(!message.contains("s3cr3t-token"), "message: {message}");
+        assert!(!message.contains("user:"), "message: {message}");
+        let _ = origin;
+    }
+
+    #[test]
     fn origin_repo_refuses_a_malformed_owner_or_repo() {
         // The origin host matches the instance, but the repo name
         // has a space: refused here, before any live fetch, not
@@ -34739,6 +34778,32 @@ mod tests {
             url_host("https://user@codeberg.org/owner/repo"),
             Some("https://codeberg.org".to_string())
         );
+        // An encoded separator strips the same way: the host key
+        // must never carry the password, whatever the port — a
+        // default port folds in, a non-default port stays.
+        assert_eq!(
+            url_host("https://user:s3cr3t-token%40codeberg.org:443/owner/repo"),
+            Some("https://codeberg.org".to_string())
+        );
+        assert_eq!(
+            url_host("https://user:s3cr3t-token%40codeberg.org:8443/owner/repo"),
+            Some("https://codeberg.org:8443".to_string())
+        );
+        assert_eq!(
+            url_host("https://user%40codeberg.org:443/owner/repo"),
+            Some("https://codeberg.org".to_string())
+        );
+        assert_eq!(
+            url_host("https://user:s3cr3t-token%2540codeberg.org:443/owner/repo"),
+            Some("https://codeberg.org".to_string())
+        );
+        // The brackets are part of the key, as in the plain
+        // `[::1]` case below: the old implementation dropped
+        // them, the rewrite keeps them.
+        assert_eq!(
+            url_host("https://user:pass%40[::1]:3000/owner/repo"),
+            Some("https://[::1]:3000".to_string())
+        );
         assert_eq!(
             url_host("http://[::1]:3000/owner/repo"),
             Some("http://[::1]:3000".to_string())
@@ -34758,6 +34823,10 @@ mod tests {
         // or port, `ssh://` folds its default port 22.
         assert_eq!(
             url_host("git@code.opensuse.org:owner/repo.git"),
+            Some("ssh://code.opensuse.org".to_string())
+        );
+        assert_eq!(
+            url_host("user%40code.opensuse.org:owner/repo.git"),
             Some("ssh://code.opensuse.org".to_string())
         );
         assert_eq!(
