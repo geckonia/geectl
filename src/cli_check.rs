@@ -1666,11 +1666,24 @@ mod tests {
                 name: None,
                 version: None,
             },
-            // OCR sibling of the pathless case: the non-http(s)
-            // construction branch derives the same fallback from
-            // the sanitized URL. The encoded pathless cases live
-            // with the macro-expansion fix: the expander eats
-            // `%40` without it, so they cannot pass here.
+            // OCR siblings of the pathless case: the non-http(s)
+            // construction branch, and the encoded separators —
+            // the macro-expansion fix keeps `%40` literal, so the
+            // sanitizer sees the `@` and the fallback is the host.
+            SourceEntry {
+                spec: "foo.spec".to_string(),
+                kind: "Source",
+                value: "https://user:MARKER%40example.org".to_string(),
+                name: None,
+                version: None,
+            },
+            SourceEntry {
+                spec: "foo.spec".to_string(),
+                kind: "Source",
+                value: "https://user:MARKER%2540example.org".to_string(),
+                name: None,
+                version: None,
+            },
             SourceEntry {
                 spec: "foo.spec".to_string(),
                 kind: "Source",
@@ -1683,7 +1696,7 @@ mod tests {
         let names: HashSet<String> = HashSet::new();
         let listing = ListingCommitted::new(&committed, &names);
         let reports = check_url_sources(&downloader, &entries, &listing).unwrap();
-        assert_eq!(reports.len(), 4);
+        assert_eq!(reports.len(), 6);
         let (payload, text) = finish_url_sources(
             "project: home:alice package: foo",
             "home:alice/foo",
@@ -1705,6 +1718,8 @@ mod tests {
         assert_eq!(payload["sources"][1]["file"], "renamed-2.0.tar.gz");
         assert_eq!(payload["sources"][2]["file"], "bar-2.0.tar.gz");
         assert_eq!(payload["sources"][3]["file"], "example.org");
+        assert_eq!(payload["sources"][4]["file"], "example.org");
+        assert_eq!(payload["sources"][5]["file"], "example.org");
     }
 
     #[test]
