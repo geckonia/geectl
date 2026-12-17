@@ -1301,6 +1301,16 @@ if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
         echo "cannot publish staged clone to $OBS_SOURCE_DIR; staged checkout removed" >&2
         exit 1
     fi
+    # The staging directory mktemp made is mode 0700, and the rename
+    # publishes that mode with it — while a direct clone creates the
+    # checkout 0755. The backend reads the bind-mounted checkout as
+    # obsrun (non-root), so a 0700 checkout root is unreadable to it
+    # and the backend never comes up ("backend did not come up within
+    # 600s", Permission denied on every backend file). Restore the
+    # mode a direct clone would have. Staging stays private (0700)
+    # while the clone is in flight; only the published checkout is
+    # opened up.
+    chmod 0755 "$OBS_SOURCE_DIR"
     nested_staging="$OBS_SOURCE_DIR/${staging##*/}"
     if [ -d "$nested_staging" ]; then
         rm -rf -- "${nested_staging:?}"
