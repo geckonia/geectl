@@ -166,20 +166,13 @@ done
 # The compose command is a word list (e.g. `docker compose`), so
 # check the first word.
 compose_bin="${COMPOSE%% *}"
-# The compose engine command is $COMPOSE without its trailing
-# "compose" word, so engine flags (e.g. --context) are preserved:
-# the guard must list and inspect the same endpoint compose uses.
+# The compose engine command is the engine command for inspection
+# (see compose_inspect_command in compose-engine.sh): the guard
+# must list and inspect the same endpoint compose uses, and a
+# standalone provider binary (podman-compose) has no inspect
+# subcommand, so the native engine is used for it.
 # shellcheck disable=SC2086
-read -ra compose_words <<<"$COMPOSE"
-if [ "${#compose_words[@]}" -lt 2 ]; then
-    # A single-word COMPOSE has no trailing "compose" word to drop;
-    # the engine is the binary itself (the compose invocations fail
-    # later on such a COMPOSE, but the guard must not build an empty
-    # command here).
-    compose_engine_cmd=("$compose_bin")
-else
-    compose_engine_cmd=("${compose_words[@]:0:$((${#compose_words[@]} - 1))}")
-fi
+read -ra compose_engine_cmd <<<"$(compose_inspect_command "$COMPOSE")"
 if ! command -v "$compose_bin" >/dev/null 2>&1; then
     echo "required command not found: $compose_bin (COMPOSE=$COMPOSE)" >&2
     exit 1
@@ -192,16 +185,6 @@ if ! compose_engine_answers "$COMPOSE" "$COMPOSE_FILE"; then
     echo "compose command '$COMPOSE' does not reach its engine (is the podman/docker socket up?)" >&2
     exit 1
 fi
-# Record the engine this provision resolved, so teardown.sh and
-# provision-fixture.sh reuse it instead of re-selecting one: a
-# stack provisioned under Docker must not be torn down by a Podman
-# `down -v` that succeeds on an empty project, and the fixture
-# must exec into the backend that serves the API it curls. Recorded
-# only after the fail-fast above: a failed re-provision must not
-# overwrite a good record with a dead engine's command.
-# Best-effort: a failed write warns and provisioning continues.
-record_compose_engine "$SCRIPT_DIR" "$COMPOSE"
-
 # The provision lock lives in provision-lock.sh, shared with
 # teardown.sh so a provision and a teardown on one checkout
 # are serialized through the whole lifecycle.
@@ -391,7 +374,6 @@ check_checkout_not_in_use() {
     local ids inspect_out entry device vol vol_driver vol_type vol_o container_id src resolved_src checkout_resolved mount_rc
     local ps_out still_running
     local -a ps_cmd engine_cmd
-    local engine_is_local=0
     engines=("$compose_bin")
     for candidate in docker podman; do
         if [ "$candidate" != "$compose_bin" ]; then
@@ -446,65 +428,30 @@ check_checkout_not_in_use() {
         else
             engine_cmd=("$engine")
         fi
-        engine_is_local=0
         if [ "$engine" != "$compose_bin" ]; then
             if [ "$engine" = "docker" ]; then
                 if docker_context_is_local; then
                     engine_cmd=(docker)
-                    engine_is_local=1
                 elif docker_context_is_local default; then
                     engine_cmd=(docker --context default)
-                    engine_is_local=1
                 else
                     echo "warning: no local docker daemon found; skipping docker in-use check" >&2
                     continue
                 fi
             elif [ -n "${CONTAINER_HOST:-}" ]; then
                 engine_cmd=(env -u CONTAINER_HOST podman)
-                engine_is_local=1
             else
                 engine_cmd=(podman)
-                engine_is_local=1
-            fi
-        else
-            # The compose engine runs on the ambient endpoint.
-            # Record whether that endpoint is local: a failed
-            # connection only proves the daemon is down (and so has
-            # no running containers) for a local daemon. A remote
-            # daemon that cannot be reached may still be running
-            # containers, so its listing failure refuses.
-            if [ "$engine" = "docker" ]; then
-                if docker_context_is_local; then
-                    engine_is_local=1
-                fi
-            else
-                case "${CONTAINER_HOST:-}" in
-                    ""|unix://*|npipe://*) engine_is_local=1 ;;
-                    *) engine_is_local=0 ;;
-                esac
             fi
         fi
         ps_cmd=("${engine_cmd[@]}")
         if ! ps_out="$("${ps_cmd[@]}" ps -q 2>&1)"; then
-            # A failed connection does not establish absence. Only
-            # a local daemon that cannot be reached is provably
-            # down (and so has no running containers); any other
-            # listing failure leaves the mount state unknown.
-            # The engines' real cannot-connect messages: docker
-            # prints "Cannot connect to the Docker daemon ...", and
-            # podman 6.2.1 prints "Cannot connect to Podman. Please
-            # verify your connection ..." followed by "unable to
-            # connect to Podman socket: ... no such file or
-            # directory". Match those spellings — the lowercase
-            # "cannot connect to Podman" is printed by no engine.
-            case "$ps_out" in
-                *"Cannot connect to the Docker daemon"*|*"Cannot connect to Podman"*|*"unable to connect to Podman"*|*"connection refused"*)
-                    if [ "$engine_is_local" -eq 1 ]; then
-                        echo "warning: $engine daemon is down; skipping $engine in-use check" >&2
-                        continue
-                    fi
-                    ;;
-            esac
+            # A failed listing does not establish absence, not even
+            # for a local daemon that cannot be reached: containers
+            # can outlive the API service (podman containers survive
+            # a dead podman socket, docker containers survive with
+            # live-restore), so a cannot-connect failure leaves the
+            # mount state unknown. Preserve the checkout.
             echo "cannot list running $engine containers; refusing to clean $OBS_SOURCE_DIR without knowing whether it is in use" >&2
             exit 1
         fi
@@ -584,19 +531,24 @@ check_checkout_not_in_use() {
                             ""|local) ;;
                             *) continue ;;
                         esac
-                        case "$vol_type" in
-                            ""|bind) ;;
-                            none)
-                                # Docker's local bind volumes use
-                                # type=none with o=bind: the device
-                                # is a host path. Any other o is not
-                                # a bind, so it is skipped.
-                                case ",$vol_o," in
-                                    *,bind,*) ;;
+                        # Linux ignores the filesystem type on a
+                        # bind mount: a volume with o=bind (or
+                        # o=rbind for a recursive bind) bind-mounts
+                        # its device whatever type names it (none,
+                        # nfs, ...), so the option tokens are
+                        # checked before the type — only a volume
+                        # with no bind option falls back to the
+                        # type (bind, or unset). The options are
+                        # comma-separated, so each is matched with
+                        # its commas.
+                        case ",$vol_o," in
+                            *,bind,*|*,rbind,*) ;;
+                            *)
+                                case "$vol_type" in
+                                    ""|bind) ;;
                                     *) continue ;;
                                 esac
                                 ;;
-                            *) continue ;;
                         esac
                         case "$device" in
                             /*) src="$device" ;;
@@ -827,30 +779,16 @@ is_known_sphinx_index() {
     return 1
 }
 
-# True when a filename stem belongs to one of this stack's indexes:
-# exactly the index name, or the index name followed by a character
-# that cannot extend an identifier. A hostile suffix (a newline, a
-# space) does not un-index a name: the removal must handle the file
-# rather than leave it. A longer identifier (bs_request_core2) is a
-# different name and is not owned.
-is_index_owned_name() {
-    local candidate="$1" name
-    if is_known_sphinx_index "$candidate"; then
-        return 0
-    fi
-    for name in "${sphinx_index_names[@]}"; do
-        case "$candidate" in
-            "$name"[!A-Za-z0-9_]*) return 0 ;;
-        esac
-    done
-    return 1
-}
-
 # True when the filename is a Sphinx RT chunk file:
 # <index>.<chunk-id>.<ext>, where the chunk id is entirely digits.
 # A glob like *.[0-9]*.spa also matches notes.2draft.spa and
 # notes.1.saved.spa, whose penultimate component merely starts with
 # a digit — those are not chunks and must survive the cleanup.
+# The index is matched exactly, after the recognized suffixes are
+# removed: a punctuation suffix does not extend ownership, so
+# package-backup.2.spa is not a chunk of index package (and
+# package_core-backup.2.spa is not one of package_core) — a backup
+# file must survive like any other unrelated file.
 is_chunk_file() {
     local base="${1##*/}" without_ext chunk_id index_name
     # The documented shape is exactly <index>.<chunk-id>.<ext>:
@@ -869,7 +807,7 @@ is_chunk_file() {
     # owns: notes.2.spa is shaped like a chunk but "notes" is not
     # an index, so it must survive like notes.2draft.spa does.
     index_name="${base%%.*}"
-    is_index_owned_name "$index_name"
+    is_known_sphinx_index "$index_name"
 }
 
 # True when the filename is a binlog file: binlog.<number>, where the
@@ -897,10 +835,15 @@ is_binlog_file() {
 # notes.2draft.meta is not an index file, and neither is a dot-free
 # name that is not an index: notes.meta and backup.ram would
 # otherwise be swept up by the generic *.meta/*.ram globs although
-# they are not index state. The name is not restricted to
-# identifier characters beyond the index list: a hostile filename
-# (for example one containing a newline) is still a single
-# component, and the removal must handle it rather than leave it.
+# they are not index state. The index is matched exactly: a
+# punctuation suffix does not extend ownership, so
+# package-backup.meta is not state of index package and must
+# survive. A longer identifier (bs_request_core2) is likewise a
+# different name and is not owned — and so is a stem that merely
+# starts with an index name: package<tab>backup is a different
+# file from index package, not its state, whatever follows the
+# index name. Only the exact index name is owned; anything else,
+# including a control character in the stem, survives.
 is_index_state_file() {
     local base="${1##*/}" name
     case "$base" in
@@ -911,7 +854,10 @@ is_index_state_file() {
     case "$name" in
         *.*|"") return 1 ;;
     esac
-    is_index_owned_name "$name"
+    if is_known_sphinx_index "$name"; then
+        return 0
+    fi
+    return 1
 }
 
 # True when a discovered candidate may be removed. Chunk- and
@@ -1185,6 +1131,18 @@ remove_stale_anchored_unshare() {
 }
 
 acquire_provision_lock
+# Record the engine this provision resolved, so teardown.sh and
+# provision-fixture.sh reuse it instead of re-selecting one: a
+# stack provisioned under Docker must not be torn down by a Podman
+# `down -v` that succeeds on an empty project, and the fixture
+# must exec into the backend that serves the API it curls. Recorded
+# under the lifecycle lock, after the fail-fast validation above: a
+# competing provision must not overwrite the record before
+# acquiring the lock (even if it later refuses), and a failed
+# re-provision must not overwrite a good record with a dead
+# engine's command. Best-effort: a failed write warns and
+# provisioning continues.
+record_compose_engine "$SCRIPT_DIR" "$COMPOSE"
 check_checkout_not_in_use
 
 # The OBS source checkout. A depth-1 clone is enough: the backend runs
@@ -1224,18 +1182,58 @@ if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
     # mktemp makes it private (0700) and unguessable; the checksum
     # in the name ties leftovers to this checkout. Leftovers from
     # interrupted runs are removed first: the lock is held, so no
-    # other run on this checkout can be cloning into one, and only
-    # real directories (never symlinks) matching our prefix are
-    # removed.
+    # other run on this checkout can be cloning into one. Only
+    # staging directories this script created are removed: a
+    # leftover is owned when it carries the marker file the run
+    # writes right after mktemp (a sibling file named after the
+    # staging directory, holding that name). A sibling matching
+    # the checksum prefix without a marker is unknown — an
+    # operator directory, or a leftover from before markers —
+    # and is preserved. The marker is a sibling file, not a file
+    # inside staging: git clone refuses a non-empty destination.
+    # Orphan markers (a marker whose staging directory is gone)
+    # are removed with the leftovers — but only when the marker is
+    # verified as this run's own (see the loop below): an unrelated
+    # marker is never this run's to delete.
     staging_parent="$(dirname "$OBS_SOURCE_DIR")"
     staging_prefix=".geectl-live-staging-$(printf '%s' "$(physical_checkout_path)" | cksum | awk '{print $1}')-"
     for leftover in "$staging_parent/$staging_prefix"*; do
         if [ -d "$leftover" ] && [ ! -L "$leftover" ]; then
-            rm -rf -- "$leftover"
+            leftover_marker="$staging_parent/.geectl-live-staging-marker-${leftover##*/}"
+            if [ -f "$leftover_marker" ] && [ ! -L "$leftover_marker" ] && [ "$(cat "$leftover_marker" 2>/dev/null)" = "${leftover##*/}" ]; then
+                rm -rf -- "$leftover" "$leftover_marker"
+            fi
+        fi
+    done
+    for orphan_marker in "$staging_parent"/.geectl-live-staging-marker-*; do
+        # Only a marker this run owns is removed: its name must
+        # start with this checkout's staging prefix, it must be a
+        # regular file (not a symlink), and its contents must name
+        # the staging directory it refers to — the same proof the
+        # leftover loop above requires. Any other marker (an
+        # operator's note, another tool's file, a symlink, a
+        # marker whose contents do not match its name) is
+        # unverified and is preserved, whatever it points at.
+        [ -f "$orphan_marker" ] && [ ! -L "$orphan_marker" ] || continue
+        orphan_name="${orphan_marker##*/}"
+        orphan_name="${orphan_name#.geectl-live-staging-marker-}"
+        case "$orphan_name" in
+            "$staging_prefix"*) ;;
+            *) continue ;;
+        esac
+        [ "$(cat "$orphan_marker" 2>/dev/null)" = "$orphan_name" ] || continue
+        if [ ! -e "$staging_parent/$orphan_name" ] && [ ! -L "$staging_parent/$orphan_name" ]; then
+            rm -f -- "$orphan_marker"
         fi
     done
     if ! staging="$(mktemp -d "$staging_parent/${staging_prefix}XXXXXX")"; then
         echo "cannot create private staging directory under $staging_parent; refusing to clone without somewhere to stage it" >&2
+        exit 1
+    fi
+    staging_marker="$staging_parent/.geectl-live-staging-marker-${staging##*/}"
+    if ! printf '%s\n' "${staging##*/}" > "$staging_marker"; then
+        rm -rf -- "$staging"
+        echo "cannot record the staging directory under $staging_parent; refusing to clone without a marked staging directory" >&2
         exit 1
     fi
     echo "Cloning OBS source (depth 1) into $OBS_SOURCE_DIR ..."
@@ -1273,53 +1271,61 @@ if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
             ;;
     esac
     if [ "$clone_ok" -eq 0 ]; then
-        rm -rf -- "$staging"
+        rm -rf -- "$staging" "$staging_marker"
         echo "clone of $OBS_REPO failed; staged checkout removed, $OBS_SOURCE_DIR untouched" >&2
         exit 1
     fi
     # Publish only a complete clone: the checkout must have
     # materialised src/api and HEAD.
     if [ ! -d "$staging/src/api" ] || ! git -C "$staging" rev-parse --verify -q HEAD >/dev/null 2>&1; then
-        rm -rf -- "$staging"
+        rm -rf -- "$staging" "$staging_marker"
         echo "staged clone has no src/api or HEAD; staged checkout removed, $OBS_SOURCE_DIR untouched" >&2
         exit 1
     fi
     if [ -e "$OBS_SOURCE_DIR" ] || [ -L "$OBS_SOURCE_DIR" ]; then
-        rm -rf -- "$staging"
+        rm -rf -- "$staging" "$staging_marker"
         echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR appeared while cloning; refusing to publish over it (staged checkout removed)" >&2
         exit 1
     fi
+    # The staging directory mktemp made is mode 0700, while a
+    # direct clone creates the checkout 0755. The backend reads the
+    # bind-mounted checkout as obsrun (non-root), so a 0700 checkout
+    # root is unreadable to it and the backend never comes up
+    # ("backend did not come up within 600s", Permission denied on
+    # every backend file). Set the mode on the owned staging
+    # directory before publication, so the published checkout has
+    # the mode a direct clone would have — and a directory racing
+    # into the destination is never chmodded (see below).
+    chmod 0755 "$staging"
     # Publication is a rename onto a missing path. mv does not
     # rename onto an existing directory: it moves the staged
     # checkout inside it instead, so a directory appearing in
     # the window after the check above leaves the clone nested
     # inside the destination. Detect that, remove the nested
     # copy, and refuse — the destination is not ours to publish
-    # over.
+    # over, and its mode is left exactly as it was.
     if ! mv "$staging" "$OBS_SOURCE_DIR"; then
-        rm -rf -- "$staging"
+        rm -rf -- "$staging" "$staging_marker"
         echo "cannot publish staged clone to $OBS_SOURCE_DIR; staged checkout removed" >&2
         exit 1
     fi
-    # The staging directory mktemp made is mode 0700, and the rename
-    # publishes that mode with it — while a direct clone creates the
-    # checkout 0755. The backend reads the bind-mounted checkout as
-    # obsrun (non-root), so a 0700 checkout root is unreadable to it
-    # and the backend never comes up ("backend did not come up within
-    # 600s", Permission denied on every backend file). Restore the
-    # mode a direct clone would have. Staging stays private (0700)
-    # while the clone is in flight; only the published checkout is
-    # opened up.
-    chmod 0755 "$OBS_SOURCE_DIR"
     nested_staging="$OBS_SOURCE_DIR/${staging##*/}"
     if [ -d "$nested_staging" ]; then
-        rm -rf -- "${nested_staging:?}"
+        rm -rf -- "${nested_staging:?}" "$staging_marker"
         echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR appeared while publishing; refusing to publish over it (staged checkout removed)" >&2
         exit 1
     fi
     if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
+        rm -f -- "$staging_marker"
         echo "published clone has no src/api at $OBS_SOURCE_DIR; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
         exit 1
+    fi
+    # Publication succeeded: the marker served its purpose (a later
+    # run must not treat the published checkout as staging) and is
+    # removed. Only remove the marker this run wrote: the content
+    # must still name the staging directory.
+    if [ -f "$staging_marker" ] && [ "$(cat "$staging_marker" 2>/dev/null)" = "${staging##*/}" ]; then
+        rm -f -- "$staging_marker"
     fi
 else
     # A reused checkout is trusted on src/api alone once it proves

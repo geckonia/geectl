@@ -70,22 +70,6 @@ if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
     echo "Compose project: $COMPOSE_PROJECT_NAME"
 fi
 
-# Verify the target before acting: `down -v` on an engine with no
-# such project succeeds vacuously, so a stack provisioned under the
-# other engine would be left in place while teardown reports
-# success. Check the other engine for ANY containers
-# unconditionally: a stopped leftover on this engine must not mask
-# a stack on the other one, and a stopped stack there still owns
-# the project's volumes, so it refuses just like a running one.
-# (Stopped leftovers on this engine are removed by `down -v` below.
-# A project with no containers cannot be verified against the
-# checkout, so it is refused too — remove its volumes by hand once
-# the project name is confirmed.)
-other="$(other_engine_command "$COMPOSE")"
-if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
-    echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
-    exit 1
-fi
 # Verify the project to tear down is this checkout's stack before
 # removing anything: list its containers (running or stopped — a
 # stopped service still mounts the checkout). Ownership is proved
@@ -103,20 +87,58 @@ fi
 # volumes by hand once the project name is confirmed.
 acquire_provision_lock
 
-# The engine command is $COMPOSE without its trailing "compose"
-# word, so flags on the engine (e.g. --context) are preserved:
-# inspect is an engine command, not a compose subcommand, and must
-# hit the same endpoint ps/down use.
-# shellcheck disable=SC2086
-read -ra compose_words <<<"$COMPOSE"
-if [ "${#compose_words[@]}" -lt 2 ]; then
-    # A single-word COMPOSE has no trailing "compose" word to drop;
-    # the engine is the binary itself (see provision.sh).
-    engine_cmd=("${compose_words[0]}")
-else
-    engine_cmd=("${compose_words[@]:0:$((${#compose_words[@]} - 1))}")
+# Verify the target before acting: `down -v` on an engine with no
+# such project succeeds vacuously, so a stack provisioned under the
+# other engine would be left in place while teardown reports
+# success. Check the other engine for ANY containers
+# unconditionally: a stopped leftover on this engine must not mask
+# a stack on the other one, and a stopped stack there still owns
+# the project's volumes, so it refuses just like a running one.
+# (Stopped leftovers on this engine are removed by `down -v` below.
+# A project with no containers cannot be verified against the
+# checkout, so it is refused too — remove its volumes by hand once
+# the project name is confirmed.)
+# This check runs under the provision lock (acquired above): a
+# provision on the same checkout or project cannot start between
+# the check and `down -v`, so the listing cannot go stale while
+# waiting for the lock. The listing status is handled explicitly:
+# a failed listing is not an empty project. When the other engine
+# is not installed there is nothing to check — its binary cannot
+# have provisioned a stack this teardown could mistake — so the
+# check is skipped with a note; when the engine is present but the
+# listing fails, the teardown refuses rather than proceed on an
+# unverified other engine.
+other="$(other_engine_command "$COMPOSE")"
+other_bin="${other%% *}"
+if ! command -v "$other_bin" >/dev/null 2>&1; then
+    echo "note: $other is not installed; cannot check whether the project lives on the other engine — proceeding with $COMPOSE"
+elif ! other_containers="$(compose_project_containers "$other" "$COMPOSE_FILE")"; then
+    echo "cannot list containers on $other; refusing to tear down a project that cannot be verified against the other engine" >&2
+    exit 1
+elif [ -n "$other_containers" ]; then
+    echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
+    exit 1
 fi
-project_containers="$($COMPOSE -f "$COMPOSE_FILE" ps -a -q)"
+
+# The engine command is the engine command for inspection (see
+# compose_inspect_command in compose-engine.sh): inspect is an
+# engine command, not a compose subcommand, and must hit the same
+# endpoint ps/down use — and a standalone provider binary
+# (podman-compose) has no inspect subcommand, so the native engine
+# is used for it.
+# shellcheck disable=SC2086
+read -ra engine_cmd <<<"$(compose_inspect_command "$COMPOSE")"
+# List the project's containers through the shared helper, not a
+# direct `ps -a -q`: standalone providers (podman-compose) reject
+# `-a`, and the helper falls back to plain `ps -q`, which lists
+# every container there, stopped ones included (see
+# compose_project_containers). A failed listing refuses
+# explicitly, like an empty one: without a listing there is no
+# project to verify against the checkout.
+if ! project_containers="$(compose_project_containers "$COMPOSE" "$COMPOSE_FILE")"; then
+    echo "cannot list containers for compose project ${COMPOSE_PROJECT_NAME:-<default>}; refusing to run down -v without a project listing to verify against $OBS_SOURCE_DIR" >&2
+    exit 1
+fi
 if [ -z "$project_containers" ]; then
     echo "no containers found for compose project ${COMPOSE_PROJECT_NAME:-<default>}; refusing to run down -v without a project to verify against $OBS_SOURCE_DIR" >&2
     exit 1
@@ -219,19 +241,22 @@ for container_id in $project_containers; do
                     ""|local) ;;
                     *) continue ;;
                 esac
-                case "$vol_type" in
-                    ""|bind) ;;
-                    none)
-                        # Docker's local bind volumes use type=none
-                        # with o=bind: the device is a host path.
-                        # Any other o is not a bind, so it is
-                        # skipped.
-                        case ",$vol_o," in
-                            *,bind,*) ;;
+                # Linux ignores the filesystem type on a bind
+                # mount: a volume with o=bind (or o=rbind for a
+                # recursive bind) bind-mounts its device whatever
+                # type names it (none, nfs, ...), so the option
+                # tokens are checked before the type — only a volume
+                # with no bind option falls back to the type (bind,
+                # or unset). The options are comma-separated, so
+                # each is matched with its commas.
+                case ",$vol_o," in
+                    *,bind,*|*,rbind,*) ;;
+                    *)
+                        case "$vol_type" in
+                            ""|bind) ;;
                             *) continue ;;
                         esac
                         ;;
-                    *) continue ;;
                 esac
                 case "$device" in
                     /*) src="$device" ;;

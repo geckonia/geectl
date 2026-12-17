@@ -103,6 +103,39 @@ compose_is_podman() {
     [ "$(compose_engine "$1")" = "podman" ]
 }
 
+# compose_inspect_command — print the engine command to use for
+# inspection (`ps`, `inspect`, `volume inspect`) for a compose
+# command. Inspection is an engine command, not a compose
+# subcommand, and must hit the same endpoint the compose command
+# uses: the compose command without its trailing "compose" word,
+# so engine flags (e.g. --context) are preserved. A standalone
+# provider binary (`podman-compose`, `docker-compose`) has no
+# inspect subcommand, so for a single-word provider the native
+# engine binary is used instead (a directory prefix is kept, so
+# `/usr/bin/podman-compose` inspects through `/usr/bin/podman`).
+# Callers read the words back into an array:
+#   read -ra engine_cmd <<<"$(compose_inspect_command "$COMPOSE")"
+compose_inspect_command() {
+    local -a words
+    # shellcheck disable=SC2086
+    read -ra words <<<"$1"
+    if [ "${#words[@]}" -eq 0 ]; then
+        return 1
+    fi
+    if [ "${#words[@]}" -lt 2 ]; then
+        # A single-word COMPOSE has no trailing "compose" word to
+        # drop; the engine is the binary itself, unless it is a
+        # standalone provider.
+        case "${words[0]}" in
+            *-compose) printf '%s\n' "${words[0]%-compose}" ;;
+            *) printf '%s\n' "${words[0]}" ;;
+        esac
+        return 0
+    fi
+    local IFS=' '
+    printf '%s\n' "${words[*]:0:$((${#words[@]} - 1))}"
+}
+
 # compose_engine_state_file — print the path of the record for a
 # project: tests/live/.compose-engine-<project>. $1 is the tests/live
 # directory; the project is COMPOSE_PROJECT_NAME, defaulting to
@@ -152,8 +185,10 @@ other_engine_command() {
 
 # compose_project_containers — print the ids of ALL of a project's
 # containers on an engine, running or stopped (empty when the engine
-# has no container for the project, or when the engine is
-# unavailable). $1 is the compose command, $2 the compose file.
+# has no container for the project). Returns 1 when the engine is
+# unavailable (both listings failed), printing nothing, so the
+# caller can tell an empty project from a listing it could not
+# perform. $1 is the compose command, $2 the compose file.
 # All, not running-only: teardown refuses when the other engine
 # holds the project at all, and a stopped stack there still owns
 # the project's volumes, so it must be seen. No provider offers a
@@ -164,8 +199,9 @@ other_engine_command() {
 # try that first and fall back to plain `ps -q` — the fallback is
 # the all-containers listing under `podman-compose`, including when
 # it hides behind `podman compose` as the selected provider. A
-# failure of both listings means the engine is unavailable, and the
-# result is empty, as before. Listings are captured, not streamed:
+# failure of both listings means the engine is unavailable:
+# nothing is printed and the helper fails (see above). Listings
+# are captured, not streamed:
 # a provider that prints ids and then fails (a dying engine can fail
 # mid-listing) must not leak partial ids into the result. A service
 # argument is refused: no listing can prove one service is up (see
@@ -186,8 +222,12 @@ compose_project_containers() {
     # shellcheck disable=SC2086
     if listing="$($compose -f "$compose_file" ps -q 2>/dev/null)"; then
         [ -n "$listing" ] && printf '%s\n' "$listing"
+        return 0
     fi
-    return 0
+    # Both listings failed: the engine is unavailable. Print
+    # nothing and fail, so the caller does not read the failure
+    # as an empty project.
+    return 1
 }
 
 # compose_service_running — true when a service's container is

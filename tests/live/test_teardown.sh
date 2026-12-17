@@ -198,6 +198,74 @@ case "${1:-}" in
 esac
 STUB_EOF
     chmod +x "$STUBS/podman"
+    # Stub docker: the other engine for the teardown fixtures.
+    # `compose ps` answers from containers.docker-ps (empty by
+    # default: the other engine holds nothing), and fails when
+    # containers.docker-ps-fail exists, so a failed other-engine
+    # listing is exercisable. `compose down` logs the call;
+    # teardown never runs it on docker.
+    cat > "$STUBS/docker" <<'STUB_EOF'
+#!/usr/bin/env bash
+# Stub docker for test_teardown.sh: see the test header.
+set -uo pipefail
+case "${1:-}" in
+    compose)
+        shift
+        sub=""
+        for arg in "$@"; do
+            case "$arg" in
+                ps|down) sub="$arg" ;;
+            esac
+        done
+        case "$sub" in
+            ps)
+                if [ -f "$SCENARIO_DIR/containers.docker-ps-fail" ]; then
+                    echo "stub docker compose: simulated ps failure" >&2
+                    exit 1
+                fi
+                cat "$SCENARIO_DIR/containers.docker-ps" 2>/dev/null || true
+                ;;
+            down) printf 'docker compose %s\n' "$*" >> "$CALL_LOG" ;;
+            *) echo "stub docker compose: unexpected: $*" >&2; exit 1 ;;
+        esac
+        ;;
+    *) echo "stub docker: unexpected arguments: $*" >&2; exit 1 ;;
+esac
+STUB_EOF
+    chmod +x "$STUBS/docker"
+}
+
+# Standalone podman-compose stub: the real binary has no engine-only
+# subcommands (inspect, volume) and no `ls`; `ps` and `down`
+# answer. Created per scenario; absent by default.
+make_standalone_podman_compose() {
+    cat > "$STUBS/podman-compose" <<'STUB_EOF'
+#!/usr/bin/env bash
+# Standalone podman-compose stub for test_teardown.sh: inspect and
+# volume are engine commands, not compose subcommands, so reaching
+# them here means the caller used the provider binary instead of
+# the native engine — fail loudly, never answer.
+set -uo pipefail
+printf 'podman-compose %s\n' "$*" >> "${CALL_LOG:-/dev/null}"
+while [ "${1:-}" = "-f" ] && [ $# -ge 2 ]; do shift 2; done
+case "${1:-}" in
+    ps)
+        # The real podman-compose rejects `-a`: its `ps` runs
+        # `podman ps -a` underneath, so plain `ps -q` already lists
+        # every container, stopped ones included. A caller that
+        # requires `ps -a -q` fails against this provider.
+        case "$*" in
+            *-a*) echo "podman-compose: ps does not accept -a" >&2; exit 1 ;;
+            *) cat "$SCENARIO_DIR/containers.ps" 2>/dev/null || true ;;
+        esac
+        ;;
+    down) printf 'podman-compose compose %s\n' "$*" >> "${CALL_LOG:-/dev/null}" ;;
+    inspect|volume|ls) echo "podman-compose: unknown subcommand: $1" >&2; exit 1 ;;
+    version) printf 'podman-compose version 1.0.0\n' ;;
+    *) echo "stub podman-compose: unexpected: $*" >&2; exit 1 ;;
+esac
+STUB_EOF
+    chmod +x "$STUBS/podman-compose"
 }
 
 # --- scenario setup ---------------------------------------------------
@@ -205,6 +273,7 @@ setup_scenario() {
     CURRENT_SCENARIO="$1"
     SCENARIOS=$((SCENARIOS + 1))
     FAILED=0
+    unset TEARDOWN_COMPOSE
     WORK="$TEMP_ROOT/$CURRENT_SCENARIO"
     mkdir -p "$WORK/obs" "$WORK/foreign" "$WORK/stubs" "$WORK/scenario"
     CHECKOUT="$WORK/obs"
@@ -218,13 +287,17 @@ setup_scenario() {
     : > "$SCENARIO_DIR/containers.ps"
     : > "$SCENARIO_DIR/containers.mounts"
     : > "$SCENARIO_DIR/containers.labels"
+    : > "$SCENARIO_DIR/containers.docker-ps"
     write_stubs
 }
 
 run_teardown() {
     local out_file="$WORK/teardown.out"
+    # TEARDOWN_COMPOSE overrides the compose command for one
+    # scenario (e.g. the standalone podman-compose scenario);
+    # unset by setup_scenario, so the default holds elsewhere.
     env -i PATH="$STUBS:/usr/bin:/bin" HOME="$WORK" \
-        OBS_SOURCE_DIR="$CHECKOUT" COMPOSE="podman compose" \
+        OBS_SOURCE_DIR="$CHECKOUT" COMPOSE="${TEARDOWN_COMPOSE:-podman compose}" \
         SCENARIO_DIR="$SCENARIO_DIR" CALL_LOG="$CALL_LOG" \
         bash "$TEARDOWN" >"$out_file" 2>&1
     TEARDOWN_RC=$?
@@ -514,6 +587,82 @@ scenario_volume_bind_type_none() {
     pass
 }
 
+scenario_volume_bind_type_none_rbind() {
+    # A recursive bind volume (type=none, o=rbind) mounting /obs
+    # from another checkout refuses too: rbind is a bind, and the
+    # old `*,bind,*` match skipped `,rbind,`.
+    setup_scenario volume-bind-type-none-rbind
+    set_containers db cache backend frontend
+    printf 'backend volrbind\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volrbind %s\n' "$FOREIGN_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volrbind none\n' > "$SCENARIO_DIR/containers.volume-types"
+    printf 'volrbind rbind\n' > "$SCENARIO_DIR/containers.volume-o"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "binds /obs from" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_volume_bind_type_nfs_rbind() {
+    # A bind option wins over the filesystem type: Linux ignores
+    # the type on a bind mount, so a volume with type=nfs but
+    # o=rbind still bind-mounts its device — mounting /obs from
+    # another checkout refuses the teardown.
+    setup_scenario volume-bind-type-nfs-rbind
+    set_containers db cache backend frontend
+    printf 'backend volnfsbind\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volnfsbind %s\n' "$FOREIGN_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volnfsbind nfs\n' > "$SCENARIO_DIR/containers.volume-types"
+    printf 'volnfsbind rbind\n' > "$SCENARIO_DIR/containers.volume-o"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "binds /obs from" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_standalone_podman_compose() {
+    # Teardown under a standalone podman-compose provision: the
+    # compose calls (ps, down) go through the provider, but the
+    # container inspect must go to the native engine (`podman
+    # inspect`) — the provider has no inspect subcommand, and its
+    # stub fails loudly on it.
+    setup_scenario standalone-podman-compose
+    make_standalone_podman_compose
+    TEARDOWN_COMPOSE="podman-compose"
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    run_teardown
+    expect_rc 0 || return
+    # The stub rejects `-a`, so the scenario only passes when
+    # the listing falls back to plain `ps -q`: pin the attempt,
+    # so a caller that never tries `-a` passes vacuously.
+    expect_log_contains "ps -a -q" || return
+    expect_log_contains "podman-compose compose down -v" || return
+    expect_log_absent "podman-compose inspect" || return
+    pass
+}
+
+scenario_other_engine_listing_fails() {
+    # A failed other-engine listing must refuse explicitly, not
+    # look empty: the listing status is checked before down -v, so
+    # only a teardown that handles the failure refuses. The docker
+    # stub fails `ps` here; with the status discarded the listing
+    # would read as empty and the teardown would proceed.
+    setup_scenario other-engine-listing-fails
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    : > "$SCENARIO_DIR/containers.docker-ps-fail"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "cannot list containers on docker compose" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
 # --- runner -----------------------------------------------------------
 for scenario in \
     scenario_full_stack \
@@ -531,6 +680,10 @@ for scenario in \
     scenario_volume_bind_foreign \
     scenario_volume_bind_checkout \
     scenario_volume_bind_type_none \
+    scenario_volume_bind_type_none_rbind \
+    scenario_volume_bind_type_nfs_rbind \
+    scenario_standalone_podman_compose \
+    scenario_other_engine_listing_fails \
 ; do
     # setup_scenario resets FAILED, so after a run FAILED != 0 means
     # this scenario recorded a failure; a non-zero exit with FAILED
