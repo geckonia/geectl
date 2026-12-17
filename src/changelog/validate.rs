@@ -4309,6 +4309,16 @@ fn near_same_body(a: &Entry, b: &Entry) -> bool {
 /// form — leading zeros stripped, so `CVE-2026-012345` is
 /// `CVE-2026-12345`, the same normalization
 /// `mentions_standalone_id` applies when it matches a citation.
+/// Only standalone citations count: `full_cve_ids` and `bug_refs`
+/// scan substrings, so `xCVE-2026-12345` would contribute the CVE
+/// even though the citation check refuses it — a re-headed entry
+/// that turns the embedded token into a standalone citation would
+/// then near-match its target and the new citation would never
+/// satisfy the expectation. Each extracted id is kept only when
+/// `mentions_standalone_id` accepts it in this line, so the
+/// near-match sets and the citation check agree on what counts as
+/// a mention. The shared scanners keep their substring behaviour
+/// for the format checks, which report embedded ids as citations.
 /// The ids anchor a typo-fixed line to its original — a line that
 /// shares none of them is a different line, however similar its words.
 fn line_ids(text: &str) -> BTreeSet<String> {
@@ -4316,12 +4326,14 @@ fn line_ids(text: &str) -> BTreeSet<String> {
     ids.extend(
         full_cve_ids(text)
             .into_iter()
+            .filter(|id| mentions_standalone_id(text, id))
             .map(|id| canonical_ref_id(&id)),
     );
     for prefix in ["boo", "bsc", "bnc", "gh"] {
         ids.extend(
             bug_refs(text, prefix)
                 .into_iter()
+                .filter(|id| mentions_standalone_id(text, id))
                 .map(|id| canonical_ref_id(&id)),
         );
     }
@@ -7738,6 +7750,53 @@ mod tests {
     }
 
     #[test]
+    fn expected_cve_embedded_in_a_token_reheaded_standalone_satisfies() {
+        // Plusky CR 6397503771: the target cites the CVE only
+        // embedded in a longer token (`xCVE-2026-12345`), which
+        // `mentions_standalone_id` does not count as a citation —
+        // but the near-match id sets scanned substrings, so the
+        // extracted sets agreed and padding normalization left only
+        // one changed word, and the re-headed standalone citation
+        // was dropped as a typo fix of the old line. The near-match
+        // id sets use the same standalone boundaries as the
+        // citation check, so the re-headed entry counts and the
+        // expected CVE is satisfied. A padding-only re-head still
+        // does not satisfy it (see
+        // `expected_cve_with_only_padding_changed_on_a_reheaded_entry_is_missing`).
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix xCVE-2026-12345 boo#123\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix CVE-2026-12345 boo#00123\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
     fn expected_bug_with_only_padding_changed_on_a_reheaded_entry_is_missing() {
         // Same root cause as the CVE padding case, for bug refs:
         // boo#00123 is boo#123, so re-heading a one-bullet entry
@@ -7777,6 +7836,50 @@ mod tests {
         assert!(missing[0].message.contains("boo#123"));
         assert_eq!(missing[0].file, "foo.changes");
         assert_eq!(missing[0].line, 0);
+    }
+
+    #[test]
+    fn expected_bug_embedded_in_a_token_reheaded_standalone_satisfies() {
+        // Same root cause as the CVE case, for bug refs: the target
+        // cites the bug only embedded in a longer token (`xboo#123`),
+        // which `mentions_standalone_id` does not count as a
+        // citation — but `bug_refs` scanned substrings, so the
+        // near-match id sets agreed and the re-headed standalone
+        // citation was dropped as a typo fix of the old line. With
+        // the same standalone boundaries in the near-match id sets,
+        // the re-headed entry counts and the expected bug is
+        // satisfied.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix crash xboo#123\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix crash boo#00123\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (_, bugs) = expected_sets(&[], &["boo#123"]);
+        let expected = ExpectedRefs {
+            bugs: Some(&bugs),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
     }
 
     #[test]
