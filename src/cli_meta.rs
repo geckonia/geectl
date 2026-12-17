@@ -325,12 +325,17 @@ fn meta_set_result(
             fields.join("; ")
         )
     };
+    // The URL is sanitized at the render boundary: validation
+    // refuses a new credentialed URL, but the merged meta can still
+    // carry one the server stored before that refusal — an unchanged
+    // value is never re-validated — so the report redacts it instead
+    // of echoing the stored credential.
     let payload = match &set.target {
         MetaTarget::ObsProject { project } => json!({
             "backend": set.backend.as_str(),
             "project": project,
             "description": set.description,
-            "url": set.url,
+            "url": set.url.as_deref().map(crate::url::sanitize_url_for_error),
             "fields": fields,
         }),
         MetaTarget::ObsPackage { project, package } => json!({
@@ -338,7 +343,7 @@ fn meta_set_result(
             "project": project,
             "package": package,
             "description": set.description,
-            "url": set.url,
+            "url": set.url.as_deref().map(crate::url::sanitize_url_for_error),
             "fields": fields,
             "bypass_devel_guard": bypass.bypasses(),
         }),
@@ -347,7 +352,7 @@ fn meta_set_result(
             "owner": owner,
             "repo": repo,
             "description": set.description,
-            "url": set.url,
+            "url": set.url.as_deref().map(crate::url::sanitize_url_for_error),
             "fields": fields,
         }),
     };
@@ -598,6 +603,34 @@ mod tests {
             description: description.map(str::to_string),
             url: url.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn meta_set_result_sanitizes_a_stored_credentialed_url() {
+        // Validation refuses a new credentialed --url, but the merged
+        // meta can still carry one the server stored before that
+        // refusal (an unchanged value is never re-validated): the
+        // result redacts it at the render boundary instead of
+        // echoing the stored credential. The fields name the flag
+        // that changed — here only the description — so no
+        // credential reaches the text line either.
+        let set = sample_set(
+            MetaTarget::ObsProject {
+                project: "home:alice".to_string(),
+            },
+            Some("New description"),
+            Some("https://user:MARKER@example.com/foo"),
+        );
+        let (payload, text) = meta_set_result(
+            &set,
+            &["description: New description".to_string()],
+            DevelGuardBypass::from_flag(false),
+            false,
+            None,
+        );
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert_eq!(payload["url"], "https://example.com/foo");
+        assert!(!text.contains("MARKER"), "{text}");
     }
 
     #[test]

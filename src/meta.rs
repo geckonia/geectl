@@ -33,7 +33,9 @@
 
 use crate::error::{ErrorKind, GeectlError};
 use crate::gitea::{GiteaClient, RepoEditOptions};
-use crate::obs::{DevelGuardBypass, DryRun, ObsClient, PackageMeta, ProjectMeta};
+use crate::obs::{
+    validate_meta_url, DevelGuardBypass, DryRun, ObsClient, PackageMeta, ProjectMeta,
+};
 
 /// The backend a meta write targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +162,13 @@ impl MetaFields {
                 ErrorKind::InvalidInput,
                 "--url must not be empty: use --clear url to clear it",
             ));
+        }
+        if let Some(url) = &self.url {
+            // The Gitea arm has no other URL validation: the OBS arms
+            // re-validate a changed value at apply time, but the
+            // fields validate before any arm runs, so a credentialed
+            // --url refuses here, before any client resolves.
+            validate_meta_url(url)?;
         }
         Ok(())
     }
@@ -560,6 +569,25 @@ mod tests {
         let err = fields.validate().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.to_string().contains("--clear description"));
+    }
+
+    #[test]
+    fn validate_refuses_a_credentialed_url() {
+        // GO verdict L2 on #1255, the Gitea arm: `meta set --repo`
+        // never reaches the OBS validators, so the fields refuse a
+        // credentialed --url here, before any arm runs.
+        let fields = MetaFields {
+            url: Some("https://user:s3cret@example.com/foo".to_string()),
+            ..Default::default()
+        };
+        let err = fields.validate().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!err.to_string().contains("s3cret"));
+        let fields = MetaFields {
+            url: Some("https://example.com/foo".to_string()),
+            ..Default::default()
+        };
+        assert!(fields.validate().is_ok());
     }
 
     #[test]

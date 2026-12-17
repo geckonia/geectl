@@ -4529,6 +4529,24 @@ fn require_set_meta_credentials(client: &ObsClient<'_>, what: &str) -> Result<()
 /// call records no meta slice, so the empty slice falls back to the
 /// full plan: the headline reads the person operations' own outcome
 /// — a pure-skip person plan headlines a skip, not a would-set.
+/// Sanitize the URL fields of a set-meta result payload: the merged
+/// meta can carry a stored credentialed URL the write did not change
+/// — an unchanged value is never re-validated — so the report redacts
+/// it at the render boundary instead of echoing the server-stored
+/// credential. The stored value itself is untouched; only the report
+/// is redacted. The fields list needs no treatment: it names the flag
+/// values, and validation refuses a credentialed flag value before
+/// any result is built.
+fn sanitize_set_meta_payload(payload: &mut Value) {
+    if let Value::Object(map) = payload {
+        for key in ["url", "scmsync"] {
+            if let Some(Value::String(value)) = map.get_mut(key) {
+                *value = crate::url::sanitize_url_for_error(value);
+            }
+        }
+    }
+}
+
 fn set_project_meta_result(
     meta: &ProjectMeta,
     fields: &[String],
@@ -4567,7 +4585,7 @@ fn set_project_meta_result(
     } else {
         format!("set project meta of {} ({})", meta.name, fields.join("; "))
     };
-    let payload = if dry_run {
+    let mut payload = if dry_run {
         let mut payload = dry_run_meta_payload(project_meta_json(meta));
         // An explicit --kind survives the null-drop above: the flag
         // was passed, so the payload carries the kind even when it
@@ -4582,6 +4600,7 @@ fn set_project_meta_result(
     } else {
         project_meta_json(meta)
     };
+    sanitize_set_meta_payload(&mut payload);
     mutation_result(
         payload,
         format!("project: {}", meta.name),
@@ -4659,6 +4678,7 @@ fn set_package_meta_result(
     if let Value::Object(map) = &mut payload {
         map.insert("bypass_devel_guard".to_string(), json!(bypass.bypasses()));
     }
+    sanitize_set_meta_payload(&mut payload);
     mutation_result(
         payload,
         format!("project: {} package: {}", meta.project, meta.name),
@@ -8078,11 +8098,16 @@ fn package_scmsync_payload(
         let text = format!("project: {project} package: {package}\ngit_backed: false");
         return Ok((payload, text));
     };
+    // The stored scmsync is server content displayed by design, but
+    // a credential in it must never reach the payload, the text, or
+    // the error: the report names the sanitized URL, while the repo
+    // and branch still resolve from the stored value.
+    let display = crate::url::sanitize_url_for_error(url);
     let parsed = parse_scmsync_url(url).map_err(|_| {
         GeectlError::new(
             ErrorKind::ServerError,
             format!(
-                "{project}/{package} carries a scmsync URL that does not parse: {url:?}; refusing to treat it as not git-backed"
+                "{project}/{package} carries a scmsync URL that does not parse: {display:?}; refusing to treat it as not git-backed"
             ),
         )
     })?;
@@ -8103,12 +8128,12 @@ fn package_scmsync_payload(
         "project": project,
         "package": package,
         "git_backed": true,
-        "scmsync_url": url,
+        "scmsync_url": display,
         "repo": repo,
         "branch": branch,
     });
     let mut text = format!(
-        "project: {project} package: {package}\ngit_backed: true\nscmsync_url: {url}\nrepo: {repo}"
+        "project: {project} package: {package}\ngit_backed: true\nscmsync_url: {display}\nrepo: {repo}"
     );
     if let Some(branch) = &branch {
         text.push_str(&format!("\nbranch: {branch}"));
@@ -11623,6 +11648,47 @@ mod tests {
     }
 
     #[test]
+    fn set_project_meta_result_sanitizes_a_stored_credentialed_url() {
+        // Same stored-value case as `meta set`: validation refuses a
+        // new credentialed --url/--scmsync, but the merged meta can
+        // still carry one the server stored before that refusal, so
+        // the result redacts it at the render boundary.
+        let mut meta = sample_project_meta();
+        meta.url = Some("https://user:MARKER@example.com/foo".to_string());
+        meta.scmsync = Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string());
+        let (payload, text) = set_project_meta_result(
+            &meta,
+            &["description: New description".to_string()],
+            false,
+            None,
+            None,
+        );
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert_eq!(payload["url"], "https://example.com/foo");
+        assert_eq!(payload["scmsync"], "https://github.com/openSUSE/foo#main");
+        assert!(!text.contains("MARKER"), "{text}");
+    }
+
+    #[test]
+    fn set_package_meta_result_sanitizes_a_stored_credentialed_url() {
+        let mut meta = empty_package_meta("home:alice", "foo");
+        meta.url = Some("https://user:MARKER@example.com/foo".to_string());
+        meta.scmsync = Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string());
+        let (payload, text) = set_package_meta_result(
+            &meta,
+            &["description: New description".to_string()],
+            DevelGuardBypass::from_flag(false),
+            false,
+            None,
+            None,
+        );
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert_eq!(payload["url"], "https://example.com/foo");
+        assert_eq!(payload["scmsync"], "https://github.com/openSUSE/foo#main");
+        assert!(!text.contains("MARKER"), "{text}");
+    }
+
+    #[test]
     fn set_project_meta_result_names_the_file_in_the_result_line() {
         let meta = sample_project_meta();
         let (_, text) = set_project_meta_result(
@@ -13934,6 +14000,31 @@ mod tests {
         assert!(text.contains("build: disable repository=openSUSE_Leap_15.6"));
         assert!(text.contains("build: enable repository=openSUSE_Tumbleweed arch=x86_64"));
         assert!(text.lines().any(|line| line == "build: disable"));
+    }
+
+    #[test]
+    fn package_scmsync_payload_sanitizes_a_credentialed_stored_scmsync() {
+        // A stored credentialed scmsync is server content displayed
+        // by design, but the credential must never reach the payload
+        // or the text: the report names the sanitized URL, while the
+        // repo and branch still resolve from the stored value.
+        let (payload, text) = package_scmsync_payload(
+            "openSUSE:Factory",
+            "systemd",
+            Some("https://user:MARKER@src.opensuse.org/pool/systemd#slfo-1.2"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(payload["git_backed"], true);
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert_eq!(
+            payload["scmsync_url"],
+            "https://src.opensuse.org/pool/systemd#slfo-1.2"
+        );
+        assert_eq!(payload["repo"], "pool/systemd");
+        assert_eq!(payload["branch"], "slfo-1.2");
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(text.contains("scmsync_url: https://src.opensuse.org/pool/systemd#slfo-1.2"));
     }
 
     #[test]
