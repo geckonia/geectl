@@ -18,7 +18,8 @@
 # script: unlinking and listing depend on the parent directory).
 #
 # Prerequisites, checked up front before the scenarios run:
-# - GNU `timeout` (coreutils) as /usr/bin/timeout or /bin/timeout:
+# - GNU or uutils `timeout` (coreutils) as /usr/bin/timeout or
+#   /bin/timeout:
 #   each run is bounded by `timeout 120` in run_provision below,
 #   which runs with PATH=$STUBS:/usr/bin:/bin, so a timeout
 #   elsewhere on PATH does not count.
@@ -35,8 +36,10 @@ set -uo pipefail
 # letting every scenario fail for an environmental reason. The
 # timeout check probes /usr/bin/timeout and /bin/timeout directly,
 # the non-stub part of the PATH run_provision runs with (see the
-# header), and verifies GNU provenance: a non-coreutils timeout
-# would not be the one the header promises. Probing literal paths
+# header), and verifies GNU or uutils provenance: a timeout from
+# any other implementation would not be one the header promises.
+# (The GitHub ubuntu-latest runner ships uutils coreutils, not
+# GNU.) Probing literal paths
 # means no PATH lookup stands between the check and the binary
 # run_provision will use, and a shell function named timeout cannot
 # stand in for it (run_provision's `env -i` would strip such a
@@ -48,13 +51,13 @@ timeout_bin=""
 for timeout_candidate in /usr/bin/timeout /bin/timeout; do
     [ -x "$timeout_candidate" ] || continue
     timeout_version="$(LC_ALL=C "$timeout_candidate" --version 2>/dev/null)" || true
-    if grep -q 'GNU coreutils' <<< "$timeout_version"; then
+    if grep -qE 'GNU coreutils|uutils coreutils' <<< "$timeout_version"; then
         timeout_bin="$timeout_candidate"
         break
     fi
 done
 if [ -z "$timeout_bin" ]; then
-    echo "test_provision_cleanup.sh: GNU timeout (coreutils) is required as /usr/bin/timeout or /bin/timeout, but no usable one was found" >&2
+    echo "test_provision_cleanup.sh: GNU or uutils timeout (coreutils) is required as /usr/bin/timeout or /bin/timeout, but no usable one was found" >&2
     for timeout_candidate in /usr/bin/timeout /bin/timeout; do
         if [ -x "$timeout_candidate" ]; then
             timeout_version="$(LC_ALL=C "$timeout_candidate" --version 2>/dev/null)" || true
