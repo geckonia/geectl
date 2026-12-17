@@ -371,6 +371,7 @@ mod tests {
         // spelling.
         for bad in [
             " git@github.com:owner/repo",
+            " git@[::1]:owner/repo",
             "\tgit@github.com:owner/repo",
             "\u{b}git@github.com:owner/repo",
             "\u{c}git@github.com:owner/repo",

@@ -98,6 +98,17 @@ impl UrlBuilder {
                 "URL base must use https://",
             ));
         }
+        // The raw authority must carry no character the `url` crate
+        // normalizes away (see `raw_authority_has_ignored_characters`):
+        // the base is used verbatim when building, so
+        // `https://api.open\tsuse.org` would otherwise build requests
+        // against a host the raw spelling does not name.
+        if raw_authority_has_ignored_characters(authority) {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "URL base authority must not contain a tab, newline, carriage return, backslash, or leading/trailing control character or space",
+            ));
+        }
         let parsed = url::Url::parse(&base)
             .map_err(|_| GeectlError::new(ErrorKind::InvalidInput, "URL base must use https://"))?;
         if parsed.scheme() != "https" {
@@ -185,6 +196,22 @@ fn without_serialized_empty_path(original: &str, serialized: String) -> String {
     let mut out = serialized;
     out.remove(cut);
     out
+}
+
+/// Whether a raw authority carries a character the `url` crate
+/// normalizes away before parsing, so the raw spelling would disagree
+/// with the parsed host: tab, newline, or carriage return anywhere
+/// (WHATWG strips those), a backslash (WHATWG reads it as `/` for
+/// special schemes, so the authority ends at the backslash), or a
+/// leading/trailing C0 control or space (WHATWG trims those from the
+/// input). Checked on the raw input, before parsing, in every site
+/// that reads a parsed host off a raw spelling; `split_api_url`
+/// spells the tab/LF/CR and leading/trailing checks inline, with its
+/// own backslash check alongside.
+pub(crate) fn raw_authority_has_ignored_characters(authority: &str) -> bool {
+    authority.contains(['\t', '\n', '\r', '\\'])
+        || authority.bytes().next().is_some_and(|b| b <= b' ')
+        || authority.bytes().last().is_some_and(|b| b <= b' ')
 }
 
 /// Strip any userinfo (`user:pass@`) from a URL before it is used in an
@@ -610,6 +637,16 @@ pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
     if authority.is_empty() {
         return Err(invalid("no host"));
     }
+    // The raw authority must carry no character the `url` crate
+    // normalizes away (see `raw_authority_has_ignored_characters`):
+    // the reparse below would otherwise read
+    // `https://git\thub.com/owner/repo` as host github.com while the
+    // raw spelling names no such host.
+    if raw_authority_has_ignored_characters(authority) {
+        return Err(invalid(
+            "the authority must not contain a tab, newline, carriage return, backslash, or leading/trailing control character or space",
+        ));
+    }
     // Parse under the normalized scheme, not the raw one: the
     // `url` crate knows no default port for `git+https`, so parsing
     // the raw spelling keeps an explicit `:443`; under `https` it
@@ -738,6 +775,26 @@ mod tests {
         assert!(UrlBuilder::new("ht\ttps://api.opensuse.org").is_err());
         assert!(UrlBuilder::new("ht\ntps://api.opensuse.org").is_err());
         assert!(UrlBuilder::new("HTTPS://api.opensuse.org").is_ok());
+    }
+
+    #[test]
+    fn base_authority_rejects_whatwg_ignored_characters() {
+        // OCR NO-GO on 825b203: the base is used verbatim when
+        // building, so a tab, newline, or carriage return in the
+        // authority — or a backslash, or a leading/trailing control
+        // character or space — must be rejected, not stripped to a
+        // host the raw spelling does not name.
+        for bad in [
+            "https://api.open\tsuse.org",
+            "https://api.open\nsuse.org",
+            "https://api.open\rsuse.org",
+            "https://api.opensuse.org\\evil.com",
+            "https://api.opensuse.org ",
+            "https://\u{1}api.opensuse.org",
+        ] {
+            assert!(UrlBuilder::new(bad).is_err(), "{bad:?}");
+        }
+        assert!(UrlBuilder::new("https://api.opensuse.org").is_ok());
     }
 
     #[test]
@@ -1034,6 +1091,26 @@ mod tests {
         ] {
             assert!(normalize_repo_url(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn normalize_repo_url_rejects_whatwg_ignored_characters_in_authority() {
+        // OCR NO-GO on 825b203: the reparse below would otherwise
+        // read `https://git\thub.com/owner/repo` as host github.com
+        // while the raw spelling names no such host.
+        for bad in [
+            "https://git\thub.com/owner/repo",
+            "https://git\nhub.com/owner/repo",
+            "https://git\rhub.com/owner/repo",
+            "https://github.com\\evil.com/owner/repo",
+            "https://github.com /owner/repo",
+        ] {
+            assert!(normalize_repo_url(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            normalize_repo_url("https://github.com/owner/repo").unwrap(),
+            "https://github.com/owner/repo"
+        );
     }
 
     #[test]

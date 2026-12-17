@@ -405,10 +405,25 @@ fn url_host(url: &str) -> Option<String> {
     // so `ht\ttps://host/...` would otherwise read as an https URL
     // for the host the configured API host is compared against —
     // the same normalization gap as `split_api_url`.
-    if let Some((scheme, _)) = url.split_once("://") {
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
+    // The URL must carry `://`: without it the raw-scheme check
+    // below is skipped while the `url` crate still parses a scheme
+    // (`https:/host` reads as scheme https with a host), so a
+    // no-`://` spelling would return a host the raw input does not
+    // spell. `parse_build_log_url` rejects no-`://` inputs itself,
+    // so this only closes the fall-through for other callers.
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    // The raw authority must carry no character the `url` crate
+    // normalizes away (see
+    // `crate::url::raw_authority_has_ignored_characters`): the host
+    // returned here is compared against the configured API host, so
+    // `https://api.open\tsuse.org/...` would otherwise match the
+    // API host while the raw spelling names no such host.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if crate::url::raw_authority_has_ignored_characters(authority) {
+        return None;
     }
     let parsed = url::Url::parse(url).ok()?;
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
@@ -12159,6 +12174,29 @@ mod tests {
             "https://api.opensuse.org"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn parse_build_log_url_rejects_whatwg_ignored_characters_in_authority() {
+        // OCR NO-GO on 825b203: the authority is compared against
+        // the configured API host, so a tab, newline, or carriage
+        // return in it must be rejected, not stripped to the API
+        // host — and a URL with no `://` must not return a host at
+        // all (the raw-scheme check is skipped for it).
+        for bad in [
+            "https://api.open\tsuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.open\nsuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.open\rsuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.opensuse.org\\evil.com/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.opensuse.org /build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https:/api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "ht\ttps:/api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+        ] {
+            assert!(
+                parse_build_log_url(bad, "https://api.opensuse.org").is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
