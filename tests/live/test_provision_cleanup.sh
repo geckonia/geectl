@@ -29,6 +29,16 @@ PROVISION_SH="$REPO_ROOT/tests/live/provision.sh"
 FIXTURE_OBS_REPO="https://github.com/openSUSE/open-build-service.git"
 
 TEMP_ROOT="$(mktemp -d)"
+# Isolate HOME and git configuration for the whole fixture run:
+# developer hooks, signing settings, and user config must not
+# affect the real git calls below (init, config, commit).
+FIXTURE_HOME="$TEMP_ROOT/fixture-home"
+mkdir -p "$FIXTURE_HOME"
+export HOME="$FIXTURE_HOME"
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL="$FIXTURE_HOME/gitconfig"
+: > "$GIT_CONFIG_GLOBAL"
+export XDG_CONFIG_HOME="$FIXTURE_HOME/xdg"
 # shellcheck disable=SC2329
 # (cleanup_temp is invoked via the EXIT trap below.)
 cleanup_temp() {
@@ -45,6 +55,7 @@ FAILURES=0
 SCENARIOS=0
 UNSHARE_MODE=ok
 LOCK_TIMEOUT=10
+STUB_CURL_DELAY=0
 
 fail() {
     echo "FAIL: $*" >&2
@@ -109,14 +120,43 @@ case "${1:-}" in
         # containers.inspect-fail fails the inspect (a running
         # container the script cannot list the mounts of).
         req=""
-        for req in "$@"; do :; done
+        fmt=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--format" ]; then
+                fmt="$arg"
+            fi
+            prev="$arg"
+            req="$arg"
+        done
         if [ -f "$SCENARIO_DIR/containers.inspect-fail" ] && grep -qx "$req" "$SCENARIO_DIR/containers.inspect-fail" 2>/dev/null; then
             echo "stub podman inspect: simulated failure for $req" >&2
             exit 1
         fi
+        # The mounts template must terminate each record with a
+        # single-backslash NUL: a double-backslash template prints
+        # literal \x00 text, and a template without the terminator
+        # prints records no reader can split. The stub refuses the
+        # inspect outright, so a template regression fails every
+        # scenario with a container instead of passing silently.
+        if printf '%s' "$fmt" | grep -qF '\\x00'; then
+            echo "stub podman inspect: template has a double-backslash NUL terminator: $fmt" >&2
+            exit 1
+        fi
+        if ! printf '%s' "$fmt" | grep -qF '\x00'; then
+            echo "stub podman inspect: template lacks a NUL record terminator: $fmt" >&2
+            exit 1
+        fi
         while read -r cid src; do
             if [ "$cid" = "$req" ]; then
-                printf '%s\0' "$src"
+                if [ -f "$SCENARIO_DIR/containers.inspect-unterminated" ] && grep -qx "$req" "$SCENARIO_DIR/containers.inspect-unterminated" 2>/dev/null; then
+                    # The old double-backslash template printed
+                    # literal \x00 text instead of NUL bytes: no
+                    # record is NUL-terminated.
+                    printf '%s\\x00' "$src"
+                else
+                    printf '%s\0' "$src"
+                fi
             fi
         done < "$SCENARIO_DIR/containers.mounts" 2>/dev/null || true
         # Raw NUL-separated records (cid + source) for sources that
@@ -133,6 +173,10 @@ case "${1:-}" in
                 printf 'volume:%s\0' "$vol"
             fi
         done < "$SCENARIO_DIR/containers.volumes" 2>/dev/null || true
+        # The engines append one newline after the formatted
+        # result, so a mount-less container yields a lone newline
+        # and every other output ends NUL-newline.
+        printf '\n'
         ;;
     volume)
         # volume inspect --format ... <name>: answer per format.
@@ -142,7 +186,9 @@ case "${1:-}" in
         # containers.volume-drivers, defaulting to local. The type
         # ({{index .Options "type"}}) prints the type from
         # containers.volume-types, defaulting to bind when the
-        # volume has a device and empty otherwise.
+        # volume has a device and empty otherwise. The options
+        # ({{index .Options "o"}}) print the mount options from
+        # containers.volume-o, empty when the volume has none.
         shift
         req=""
         fmt=""
@@ -183,6 +229,15 @@ case "${1:-}" in
                 else
                     printf '\n'
                 fi
+                ;;
+            *'"o"'*)
+                while read -r vol o; do
+                    if [ "$vol" = "$req" ]; then
+                        printf '%s\n' "$o"
+                        exit 0
+                    fi
+                done < "$SCENARIO_DIR/containers.volume-o" 2>/dev/null || true
+                printf '\n'
                 ;;
             *) printf '\n' ;;
         esac
@@ -247,16 +302,52 @@ esac
 STUB_EOF
     cat > "$STUBS/docker" <<'STUB_EOF'
 #!/usr/bin/env bash
-# Stub docker: no containers in any fixture.
+# Stub docker: engine flags before the subcommand (e.g. --context
+# work) are skipped, so a COMPOSE like "docker --context work
+# compose" dispatches like the real engine; every ps/inspect/
+# compose invocation is logged so a scenario can prove the guard
+# used the flagged engine command. ps/inspect/compose are
+# forwarded to the podman stub, which answers from the scenario
+# files: a log-only ps would list no containers, so no inspect
+# would ever run through a flagged engine.
 set -uo pipefail
+orig_args="$*"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --context|--host|-H)
+            # A trailing flag without a value would make shift 2
+            # fail with $# unchanged and spin this loop forever.
+            if [ "$#" -lt 2 ]; then
+                echo "stub docker: flag $1 without a value" >&2
+                exit 1
+            fi
+            shift 2
+            ;;
+        --context=*|--host=*) shift ;;
+        *) break ;;
+    esac
+done
 case "${1:-}" in
-    ps|inspect) ;;
+    ps|inspect|volume)
+        printf 'docker %s\n' "$orig_args" >> "$CALL_LOG"
+        exec podman "$@"
+        ;;
+    compose)
+        printf 'docker %s\n' "$orig_args" >> "$CALL_LOG"
+        exec podman "$@"
+        ;;
+    context)
+        printf 'unix:///var/run/docker.sock\n'
+        ;;
     *) echo "stub docker: unexpected arguments: $*" >&2; exit 1 ;;
 esac
 STUB_EOF
     cat > "$STUBS/curl" <<'STUB_EOF'
 #!/usr/bin/env bash
-# Stub curl: the readiness probe always sees a 200.
+# Stub curl: the readiness probe always sees a 200. STUB_CURL_DELAY
+# widens the readiness window (seconds) so a scenario can prove the
+# start lock is still held while the probes run.
+sleep "${STUB_CURL_DELAY:-0}" 2>/dev/null || true
 printf '200'
 STUB_EOF
     cat > "$STUBS/git" <<'STUB_EOF'
@@ -266,22 +357,27 @@ STUB_EOF
 # The clone destination is the last argument.
 set -uo pipefail
 if [ "${1:-}" = "clone" ]; then
+    if [ -f "$SCENARIO_DIR/git.clone-fail" ]; then
+        echo "stub git clone: simulated failure" >&2
+        exit 1
+    fi
+    if [ -f "$SCENARIO_DIR/git.clone-race" ] && [ -n "${FIXTURE_CHECKOUT:-}" ]; then
+        # The destination appears while the clone is in flight:
+        # an operator (or another process) created it mid-clone.
+        mkdir -p "$FIXTURE_CHECKOUT"
+    fi
     dest=""
-    token=""
     for arg in "$@"; do
-        case "$arg" in
-            geectl.live.clone-token=*) token="${arg#geectl.live.clone-token=}" ;;
-        esac
         dest="$arg"
     done
     mkdir -p "$dest/src/api/log" "$dest/src/api/db/sphinx/development" \
         "$dest/src/api/tmp/binlog/development" "$dest/src/backend"
     /usr/bin/git init -q "$dest"
-    # The clone token provision.sh passes with -c is stored in the
-    # fake checkout's .git/config, mirroring a real clone.
-    if [ -n "$token" ]; then
-        /usr/bin/git -C "$dest" config geectl.live.clone-token "$token"
-    fi
+    printf 'fixture\n' > "$dest/README"
+    /usr/bin/git -C "$dest" config user.email "fixture@example.invalid"
+    /usr/bin/git -C "$dest" config user.name "Fixture"
+    /usr/bin/git -C "$dest" add README
+    /usr/bin/git -C "$dest" commit -qm "init"
     printf 'git clone %s\n' "$*" >> "$CALL_LOG"
     exit 0
 fi
@@ -297,6 +393,8 @@ setup_scenario() {
     SCENARIOS=$((SCENARIOS + 1))
     WORK="$TEMP_ROOT/$SCENARIO_NAME"
     mkdir -p "$WORK/obs" "$WORK/tmp" "$WORK/stubs" "$WORK/scenario"
+    mkdir -p "$WORK/fixture-home/xdg"
+    : > "$WORK/fixture-home/gitconfig"
     CHECKOUT="$WORK/obs"
     CHECKOUT_RESOLVED="$(cd "$CHECKOUT" && pwd -P)"
     STUBS="$WORK/stubs"
@@ -308,6 +406,11 @@ setup_scenario() {
     UNSHARE_MODE=ok
     LOCK_TIMEOUT=10
     STUB_UP_DELAY=0
+    STUB_CURL_DELAY=0
+    # Each scenario gets its own provision output: run_provision
+    # defaults PROVISION_OUT only when it is unset, so a stale value
+    # would point failure messages at the previous scenario's file.
+    PROVISION_OUT=""
     write_stubs
     # Fake OBS checkout: just enough that provision.sh treats it as
     # a reusable checkout (src/api present, a git repo).
@@ -315,6 +418,15 @@ setup_scenario() {
         "$CHECKOUT/src/api/tmp/binlog/development" "$CHECKOUT/src/backend"
     git init -q "$CHECKOUT"
     git -C "$CHECKOUT" remote add origin "$FIXTURE_OBS_REPO"
+    # A complete checkout: one tracked file at the root, committed,
+    # so the reuse branch's HEAD/status checks pass. Root-tracked on
+    # purpose: scenarios chmod src/api and its state directories,
+    # and a tracked file under them would read as a worktree deletion.
+    printf 'fixture\n' > "$CHECKOUT/README"
+    git -C "$CHECKOUT" config user.email "fixture@example.invalid"
+    git -C "$CHECKOUT" config user.name "Fixture"
+    git -C "$CHECKOUT" add README
+    git -C "$CHECKOUT" commit -qm "init"
 }
 
 # The daemon state a reused checkout carries.
@@ -343,9 +455,13 @@ make_chunk_files() {
     for ext in spa spd spe sph spi spk spm spp sps; do
         printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/package_core.0.$ext"
         printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/project_core.3.$ext"
-        printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/request_core.12.$ext"
+        printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.12.$ext"
     done
     printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.spa"
+    # A chunk-shaped file of a non-index name: the id is numeric,
+    # but "notes" is not an index, so it must survive like the
+    # digit-prefixed non-chunks below.
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.2.spa"
     # Digit-prefixed non-chunks: the penultimate component merely
     # starts with a digit, so these are not chunk files and must
     # survive the cleanup.
@@ -366,6 +482,7 @@ make_chunk_files() {
 # Digit-prefixed non-chunk/non-binlog files that must survive.
 non_chunk_files() {
     printf '%s\n' \
+        "$CHECKOUT/src/api/db/sphinx/development/notes.2.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.1.saved.spa" \
         "$CHECKOUT/src/api/db/sphinx/development/notes.2draft.spp" \
@@ -379,7 +496,7 @@ chunk_files() {
     for ext in spa spd spe sph spi spk spm spp sps; do
         printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/package_core.0.$ext"
         printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/project_core.3.$ext"
-        printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/request_core.12.$ext"
+        printf '%s\n' "$CHECKOUT/src/api/db/sphinx/development/bs_request_core.12.$ext"
     done
 }
 
@@ -388,6 +505,10 @@ make_unrelated_files() {
     printf '99999\n' > "$CHECKOUT/src/api/log/production.sphinx.pid"
     printf 'log\n' > "$CHECKOUT/src/api/log/development.log"
     printf 'keep\n' > "$CHECKOUT/src/api/db/sphinx/development/keep.txt"
+    # Dot-free names with an index suffix that are not index
+    # state: the *.meta/*.ram globs would otherwise sweep them up.
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.meta"
+    printf 'x\n' > "$CHECKOUT/src/api/db/sphinx/development/backup.ram"
     printf 'notes\n' > "$CHECKOUT/src/api/tmp/binlog/development/notes.txt"
     printf 'x\n' > "$CHECKOUT/src/api/tmp/binlog/development/binlog.abc"
 }
@@ -414,6 +535,8 @@ unrelated_files() {
         "$CHECKOUT/src/api/log/production.sphinx.pid" \
         "$CHECKOUT/src/api/log/development.log" \
         "$CHECKOUT/src/api/db/sphinx/development/keep.txt" \
+        "$CHECKOUT/src/api/db/sphinx/development/notes.meta" \
+        "$CHECKOUT/src/api/db/sphinx/development/backup.ram" \
         "$CHECKOUT/src/api/tmp/binlog/development/notes.txt" \
         "$CHECKOUT/src/api/tmp/binlog/development/binlog.abc"
 }
@@ -432,31 +555,35 @@ reopen_checkout() {
 lock_name() {
     printf 'geectl-live-provision-%s.lock' "$(printf '%s' "$CHECKOUT_RESOLVED" | cksum | awk '{print $1}')"
 }
-clone_marker_name() {
-    printf 'geectl-live-clone-%s.marker' "$(printf '%s' "$CHECKOUT_RESOLVED" | cksum | awk '{print $1}')"
+
+# The private staging directory provision.sh clones into: a sibling
+# of the checkout, named by the same path checksum as the lock.
+staging_prefix() {
+    printf '.geectl-live-staging-%s-' "$(printf '%s' "$CHECKOUT_RESOLVED" | cksum | awk '{print $1}')"
 }
 
-# Write a script-ownership token to the marker and into the
-# checkout's .git/config, mirroring what provision.sh does when it
-# clones: the marker and the checkout must agree for a partial
-# clone to be removable.
-stage_clone_marker() {
-    local token="$$-fixture-$RANDOM"
-    printf '%s\n' "$token" > "/tmp/$(clone_marker_name)"
-    git -C "$CHECKOUT" config geectl.live.clone-token "$token"
+# The project lock project_lock_dir mints for a COMPOSE_FILE in $1
+# (the dir-basename path of compose_project_name). provision.sh
+# hardcodes COMPOSE_FILE to tests/live, so this path is exercised
+# on the function directly, not through run_provision.
+project_lock_for_compose_dir() {
+    env -u COMPOSE_PROJECT_NAME OBS_SOURCE_DIR="$CHECKOUT" COMPOSE_FILE="$1/docker-compose.yml" \
+        bash -c 'source "$0" && project_lock_dir' "$SCRIPT_DIR/provision-lock.sh"
 }
-
 # --- running provision.sh ------------------------------------------
 
 run_provision() {
     PROVISION_OUT="${PROVISION_OUT:-$WORK/provision.out}"
     PROVISION_RC=0
-    env -i PATH="$STUBS:/usr/bin:/bin" HOME="$HOME" \
+    env -i PATH="$STUBS:/usr/bin:/bin" HOME="$WORK/fixture-home" \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$WORK/fixture-home/gitconfig" \
+        XDG_CONFIG_HOME="$WORK/fixture-home/xdg" \
         OBS_SOURCE_DIR="$CHECKOUT" COMPOSE="podman compose" \
         TMPDIR="$WORK/tmp" PROVISION_LOCK_TIMEOUT_SECONDS="$LOCK_TIMEOUT" \
         FIXTURE_CHECKOUT="$CHECKOUT" SCENARIO_DIR="$SCENARIO_DIR" \
         CALL_LOG="$CALL_LOG" UNSHARE_MODE="$UNSHARE_MODE" \
         STUB_UP_DELAY="${STUB_UP_DELAY:-0}" \
+        STUB_CURL_DELAY="${STUB_CURL_DELAY:-0}" \
         "$@" timeout 120 bash "$PROVISION_SH" > "$PROVISION_OUT" 2>&1 || PROVISION_RC=$?
 }
 
@@ -696,13 +823,38 @@ scenario_stale_lock() {
     printf '%s\n' "$dead_pid" > "/tmp/$(lock_name)/pid"
     run_provision
     expect_rc 0 || return
-    expect_out_contains "stale provision lock" || return
+    expect_out_contains "Removing stale checkout lock for dead pid" || return
     if [ -e "/tmp/$(lock_name)" ]; then
         fail "$SCENARIO_NAME: lock directory was not released"
         return
     fi
     expect_log_contains "up -d backend frontend" || return
     rm -rf "/tmp/$(lock_name)"
+    pass
+}
+
+scenario_stale_lock_file() {
+    # A stale lock FILE (the current format: the pid in the file
+    # itself, not an old-format directory with a pid subfile) is
+    # stolen and the run proceeds — the file steal path, not just
+    # the directory one.
+    setup_scenario stale-lock-file
+    make_stale_state
+    # A pid that is already dead: start a sleeper and wait for it.
+    # (sleep 1, not a fraction: macOS sleep takes whole seconds.)
+    sleep 1 &
+    dead_pid=$!
+    wait "$dead_pid" 2>/dev/null || true
+    printf '%s\n' "$dead_pid" > "/tmp/$(lock_name)"
+    run_provision
+    expect_rc 0 || return
+    expect_out_contains "Removing stale checkout lock for dead pid" || return
+    if [ -e "/tmp/$(lock_name)" ]; then
+        fail "$SCENARIO_NAME: lock file was not released"
+        return
+    fi
+    expect_log_contains "up -d backend frontend" || return
+    rm -f "/tmp/$(lock_name)"
     pass
 }
 
@@ -984,172 +1136,6 @@ scenario_inaccessible_ancestor() {
     pass
 }
 
-scenario_partial_clone_modified() {
-    setup_scenario partial-clone-modified
-    # A working checkout that lost src/api but holds an uncommitted
-    # modification: refuse it, do not delete it.
-    git -C "$CHECKOUT" config user.email "fixture@example.invalid"
-    git -C "$CHECKOUT" config user.name "Fixture"
-    printf 'readme\n' > "$CHECKOUT/README"
-    git -C "$CHECKOUT" add README
-    git -C "$CHECKOUT" commit -qm "init"
-    printf 'more\n' >> "$CHECKOUT/README"
-    rm -rf "$CHECKOUT/src"
-    # Staged by a previous script run, so the marker check passes
-    # and the refusal must come from the modification itself.
-    stage_clone_marker
-    run_provision
-    expect_rc 1 || return
-    expect_present "$CHECKOUT/README" || return
-    expect_present "$CHECKOUT/.git" || return
-    expect_out_contains "local modifications" || return
-    rm -f "/tmp/$(clone_marker_name)"
-    pass
-}
-
-scenario_partial_clone_genuine() {
-    setup_scenario partial-clone-genuine
-    # A genuine interrupted clone: shallow, clean apart from the
-    # files the checkout never materialised, no stash. It is removed
-    # and re-cloned (stubbed), and provisioning completes.
-    local source="$WORK/source"
-    mkdir -p "$source/src/api/log"
-    printf 'x\n' > "$source/src/api/log/.keep"
-    git init -q "$source"
-    git -C "$source" config user.email "fixture@example.invalid"
-    git -C "$source" config user.name "Fixture"
-    git -C "$source" add -A
-    git -C "$source" commit -qm "init"
-    rm -rf "$CHECKOUT"
-    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
-    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
-    rm -rf "$CHECKOUT/src"
-    # A previous run of this script staged the clone: the marker
-    # proves it, so the partial clone may be removed.
-    stage_clone_marker
-    run_provision
-    expect_rc 0 || return
-    expect_gone "$CHECKOUT/src/api/log/.keep" || return
-    expect_present "$CHECKOUT/src/api/log" || return
-    expect_out_contains "Removing partial OBS clone" || return
-    rm -f "/tmp/$(clone_marker_name)"
-    pass
-}
-
-scenario_partial_clone_no_marker() {
-    # The same interrupted clone, but no marker: nothing proves
-    # this script staged it, so it is refused as an operator
-    # checkout and left in place.
-    setup_scenario partial-clone-no-marker
-    local source="$WORK/source"
-    mkdir -p "$source/src/api/log"
-    printf 'x\n' > "$source/src/api/log/.keep"
-    git init -q "$source"
-    git -C "$source" config user.email "fixture@example.invalid"
-    git -C "$source" config user.name "Fixture"
-    git -C "$source" add -A
-    git -C "$source" commit -qm "init"
-    rm -rf "$CHECKOUT"
-    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
-    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
-    rm -rf "$CHECKOUT/src"
-    run_provision
-    expect_rc 1 || return
-    expect_present "$CHECKOUT/.git" || return
-    expect_out_contains "script-ownership marker" || return
-    pass
-}
-
-scenario_partial_clone_unpushed() {
-    # A shallow, deletion-only checkout that holds an unpushed
-    # commit: status alone calls it clean, but the commit is
-    # operator work the removal would destroy.
-    setup_scenario partial-clone-unpushed
-    local source="$WORK/source"
-    mkdir -p "$source/src/api/log"
-    printf 'x\n' > "$source/src/api/log/.keep"
-    git init -q "$source"
-    git -C "$source" config user.email "fixture@example.invalid"
-    git -C "$source" config user.name "Fixture"
-    git -C "$source" add -A
-    git -C "$source" commit -qm "init"
-    rm -rf "$CHECKOUT"
-    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
-    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
-    git -C "$CHECKOUT" config user.email "fixture@example.invalid"
-    git -C "$CHECKOUT" config user.name "Fixture"
-    printf 'local\n' > "$CHECKOUT/local.txt"
-    git -C "$CHECKOUT" add local.txt
-    git -C "$CHECKOUT" commit -qm "local work"
-    rm -rf "$CHECKOUT/src"
-    stage_clone_marker
-    run_provision
-    expect_rc 1 || return
-    expect_present "$CHECKOUT/local.txt" || return
-    expect_out_contains "unpushed commits" || return
-    rm -f "/tmp/$(clone_marker_name)"
-    pass
-}
-
-scenario_partial_clone_ignored() {
-    # A shallow, deletion-only checkout that holds an ignored file:
-    # status --porcelain does not list it, so status alone would
-    # call the checkout clean.
-    setup_scenario partial-clone-ignored
-    local source="$WORK/source"
-    mkdir -p "$source/src/api/log"
-    printf 'x\n' > "$source/src/api/log/.keep"
-    printf '*.log\n' > "$source/.gitignore"
-    git init -q "$source"
-    git -C "$source" config user.email "fixture@example.invalid"
-    git -C "$source" config user.name "Fixture"
-    git -C "$source" add -A
-    git -C "$source" commit -qm "init"
-    rm -rf "$CHECKOUT"
-    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
-    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
-    printf 'build output\n' > "$CHECKOUT/build.log"
-    rm -rf "$CHECKOUT/src"
-    stage_clone_marker
-    run_provision
-    expect_rc 1 || return
-    expect_present "$CHECKOUT/build.log" || return
-    expect_out_contains "ignored files" || return
-    rm -f "/tmp/$(clone_marker_name)"
-    pass
-}
-
-scenario_partial_clone_token_mismatch() {
-    # A stale marker from an interrupted clone at this path, but the
-    # checkout is a later operator checkout: the marker's token and
-    # the checkout's token disagree, so the partial clone is refused
-    # and left in place.
-    setup_scenario partial-clone-token-mismatch
-    local source="$WORK/source"
-    mkdir -p "$source/src/api/log"
-    printf 'x\n' > "$source/src/api/log/.keep"
-    git init -q "$source"
-    git -C "$source" config user.email "fixture@example.invalid"
-    git -C "$source" config user.name "Fixture"
-    git -C "$source" add -A
-    git -C "$source" commit -qm "init"
-    rm -rf "$CHECKOUT"
-    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
-    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
-    rm -rf "$CHECKOUT/src"
-    # A marker from a different (earlier, interrupted) clone, and a
-    # checkout token that does not match it: the operator checkout
-    # was not staged by this script.
-    printf '%s\n' "stale-token-$$" > "/tmp/$(clone_marker_name)"
-    git -C "$CHECKOUT" config geectl.live.clone-token "operator-token-$$"
-    run_provision
-    expect_rc 1 || return
-    expect_present "$CHECKOUT/.git" || return
-    expect_out_contains "matching script-ownership token" || return
-    rm -f "/tmp/$(clone_marker_name)"
-    pass
-}
-
 scenario_mount_source_newline() {
     # A running container mounts the checkout through a path
     # containing a newline: line-split inspect output would never
@@ -1314,6 +1300,488 @@ scenario_fresh_clone_inaccessible_parent() {
     pass
 }
 
+scenario_staging_leftover() {
+    # A leftover staging directory from an interrupted run is
+    # removed and the clone retried: the destination is published
+    # from fresh staging, and the leftover's files never land in it.
+    setup_scenario staging-leftover
+    rm -rf "$CHECKOUT"
+    mkdir -p "$WORK/$(staging_prefix)oldjunk"
+    printf 'junk\n' > "$WORK/$(staging_prefix)oldjunk/sentinel.txt"
+    run_provision
+    expect_rc 0 || return
+    expect_gone "$WORK/$(staging_prefix)oldjunk/sentinel.txt" || return
+    for d in "$WORK"/.geectl-live-staging-*; do
+        if [ -e "$d" ] || [ -L "$d" ]; then
+            fail "$SCENARIO_NAME: staging directory $d left behind"
+            return
+        fi
+    done
+    [ -d "$CHECKOUT/src/api" ] || { fail "$SCENARIO_NAME: staged clone was not published"; return; }
+    expect_log_contains "git clone" || return
+    pass
+}
+
+scenario_clone_fails() {
+    # A failed clone leaves no destination and no staging behind:
+    # the next run can retry from scratch.
+    setup_scenario clone-fails
+    rm -rf "$CHECKOUT"
+    : > "$SCENARIO_DIR/git.clone-fail"
+    run_provision
+    expect_rc 1 || return
+    expect_gone "$CHECKOUT" || return
+    for d in "$WORK"/.geectl-live-staging-*; do
+        if [ -e "$d" ] || [ -L "$d" ]; then
+            fail "$SCENARIO_NAME: staging directory $d left behind after a failed clone"
+            return
+        fi
+    done
+    expect_out_contains "clone of " || return
+    pass
+}
+
+scenario_clone_race_destination() {
+    # The destination appearing while a clone is in flight is
+    # refused, not published over: the staged checkout is removed
+    # and the destination left in place.
+    setup_scenario clone-race-destination
+    rm -rf "$CHECKOUT"
+    : > "$SCENARIO_DIR/git.clone-race"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT" || return
+    for d in "$WORK"/.geectl-live-staging-*; do
+        if [ -e "$d" ] || [ -L "$d" ]; then
+            fail "$SCENARIO_NAME: staging directory $d left behind"
+            return
+        fi
+    done
+    expect_out_contains "appeared while cloning" || return
+    pass
+}
+
+scenario_destination_partial() {
+    # A directory at the destination without src/api is never
+    # removed: an interrupted clone (or an operator checkout) is
+    # refused and left in place for the operator to remove.
+    setup_scenario destination-partial
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    rm -rf "$CHECKOUT/src"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/.git" || return
+    expect_out_contains "remove it by hand" || return
+    pass
+}
+
+scenario_destination_no_checkout_clone() {
+    # A real --no-checkout clone at the destination: it has no
+    # src/api, so the reuse branch refuses it as an unusable
+    # destination (before ever reaching the deletion checks),
+    # not removed.
+    setup_scenario destination-no-checkout-clone
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --no-checkout "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/.git" || return
+    expect_out_contains "remove it by hand" || return
+    pass
+}
+
+scenario_windows_complete() {
+    # A complete Windows-style pathspec checkout: staged deletions
+    # only under the four paths the pathspec leaves out
+    # (src/api/test, src/backend/t, dist, src/api/spec) — the reuse
+    # branch accepts it as a complete checkout.
+    setup_scenario windows-complete
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log" "$source/src/api/test" "$source/src/backend/t" "$source/dist" "$source/src/api/spec"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    printf 'x\n' > "$source/src/api/test/t1"
+    printf 'x\n' > "$source/src/backend/t/t1"
+    printf 'x\n' > "$source/dist/d1"
+    printf 'x\n' > "$source/src/api/spec/s1"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --no-checkout "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    git -C "$CHECKOUT" checkout HEAD -- . ':!src/api/test' ':!src/backend/t' ':!dist' ':!src/api/spec'
+    run_provision
+    expect_rc 0 || return
+    expect_out_contains "Using existing OBS source" || return
+    expect_gone "$CHECKOUT/src/api/test/t1" || return
+    pass
+}
+
+scenario_windows_interrupted() {
+    # An interrupted Windows-style pathspec checkout: a staged
+    # deletion outside the four excluded paths (a file the checkout
+    # never materialised) is refused as incomplete, even though
+    # src/api is present and HEAD resolves.
+    setup_scenario windows-interrupted
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log" "$source/src/api/test" "$source/src/backend/t" "$source/dist" "$source/src/api/spec"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    printf 'x\n' > "$source/src/api/test/t1"
+    printf 'x\n' > "$source/src/backend/t/t1"
+    printf 'x\n' > "$source/dist/d1"
+    printf 'x\n' > "$source/src/api/spec/s1"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --no-checkout "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    git -C "$CHECKOUT" checkout HEAD -- . ':!src/api/test' ':!src/backend/t' ':!dist' ':!src/api/spec'
+    git -C "$CHECKOUT" rm -q --cached src/api/log/.keep
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/.git" || return
+    expect_out_contains "staged deletions outside" || return
+    pass
+}
+
+scenario_interrupted_clone_with_src_api() {
+    # An interrupted clone that already contains src/api: files the
+    # checkout never materialised read as worktree deletions, so
+    # the reuse branch refuses instead of using a partial tree.
+    setup_scenario interrupted-clone-with-src-api
+    local source="$WORK/source"
+    mkdir -p "$source/src/api/log"
+    printf 'x\n' > "$source/src/api/log/.keep"
+    git init -q "$source"
+    git -C "$source" config user.email "fixture@example.invalid"
+    git -C "$source" config user.name "Fixture"
+    git -C "$source" add -A
+    git -C "$source" commit -qm "init"
+    rm -rf "$CHECKOUT"
+    git clone -q --depth 1 --single-branch "file://$source" "$CHECKOUT"
+    git -C "$CHECKOUT" remote set-url origin "$FIXTURE_OBS_REPO"
+    rm -rf "$CHECKOUT/src/api/log"
+    run_provision
+    expect_rc 1 || return
+    expect_present "$CHECKOUT/.git" || return
+    expect_out_contains "missing tracked files" || return
+    pass
+}
+
+scenario_mount_source_root() {
+    # A running container mounting / mounts everything, including
+    # the checkout: the run refuses instead of cleaning.
+    setup_scenario mount-source-root
+    make_stale_state
+    printf 'c1\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'c1 /\n' > "$SCENARIO_DIR/containers.mounts"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "is in use by running container c1" || return
+    pass
+}
+
+scenario_mount_source_unresolvable() {
+    # A mount source the script cannot resolve (a symlink loop)
+    # is not proof of absence: the run refuses instead of
+    # treating it as a deleted source.
+    setup_scenario mount-source-unresolvable
+    make_stale_state
+    ln -s "$WORK/loop" "$WORK/loop"
+    printf 'c1\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'c1 %s\n' "$WORK/loop" > "$SCENARIO_DIR/containers.mounts"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "cannot resolve mount source" || return
+    pass
+}
+
+scenario_inspect_unterminated() {
+    # The inspect template prints literal \x00 text instead of NUL
+    # bytes (the old double-backslash template): no record is
+    # NUL-terminated, so the run refuses instead of reading a
+    # truncated mount list.
+    setup_scenario inspect-unterminated
+    make_stale_state
+    printf 'c1\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'c1 %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.mounts"
+    printf 'c1\n' > "$SCENARIO_DIR/containers.inspect-unterminated"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "unterminated NUL record" || return
+    pass
+}
+
+scenario_volume_bind_type_none() {
+    # A Docker local bind volume (type=none, o=bind) mounts a host
+    # path: when its device is the checkout, the run refuses.
+    setup_scenario volume-bind-type-none
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 volbind\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volbind %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volbind none\n' > "$SCENARIO_DIR/containers.volume-types"
+    printf 'volbind bind\n' > "$SCENARIO_DIR/containers.volume-o"
+    run_provision
+    expect_rc 1 || return
+    expect_all_present "$(stale_files)" || return
+    expect_out_contains "is in use by running container abc123" || return
+    pass
+}
+
+scenario_volume_type_none_no_bind() {
+    # type=none without o=bind is not a bind volume: the run proceeds.
+    setup_scenario volume-type-none-no-bind
+    make_stale_state
+    printf 'abc123\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'abc123 volnb\n' > "$SCENARIO_DIR/containers.volumes"
+    printf 'volnb %s\n' "$CHECKOUT_RESOLVED" > "$SCENARIO_DIR/containers.volume-devices"
+    printf 'volnb none\n' > "$SCENARIO_DIR/containers.volume-types"
+    printf 'volnb defaults\n' > "$SCENARIO_DIR/containers.volume-o"
+    run_provision
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_engine_context_flags() {
+    # The guard lists and inspects through the compose engine with
+    # its flags: COMPOSE="docker --context work compose" must list
+    # and inspect on --context work, not on the default context.
+    setup_scenario engine-context-flags
+    make_stale_state
+    printf 'unrelated\n' > "$WORK/unrelated"
+    printf 'c1\n' > "$SCENARIO_DIR/containers.ps"
+    printf 'c1 %s\n' "$WORK/unrelated" > "$SCENARIO_DIR/containers.mounts"
+    run_provision COMPOSE="docker --context work compose"
+    expect_rc 0 || return
+    expect_all_gone "$(stale_files)" || return
+    expect_log_contains "--context work ps" || return
+    expect_log_contains "--context work inspect" || return
+    pass
+}
+
+scenario_concurrent_three_waiters() {
+    # Three runs racing a stale lock: all succeed, and no two
+    # backend/frontend starts overlap — the losers wait for the
+    # winner instead of deleting the winner's lock.
+    setup_scenario concurrent-three-waiters
+    make_stale_state
+    LOCK_TIMEOUT=30
+    STUB_UP_DELAY=2
+    mkdir -p "/tmp/$(lock_name)"
+    sleep 1 &
+    dead_pid=$!
+    wait "$dead_pid" 2>/dev/null || true
+    printf '%s\n' "$dead_pid" > "/tmp/$(lock_name)/pid"
+    (PROVISION_OUT="$WORK/provision1.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc1") &
+    p1=$!
+    (PROVISION_OUT="$WORK/provision2.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc2") &
+    p2=$!
+    (PROVISION_OUT="$WORK/provision3.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc3") &
+    p3=$!
+    wait "$p1"; wait "$p2"; wait "$p3"
+    rc1="$(cat "$WORK/rc1")"
+    rc2="$(cat "$WORK/rc2")"
+    rc3="$(cat "$WORK/rc3")"
+    rm -rf "/tmp/$(lock_name)"
+    if [ "$rc1" != 0 ]; then
+        fail "$SCENARIO_NAME: first run exited $rc1, expected 0 (see $WORK/provision1.out)"
+        return
+    fi
+    if [ "$rc2" != 0 ]; then
+        fail "$SCENARIO_NAME: second run exited $rc2, expected 0 (see $WORK/provision2.out)"
+        return
+    fi
+    if [ "$rc3" != 0 ]; then
+        fail "$SCENARIO_NAME: third run exited $rc3, expected 0 (see $WORK/provision3.out)"
+        return
+    fi
+    # The three backend/frontend starts must not overlap: the stub
+    # logs start then end for each run in order, so the i-th start
+    # pairs with the i-th end, and each start must not precede the
+    # previous end (equal timestamps are the same second, not
+    # overlap).
+    starts=()
+    ends=()
+    while IFS= read -r line; do
+        case "$line" in
+            compose-up-start*) starts+=("${line#compose-up-start }") ;;
+            compose-up-end*) ends+=("${line#compose-up-end }") ;;
+        esac
+    done < "$CALL_LOG"
+    if [ "${#starts[@]}" -ne 3 ] || [ "${#ends[@]}" -ne 3 ]; then
+        fail "$SCENARIO_NAME: expected 3 up windows in the call log, got ${#starts[@]} starts and ${#ends[@]} ends"
+        return
+    fi
+    prev_end=0
+    i=0
+    while [ "$i" -lt 3 ]; do
+        if [ "${starts[$i]}" -lt "$prev_end" ]; then
+            fail "$SCENARIO_NAME: backend/frontend starts overlapped (start ${starts[$i]} before previous end $prev_end)"
+            return
+        fi
+        prev_end="${ends[$i]}"
+        i=$((i + 1))
+    done
+    reopen_checkout
+    expect_all_gone "$(stale_files)" || return
+    pass
+}
+
+scenario_lock_held_through_readiness() {
+    # The start lock is held through the readiness probes: while
+    # the first run is still proving the API up, its checkout lock
+    # still exists — a teardown starting then must wait, not race
+    # the probes.
+    setup_scenario lock-held-through-readiness
+    make_stale_state
+    LOCK_TIMEOUT=30
+    STUB_CURL_DELAY=5
+    (PROVISION_OUT="$WORK/provision.out"; run_provision; printf '%s' "$PROVISION_RC" > "$WORK/rc") &
+    p=$!
+    # Wait until the backend/frontend start finished (the run is
+    # now in the readiness probes), then prove the lock is held.
+    waited=0
+    while [ "$waited" -lt 20 ]; do
+        if grep -q "compose-up-end" "$CALL_LOG" 2>/dev/null; then
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if ! grep -q "compose-up-end" "$CALL_LOG" 2>/dev/null; then
+        fail "$SCENARIO_NAME: backend/frontend start never finished"
+        kill "$p" 2>/dev/null || true
+        wait "$p" 2>/dev/null || true
+        return
+    fi
+    if ! kill -0 "$p" 2>/dev/null; then
+        fail "$SCENARIO_NAME: provision finished before the readiness window could be checked"
+        wait "$p" 2>/dev/null || true
+        return
+    fi
+    if [ ! -e "/tmp/$(lock_name)" ]; then
+        fail "$SCENARIO_NAME: checkout lock released before readiness finished"
+        wait "$p" 2>/dev/null || true
+        return
+    fi
+    wait "$p"
+    rc="$(cat "$WORK/rc")"
+    if [ "$rc" != 0 ]; then
+        fail "$SCENARIO_NAME: provision exited $rc, expected 0 (see $WORK/provision.out)"
+        return
+    fi
+    pass
+}
+
+scenario_project_lock_normalized() {
+    # The project lock is keyed by the compose-normalized project
+    # name: COMPOSE_PROJECT_NAME=Foo and =foo must mint the same
+    # lock file, or two spellings of one project run unsynchronised.
+    setup_scenario project-lock-normalized
+    make_stale_state
+    LOCK_TIMEOUT=30
+    STUB_CURL_DELAY=5
+    local expected_lock
+    expected_lock="/tmp/geectl-live-project-$(printf '%s' 'foo' | cksum | awk '{print $1}').lock"
+    rm -f "$expected_lock"
+    (PROVISION_OUT="$WORK/provision.out"; run_provision COMPOSE_PROJECT_NAME="Foo"; printf '%s' "$PROVISION_RC" > "$WORK/rc") &
+    p=$!
+    # Wait until the run holds the project lock for the normalized
+    # name, then prove it is still running under it.
+    waited=0
+    while [ "$waited" -lt 20 ]; do
+        if [ -e "$expected_lock" ]; then
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if [ ! -e "$expected_lock" ]; then
+        fail "$SCENARIO_NAME: project lock for normalized name 'foo' never appeared"
+        kill "$p" 2>/dev/null || true
+        wait "$p" 2>/dev/null || true
+        return
+    fi
+    if ! kill -0 "$p" 2>/dev/null; then
+        fail "$SCENARIO_NAME: provision finished before the project lock could be checked"
+        wait "$p" 2>/dev/null || true
+        return
+    fi
+    wait "$p"
+    rc="$(cat "$WORK/rc")"
+    if [ "$rc" != 0 ]; then
+        fail "$SCENARIO_NAME: provision exited $rc, expected 0 (see $WORK/provision.out)"
+        return
+    fi
+    # The dir-basename path normalizes the same way: a compose dir
+    # named 'My.App' and one named 'myapp' are one compose project
+    # (compose-go NormalizeProjectName drops invalid characters),
+    # and a leading underscore is stripped ('_obs' is 'obs').
+    mkdir -p "$WORK/My.App" "$WORK/_obs"
+    lock="$(project_lock_for_compose_dir "$WORK/My.App")"
+    expected="/tmp/geectl-live-project-$(printf '%s' 'myapp' | cksum | awk '{print $1}').lock"
+    if [ "$lock" != "$expected" ]; then
+        fail "$SCENARIO_NAME: compose dir 'My.App' minted $lock, expected $expected"
+        return
+    fi
+    lock="$(project_lock_for_compose_dir "$WORK/_obs")"
+    expected="/tmp/geectl-live-project-$(printf '%s' 'obs' | cksum | awk '{print $1}').lock"
+    if [ "$lock" != "$expected" ]; then
+        fail "$SCENARIO_NAME: compose dir '_obs' minted $lock, expected $expected"
+        return
+    fi
+    pass
+}
+
+scenario_config_index_names() {
+    # Index names come from the generated development config: a
+    # custom index listed there is cleaned, while a non-index name
+    # sharing a suffix survives.
+    setup_scenario config-index-names
+    mkdir -p "$CHECKOUT/src/api/config"
+    printf 'index custom_core\nindex package_core\n' > "$CHECKOUT/src/api/config/development.sphinx.conf"
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/custom_core.meta"
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/custom_core.ram"
+    printf 'x' > "$CHECKOUT/src/api/db/sphinx/development/package_core.meta"
+    printf 'notes\n' > "$CHECKOUT/src/api/db/sphinx/development/notes.meta"
+    run_provision
+    expect_rc 0 || return
+    expect_gone "$CHECKOUT/src/api/db/sphinx/development/custom_core.meta" || return
+    expect_gone "$CHECKOUT/src/api/db/sphinx/development/custom_core.ram" || return
+    expect_gone "$CHECKOUT/src/api/db/sphinx/development/package_core.meta" || return
+    expect_present "$CHECKOUT/src/api/db/sphinx/development/notes.meta" || return
+    pass
+}
+
 # A scenario must end in pass(); a scenario that exits non-zero
 # without recording a failure (a broken helper, a bad setup step)
 # would otherwise pass uncounted, so the runner counts it here.
@@ -1331,6 +1799,7 @@ for scenario in \
     scenario_symlink_escape \
     scenario_dangling_remains \
     scenario_stale_lock \
+    scenario_stale_lock_file \
     scenario_live_lock \
     scenario_no_state \
     scenario_dangling_log_dir \
@@ -1345,8 +1814,6 @@ for scenario in \
     scenario_production_sentinel_symlink \
     scenario_newline_filename \
     scenario_inaccessible_ancestor \
-    scenario_partial_clone_modified \
-    scenario_partial_clone_genuine \
     scenario_mount_source_newline \
     scenario_volume_device_mount \
     scenario_volume_named_no_device \
@@ -1358,10 +1825,24 @@ for scenario in \
     scenario_reuse_dangling_gitlink \
     scenario_fresh_clone \
     scenario_fresh_clone_inaccessible_parent \
-    scenario_partial_clone_no_marker \
-    scenario_partial_clone_token_mismatch \
-    scenario_partial_clone_unpushed \
-    scenario_partial_clone_ignored \
+    scenario_staging_leftover \
+    scenario_clone_fails \
+    scenario_clone_race_destination \
+    scenario_destination_partial \
+    scenario_destination_no_checkout_clone \
+    scenario_windows_complete \
+    scenario_windows_interrupted \
+    scenario_interrupted_clone_with_src_api \
+    scenario_mount_source_root \
+    scenario_mount_source_unresolvable \
+    scenario_inspect_unterminated \
+    scenario_volume_bind_type_none \
+    scenario_volume_type_none_no_bind \
+    scenario_engine_context_flags \
+    scenario_concurrent_three_waiters \
+    scenario_lock_held_through_readiness \
+    scenario_project_lock_normalized \
+    scenario_config_index_names \
 ; do
     failures_before=$FAILURES
     if ! "$scenario"; then

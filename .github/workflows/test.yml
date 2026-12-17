@@ -97,6 +97,10 @@ jobs:
       # externals (no containers, no network).
       - name: Run the provision cleanup fixtures
         run: bash tests/live/test_provision_cleanup.sh
+      # The teardown fixtures cover the same live scripts from the
+      # other side (project ownership before down -v).
+      - name: Run the teardown fixtures
+        run: bash tests/live/test_teardown.sh
       # The generator binary is feature-gated, so the default test
       # run never builds it: its tests run here, with the feature on.
       - name: Run the generator tests

@@ -166,6 +166,20 @@ done
 # The compose command is a word list (e.g. `docker compose`), so
 # check the first word.
 compose_bin="${COMPOSE%% *}"
+# The compose engine command is $COMPOSE without its trailing
+# "compose" word, so engine flags (e.g. --context) are preserved:
+# the guard must list and inspect the same endpoint compose uses.
+# shellcheck disable=SC2086
+read -ra compose_words <<<"$COMPOSE"
+if [ "${#compose_words[@]}" -lt 2 ]; then
+    # A single-word COMPOSE has no trailing "compose" word to drop;
+    # the engine is the binary itself (the compose invocations fail
+    # later on such a COMPOSE, but the guard must not build an empty
+    # command here).
+    compose_engine_cmd=("$compose_bin")
+else
+    compose_engine_cmd=("${compose_words[@]:0:$((${#compose_words[@]} - 1))}")
+fi
 if ! command -v "$compose_bin" >/dev/null 2>&1; then
     echo "required command not found: $compose_bin (COMPOSE=$COMPOSE)" >&2
     exit 1
@@ -192,22 +206,6 @@ record_compose_engine "$SCRIPT_DIR" "$COMPOSE"
 # teardown.sh so a provision and a teardown on one checkout
 # are serialized through the whole lifecycle.
 source "$SCRIPT_DIR/provision-lock.sh"
-
-# Marker proving this script staged the clone below: written before
-# `git clone` and removed once the clone has produced a usable
-# checkout. A partial clone is only ever removed when this marker is
-# present — without it the directory is an operator checkout, not
-# script-owned staging, however shallow or clean it looks. The
-# marker holds a token that `git clone -c` also stores in the
-# checkout's .git/config, so a stale marker from an interrupted
-# clone cannot authorise removing a later operator checkout at the
-# same path: the token proves the directory is the one this script's
-# clone created, not merely that a clone was once staged here. The
-# marker lives in /tmp next to the lock (same path hash), never in
-# the checkout or the repo, so it cannot pollute either; if /tmp
-# loses it, the safe direction is to refuse and let the operator
-# remove the directory by hand.
-clone_marker="/tmp/geectl-live-clone-$(printf '%s' "$(physical_checkout_path)" | cksum | awk '{print $1}').marker"
 
 # Whether podman unshare works (cached): it is the only way to look
 # inside a mapped-uid directory the invoking user cannot read, and
@@ -363,8 +361,12 @@ resolve_mount_source() {
     # existed at mount time — while a dangling link to outside,
     # or under a missing parent, is skipped like a deleted source.
     if [ -L "$src" ]; then
+        # An unresolvable symlink is not proof of absence: readlink
+        # fails on a loop or an unreadable ancestor, and the mount
+        # may still point into the checkout. Refuse instead of
+        # skipping it like a deleted source.
         if ! src="$(readlink -f "$src" 2>/dev/null)" || [ -z "$src" ]; then
-            return 2
+            return 1
         fi
     fi
     if [ -d "$src" ]; then
@@ -386,7 +388,7 @@ resolve_mount_source() {
 check_checkout_not_in_use() {
     local engine candidate
     local engines=()
-    local ids inspect_out entry device vol vol_driver vol_type container_id src resolved_src checkout_resolved mount_rc
+    local ids inspect_out entry device vol vol_driver vol_type vol_o container_id src resolved_src checkout_resolved mount_rc
     local ps_out still_running
     local -a ps_cmd engine_cmd
     local engine_is_local=0
@@ -436,7 +438,14 @@ check_checkout_not_in_use() {
         # local daemon can mount the local checkout — and the
         # compose engine runs on the ambient endpoint (the same
         # endpoint compose uses).
-        engine_cmd=("$engine")
+        # The compose engine keeps its flags (e.g. --context work);
+        # a secondary engine starts as its bare name and the branch
+        # below overrides it with its local endpoint.
+        if [ "$engine" = "$compose_bin" ]; then
+            engine_cmd=("${compose_engine_cmd[@]}")
+        else
+            engine_cmd=("$engine")
+        fi
         engine_is_local=0
         if [ "$engine" != "$compose_bin" ]; then
             if [ "$engine" = "docker" ]; then
@@ -498,8 +507,8 @@ check_checkout_not_in_use() {
         # whitespace.
         # shellcheck disable=SC2086
         for container_id in $ids; do
-            inspect_out="$provision_lock_dir/inspect.out"
-            if ! "${engine_cmd[@]}" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\\x00"}}{{else if eq .Type "volume"}}volume:{{.Name}}{{printf "\\x00"}}{{end}}{{end}}' "$container_id" >"$inspect_out" 2>/dev/null; then
+            inspect_out="$provision_scratch_dir/inspect.out"
+            if ! "${engine_cmd[@]}" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\x00"}}{{else if eq .Type "volume"}}volume:{{.Name}}{{printf "\x00"}}{{end}}{{end}}' "$container_id" >"$inspect_out" 2>/dev/null; then
                 if ! still_running="$("${ps_cmd[@]}" ps -q 2>/dev/null)"; then
                     echo "cannot inspect container $container_id ($engine) and cannot re-list containers; refusing to clean $OBS_SOURCE_DIR without knowing whether it is in use" >&2
                     exit 1
@@ -515,9 +524,16 @@ check_checkout_not_in_use() {
             # newline would split into two operands under a
             # line-delimited read, so the checkout would never match
             # and the in-use container would be missed. The output
-            # goes to a file in the provision lock directory (removed
-            # with the lock on release) because a bash variable
+            # goes to a file in the provision scratch directory
+            # (removed with the lock on release) because a bash variable
             # cannot hold NUL bytes.
+            # Every record must be NUL-terminated: an unterminated
+            # trailing record would be silently dropped by the
+            # reader below, and with it the mount it names.
+            if ! assert_nul_terminated "$inspect_out"; then
+                echo "inspect output for container $container_id ($engine) has an unterminated NUL record; refusing to clean $OBS_SOURCE_DIR without knowing whether it is in use" >&2
+                exit 1
+            fi
             while IFS= read -r -d '' entry; do
                 [ -n "$entry" ] || continue
                 case "$entry" in
@@ -550,12 +566,26 @@ check_checkout_not_in_use() {
                             echo "cannot inspect volume $vol of running container $container_id ($engine); refusing to clean $OBS_SOURCE_DIR without knowing whether it mounts it" >&2
                             exit 1
                         fi
+                        if ! vol_o="$("${engine_cmd[@]}" volume inspect --format '{{index .Options "o"}}' "$vol" 2>/dev/null)"; then
+                            echo "cannot inspect volume $vol of running container $container_id ($engine); refusing to clean $OBS_SOURCE_DIR without knowing whether it mounts it" >&2
+                            exit 1
+                        fi
                         case "$vol_driver" in
                             ""|local) ;;
                             *) continue ;;
                         esac
                         case "$vol_type" in
                             ""|bind) ;;
+                            none)
+                                # Docker's local bind volumes use
+                                # type=none with o=bind: the device
+                                # is a host path. Any other o is not
+                                # a bind, so it is skipped.
+                                case ",$vol_o," in
+                                    *,bind,*) ;;
+                                    *) continue ;;
+                                esac
+                                ;;
                             *) continue ;;
                         esac
                         case "$device" in
@@ -748,19 +778,81 @@ verify_within_checkout() {
     VERIFIED_DIR="$resolved"
 }
 
+# The Sphinx RT indexes this stack owns. Read from the generated
+# development config (src/api/config/development.sphinx.conf) when
+# it exists, so an index OBS adds is picked up; otherwise the known
+# set for the OBS version the harness runs, verified against a
+# generated config. Only files of these indexes are index state:
+# the cleanup must not remove unrelated files that merely share a
+# suffix or a chunk shape.
+sphinx_index_names=()
+
+load_sphinx_index_names() {
+    local config="$OBS_SOURCE_DIR/src/api/config/development.sphinx.conf"
+    local name
+    sphinx_index_names=()
+    if [ -r "$config" ]; then
+        while IFS= read -r name; do
+            # Index names are identifiers: a config line naming
+            # an index with glob characters would act as a
+            # pattern in the case match below, not a literal name.
+            case "$name" in
+                ''|*[!A-Za-z0-9_]*) continue ;;
+            esac
+            sphinx_index_names+=("$name")
+        done < <(grep '^index ' "$config" 2>/dev/null | awk '{print $2}' || true)
+    fi
+    if [ "${#sphinx_index_names[@]}" -eq 0 ]; then
+        sphinx_index_names=(bs_request_core package_core project_core bs_request package project)
+    fi
+}
+
+is_known_sphinx_index() {
+    local candidate="$1" name
+    for name in "${sphinx_index_names[@]}"; do
+        if [ "$candidate" = "$name" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# True when a filename stem belongs to one of this stack's indexes:
+# exactly the index name, or the index name followed by a character
+# that cannot extend an identifier. A hostile suffix (a newline, a
+# space) does not un-index a name: the removal must handle the file
+# rather than leave it. A longer identifier (bs_request_core2) is a
+# different name and is not owned.
+is_index_owned_name() {
+    local candidate="$1" name
+    if is_known_sphinx_index "$candidate"; then
+        return 0
+    fi
+    for name in "${sphinx_index_names[@]}"; do
+        case "$candidate" in
+            "$name"[!A-Za-z0-9_]*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 # True when the filename is a Sphinx RT chunk file:
 # <index>.<chunk-id>.<ext>, where the chunk id is entirely digits.
 # A glob like *.[0-9]*.spa also matches notes.2draft.spa and
 # notes.1.saved.spa, whose penultimate component merely starts with
 # a digit — those are not chunks and must survive the cleanup.
 is_chunk_file() {
-    local base="${1##*/}" without_ext chunk_id
+    local base="${1##*/}" without_ext chunk_id index_name
     without_ext="${base%.*}"
     chunk_id="${without_ext##*.}"
     case "$chunk_id" in
         *[!0-9]*|"") return 1 ;;
     esac
-    return 0
+    # The name before the chunk id must be an index this stack
+    # owns: notes.2.spa is shaped like a chunk but "notes" is not
+    # an index, so it must survive like notes.2draft.spa does.
+    index_name="${base%%.*}"
+    is_index_owned_name "$index_name"
 }
 
 # True when the filename is a binlog file: binlog.<number>, where the
@@ -783,11 +875,13 @@ is_binlog_file() {
 }
 
 # True when the filename is a Sphinx index state file:
-# <index>.<ext> where <index> is a single dot-free component and
+# <index>.<ext> where <index> is one of this stack's indexes and
 # <ext> is one of lock, kill, ram, meta. A dotted name such as
-# notes.2draft.meta is not an index file: the generic *.meta glob
-# would otherwise sweep up any file with that suffix. The name is
-# not restricted to identifier characters: a hostile filename
+# notes.2draft.meta is not an index file, and neither is a dot-free
+# name that is not an index: notes.meta and backup.ram would
+# otherwise be swept up by the generic *.meta/*.ram globs although
+# they are not index state. The name is not restricted to
+# identifier characters beyond the index list: a hostile filename
 # (for example one containing a newline) is still a single
 # component, and the removal must handle it rather than leave it.
 is_index_state_file() {
@@ -800,7 +894,7 @@ is_index_state_file() {
     case "$name" in
         *.*|"") return 1 ;;
     esac
-    return 0
+    is_index_owned_name "$name"
 }
 
 # True when a discovered candidate may be removed. Chunk- and
@@ -880,13 +974,13 @@ discover_state_in_dir() {
     done
     # NUL-delimited output: a filename with a newline would be split
     # into two deletion operands by a line-delimited read. The output
-    # goes to a file in the provision lock directory (removed with the
-    # lock on release) because a bash variable cannot hold NUL bytes,
+    # goes to a file in the provision scratch directory (removed with
+    # the lock on release) because a bash variable cannot hold NUL bytes,
     # and the loop reads it in the current shell so its appends to
     # stale_sphinx survive (a pipeline would run the loop in a
     # subshell).
     find_args+=(")" -print0)
-    local find_out="$provision_lock_dir/discover.out"
+    local find_out="$provision_scratch_dir/discover.out"
     if ! podman unshare find "${find_args[@]}" >"$find_out" 2>/dev/null; then
         echo "cannot list state directory $dir through podman unshare" >&2
         exit 1
@@ -999,7 +1093,22 @@ remove_stale_anchored() {
         [ "${#basenames[@]}" -gt 0 ] || continue
         verify_within_checkout "$state_dir" "$expected_rel"
         verified_dir="$VERIFIED_DIR"
-        (cd "$verified_dir" && rm -f -- "${basenames[@]}") || true
+        # Enter the directory and prove it is still the verified
+        # one: cd pins the directory by inode, and pwd -P reports
+        # the entered directory's physical path — an ancestor
+        # replaced between verification and entry lands the cd
+        # elsewhere, the check fails, and nothing is removed (the
+        # leftover check below then fails the run instead of
+        # deleting from the wrong directory).
+        (
+            cd "$verified_dir" || exit 1
+            entered="$(pwd -P)"
+            if [ "$entered" != "$verified_dir" ]; then
+                echo "state directory $state_dir resolved to $entered after entering it, expected $verified_dir; refusing to remove from a directory that moved" >&2
+                exit 1
+            fi
+            rm -f -- "${basenames[@]}"
+        ) || true
     done
     if [ "$found" -ne "$#" ]; then
         echo "stale sphinx file outside the known state directories; refusing to remove by pathname" >&2
@@ -1047,7 +1156,10 @@ remove_stale_anchored_unshare() {
         [ "${#basenames[@]}" -gt 0 ] || continue
         verify_within_checkout "$state_dir" "$expected_rel"
         verified_dir="$VERIFIED_DIR"
-        podman unshare sh -c 'd="$1"; shift; cd "$d" && rm -f -- "$@"' _ "$verified_dir" "${basenames[@]}" || true
+        # Same check inside the namespace shell: cd pins the
+        # directory by inode and pwd -P proves the entered
+        # directory is the verified one (see above).
+        podman unshare sh -c 'd="$1"; shift; cd "$d" || exit 1; entered=$(pwd -P); if [ "$entered" != "$d" ]; then echo "state directory $d resolved to $entered after entering it; refusing to remove from a directory that moved" >&2; exit 1; fi; rm -f -- "$@"' _ "$verified_dir" "${basenames[@]}" || true
     done
     if [ "$found" -ne "$#" ]; then
         echo "stale sphinx file outside the known state directories; refusing to remove by pathname" >&2
@@ -1060,17 +1172,16 @@ check_checkout_not_in_use
 
 # The OBS source checkout. A depth-1 clone is enough: the backend runs
 # from the checkout and the frontend builds from it; history is never
-# needed. An interrupted clone leaves a directory with a `.git` but no
-# checkout; that is a partial clone, not a reusable one, so remove it
-# and re-clone rather than failing on the non-empty destination. Only
-# a partial clone of the OBS repo itself may be removed: the origin
-# alone proves the directory is the OBS repo, not that it is
-# disposable — an operator's working checkout with uncommitted work
-# would be deleted on the origin check alone. The helper below
-# re-verifies the origin and the partial-clone state immediately
-# before the removal and refuses anything that holds operator work.
-# A directory that is neither a checkout nor a clone is left alone
-# and fails loudly instead of being deleted.
+# needed. The destination is never removed: no status check can prove
+# a directory holds no operator work (a shallow, clean checkout can
+# still hold unpushed commits, ignored files, or untracked files a
+# status listing hides), so only the operator removes it. A missing
+# checkout is cloned into disposable private staging next to the
+# destination and published with one atomic rename, so an interrupted
+# clone leaves staging behind — never a partial checkout at the
+# destination — and a later run removes the leftover staging and
+# retries. A directory at the destination without src/api is left
+# alone and fails loudly instead of being deleted.
 # True when a git remote URL names the OBS repo, in any of the
 # spellings a clone can carry: HTTPS with or without the .git suffix,
 # and the SSH form. The origin check compares spellings otherwise,
@@ -1083,133 +1194,31 @@ is_obs_origin() {
     return 1
 }
 
-verify_partial_clone_removable() {
-    local dir="$1"
-    local origin status
-    # Script-owned staging only: a partial clone is removed only
-    # when the marker proves this script staged the clone. Shallow
-    # history and a clean or deletion-only status do not exclude
-    # unpushed commits or ignored files, so they are not evidence a
-    # checkout is disposable — an operator checkout can be shallow
-    # and clean and still hold work the removal would destroy.
-    if [ ! -f "$clone_marker" ]; then
-        echo "OBS_SOURCE_DIR $dir has no script-ownership marker; refusing to remove a checkout this script did not stage (only a partial clone left by this script's own clone may be removed)" >&2
-        exit 1
-    fi
-    # The marker must name the directory it staged: the token in
-    # the marker and the token `git clone -c` stored in the
-    # checkout's .git/config must agree. A stale marker from an
-    # interrupted clone at this path does not prove a later
-    # checkout here is script-owned staging — an operator checkout
-    # (shallow, OBS origin, clean, no unpushed commits, no ignored
-    # files, no stash) passes every other gate, so the token is the
-    # only thing distinguishing it. A missing or mismatched token
-    # refuses.
-    local marker_token config_token
-    marker_token="$(cat "$clone_marker" 2>/dev/null || true)"
-    config_token="$(git -C "$dir" config --get geectl.live.clone-token 2>/dev/null || true)"
-    if [ -z "$marker_token" ] || [ -z "$config_token" ] || [ "$marker_token" != "$config_token" ]; then
-        echo "OBS_SOURCE_DIR $dir has no matching script-ownership token (marker and checkout disagree); refusing to remove a checkout this script cannot prove it staged" >&2
-        exit 1
-    fi
-    # Re-read the origin immediately before the removal: it is what
-    # proves this directory is the OBS repo at all, and the check
-    # must describe the directory as it is now, not as it was when
-    # checkout preparation started.
-    origin="$(git -C "$dir" remote get-url origin 2>/dev/null || true)"
-    if ! is_obs_origin "$origin"; then
-        echo "OBS_SOURCE_DIR $dir is a git checkout of ${origin:-<no origin remote>}, not the OBS repo ($OBS_REPO); remove it or point OBS_SOURCE_DIR elsewhere" >&2
-        exit 1
-    fi
-    # A partial clone never finished checking anything out. A working
-    # checkout that lost src/api still holds the operator's work, so
-    # refuse it: any modified, staged, or untracked file is work the
-    # removal would destroy. Only worktree deletions may remain —
-    # those are the files the interrupted checkout never materialised.
-    if ! git -C "$dir" rev-parse --verify -q HEAD >/dev/null 2>&1; then
-        # No HEAD: the clone died before writing refs. Refuse when
-        # the index already holds entries or the directory holds
-        # anything but .git — that is not an untouched interrupted
-        # clone. A listing failure is a refusal, not an empty
-        # result: an unlistable root or unreadable index must not
-        # read as "holds nothing".
-        local ls_files others
-        if ! ls_files="$(git -C "$dir" ls-files 2>/dev/null)"; then
-            echo "cannot list the index of OBS_SOURCE_DIR $dir; refusing to remove a checkout whose state cannot be told; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
-            exit 1
-        fi
-        if ! others="$(find "$dir" -mindepth 1 -maxdepth 1 ! -name '.git' -print -quit 2>/dev/null)"; then
-            echo "cannot list OBS_SOURCE_DIR $dir; refusing to remove a checkout whose state cannot be told; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
-            exit 1
-        fi
-        if [ -n "$ls_files" ] || [ -n "$others" ]; then
-            echo "OBS_SOURCE_DIR $dir has no HEAD but holds files; refusing to remove a checkout whose state cannot be told; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
-            exit 1
-        fi
-        return 0
-    fi
-    if ! status="$(git -C "$dir" status --porcelain 2>/dev/null)"; then
-        echo "cannot tell whether OBS_SOURCE_DIR $dir has local modifications; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
-        exit 1
-    fi
-    if [ -n "$status" ] && grep -qv '^ D ' <<<"$status"; then
-        echo "OBS_SOURCE_DIR $dir has local modifications; refusing to remove a working checkout (only a partial clone may be removed)" >&2
-        exit 1
-    fi
-    # A clean or deletion-only status does not exclude unpushed
-    # commits (they are history, not working-tree state) or ignored
-    # files (status --porcelain does not list them). Either is
-    # operator work the removal would destroy, so both refuse.
-    local unpushed ignored
-    if ! unpushed="$(git -C "$dir" rev-list --count HEAD --not --remotes 2>/dev/null)"; then
-        echo "cannot tell whether OBS_SOURCE_DIR $dir has unpushed commits; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
-        exit 1
-    fi
-    if [ "$unpushed" != "0" ]; then
-        echo "OBS_SOURCE_DIR $dir has unpushed commits; refusing to remove a working checkout (only a partial clone may be removed)" >&2
-        exit 1
-    fi
-    if ! ignored="$(git -C "$dir" ls-files --others --ignored --exclude-standard 2>/dev/null)"; then
-        echo "cannot tell whether OBS_SOURCE_DIR $dir has ignored files; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
-        exit 1
-    fi
-    if [ -n "$ignored" ]; then
-        echo "OBS_SOURCE_DIR $dir has ignored files; refusing to remove a working checkout (only a partial clone may be removed)" >&2
-        exit 1
-    fi
-    if git -C "$dir" rev-parse --verify -q refs/stash >/dev/null 2>&1; then
-        echo "OBS_SOURCE_DIR $dir has a stash; refusing to remove a working checkout" >&2
-        exit 1
-    fi
-    # This script only ever clones --depth 1, so a partial clone it
-    # left behind is shallow. A full clone without src/api is an
-    # operator's checkout, not an interrupted clone of ours.
-    if [ "$(git -C "$dir" rev-parse --is-shallow-repository 2>/dev/null)" != "true" ]; then
-        echo "OBS_SOURCE_DIR $dir is a full (non-shallow) clone without src/api; refusing to remove a working checkout" >&2
-        exit 1
-    fi
-}
 if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
-    if [ -d "$OBS_SOURCE_DIR/.git" ]; then
-        verify_partial_clone_removable "$OBS_SOURCE_DIR"
-        echo "Removing partial OBS clone at $OBS_SOURCE_DIR ..."
-        rm -rf -- "$OBS_SOURCE_DIR"
-    elif [ -e "$OBS_SOURCE_DIR" ]; then
-        echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR exists but is not an OBS checkout (no src/api, no .git); remove it or point OBS_SOURCE_DIR elsewhere" >&2
+    # The destination is not a usable checkout. It is never removed
+    # (see above): only the operator removes a directory here. The
+    # clone below goes to disposable private staging instead.
+    if [ -e "$OBS_SOURCE_DIR" ] || [ -L "$OBS_SOURCE_DIR" ]; then
+        echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR exists but has no src/api (an interrupted clone?); remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
         exit 1
     fi
-    # Mark this clone as script-owned staging before starting it:
-    # if the clone is interrupted, the marker is what lets a later
-    # run remove the partial clone instead of refusing it as an
-    # operator checkout. The marker holds a token that `git clone
-    # -c` also stores in the checkout's .git/config, binding the
-    # marker to the directory this clone creates — a stale marker
-    # cannot authorise removing a later operator checkout at the
-    # same path. A marker that cannot be written fails the run —
-    # without it a later retry could never clean up.
-    clone_token="$$-$(date +%s)-$RANDOM"
-    if ! printf '%s\n' "$clone_token" > "$clone_marker"; then
-        echo "cannot write clone marker $clone_marker; refusing to clone without script-ownership proof" >&2
+    # Private staging is a sibling of the destination (same
+    # filesystem, so the publication below is one atomic rename).
+    # mktemp makes it private (0700) and unguessable; the checksum
+    # in the name ties leftovers to this checkout. Leftovers from
+    # interrupted runs are removed first: the lock is held, so no
+    # other run on this checkout can be cloning into one, and only
+    # real directories (never symlinks) matching our prefix are
+    # removed.
+    staging_parent="$(dirname "$OBS_SOURCE_DIR")"
+    staging_prefix=".geectl-live-staging-$(printf '%s' "$(physical_checkout_path)" | cksum | awk '{print $1}')-"
+    for leftover in "$staging_parent/$staging_prefix"*; do
+        if [ -d "$leftover" ] && [ ! -L "$leftover" ]; then
+            rm -rf -- "$leftover"
+        fi
+    done
+    if ! staging="$(mktemp -d "$staging_parent/${staging_prefix}XXXXXX")"; then
+        echo "cannot create private staging directory under $staging_parent; refusing to clone without somewhere to stage it" >&2
         exit 1
     fi
     echo "Cloning OBS source (depth 1) into $OBS_SOURCE_DIR ..."
@@ -1222,6 +1231,7 @@ if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
     # `.ruby-version` the API's own symlink points at. The test
     # fixtures and test data stay out; the backend and frontend
     # never read them.
+    clone_ok=1
     case "$(uname -s)" in
         MINGW*|MSYS*|CYGWIN*)
             # Limit the checkout by pathspec instead of sparse
@@ -1235,25 +1245,63 @@ if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
             # 260-character limit, and the server never reads
             # them. Long paths are enabled as well, so a long path
             # anywhere else does not fail the checkout.
-            git -c core.longpaths=true clone -c geectl.live.clone-token="$clone_token" --depth 1 --single-branch --no-checkout "$OBS_REPO" "$OBS_SOURCE_DIR"
-            git -c core.longpaths=true -C "$OBS_SOURCE_DIR" checkout HEAD -- . \
-                ':!src/api/test' ':!src/backend/t' ':!dist' ':!src/api/spec'
+            git -c core.longpaths=true clone --depth 1 --single-branch --no-checkout "$OBS_REPO" "$staging" || clone_ok=0
+            if [ "$clone_ok" -eq 1 ]; then
+                git -c core.longpaths=true -C "$staging" checkout HEAD -- . \
+                    ':!src/api/test' ':!src/backend/t' ':!dist' ':!src/api/spec' || clone_ok=0
+            fi
             ;;
         *)
-            git clone -c geectl.live.clone-token="$clone_token" --depth 1 --single-branch "$OBS_REPO" "$OBS_SOURCE_DIR"
+            git clone --depth 1 --single-branch "$OBS_REPO" "$staging" || clone_ok=0
             ;;
     esac
-    # The clone produced a checkout (set -e already aborted on a
-    # failed clone), so the staging marker has served its purpose.
-    rm -f -- "$clone_marker"
+    if [ "$clone_ok" -eq 0 ]; then
+        rm -rf -- "$staging"
+        echo "clone of $OBS_REPO failed; staged checkout removed, $OBS_SOURCE_DIR untouched" >&2
+        exit 1
+    fi
+    # Publish only a complete clone: the checkout must have
+    # materialised src/api and HEAD.
+    if [ ! -d "$staging/src/api" ] || ! git -C "$staging" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+        rm -rf -- "$staging"
+        echo "staged clone has no src/api or HEAD; staged checkout removed, $OBS_SOURCE_DIR untouched" >&2
+        exit 1
+    fi
+    if [ -e "$OBS_SOURCE_DIR" ] || [ -L "$OBS_SOURCE_DIR" ]; then
+        rm -rf -- "$staging"
+        echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR appeared while cloning; refusing to publish over it (staged checkout removed)" >&2
+        exit 1
+    fi
+    # Publication is a rename onto a missing path. mv does not
+    # rename onto an existing directory: it moves the staged
+    # checkout inside it instead, so a directory appearing in
+    # the window after the check above leaves the clone nested
+    # inside the destination. Detect that, remove the nested
+    # copy, and refuse — the destination is not ours to publish
+    # over.
+    if ! mv "$staging" "$OBS_SOURCE_DIR"; then
+        rm -rf -- "$staging"
+        echo "cannot publish staged clone to $OBS_SOURCE_DIR; staged checkout removed" >&2
+        exit 1
+    fi
+    nested_staging="$OBS_SOURCE_DIR/${staging##*/}"
+    if [ -d "$nested_staging" ]; then
+        rm -rf -- "${nested_staging:?}"
+        echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR appeared while publishing; refusing to publish over it (staged checkout removed)" >&2
+        exit 1
+    fi
+    if [ ! -d "$OBS_SOURCE_DIR/src/api" ]; then
+        echo "published clone has no src/api at $OBS_SOURCE_DIR; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
+        exit 1
+    fi
 else
-    # A reused checkout is trusted on src/api alone; verify it is
-    # the OBS repo when it is a git checkout, the same origin check
-    # the partial-clone branch applies. A foreign tree with src/api
-    # would otherwise get its sphinx state deleted, BSConfig.pm
-    # appended, and submodule update run. A non-git directory (an
-    # extracted tarball) is still accepted. A .git entry that is not
-    # a readable checkout is refused, not treated as a tarball.
+    # A reused checkout is trusted on src/api alone once it proves
+    # it is the OBS repo and a complete checkout (see below). A
+    # foreign tree with src/api would otherwise get its sphinx state
+    # deleted, BSConfig.pm appended, and submodule update run. A
+    # non-git directory (an extracted tarball) is still accepted. A
+    # .git entry that is not a readable checkout is refused, not
+    # treated as a tarball.
     if [ -e "$OBS_SOURCE_DIR/.git" ] || [ -L "$OBS_SOURCE_DIR/.git" ]; then
         if ! git -C "$OBS_SOURCE_DIR" rev-parse --git-dir >/dev/null 2>&1; then
             echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR has a .git entry but it is not a readable git checkout; remove it or point OBS_SOURCE_DIR elsewhere" >&2
@@ -1262,6 +1310,52 @@ else
         origin="$(git -C "$OBS_SOURCE_DIR" remote get-url origin 2>/dev/null || true)"
         if ! is_obs_origin "$origin"; then
             echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR is a git checkout of ${origin:-<no origin remote>}, not the OBS repo ($OBS_REPO); remove it or point OBS_SOURCE_DIR elsewhere" >&2
+            exit 1
+        fi
+        # A checkout with src/api is reusable only when it is
+        # complete: an interrupted clone can already contain
+        # src/api while files are still missing, and using it
+        # would fail later in confusing ways. HEAD must resolve
+        # and no tracked file may be missing from the worktree.
+        # Staged deletions are allowed only for the paths the
+        # Windows pathspec clone deliberately leaves out of the
+        # index (and the worktree), so they read as staged
+        # deletions while the checkout is complete.
+        # --untracked-files=no: only tracked deletions matter,
+        # and listing untracked files would scan unreadable
+        # state directories.
+        if ! git -C "$OBS_SOURCE_DIR" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+            echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR has src/api but no HEAD; it is an incomplete checkout (an interrupted clone?); remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
+            exit 1
+        fi
+        if ! status="$(git -C "$OBS_SOURCE_DIR" status --porcelain --untracked-files=no 2>/dev/null)"; then
+            echo "cannot tell whether OBS_SOURCE_DIR $OBS_SOURCE_DIR is missing files; remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
+            exit 1
+        fi
+        if grep -q '^ D ' <<<"$status"; then
+            echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR is missing tracked files from its worktree (an interrupted clone?); remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
+            exit 1
+        fi
+        # Staged deletions are allowed only for the paths the
+        # Windows pathspec clone deliberately leaves out:
+        # src/api/test, src/backend/t, dist, src/api/spec. Any
+        # other staged deletion is a file the checkout never
+        # materialised — an interrupted clone accepted as
+        # complete.
+        staged_ok=1
+        while IFS= read -r line; do
+            case "$line" in
+                'D'*)
+                    deleted_path="${line:3}"
+                    case "$deleted_path" in
+                        src/api/test|src/api/test/*|src/backend/t|src/backend/t/*|dist|dist/*|src/api/spec|src/api/spec/*) ;;
+                        *) staged_ok=0 ;;
+                    esac
+                    ;;
+            esac
+        done <<<"$status"
+        if [ "$staged_ok" -eq 0 ]; then
+            echo "OBS_SOURCE_DIR $OBS_SOURCE_DIR has staged deletions outside the paths the Windows checkout leaves out (src/api/test, src/backend/t, dist, src/api/spec); it is an incomplete checkout (an interrupted clone?); remove it by hand or point OBS_SOURCE_DIR elsewhere" >&2
             exit 1
         fi
     fi
@@ -1333,6 +1427,7 @@ if ! resolved_checkout="$(resolve_dir_or_fail "$OBS_SOURCE_DIR")"; then
     echo "cannot resolve OBS checkout $OBS_SOURCE_DIR; refusing to clean state in a directory with no proven location" >&2
     exit 1
 fi
+load_sphinx_index_names
 sphinx_log_dir="$OBS_SOURCE_DIR/src/api/log"
 sphinx_index_dir="$OBS_SOURCE_DIR/src/api/db/sphinx/development"
 sphinx_binlog_dir="$OBS_SOURCE_DIR/src/api/tmp/binlog/development"
@@ -1452,11 +1547,12 @@ $COMPOSE "${COMPOSE_FILES[@]}" run --rm --no-deps \
 echo "Starting backend and frontend ..."
 $COMPOSE "${COMPOSE_FILES[@]}" up -d backend frontend
 
-# The long-running services are up, so the containers now mount the
-# checkout and the in-use check protects it for any later run:
-# release the start lock here instead of holding it through the
-# readiness probes.
-release_provision_lock
+# The lock stays held through the readiness probes below: a
+# teardown starting now would tear the stack down while provision
+# is still proving it up. The in-use check protects later runs,
+# but teardown has no such check — it only verifies ownership —
+# so releasing here would let it race the probes. The EXIT trap
+# releases the lock when the script ends.
 
 # Download-on-demand cache: link the mounted payload into the place
 # the backend expects it. The payload is bind-mounted at the
