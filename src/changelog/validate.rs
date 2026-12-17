@@ -31,7 +31,7 @@ use crate::changelog::changes::{
 use crate::changelog::spec::{parse_spec, source_value_matches, SpecInfo};
 use crate::changelog::upstream::{Release, UpstreamReleases};
 use crate::error::{ErrorKind, GeectlError};
-use crate::text::{has_suffix_ci, mentions_standalone_id};
+use crate::text::{canonical_ref_id, has_suffix_ci, mentions_standalone_id};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// One validation rule.
@@ -4070,7 +4070,12 @@ fn check_expected_refs(
 /// matches its target entry, so a header edit combined with a
 /// small body edit — a corrected header plus a typo fix in one
 /// bullet — is dropped like the header edit alone instead of
-/// supplying its old citation with zero additions. At the floor,
+/// supplying its old citation with zero additions. A line counts
+/// as shared when it is identical or near-identical — the same
+/// CVE/bug ids (leading zeros stripped, so CVE-2026-012345 is
+/// CVE-2026-12345), at most one word different in either direction —
+/// so a typo fix on the sole CVE-bearing bullet of a one-line
+/// body matches too. At the floor,
 /// where the candidates already number the growth, no drop is
 /// demanded, so a re-headed old entry in the prefix counts as
 /// added: the boundary and the growth agree, so there is no excess
@@ -4209,10 +4214,11 @@ fn added_entries<'a>(file: &'a ParsedChanges<'a>, base: &ParsedChanges<'_>) -> V
         added.remove(pos);
     }
     // Then the near pass: a header-corrected old entry whose body
-    // also carries a small edit — a typo fix, an added bug
-    // reference — matches no target body exactly, so the exact
-    // pass leaves it, and its old citation would satisfy the
-    // expected-refs check with zero additions. A body that keeps
+    // also carries a small edit — a typo fix, or an added bug
+    // reference on its own line — matches no target body exactly,
+    // so the exact pass leaves it, and its old citation would
+    // satisfy the expected-refs check with zero additions. A body
+    // that keeps
     // at least half of the shorter body's lines is the same entry
     // edited, not a new one: drop it the same way, bottom-most
     // first, one target entry per drop. Exact matches go first so
@@ -4255,13 +4261,16 @@ fn same_body(a: &Entry, b: &Entry) -> bool {
 
 /// Whether two entries carry near-identical (non-empty) bodies:
 /// the bodies share at least half of the shorter body's non-blank
-/// lines. A header-corrected old entry with a typo fix in one
-/// bullet keeps most of its lines, so it still matches its target
-/// entry; a genuinely new entry shares few lines with any target
-/// entry, so it does not. The half is a line count, not a
-/// similarity score: a one-line body matches only its identical
-/// twin, which the exact rule already drops. A body-less entry
-/// never matches, like `same_body`.
+/// lines, where a line counts as shared when it is identical or
+/// near-identical (`near_same_line`). A header-corrected old entry
+/// with a typo fix in one bullet keeps most of its lines, so it
+/// still matches its target entry; a genuinely new entry shares few
+/// lines with any target entry, so it does not. The half is a line
+/// count, not a similarity score. A one-line body matches when its
+/// sole line keeps the target line's ids and differs by at most one
+/// word — a typo fix on the CVE-bearing bullet — not only when it is
+/// the identical twin the exact rule already drops. A body-less
+/// entry never matches, like `same_body`.
 fn near_same_body(a: &Entry, b: &Entry) -> bool {
     let a_lines = entry_body_lines(a);
     let b_lines = entry_body_lines(b);
@@ -4273,13 +4282,84 @@ fn near_same_body(a: &Entry, b: &Entry) -> bool {
     let mut b_remaining: Vec<&str> = b_lines.clone();
     let mut shared = 0;
     for line in &a_lines {
-        if let Some(pos) = b_remaining.iter().position(|other| other == line) {
+        if let Some(pos) = b_remaining
+            .iter()
+            .position(|other| near_same_line(line, other))
+        {
             b_remaining.remove(pos);
             shared += 1;
         }
     }
     let shorter = a_lines.len().min(b_lines.len());
     shared * 2 >= shorter
+}
+
+/// The CVE and bug ids a line carries, for `near_same_line`:
+/// full CVE ids plus `boo#`/`bsc#`/`bnc#`/`gh#` refs, in canonical
+/// form — leading zeros stripped, so `CVE-2026-012345` is
+/// `CVE-2026-12345`, the same normalization
+/// `mentions_standalone_id` applies when it matches a citation.
+/// The ids anchor a typo-fixed line to its original — a line that
+/// shares none of them is a different line, however similar its words.
+fn line_ids(text: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    ids.extend(
+        full_cve_ids(text)
+            .into_iter()
+            .map(|id| canonical_ref_id(&id)),
+    );
+    for prefix in ["boo", "bsc", "bnc", "gh"] {
+        ids.extend(
+            bug_refs(text, prefix)
+                .into_iter()
+                .map(|id| canonical_ref_id(&id)),
+        );
+    }
+    ids
+}
+
+/// Whether two non-blank body lines are near-identical: equal, or
+/// carrying the same CVE/bug ids — leading zeros stripped, so
+/// `CVE-2026-012345` is `CVE-2026-12345` — while differing in at
+/// most one word in either direction. A typo fix on the sole CVE-bearing
+/// bullet keeps its ids and changes one word, so it still matches
+/// its target entry; a version-bump replacement line
+/// ("- Update to 9.9" vs "- Update to 1.0") shares no id and never
+/// matches, and a reworded line citing the same ids differs in more
+/// than one word, so a genuine replacement still counts. An added
+/// id on the line breaks the match — the line now mentions an id
+/// the old line never did, so it is a new mention, not a typo fix,
+/// and the entry carrying it counts, its new citation included.
+fn near_same_line(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_ids = line_ids(a);
+    let b_ids = line_ids(b);
+    if a_ids.is_empty() || a_ids != b_ids {
+        return false;
+    }
+    let a_words: Vec<&str> = a.split_whitespace().collect();
+    let b_words: Vec<&str> = b.split_whitespace().collect();
+    if a_words.is_empty() || b_words.is_empty() {
+        return false;
+    }
+    // Multiset word intersection, like `near_same_body`: a word
+    // repeated in one line must be repeated in the other to count
+    // twice. Within one word of BOTH lines means at most one word
+    // differs in either direction — a typo fix, not a rewording,
+    // and not an appended clause: a line that keeps the old line's
+    // words and adds more differs by more than one word on its own
+    // side, so it is a new mention.
+    let mut b_remaining: Vec<&str> = b_words.clone();
+    let mut shared = 0;
+    for word in &a_words {
+        if let Some(pos) = b_remaining.iter().position(|other| other == word) {
+            b_remaining.remove(pos);
+            shared += 1;
+        }
+    }
+    shared + 1 >= a_words.len() && shared + 1 >= b_words.len()
 }
 
 /// The first target entry `entry`'s body matches whose body has
@@ -7321,6 +7401,259 @@ mod tests {
     }
 
     #[test]
+    fn expected_cve_in_a_reheaded_and_typo_fixed_single_line_entry_does_not_satisfy() {
+        // Plusky CR 6387339635 case 2: a one-entry target whose
+        // sole body line is the CVE-bearing bullet; the submission
+        // corrects the header and fixes a typo on that bullet
+        // without changing its id. A one-line body needs an exact
+        // line match in the old near rule, so neither pass
+        // recognized the edit and the historical CVE satisfied the
+        // check at zero growth. The near line match must drop the
+        // edited entry, and the missing id is reported at the
+        // fallback location, independently of the history finding
+        // on the edited entry.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heep overflow (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 0);
+        // The missing id is reported independently of the history
+        // error: the edited old entry is flagged as well, and the
+        // missing-id finding does not depend on it.
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_reworded_one_line_replacement_entry_counts() {
+        // Guard for the one-line near match: a genuinely new
+        // one-line entry that cites the expected CVE in different
+        // words is a replacement, not a typo fix — its line shares
+        // the id but differs in more than one word, so it is not
+        // near-identical and its citation counts.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.1 (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_added_to_a_reheaded_one_line_entry_counts() {
+        // Plusky CR 6387773964 item 1: a re-headed one-line entry
+        // that keeps its old CVE bullet and appends a second CVE
+        // to the same line is a new mention, not a typo fix — the
+        // line's id sets differ and it differs by more than one
+        // word on its own side, so it is not near-identical and
+        // the second CVE counts. The typo-only control is
+        // expected_cve_in_a_reheaded_and_typo_fixed_single_bullet_entry_does_not_satisfy,
+        // where the same shape with one word changed still drops
+        // the entry and the old CVE is reported missing.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix CVE-2026-12345\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix CVE-2026-12345 and address a separate regression CVE-2026-56789\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-56789"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| !f.message.contains("do not mention expected")),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_with_only_padding_changed_on_a_reheaded_entry_is_missing() {
+        // Plusky CR 6389700809 item 1: a zero-padded citation names
+        // the same id as its unpadded form (see
+        // `mentions_standalone_id`), so re-heading a one-bullet
+        // entry and changing only CVE-2026-012345 to CVE-2026-12345
+        // is an edit to old history, not a new mention: the entry
+        // must drop in reconciliation and the expected CVE is
+        // reported missing.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix overflow (CVE-2026-012345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 0);
+    }
+
+    #[test]
+    fn expected_bug_with_only_padding_changed_on_a_reheaded_entry_is_missing() {
+        // Same root cause as the CVE padding case, for bug refs:
+        // boo#00123 is boo#123, so re-heading a one-bullet entry
+        // and changing only the padding is an edit to old history,
+        // not a new mention.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix crash (boo#00123)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:49 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix crash (boo#123)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (_, bugs) = expected_sets(&[], &["boo#123"]);
+        let expected = ExpectedRefs {
+            bugs: Some(&bugs),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("boo#123"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 0);
+    }
+
+    #[test]
+    fn near_same_line_treats_zero_padded_ids_as_the_same_id() {
+        // Plusky CR 6389700809 item 1, at the comparison: padding
+        // is insignificant, so only the padding changing must still
+        // near-match; a genuinely different id must not.
+        assert!(near_same_line(
+            "- Fix overflow (CVE-2026-012345)",
+            "- Fix overflow (CVE-2026-12345)"
+        ));
+        assert!(near_same_line(
+            "- Fix crash (boo#00123)",
+            "- Fix crash (boo#123)"
+        ));
+        assert!(!near_same_line(
+            "- Fix overflow (CVE-2026-012345)",
+            "- Fix overflow (CVE-2026-12346)"
+        ));
+        assert!(!near_same_line(
+            "- Fix crash (boo#00123)",
+            "- Fix crash (boo#124)"
+        ));
+    }
+
+    #[test]
     fn ordinary_prepend_over_a_long_history_counts_only_the_new_entry() {
         // Plusky CR 6389700809 item 2, behaviour pin: an ordinary
         // prepend (added.len() == growth) must count exactly the
@@ -7366,6 +7699,49 @@ mod tests {
             "findings: {:?}",
             submitted.findings
         );
+    }
+
+    #[test]
+    fn expected_cve_missing_from_a_one_line_replacement_entry_is_flagged_on_its_header() {
+        // Guard for the one-line near match: a genuinely new
+        // one-line entry citing a different CVE shares no id with
+        // the target line, so it is not near-identical — it stays
+        // in the added set and the missing id is flagged on its
+        // header line, not at the fallback location.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-99999)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 2);
     }
 
     #[test]
