@@ -1730,6 +1730,26 @@ pub(crate) fn live_origin_urls(wc: &WorkingCopy) -> Result<Vec<String>, GeectlEr
     }
 }
 
+/// The full set of effective transport URLs for an operation
+/// that both fetches and pushes (`commit`, `push`): the push
+/// destinations plus the fetch URL, each once. The fetch URL is
+/// the one `git fetch origin` uses; the push destinations are
+/// the ones `git push origin` writes to. A checkout with no
+/// `origin` remote contributes no URL; the caller then withholds
+/// the key.
+fn effective_transport_urls(
+    wc: &WorkingCopy,
+    push_urls: &[String],
+) -> Result<Vec<String>, GeectlError> {
+    let mut urls: Vec<String> = push_urls.to_vec();
+    if let Some(fetch) = live_origin_url(wc, OriginUrlKind::Fetch)? {
+        if !urls.contains(&fetch) {
+            urls.push(fetch);
+        }
+    }
+    Ok(urls)
+}
+
 /// Refuse a remote with multiple push destinations geectl cannot
 /// authenticate as one set: git pushes to every configured
 /// destination, so an SSH-first, HTTPS-second remote would
@@ -10162,29 +10182,6 @@ fn check_gitea_auth_for_origin<'a, 'b>(
                 ),
             ));
         }
-        // A raw path that sits under the scope but normalizes
-        // outside it is not covered, even though the byte-level
-        // coverage check below reads it as under the scope:
-        // `resolve_dot_segments` splits on `/` only, so a
-        // backslash-delimited `..` never resolves there — while
-        // git treats a literal backslash as an ordinary character
-        // and matches nothing under the scope for such a URL
-        // (plusky CR7). The escape check refuses exactly that
-        // class: raw under the scope, normalized outside it, or
-        // normalization failed. Loopback origins are exempt, like
-        // the coverage check below.
-        let escapes = match &origin_key {
-            Some(origin_key) => {
-                !is_loopback_host(origin_key)
-                    && origin.is_some_and(|origin| {
-                        url_path_escapes_scope_by_normalization(origin, auth.url)
-                    })
-            }
-            None => false,
-        };
-        if escapes {
-            return Err(refuse_normalized_scope_escape(operation));
-        }
         // A token authenticates only the host it was issued for.
         // After repointing origin to a different private host, a
         // token for the old host is not a credential for the new
@@ -10214,6 +10211,29 @@ fn check_gitea_auth_for_origin<'a, 'b>(
             }
             None => false,
         };
+        // A raw path that sits under the scope but normalizes
+        // outside it is not covered, even though the byte-level
+        // coverage check above reads it as under the scope:
+        // `resolve_dot_segments` splits on `/` only, so a
+        // backslash-delimited `..` never resolves there — while
+        // git treats a literal backslash as an ordinary character
+        // and matches nothing under the scope for such a URL
+        // (plusky CR7). The escape check fires only where the
+        // coverage check would clear the origin: a
+        // slash-delimited escape is already refused as missing
+        // credentials by the coverage check, and the escape
+        // refusal must not change that kind — it exists for the
+        // backslash class, which coverage reads as covered.
+        // Loopback origins are exempt, like the coverage check.
+        if covers
+            && origin_key
+                .as_ref()
+                .is_some_and(|key| !is_loopback_host(key))
+            && origin
+                .is_some_and(|origin| url_path_escapes_scope_by_normalization(origin, auth.url))
+        {
+            return Err(refuse_normalized_scope_escape(operation));
+        }
         if !covers {
             // The URLs are sanitized: an origin URL may carry
             // embedded credentials, and the error context is
@@ -10242,27 +10262,6 @@ pub(crate) fn require_gitea_auth_for_origin<'a, 'b>(
     Ok(auth)
 }
 
-/// Prove every push destination against the credential: git
-/// pushes to every `pushurl` (or every `url` when no push URL is
-/// configured), so judging only the first — `git remote get-url
-/// --push` — would let a push land on a covered first
-/// destination and then fail, or push unauthenticated, on an
-/// uncovered second one. The first uncovered destination refuses
-/// the whole push before any plan is recorded. No destination at
-/// all reads as no remote, like the single-origin gate.
-fn require_gitea_auth_for_origins<'a, 'b>(
-    gitea_auth: Option<&'a GiteaAuth<'b>>,
-    origin_urls: impl FnOnce() -> Result<Vec<String>, GeectlError>,
-    operation: &str,
-    authenticates: &str,
-) -> Result<&'a GiteaAuth<'b>, GeectlError> {
-    let auth = require_any_gitea_credential(gitea_auth, operation, authenticates)?;
-    for origin in origin_urls()? {
-        check_gitea_auth_for_origin(auth, Some(origin.as_str()), operation, authenticates)?;
-    }
-    Ok(auth)
-}
-
 /// Prove the fetch URL and every push destination against the
 /// credential, for operations that fetch before they push
 /// (`push`, `commit`): the push gate alone is not enough — a
@@ -10286,46 +10285,54 @@ pub(crate) fn require_gitea_auth_for_fetch_and_push<'a, 'b>(
     // before any credential is judged (see
     // `refuse_unsupported_push_destinations`): a mixed-transport
     // remote refuses as a config error even when the fetch would
-    // also fail for a missing token, and a lone smuggled
-    // destination is refused by the per-origin gate instead.
+    // also fail for a missing token.
     // The token scope is the configured instance URL when a token
     // is present: only then does the header's path scope
     // constrain the destinations.
     let push_urls = live_origin_urls(wc)?;
     let token_url = auth.token.map(|_| auth.url);
     refuse_unsupported_push_destinations(&push_urls, token_url, operation)?;
-    // The fetch is judged first because it runs first live; when
-    // it refuses for a missing token and the push is http(s) too,
-    // the refusal names both legs — a key-only credential clears
-    // neither, and the caller cannot tell from the fetch leg
-    // alone that the push needs a token too.
-    let auth = match require_gitea_auth_for_origin(
-        gitea_auth,
-        || live_origin_url(wc, OriginUrlKind::Fetch),
-        operation,
-        "the fetch authenticates",
-    ) {
-        Ok(auth) => auth,
-        Err(err)
-            if err.kind() == ErrorKind::MissingCredentials
-                && err.context.contains("needs a Gitea token:")
-                && push_urls.iter().any(|url| is_http_origin(Some(url))) =>
-        {
-            return Err(GeectlError::new(
-                ErrorKind::MissingCredentials,
-                format!(
-                    "a git-backed {operation} against an http(s) origin needs a Gitea token: the configured SSH key cannot authenticate it — the fetch and the push authenticate with the token header, not the key"
-                ),
-            ));
+    // The fetch URL and the push destinations, each once: a
+    // destination whose raw path only looks under the token
+    // scope receives no token — Git matches the scoped header
+    // against the normalized path — so the gate refuses it
+    // before anything is planned. This covers the fetch URL and
+    // single destinations, which the multi-destination check
+    // above never sees. The fetch URL's scope is not judged
+    // here beyond that class: a token scoped to one subpath
+    // does not refuse a fetch from another — only the
+    // single-origin gate judges an origin's coverage.
+    let urls = effective_transport_urls(wc, &push_urls)?;
+    if let Some(scope) = token_url {
+        for url in &urls {
+            if url_path_escapes_scope_by_normalization(url, scope) {
+                return Err(refuse_normalized_scope_escape(operation));
+            }
         }
-        Err(err) => return Err(err),
-    };
-    require_gitea_auth_for_origins(
-        Some(auth),
-        || Ok(push_urls),
-        operation,
-        "the push authenticates",
-    )
+    }
+    // A key-only credential clears no http(s) leg: name what
+    // actually authenticates where — only the fetch, only the
+    // push, or both — instead of reporting the fetch leg alone.
+    // The no-credential message above keeps its wording: with
+    // no credential at all, nothing authenticates anywhere.
+    if auth.token.is_none() && urls.iter().any(|url| is_http_origin(Some(url))) {
+        let fetch_is_http = live_origin_url(wc, OriginUrlKind::Fetch)
+            .map(|fetch| is_http_origin(fetch.as_deref()))
+            .unwrap_or(false);
+        let push_is_http = push_urls.iter().any(|url| is_http_origin(Some(url)));
+        let authenticates = match (fetch_is_http, push_is_http) {
+            (true, true) => "the fetch and the push authenticate",
+            (true, false) => "the fetch authenticates",
+            _ => "the push authenticates",
+        };
+        return Err(GeectlError::new(
+            ErrorKind::MissingCredentials,
+            format!(
+                "a git-backed {operation} against an http(s) origin needs a Gitea token: the configured SSH key cannot authenticate it — {authenticates} with the token header, not the key"
+            ),
+        ));
+    }
+    Ok(auth)
 }
 /// Poll `_scmsync.obsinfo` until its `commit:` matches the pushed
 /// head, bounded: a sync that never arrives is a timeout, not a
@@ -11342,9 +11349,20 @@ fn preflight_git_update<'a, 'b>(
     gitea_auth: Option<&'a GiteaAuth<'b>>,
     rev: Option<&str>,
 ) -> Result<&'a GiteaAuth<'b>, GeectlError> {
-    // The revision shape is validated before any other check: a
-    // checkout mid-rebase reports the bad revision, not the
-    // rebase, and a dry run refuses it with an empty plan.
+    // The credential gate runs first: a key-only credential
+    // against an http(s) origin fails as MissingCredentials,
+    // not InvalidInput, when the revision is malformed too —
+    // the gate is what `update` runs before the revision
+    // parses. The revision shape is still validated before
+    // the rebase and unmerged checks below, so a checkout
+    // mid-rebase reports the bad revision, not the rebase,
+    // and a dry run refuses it with an empty plan.
+    let auth = require_gitea_auth_for_origin(
+        gitea_auth,
+        || live_origin_url(wc, OriginUrlKind::Fetch),
+        "update",
+        "the fetch authenticates",
+    )?;
     if let Some(rev) = rev {
         match RevisionSpec::parse(rev)? {
             RevisionSpec::Sha(_) => {}
@@ -11361,12 +11379,7 @@ fn preflight_git_update<'a, 'b>(
     if scmsync_pinned_sha(wc).is_some() {
         require_matched_obs_client(client, instance_base)?;
     }
-    require_gitea_auth_for_origin(
-        gitea_auth,
-        || live_origin_url(wc, OriginUrlKind::Fetch),
-        "update",
-        "the fetch authenticates",
-    )
+    Ok(auth)
 }
 
 /// The seven-argument entry point v0.4.0 shipped: a caller
@@ -24775,6 +24788,38 @@ mod tests {
     }
 
     #[test]
+    fn effective_transport_urls_cover_fetch_and_push_once() {
+        // The fetch URL plus every push destination, each once:
+        // the common single-remote checkout lists its URL once,
+        // not twice.
+        let dir = TempDirGuard::new("effective-transport-urls");
+        let wc = git_submit_checkout(&dir);
+        let push = live_origin_urls(&wc).unwrap();
+        assert_eq!(
+            effective_transport_urls(&wc, &push).unwrap(),
+            vec!["https://src.opensuse.org/scarabeus_iv/foo".to_string()]
+        );
+        // A push URL distinct from the fetch URL joins it.
+        git_ok(
+            &dir.path,
+            &[
+                "config",
+                "--local",
+                "remote.origin.pushurl",
+                "git@src.opensuse.org:scarabeus_iv/foo.git",
+            ],
+        );
+        let push = live_origin_urls(&wc).unwrap();
+        assert_eq!(
+            effective_transport_urls(&wc, &push).unwrap(),
+            vec![
+                "git@src.opensuse.org:scarabeus_iv/foo.git".to_string(),
+                "https://src.opensuse.org/scarabeus_iv/foo".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn refuse_unsupported_push_destinations_needs_one_credential_set() {
         // Zero or one destination always passes.
         assert!(refuse_unsupported_push_destinations(&[], None, "commit").is_ok());
@@ -26123,58 +26168,6 @@ mod tests {
             || Ok(Some("https://forge.example/team//repo.git".to_string())),
             "update",
             "the fetch authenticates",
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn require_gitea_auth_for_origins_judges_every_push_destination() {
-        // Git pushes to every push URL, so the push gate judges
-        // every destination: a covered first URL does not carry
-        // an uncovered second one — the whole push refuses
-        // before any plan, naming the uncovered destination.
-        // All covered clears; no destination at all reads as
-        // no remote, like the single-origin gate.
-        let mut auth = test_auth();
-        auth.url = "https://forge.example/gitea";
-        let err = match require_gitea_auth_for_origins(
-            Some(&auth),
-            || {
-                Ok(vec![
-                    "https://forge.example/gitea/alice/foo.git".to_string(),
-                    "https://forge.example/other/alice/foo.git".to_string(),
-                ])
-            },
-            "push",
-            "the push authenticates",
-        ) {
-            Ok(_) => panic!("an uncovered second push destination must refuse the push"),
-            Err(err) => err,
-        };
-        assert_eq!(err.kind(), ErrorKind::MissingCredentials);
-        assert!(
-            err.context
-                .contains("https://forge.example/other/alice/foo.git"),
-            "{}",
-            err.context
-        );
-        assert!(require_gitea_auth_for_origins(
-            Some(&auth),
-            || {
-                Ok(vec![
-                    "https://forge.example/gitea/alice/foo.git".to_string(),
-                    "https://forge.example/gitea/bob/bar.git".to_string(),
-                ])
-            },
-            "push",
-            "the push authenticates",
-        )
-        .is_ok());
-        assert!(require_gitea_auth_for_origins(
-            Some(&auth),
-            || Ok(Vec::new()),
-            "push",
-            "the push authenticates",
         )
         .is_ok());
     }
