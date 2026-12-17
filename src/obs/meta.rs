@@ -2346,14 +2346,32 @@ mod tests {
             "https://user@example.com/foo",
             "https://user%3As3cret@example.com/foo",
             "https://example.com/foo?token=s3cret",
+            // plusky CR7/CR8 on #1255: a doubly encoded credentialed
+            // URL nested in a path segment refuses the same way -
+            // one decode leaves `%3A`/`%40` in place, so a
+            // single-layer check would accept it and the error
+            // would echo the marker.
+            "https://api.example/r/user%253AMARKER%2540host",
+            "https://host/r/https%253A%252F%252Fu%253AMARKER%2540evil",
+            // plusky CR (6384912350) on #1255: a doubly encoded
+            // nested URL carrying a credential query, not userinfo,
+            // in a path segment - and the same shape in the fragment.
+            "https://host/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER",
+            "https://host/r#https%253A%252F%252Fevil%253Ftoken%253DMARKER",
         ] {
             let err = validate_meta_url(url).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(!err.context.contains("s3cret"), "{}", err.context);
             assert!(!err.context.contains("user@"), "{}", err.context);
+            assert!(!err.context.contains("MARKER"), "{}", err.context);
         }
         assert!(validate_meta_url("https://example.com/foo").is_ok());
         assert!(validate_meta_url("https://example.com/foo?next=bar").is_ok());
+        // Non-sensitive query control: a nested URL carrying a plain
+        // query value is accepted.
+        assert!(
+            validate_meta_url("https://host/r/https%253A%252F%252Fevil%253Fnext%253Dbar").is_ok()
+        );
     }
 
     #[test]
@@ -2365,10 +2383,17 @@ mod tests {
             "https://user:s3cret@github.com/openSUSE/foo.git",
             "https://user%3As3cret@github.com/openSUSE/foo.git",
             "https://github.com/openSUSE/foo?token=s3cret",
+            // plusky CR7/CR8 on #1255: same double-encoding gap in
+            // a path segment of the scmsync URL.
+            "https://github.com/openSUSE/foo.git/r/user%253AMARKER%2540host",
+            // plusky CR (6384912350) on #1255: same credential-query
+            // gap in a path segment of the scmsync URL.
+            "https://github.com/openSUSE/foo.git/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER",
         ] {
             let err = validate_meta_scmsync(scmsync).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
             assert!(!err.context.contains("s3cret"), "{}", err.context);
+            assert!(!err.context.contains("MARKER"), "{}", err.context);
         }
         assert!(validate_meta_scmsync("https://github.com/openSUSE/foo.git").is_ok());
         // A malformed scmsync still refuses as invalid, not as

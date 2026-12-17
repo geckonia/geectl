@@ -466,10 +466,19 @@ pub fn redact_credentials_in_text(text: &str) -> String {
             rest = &rest[url_end..];
         } else {
             // The span runs to the first whitespace, quote, or angle
-            // bracket, as above. Only an authority holding `@` is a
-            // credential URL: anything else (a `//` comment, a bare
-            // path) copies past the `//` itself, so a nested `://`
-            // later in the span still gets redacted.
+            // bracket, as above. Only an authority holding `@`, or a
+            // credential-named query or fragment pair, is a credential
+            // URL: anything else (a `//` comment, a bare path) copies
+            // past the `//` itself, so a nested `://` later in the
+            // span still gets redacted. The pair check is the same
+            // userinfo-only gap as the decoded predicate (plusky CR
+            // on #1255): a `//evil?token=<redacted>` carries no `@`,
+            // so the old gate let the secret into the line. The
+            // encoded check below closes the same gap for encoded
+            // segments: the rescan can only find literal `://`/`@`,
+            // which an encoded segment has none of, so a
+            // percent-encoded credentialed segment survived verbatim
+            // (OCR NO-GO on de988a0: P5/P5b/P6/P19).
             let url_end = rest[pos..]
                 .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
                 .map(|i| pos + i)
@@ -479,7 +488,10 @@ pub fn redact_credentials_in_text(text: &str) -> String {
                 .find(['/', '?', '#'])
                 .map(|i| i + 2)
                 .unwrap_or(span.len());
-            if span[2..authority_end].contains('@') {
+            if span[2..authority_end].contains('@')
+                || url_has_credential_pair(span)
+                || span_has_encoded_credential(span, authority_end)
+            {
                 out.push_str(&rest[..pos]);
                 out.push_str(&sanitize_url_for_error(span));
                 rest = &rest[url_end..];
@@ -651,13 +663,18 @@ fn sanitize_nested_path(url: &str) -> String {
 /// Redact any `/`-separated segment that percent-decodes to a
 /// credentialed URL, wholesale. Shared by the path and the fragment:
 /// both carry nested URLs the outer authority strip never sees.
+/// The check peels every encoding layer, like the display and
+/// query paths already do: a doubly encoded segment decodes once
+/// to a still-encoded credentialed URL (`%253A` -> `%3A`), so a
+/// single-layer check misses it and the password survives into
+/// error output (plusky CR7/CR8 on #1255).
 fn redact_credentialed_segments(path: &str) -> String {
     let mut out = String::with_capacity(path.len());
     for (index, segment) in path.split('/').enumerate() {
         if index > 0 {
             out.push('/');
         }
-        if value_decodes_to_credential_url(segment) {
+        if decodes_to_credential_url(segment) {
             out.push_str("[redacted]");
         } else {
             out.push_str(segment);
@@ -943,10 +960,83 @@ fn redact_credential_query_values(url: &str) -> String {
     out
 }
 
+/// True when any `name=value` pair in the query or fragment of
+/// `url` satisfies `is_credential`: the query runs from the first
+/// `?` to the `#` (or the end); the fragment from the first `#`. A
+/// pair with no `=` never satisfies it. Shared by the name-only
+/// check the free-text scanner uses and the full rule the
+/// decoded-URL predicate uses, so the section splitting cannot
+/// drift between the two.
+fn url_has_pair(url: &str, is_credential: impl Fn(&str, &str) -> bool) -> bool {
+    let frag_at = url.find('#').unwrap_or(url.len());
+    let query_at = url[..frag_at].find('?');
+    let has_pair = |section: &str| {
+        section.split('&').any(|pair| match pair.split_once('=') {
+            Some((name, value)) => is_credential(name, value),
+            None => false,
+        })
+    };
+    if let Some(at) = query_at {
+        if has_pair(&url[at + 1..frag_at]) {
+            return true;
+        }
+    }
+    if frag_at < url.len() && has_pair(&url[frag_at + 1..]) {
+        return true;
+    }
+    false
+}
+
+/// True when the query or fragment of `url` holds a credential-named
+/// `name=value` pair: `https://evil?token=<redacted>` carries its secret
+/// in the query, not in userinfo, so a userinfo-only check misses it
+/// (plusky CR on #1255). A non-credential name with a plain value
+/// (`?next=bar`) passes through unchanged. The name-only rule is
+/// what the free-text scanner gates on: there the rescan sanitizes
+/// a nested scheme in place and keeps the shape, while
+/// wholesale-sanitizing the span would redact the whole nested URL
+/// instead of just its credential - a value that decodes to a
+/// credentialed URL is therefore not a gate here; the rescan
+/// catches it.
+fn url_has_credential_pair(url: &str) -> bool {
+    url_has_pair(url, |name, _| is_credential_name(name))
+}
+
+/// True when a `//` span carries an encoded credential the literal
+/// gate cannot see: a `/`-separated segment after the authority, or
+/// a query/fragment pair value, that holds a `%` and percent-decodes
+/// to a credentialed URL. The segment scan covers path and fragment
+/// segments (`//host/r/https%253A...`, `//host/r#https%253A...`);
+/// the pair scan covers whole query/fragment values, including one
+/// holding a literal `/` (`?next=https%253A.../x%253Ftoken=...`)
+/// that the segment split would cut in two. The `%` is load-bearing:
+/// a literal nested URL (`?next=https://user:pass@evil/x`) decodes
+/// to a credentialed URL too, but the rescan sanitizes just its
+/// credential and keeps the shape — wholesale-sanitizing the span
+/// would redact the whole nested URL instead. Only an encoded value
+/// is invisible to the rescan, so only an encoded one takes this
+/// gate. The authority itself is not scanned: an encoded userinfo
+/// separator there (`//user:pass%40host`) is a whole-URL sanitizer
+/// gap, not a gate gap — wholesale sanitize leaves it unchanged —
+/// and belongs to follow-up work on the authority strip.
+fn span_has_encoded_credential(span: &str, authority_end: usize) -> bool {
+    if span[authority_end..]
+        .split('/')
+        .any(|segment| segment.contains('%') && decodes_to_credential_url(segment))
+    {
+        return true;
+    }
+    url_has_pair(span, |_, value| {
+        value.contains('%') && decodes_to_credential_url(value)
+    })
+}
+
 /// True when `value` percent-decodes to a URL whose authority
-/// carries userinfo: the decoded URL has a scheme and an `@` in
-/// its authority. A decoded URL without userinfo is not a
-/// credential and passes through unchanged.
+/// carries userinfo, or whose query or fragment carries a
+/// credential-named value: the decoded URL has a scheme and an `@` in
+/// its authority, or a `token=<redacted> pair after its `?` or `#`. A
+/// decoded URL with neither is not a credential and passes through
+/// unchanged.
 ///
 /// The scheme form alone is not enough: the scmsync-prefix search
 /// accepts a scheme-relative or schemeless prefix, so the decoded
@@ -993,6 +1083,27 @@ fn value_decodes_to_credential_url(value: &str) -> bool {
         if rest[..authority_end].contains('@') {
             return true;
         }
+    }
+    // A URL whose credential sits in the query or fragment, not in
+    // userinfo (`https://evil?token=<redacted>`): neither authority
+    // check sees an `@`, so the segment survives into error output
+    // and passes the meta validators, which compare sanitizer output
+    // to input (plusky CR on #1255). The URL shape (`://` or a
+    // leading `//`) must be present: a bare `?token=<redacted> value
+    // is not a nested URL. The pair rule here is the full one - a
+    // credential-named value, or a value that percent-decodes to a
+    // credentialed URL (`?next=https://evil?token=<redacted>`) - the
+    // same rule `redact_credential_pairs` applies to direct queries.
+    // A decoded segment has no rescan, so wholesale redaction is
+    // the only safe action; the value check recurses through the
+    // shared predicate on a strictly shorter string each level (a
+    // query value), so it terminates.
+    if (decoded.contains("://") || decoded.starts_with("//"))
+        && url_has_pair(&decoded, |name, value| {
+            is_credential_name(name) || decodes_to_credential_url(value)
+        })
+    {
+        return true;
     }
     // A schemeless URL (`user:pass@host/...`): no `://` and no
     // leading `//` to anchor on.
@@ -1615,6 +1726,151 @@ mod tests {
     }
 
     #[test]
+    fn doubly_encoded_credentialed_segments_redact_in_error_urls() {
+        // plusky CR7 (6383867335) + CR8 (6384079529) + CR 6384340219
+        // on #1255: a path or fragment segment that decodes, one
+        // layer at a time, to a credentialed URL must redact
+        // wholesale - a single decode leaves `%3A`/`%40` in place,
+        // so a single-layer check misses it and the password
+        // (MARKER) survives into error output.
+        assert_eq!(
+            sanitize_url_for_error("https://api.example/r/user%253AMARKER%2540host"),
+            "https://api.example/r/[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/https%253A%252F%252Fu%253AMARKER%2540evil"),
+            "https://host/r/[redacted]"
+        );
+        // The same shape in the fragment redacts the same way.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r#https%253A%252F%252Fu%253AMARKER%2540evil"),
+            "https://host/r#[redacted]"
+        );
+        // The detector the meta validators use must see the same
+        // credentials, or validate_meta_url/scmsync would accept
+        // them (src/obs/meta.rs:777,794).
+        assert!(url_has_credentials(
+            "https://api.example/r/user%253AMARKER%2540host"
+        ));
+        assert!(url_has_credentials(
+            "https://host/r/https%253A%252F%252Fu%253AMARKER%2540evil"
+        ));
+        // No credential, no redaction: a doubly encoded segment
+        // that decodes to a plain value, and a singly encoded
+        // bare username with no password, both pass through.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/foo%2520bar"),
+            "https://host/r/foo%2520bar"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/user%2540host"),
+            "https://host/r/user%2540host"
+        );
+    }
+
+    #[test]
+    fn nested_credential_query_segments_redact_in_error_urls() {
+        // plusky CR (6384912350) on #1255: the decoded predicate
+        // checked only userinfo, so a nested URL carrying a
+        // credential query instead of userinfo passed through:
+        // `https://host/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER`
+        // decodes to a segment containing `https://evil?token=<redacted>`,
+        // which neither authority check sees, and the original
+        // segment was retained. The marker must not survive.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER"),
+            "https://host/r/[redacted]"
+        );
+        // Singly encoded: the same shape, one layer only.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/https%3A%2F%2Fevil%3Ftoken%3DMARKER"),
+            "https://host/r/[redacted]"
+        );
+        // The fragment gets the same treatment, for a credential
+        // query and for a credential fragment value in the decoded URL.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r#https%253A%252F%252Fevil%253Ftoken%253DMARKER"),
+            "https://host/r#[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/https%253A%252F%252Fevil%2523token%253DMARKER"),
+            "https://host/r/[redacted]"
+        );
+        // A nested URL in a query value redacts through the same
+        // predicate.
+        assert_eq!(
+            sanitize_url_for_error(
+                "https://host/r?next=https%253A%252F%252Fevil%253Ftoken%253DMARKER"
+            ),
+            "https://host/r?next=[redacted]"
+        );
+        // The detector the meta validators use must see the same
+        // credentials, or validate_meta_url/scmsync would accept
+        // them (src/obs/meta.rs:777,794).
+        assert!(url_has_credentials(
+            "https://host/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER"
+        ));
+        // Non-sensitive query control: a nested URL carrying a plain
+        // query value passes through unchanged, singly and doubly
+        // encoded, and the validators accept it.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/https%253A%252F%252Fevil%253Fnext%253Dbar"),
+            "https://host/r/https%253A%252F%252Fevil%253Fnext%253Dbar"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/https%3A%2F%2Fevil%3Fnext%3Dbar"),
+            "https://host/r/https%3A%2F%2Fevil%3Fnext%3Dbar"
+        );
+        assert!(!url_has_credentials(
+            "https://host/r/https%253A%252F%252Fevil%253Fnext%253Dbar"
+        ));
+        // Display keeps the shape but the marker is gone: the
+        // decoded nested URL's credential query value redacts.
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://host/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER"
+            ),
+            "https://host/r/https:%252F%252Fevil%253Ftoken%253D%255Bredacted%255D"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://host/r/https%253A%252F%252Fevil%253Fnext%253Dbar"),
+            "https://host/r/https%253A%252F%252Fevil%253Fnext%253Dbar"
+        );
+        // One level deeper: the decoded nested URL's credential
+        // query sits in a query value, not in its own query - the
+        // pair name is plain, but the value decodes to a
+        // credential-query URL.
+        assert_eq!(
+            sanitize_url_for_error(
+                "https://host/r/https%253A%252F%252Fhost2%252Fr%253Fnext%253Dhttps%253A%252F%252Fevil%253Ftoken%253DMARKER"
+            ),
+            "https://host/r/[redacted]"
+        );
+        assert!(url_has_credentials(
+            "https://host/r/https%253A%252F%252Fhost2%252Fr%253Fnext%253Dhttps%253A%252F%252Fevil%253Ftoken%253DMARKER"
+        ));
+        // Control: a nested URL whose query value is a plain URL
+        // passes through unchanged.
+        assert_eq!(
+            sanitize_url_for_error(
+                "https://host/r/https%253A%252F%252Fhost2%252Fr%253Fnext%253Dhttps%253A%252F%252Fexample.org"
+            ),
+            "https://host/r/https%253A%252F%252Fhost2%252Fr%253Fnext%253Dhttps%253A%252F%252Fexample.org"
+        );
+        // Free text: a scheme-relative URL with a credential query
+        // and no `@` redacts the same way; a non-sensitive query
+        // passes through.
+        assert_eq!(
+            redact_credentials_in_text("see //evil?token=MARKER here"),
+            "see //evil?token=[redacted] here"
+        );
+        assert_eq!(
+            redact_credentials_in_text("see //evil?next=bar here"),
+            "see //evil?next=bar here"
+        );
+    }
+
+    #[test]
     fn nested_url_must_not_win_over_outer_authority() {
         // A `://` inside the path or query belongs to a nested URL:
         // treating it as the scheme leaves the outer authority's
@@ -1926,6 +2182,77 @@ mod tests {
         assert_eq!(
             redact_credentials_in_text("//example.com/p?next=https://user:pass@evil.example/x"),
             "//example.com/p?next=https://evil.example/x"
+        );
+    }
+
+    #[test]
+    fn encoded_credentialed_segments_are_redacted_in_free_text() {
+        // OCR de988a0 NO-GO: the `//` gate checked only the literal
+        // authority `@` and literal credential-named pairs, so a
+        // percent-encoded credentialed segment survived verbatim —
+        // the rescan can only find literal `://`/`@`, which an
+        // encoded segment has none of.
+        // Doubly encoded credential-query URL in a path segment.
+        assert_eq!(
+            redact_credentials_in_text(
+                "see //host/r/https%253A%252F%252Fevil%253Ftoken%253DMARKER end"
+            ),
+            "see //host/r/[redacted] end"
+        );
+        // Singly encoded twin.
+        assert_eq!(
+            redact_credentials_in_text("see //host/r/https%3A%2F%2Fevil%3Ftoken%3DMARKER end"),
+            "see //host/r/[redacted] end"
+        );
+        // Doubly encoded userinfo twin (the CR7/CR8 shape).
+        assert_eq!(
+            redact_credentials_in_text("see //host/r/user%253AMARKER%2540host end"),
+            "see //host/r/[redacted] end"
+        );
+        // Encoded credential-query URL in the span's query value.
+        assert_eq!(
+            redact_credentials_in_text(
+                "see //host/r?next=https%253A%252F%252Fevil%253Ftoken%253DMARKER end"
+            ),
+            "see //host/r?next=[redacted] end"
+        );
+        // Control: a literal nested URL keeps the rescan shape —
+        // only its credential redacts, not the whole nested URL.
+        assert_eq!(
+            redact_credentials_in_text("//example.com/p?next=https://user:pass@evil.example/x"),
+            "//example.com/p?next=https://evil.example/x"
+        );
+        // Control: a non-credential encoded segment passes through.
+        assert_eq!(
+            redact_credentials_in_text("see //host/r/https%253A%252F%252Fexample.org%252Fdocs end"),
+            "see //host/r/https%253A%252F%252Fexample.org%252Fdocs end"
+        );
+        // Siblings the same gate covers: a literal `/` inside the
+        // encoded query value, an encoded fragment segment, an
+        // encoded value as the second pair, a triple-encoded segment.
+        assert_eq!(
+            redact_credentials_in_text(
+                "see //host/r?next=https%253A%252F%252Fevil/x%253Ftoken%253DMARKER end"
+            ),
+            "see //host/r?next=[redacted] end"
+        );
+        assert_eq!(
+            redact_credentials_in_text(
+                "see //host/r#https%253A%252F%252Fevil%253Ftoken%253DMARKER end"
+            ),
+            "see //host/r#[redacted] end"
+        );
+        assert_eq!(
+            redact_credentials_in_text(
+                "see //host/r?foo=bar&next=https%253A%252F%252Fevil%253Ftoken%253DMARKER end"
+            ),
+            "see //host/r?foo=bar&next=[redacted] end"
+        );
+        assert_eq!(
+            redact_credentials_in_text(
+                "see //host/r/https%25253A%25252F%25252Fevil%25253Ftoken%25253DMARKER end"
+            ),
+            "see //host/r/[redacted] end"
         );
     }
 
