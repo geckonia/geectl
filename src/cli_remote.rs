@@ -6109,14 +6109,24 @@ fn staging_project_json(project: &StagingProject) -> Value {
     })
 }
 
+/// A stored meta URL for show output: the stored value
+/// sanitized. A pre-existing credentialed URL must never echo in
+/// show output, like the set-result payloads — the shown value
+/// still names the repo, and a credentialed value cannot be
+/// re-entered through `meta set` (validation refuses it), so no
+/// CLI round-trip is lost. `None` stays `None`.
+fn meta_url_for_show(url: &Option<String>) -> Option<String> {
+    url.as_deref().map(crate::url::sanitize_url_for_error)
+}
+
 fn project_meta_json(meta: &ProjectMeta) -> Value {
     json!({
         "name": meta.name,
         "kind": meta.kind,
         "title": meta.title,
         "description": meta.description,
-        "url": meta.url,
-        "scmsync": meta.scmsync,
+        "url": meta_url_for_show(&meta.url),
+        "scmsync": meta_url_for_show(&meta.scmsync),
         "devel": meta.devel,
         "persons": meta.persons.iter().map(named_role_json).collect::<Vec<_>>(),
         "groups": meta.groups.iter().map(named_role_json).collect::<Vec<_>>(),
@@ -6135,8 +6145,8 @@ fn package_meta_json(meta: &PackageMeta) -> Value {
         "project": meta.project,
         "title": meta.title,
         "description": meta.description,
-        "url": meta.url,
-        "scmsync": meta.scmsync,
+        "url": meta_url_for_show(&meta.url),
+        "scmsync": meta_url_for_show(&meta.scmsync),
         "releasename": meta.releasename,
         "devel": meta.devel.as_ref().map(|(project, package)| json!({
             "project": project,
@@ -6393,10 +6403,10 @@ fn render_project_meta(meta: &ProjectMeta) -> String {
             strip_terminal_controls_marked(description)
         ));
     }
-    if let Some(url) = &meta.url {
+    if let Some(url) = meta_url_for_show(&meta.url) {
         lines.push(format!("url: {url}"));
     }
-    if let Some(scmsync) = &meta.scmsync {
+    if let Some(scmsync) = meta_url_for_show(&meta.scmsync) {
         lines.push(format!("scmsync: {scmsync}"));
     }
     if let Some(devel) = &meta.devel {
@@ -6448,10 +6458,10 @@ fn render_package_meta(meta: &PackageMeta) -> String {
             strip_terminal_controls_marked(description)
         ));
     }
-    if let Some(url) = &meta.url {
+    if let Some(url) = meta_url_for_show(&meta.url) {
         lines.push(format!("url: {url}"));
     }
-    if let Some(scmsync) = &meta.scmsync {
+    if let Some(scmsync) = meta_url_for_show(&meta.scmsync) {
         lines.push(format!("scmsync: {scmsync}"));
     }
     if let Some(releasename) = &meta.releasename {
@@ -11076,6 +11086,55 @@ mod tests {
         let text = serde_json::to_string(&project_meta_json(&meta)).unwrap();
         let parsed = project_meta_from_json(&text).unwrap();
         assert_eq!(parsed, meta);
+    }
+
+    #[test]
+    fn meta_show_sanitizes_a_credentialed_stored_url() {
+        // OCR on #1255: meta show renders the stored url/scmsync
+        // verbatim in both the text lines and the JSON payload, so
+        // a pre-existing credentialed value echoes in a read.
+        let mut project = full_project_meta();
+        project.url = Some("https://user:MARKER@example.org/page".to_string());
+        project.scmsync = Some("https://user:MARKER@example.org/repo#main".to_string());
+        let text = render_project_meta(&project);
+        assert!(
+            !text.contains("MARKER"),
+            "project text must not echo the credential; text: {text}"
+        );
+        assert!(
+            text.contains("https://example.org/repo#main"),
+            "project text must still name the sanitized repo; text: {text}"
+        );
+        let json = serde_json::to_string(&project_meta_json(&project)).unwrap();
+        assert!(
+            !json.contains("MARKER"),
+            "project JSON must not echo the credential; json: {json}"
+        );
+        assert!(
+            json.contains("https://example.org/repo#main"),
+            "project JSON must still name the sanitized repo; json: {json}"
+        );
+        let mut package = empty_package_meta("home:alice", "foo");
+        package.url = Some("https://user:MARKER@example.org/page".to_string());
+        package.scmsync = Some("https://user:MARKER@example.org/repo#main".to_string());
+        let text = render_package_meta(&package);
+        assert!(
+            !text.contains("MARKER"),
+            "package text must not echo the credential; text: {text}"
+        );
+        assert!(
+            text.contains("https://example.org/repo#main"),
+            "package text must still name the sanitized repo; text: {text}"
+        );
+        let json = serde_json::to_string(&package_meta_json(&package)).unwrap();
+        assert!(
+            !json.contains("MARKER"),
+            "package JSON must not echo the credential; json: {json}"
+        );
+        assert!(
+            json.contains("https://example.org/repo#main"),
+            "package JSON must still name the sanitized repo; json: {json}"
+        );
     }
 
     #[test]
