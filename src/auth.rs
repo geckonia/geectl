@@ -710,7 +710,9 @@ fn resolve_obs_bearer_with(
 /// scheme and host lowercased, the port the explicit one when the URL
 /// carries one. `http` and `https` only; a missing scheme, a missing
 /// host, userinfo (`@` in the authority — a credential in the URL),
-/// a backslash in the authority, a query or fragment after the
+/// a backslash in the authority, a tab, newline, or carriage
+/// return in the authority, a leading/trailing control character
+/// or space in the authority, a query or fragment after the
 /// authority, and a malformed port are `InvalidInput`. The URL itself is never
 /// echoed in the error: it could carry userinfo. IPv6 hosts
 /// arrive without their brackets.
@@ -745,6 +747,23 @@ pub(crate) fn split_api_url(url: &str) -> Result<(String, String, Option<u16>), 
     // covered too.
     if authority.contains('\\') {
         return Err(invalid("must not contain a backslash"));
+    }
+    // Tab, newline, and carriage return are removed anywhere by
+    // the `url` crate, and leading/trailing C0 controls and spaces
+    // are trimmed, so https://exa\tmple.org would read as host
+    // example.org and compare equal to https://example.org in the
+    // credential comparison — the same normalization gap as the
+    // backslash above. Reject them here, on the raw input, before
+    // any normalization. Only tab/LF/CR are removed anywhere, so
+    // a control character elsewhere in the authority (the lenient
+    // \u{1} case) still splits below.
+    if authority.contains(['\t', '\n', '\r'])
+        || authority.bytes().next().is_some_and(|b| b <= b' ')
+        || authority.bytes().last().is_some_and(|b| b <= b' ')
+    {
+        return Err(invalid(
+            "must not contain a tab, newline, carriage return, or leading/trailing control character or space",
+        ));
     }
     // The `url` crate owns every URL it can represent. The one
     // class it cannot is a host carrying a control character (for
@@ -2589,6 +2608,34 @@ mod tests {
         // authority: the host still compares, and the path is not
         // part of the comparison.
         assert!(same_api_url("https://example.org/a\\b", "https://example.org").unwrap());
+    }
+
+    #[test]
+    fn same_api_url_rejects_whatwg_ignored_characters_in_authority() {
+        // OCR NO-GO on 9f29a4d: tab, newline, and carriage return
+        // are removed anywhere by the `url` crate, and leading /
+        // trailing C0 controls and spaces are trimmed, so
+        // https://exa\tmple.org would read as host example.org and
+        // compare equal to https://example.org — the same
+        // normalization gap as the backslash. The raw authority
+        // must not contain them.
+        for bad in [
+            "https://exa\tmple.org",
+            "https://exa\nmple.org",
+            "https://exa\rmple.org",
+            "https://example.org:44\t3",
+            "https://example.org ",
+            "https://\u{1}example.org",
+        ] {
+            let err = same_api_url(bad, "https://example.org").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+        }
+        // A control character elsewhere in the authority still
+        // takes the lenient split (pinned by the pre-existing
+        // test): only tab/LF/CR are removed anywhere.
+        assert!(
+            same_api_url("http://127.0.0.1\u{1}x:3000", "http://127.0.0.1\u{1}x:3000").unwrap()
+        );
     }
 
     #[test]
