@@ -23,9 +23,17 @@
 #     when the stack lives on the other engine instead of acting on
 #     an empty project;
 #   - the project listing is all containers, running or stopped
-#     (`ps -a -q`, falling back to `ps -q` for podman-compose,
-#     which rejects `-a`); the fixture's per-service check is an
-#     exec probe, because `ps -q <service>` is rejected by
+#     (`ps -a -q`, falling back to `ps -q` only for providers whose
+#     diagnostic matches a specific rejection form with `-a` in the
+#     rejected-argument position; a transient failure fails instead
+#     of trusting the running-only listing (gh-1259), even when the
+#     stderr merely contains a matched word such as `unrecognized`
+#     (gh-1260), or the word and the flag on different lines, or
+#     both on one line with the flag only in an echoed command, or
+#     the flag only as a prefix of a longer argument (`-a-long`,
+#     `another`);
+#     the fixture's per-service check
+#     is an exec probe, because `ps -q <service>` is rejected by
 #     podman-compose and its `ps -q` lists stopped containers too.
 #
 # Run from anywhere: bash tests/live/test_compose_engine.sh
@@ -127,6 +135,7 @@ reset_scenario_env() {
     # scenario that forced a failure (A10f) must not leak into the
     # next one: unset it here.
     unset STUB_PODMAN_PS_ALL_EXIT STUB_DOCKER_PS_ALL_EXIT STUB_DOCKERCOMPOSE_PS_ALL_EXIT
+    unset STUB_PODMAN_PS_ALL_ERR STUB_DOCKER_PS_ALL_ERR
     : > "$CALL_LOG"
     rm -f "$SCENARIO_DIR/cookie.count"
     rm -f "$LIVE_DIR"/.compose-engine-geectl-live-test-*
@@ -141,6 +150,9 @@ reset_scenario_env() {
 #   STUB_<ENGINE>_PS_EXIT / _VERSION: exit code of `compose ps` / `version`
 #   STUB_<ENGINE>_PS: file whose contents `compose ps` prints
 #   STUB_<ENGINE>_PS_ALL(_EXIT): file / exit code for `compose ps -a`
+#   STUB_<ENGINE>_PS_ALL_ERR: stderr for `compose ps -a`, so a
+#     scenario can model a provider rejecting `-a` (or a transient
+#     failure) with the exact diagnostic the helper must judge.
 #   STUB_<ENGINE>_EXEC_EXIT: exit code of `compose exec -T <service> <cmd>`
 #   STUB_<STANDALONE>_PS(_ALL)(_EXIT) / _EXEC_EXIT: the same knobs
 #   for the standalone stubs (STUB_PODMANCOMPOSE_* / STUB_DOCKERCOMPOSE_*).
@@ -177,6 +189,8 @@ case "\${1:-}" in
                 # only sets STUB_*_PS_ALL_EXIT to force a failure.
                 case "\$*" in
                     *-a*)
+                        a_err="\${STUB_${upper}_PS_ALL_ERR:-}"
+                        if [ -n "\$a_err" ]; then printf '%s\n' "\$a_err" >&2; fi
                         cat "\${STUB_${upper}_PS_ALL:-/dev/null}" 2>/dev/null || true
                         exit "\${STUB_${upper}_PS_ALL_EXIT:-\${STUB_${upper}_PS_EXIT:-0}}"
                         ;;
@@ -280,7 +294,7 @@ case "${1:-}" in
                 cat "${STUB_PODMANCOMPOSE_PS:-/dev/null}" 2>/dev/null || true
                 exit "${STUB_PODMANCOMPOSE_PS_EXIT:-0}" ;;
             *)
-                echo "podman-compose: error: unrecognized arguments" >&2; exit 2 ;;
+                echo "podman-compose: error: unrecognized arguments: -a" >&2; exit 2 ;;
         esac
         ;;
     exec)
@@ -491,17 +505,123 @@ expect_eq "$(compose_project_containers "no-such-engine compose" "$LIVE_DIR/dock
 if compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" backend >/dev/null 2>&1; then
     fail "A10e a service argument must fail"
 fi
-# When `ps -a` fails, the helper falls back to plain `ps`: that is
-# the all-containers listing under podman-compose, and the docker
-# fallback still lists what plain `ps` sees.
+# When `ps -a` fails because the provider rejects the flag, the
+# helper falls back to plain `ps`: that is the all-containers
+# listing under podman-compose, and the docker fallback still lists
+# what plain `ps` sees. The rejection must match a specific form
+# with `-a` in the rejected-argument position (here cobra's quoted
+# 'a'); a bare diagnostic word does not fall back (A19/A20/A21).
 export STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="unknown shorthand flag: 'a' in -a"
 printf 'fed789\n' > "$STUB_DOCKER_PS"
 expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml")" "fed789" "A10f -a failure falls back to ps"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A10f tried -a first"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -q" "A10f fell back to -q"
 # Standalone podman-compose: `-a` is rejected, plain `ps -q`
 # lists every container, stopped ones included.
 make_standalone_podman_compose
 printf 'c0ffee\n' > "$STUB_PODMANCOMPOSE_PS"
 expect_eq "$(compose_project_containers "podman-compose" "$LIVE_DIR/docker-compose.yml")" "c0ffee" "A10g podman-compose lists all"
+
+scenario "A18 transient all-listing failure fails instead of trusting the running-only listing"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="Cannot connect to the Docker daemon"
+# The running-only listing answers with a container, so a fallback
+# would have returned it as if it were the whole project.
+printf 'run999\n' > "$STUB_DOCKER_PS"
+if out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A18 transient failure must fail"
+fi
+expect_eq "$out" "" "A18 no output on failure"
+
+scenario "A19 unrelated stderr matching a bare word is transient, not a -a rejection"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="unrecognized response from daemon"
+# The plain listing answers empty, so the old bare-word match would
+# have fallen back to it and reported an empty project while the
+# stopped state stayed unknown.
+if out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A19 unrelated stderr must fail"
+fi
+expect_eq "$out" "" "A19 no output on failure"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A19 tried -a first"
+
+scenario "A20 multiline stderr matching on different lines is transient, not a -a rejection"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR=$'unrecognized response from daemon\ncommand: compose ps -a -q'
+# The diagnostic word is on one line and the `-a` token only on the
+# next (the echoed command): no single line ties the rejection to
+# the flag, so the old two-grep match would have fallen back to the
+# empty plain listing and reported an empty project while the
+# stopped state stayed unknown.
+if out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A20 cross-line stderr must fail"
+fi
+expect_eq "$out" "" "A20 no output on failure"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A20 tried -a first"
+
+scenario "A21 same-line daemon error naming -a only in an echoed command is transient, not a -a rejection"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="unrecognized response from daemon: compose ps -a -q"
+# The line carries both the diagnostic word and the `-a` token, but
+# the flag sits in the echoed command, not in the rejected-argument
+# position: `unrecognized` reports a daemon error, it does not
+# reject an option. The plain listing answers empty, so a fallback
+# would have reported an empty project while the stopped state
+# stayed unknown.
+if out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A21 same-line daemon error must fail"
+fi
+expect_eq "$out" "" "A21 no output on failure"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A21 tried -a first"
+
+scenario "A22 a longer argument starting with the rejected option is transient, not a -a rejection"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="invalid option -- another"
+# `another` starts with `a` but is a different argument: the provider
+# never rejected `-a`, so the plain listing answers empty and the
+# helper must fail instead of falling back to it.
+if out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A22 prefix argument must fail"
+fi
+expect_eq "$out" "" "A22 no output on failure"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A22 tried -a first"
+
+scenario "A23 a hyphen-continued flag is transient, not a -a rejection"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="unknown flag: -a-long"
+# `-a-long` is a different flag from `-a`: the hyphen continues the
+# argument, so the provider never rejected `-a` and the helper must
+# fail instead of falling back to the empty plain listing.
+if out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A23 hyphen-continued flag must fail"
+fi
+expect_eq "$out" "" "A23 no output on failure"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A23 tried -a first"
+
+scenario "A24 plain cobra rejection of -a falls back to the plain listing"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="unknown flag: -a"
+printf 'fed790\n' > "$STUB_DOCKER_PS"
+expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml")" "fed790" "A24 -a rejection falls back to ps"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A24 tried -a first"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -q" "A24 fell back to -q"
+
+scenario "A25 getopt rejection of -a falls back to the plain listing"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="invalid option -- 'a'"
+printf 'fed791\n' > "$STUB_DOCKER_PS"
+expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml")" "fed791" "A25 -a rejection falls back to ps"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A25 tried -a first"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -q" "A25 fell back to -q"
 
 scenario "A11 podman override bounds keep-id (gh-1252)"
 # An unbounded keep-id consumes the whole subuid range, so a second
@@ -871,6 +991,103 @@ if [ "$prov_status" -eq 0 ]; then
 fi
 expect_contains "$(cat "$SCENARIO_DIR/prov.err")" "does not reach its engine" "B17 fail-fast message"
 expect_not_contains "$(cat "$CALL_LOG")" "up -d" "B17 no provisioning attempted"
+
+scenario "B18 teardown refuses when the other engine's all-listing fails transiently"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
+export STUB_DOCKER_PS_ALL_EXIT=1 STUB_DOCKER_PS_ALL_ERR="Cannot connect to the Docker daemon"
+# The other engine's running-only listing answers empty, so a
+# fallback to it would have let teardown proceed while a stopped
+# leftover hid on the other engine.
+run_teardown geectl-live-test-b18
+down_status=$?
+if [ "$down_status" -eq 0 ]; then
+    fail "B18 teardown must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "could not list" "B18 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B18 down must not run"
+
+scenario "B19 teardown refuses when the other engine's -a failure is an unrelated daemon error"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
+export STUB_DOCKER_PS_ALL_EXIT=1 STUB_DOCKER_PS_ALL_ERR="unrecognized response from daemon"
+# The stderr contains the bare word `unrecognized` but never names
+# `-a`, so it is a transient failure, not a provider rejecting the
+# flag: the other engine's running-only listing answers empty, and
+# teardown must refuse rather than tear down on an unknown stopped
+# state.
+run_teardown geectl-live-test-b19
+down_status=$?
+if [ "$down_status" -eq 0 ]; then
+    fail "B19 teardown must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "could not list" "B19 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B19 down must not run"
+
+scenario "B20 teardown refuses when the other engine's -a failure matches only across lines"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
+export STUB_DOCKER_PS_ALL_EXIT=1 STUB_DOCKER_PS_ALL_ERR=$'unrecognized response from daemon\ncommand: compose ps -a -q'
+# The stderr matches the two halves on different lines, so it is a
+# transient failure, not a provider rejecting the flag: the other
+# engine's running-only listing answers empty, and teardown must
+# refuse rather than tear down on an unknown stopped state.
+run_teardown geectl-live-test-b20
+down_status=$?
+if [ "$down_status" -eq 0 ]; then
+    fail "B20 teardown must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "could not list" "B20 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B20 down must not run"
+
+scenario "B21 teardown refuses when the other engine's -a failure is a same-line daemon error naming -a in an echoed command"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
+export STUB_DOCKER_PS_ALL_EXIT=1 STUB_DOCKER_PS_ALL_ERR="unrecognized response from daemon: compose ps -a -q"
+# The diagnostic word and the flag share one line, but the flag is
+# in the echoed command, not in the rejected-argument position, so
+# it is a transient failure, not a provider rejecting `-a`: the
+# other engine's running-only listing answers empty, and teardown
+# must refuse rather than tear down on an unknown stopped state.
+run_teardown geectl-live-test-b21
+down_status=$?
+if [ "$down_status" -eq 0 ]; then
+    fail "B21 teardown must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "could not list" "B21 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B21 down must not run"
+
+scenario "B22 teardown refuses when the other engine's -a failure names a longer argument starting with the option"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
+export STUB_DOCKER_PS_ALL_EXIT=1 STUB_DOCKER_PS_ALL_ERR="invalid option -- another"
+# `another` is not `-a`: a transient failure, not a provider rejecting
+# the flag, so the other engine's running-only listing answers empty
+# and teardown must refuse rather than tear down on an unknown
+# stopped state.
+run_teardown geectl-live-test-b22
+down_status=$?
+if [ "$down_status" -eq 0 ]; then
+    fail "B22 teardown must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "could not list" "B22 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B22 down must not run"
+
+scenario "B23 teardown refuses when the other engine's -a failure names a hyphen-continued flag"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
+export STUB_DOCKER_PS_ALL_EXIT=1 STUB_DOCKER_PS_ALL_ERR="unknown flag: -a-long"
+# `-a-long` is not `-a`: a transient failure, not a provider rejecting
+# the flag, so the other engine's running-only listing answers empty
+# and teardown must refuse rather than tear down on an unknown
+# stopped state.
+run_teardown geectl-live-test-b23
+down_status=$?
+if [ "$down_status" -eq 0 ]; then
+    fail "B23 teardown must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "could not list" "B23 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B23 down must not run"
 
 # --- Part C: gitea runtime derivation --------------------------------
 # The gitea provision runs the real script with stubbed runtimes:

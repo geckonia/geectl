@@ -73,9 +73,16 @@ fi
 # the project's volumes, so it refuses just like a running one.
 # (Stopped leftovers on this engine are removed by `down -v` below.
 # No containers on either engine is fine: teardown is idempotent
-# and `down -v` still removes the project's volumes.)
+# and `down -v` still removes the project's volumes.) A listing
+# failure whose engine still answers is a refusal, not an empty
+# result: the stopped state is unknown (see
+# compose_project_containers).
 other="$(other_engine_command "$COMPOSE")"
-if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
+if ! other_containers="$(compose_project_containers "$other" "$COMPOSE_FILE")"; then
+    echo "could not list containers for project ${COMPOSE_PROJECT_NAME:-live} on $other; the all-containers listing failed while the engine still answers, so stopped containers may exist — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
+    exit 1
+fi
+if [ -n "$other_containers" ]; then
     echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
     exit 1
 fi
