@@ -185,13 +185,16 @@ other_engine_command() {
 
 # compose_project_containers — print the ids of ALL of a project's
 # containers on an engine, running or stopped (empty when the engine
-# has no container for the project). Returns 1 only when the
-# all-containers listing failed and the engine still answers the
-# plain listing: the stopped state is then unknown, so the caller
-# must refuse instead of trusting the running-only result. When the
-# engine answers neither listing it holds nothing provable, so the
-# helper prints nothing and succeeds with an empty result — a
-# missing compose provider (or binary) reads as empty.
+# has no container for the project). Returns 1 when no listing
+# succeeded: the all-containers listing failed and the engine still
+# answers the plain listing (the stopped state is then unknown),
+# or the engine answered neither listing at all (a present provider
+# failing to list is not an empty project). The caller must refuse
+# instead of trusting an empty result. A missing provider is told
+# apart by the caller, not here: teardown probes the provider with
+# `--help` (and the binary's presence) before calling, so an engine
+# that answers neither listing here is a present provider failing
+# to list, never a missing one.
 # $1 is the compose command, $2 the compose file.
 # All, not running-only: teardown refuses when the other engine
 # holds the project at all, and a stopped stack there still owns
@@ -279,28 +282,28 @@ compose_project_containers() {
         # nothing about the stopped state: fall through to the
         # transient probe below instead, which fails when the
         # engine still answers. A failed fallback means the engine
-        # did not answer, so the listing stays empty.
+        # did not answer at all: the listing failed, so return 1
+        # and let the caller refuse rather than trust an empty
+        # result from a present provider.
         if compose_is_podman "$compose"; then
             rm -f "$err_file"
             # shellcheck disable=SC2086
             if listing="$($compose -f "$compose_file" ps -q 2>/dev/null)"; then
                 [ -n "$listing" ] && printf '%s\n' "$listing"
+                return 0
             fi
-            return 0
+            return 1
         fi
     fi
     rm -f "$err_file"
-    # The all-containers listing failed for another reason. If the
-    # engine still answers the plain listing, the failure was
-    # transient and the stopped state is unknown: fail so the caller
-    # refuses instead of trusting the running-only result. If the
-    # engine answers neither listing, it holds nothing provable and
-    # reads as empty.
-    # shellcheck disable=SC2086
-    if $compose -f "$compose_file" ps -q >/dev/null 2>&1; then
-        return 1
-    fi
-    return 0
+    # The all-containers listing failed for another reason. The
+    # stopped state is unknown either way: whether the plain
+    # listing still answers (a transient failure) or the engine
+    # answers neither listing (a present provider failing to
+    # list). Fail so the caller refuses instead of trusting an
+    # empty result. The caller tells a missing provider apart
+    # before calling, with the `--help` probe.
+    return 1
 }
 
 
