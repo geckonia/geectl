@@ -265,7 +265,7 @@ pub(crate) fn has_suffix_ci(file: &str, suffix: &str) -> bool {
 /// mention.
 /// The digit run of a CVE/bug id starting at `rest`, if any:
 /// (bytes of the id's prefix up to the digits, number of digits).
-/// `cve-YYYY-N...` needs a four-digit year; `boo#`/`bsc#`/`gh#`
+/// `cve-YYYY-N...` needs a four-digit year; `boo#`/`bsc#`/`bnc#`/`gh#`
 /// need only the prefix. This is the same token shape
 /// `full_cve_ids` scans for, not a new parser.
 fn ref_digit_run(rest: &[u8]) -> Option<(usize, usize)> {
@@ -279,7 +279,7 @@ fn ref_digit_run(rest: &[u8]) -> Option<(usize, usize)> {
         }
         return None;
     }
-    for prefix in [b"boo#".as_slice(), b"bsc#", b"gh#"] {
+    for prefix in [b"boo#".as_slice(), b"bsc#", b"bnc#", b"gh#"] {
         if rest.len() > prefix.len()
             && rest.starts_with(prefix)
             && rest[prefix.len()].is_ascii_digit()
@@ -297,7 +297,7 @@ fn ref_digit_run(rest: &[u8]) -> Option<(usize, usize)> {
 /// Strip leading zeros from CVE/bug ids in lowercased text, so a
 /// zero-padded citation (`CVE-2026-012345`, `boo#00123`) names the
 /// canonical id. Only digit runs directly after a `cve-YYYY-` or
-/// `boo#`/`bsc#`/`gh#` prefix are rewritten; anything else passes
+/// `boo#`/`bsc#`/`bnc#`/`gh#` prefix are rewritten; anything else passes
 /// through untouched, so the boundary rule is unchanged. The scan
 /// only copies or drops ASCII bytes, so the output is valid UTF-8
 /// whenever the input is.
@@ -323,6 +323,29 @@ fn canonicalize_ref_tokens(text: &str) -> String {
         }
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// The canonical form of one CVE/bug id: the same id with its
+/// leading zeros stripped (`CVE-2026-012345` is `CVE-2026-12345`,
+/// `boo#00123` is `boo#123`). Padding is insignificant everywhere
+/// ids are compared — `mentions_standalone_id` already strips it on
+/// both sides — so the id sets `line_ids` builds for the near-match
+/// must use this same form, or a re-headed entry that changes only
+/// the padding would not near-match its target entry and its old
+/// citation would satisfy the expected-refs check. Anything without
+/// a recognized id shape passes through unchanged; an all-zero
+/// number keeps a single `0`, so two all-zero spellings of one id
+/// still compare equal.
+pub(crate) fn canonical_ref_id(id: &str) -> String {
+    let lower = id.to_ascii_lowercase();
+    let Some((prefix, run)) = ref_digit_run(lower.as_bytes()) else {
+        return id.to_string();
+    };
+    let mut digits = &lower[prefix..prefix + run];
+    while digits.len() > 1 && digits.starts_with('0') {
+        digits = &digits[1..];
+    }
+    format!("{}{}", &id[..prefix], digits)
 }
 
 pub(crate) fn mentions_standalone_id(text: &str, id: &str) -> bool {
@@ -380,6 +403,18 @@ mod tests {
             "Fix CVE-2026-012345a.",
             "CVE-2026-12345"
         ));
+    }
+
+    #[test]
+    fn canonical_ref_id_strips_leading_zeros() {
+        assert_eq!(canonical_ref_id("CVE-2026-012345"), "CVE-2026-12345");
+        assert_eq!(canonical_ref_id("CVE-2026-12345"), "CVE-2026-12345");
+        assert_eq!(canonical_ref_id("boo#00123"), "boo#123");
+        assert_eq!(canonical_ref_id("bsc#000123456"), "bsc#123456");
+        assert_eq!(canonical_ref_id("bnc#00001"), "bnc#1");
+        assert_eq!(canonical_ref_id("gh#007"), "gh#7");
+        assert_eq!(canonical_ref_id("CVE-2026-0000"), "CVE-2026-0");
+        assert_eq!(canonical_ref_id("not-an-id"), "not-an-id");
     }
 
     #[test]
