@@ -20,9 +20,13 @@
 # The mapping is bounded: an unbounded keep-id consumes the whole
 # subuid range, so a second stack provisioned with --userns=auto
 # (the podman default on some hosts) fails with "not enough unused
-# IDs in user namespace". keep-id:size=1024 keeps the frontend uid
-# (CONTAINER_USERID, the host uid) mapped 1:1 - the bound must exceed it -
-# and leaves the rest of the range for auto containers.
+# IDs in user namespace". keep-id maps the invoking user's uid
+# (CONTAINER_USERID, the host uid) 1:1 at any size - probed, a
+# size=512 mapping still maps it - and the size is the total count
+# of mapped uids: that uid plus size-1 further uids, filled upward
+# from container uid 0. size=1024 maps container uids 0..1023, which
+# covers every other user the frontend image defines (all at uid 499
+# or below), and leaves the rest of the range for auto containers.
 services:
   frontend:
     userns_mode: keep-id:size=1024

@@ -102,10 +102,15 @@ dod_cookie="/srv/obs/build/$PROJECT/$REPO/$ARCH/:full/doddata.cookie"
 # stack was provisioned under a different engine, and writing
 # recheck markers into it while curling this API would corrupt the
 # wrong stack's state. Refuse loudly either way instead of timing
-# out on a marker that never lands.
-if [ -z "$(compose_project_containers "$COMPOSE" "$compose_file" backend)" ]; then
+# out on a marker that never lands. The check is an exec probe
+# (compose_service_running), not a container listing: `ps -q
+# backend` is rejected by podman-compose, and `ps -q` lists stopped
+# containers there too, so a listing cannot prove the backend is up
+# — the old listing check refused every run under podman-compose
+# even with a running backend.
+if ! compose_service_running "$COMPOSE" "$compose_file" backend; then
     other="$(other_engine_command "$COMPOSE")"
-    if [ -n "$(compose_project_containers "$other" "$compose_file" backend)" ]; then
+    if compose_service_running "$other" "$compose_file" backend; then
         echo "backend container for project ${COMPOSE_PROJECT_NAME:-live} runs on $other, not on $COMPOSE; the stack was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\")" >&2
         exit 1
     fi

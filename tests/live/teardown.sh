@@ -66,17 +66,17 @@ fi
 
 # Verify the target before acting: `down -v` on an engine with no
 # such project succeeds vacuously, so a stack provisioned under the
-# other engine would be left running while teardown reports
-# success. Check the other engine for RUNNING containers
+# other engine would be left in place while teardown reports
+# success. Check the other engine for ANY containers
 # unconditionally: a stopped leftover on this engine must not mask
-# a running stack on the other one. (Stopped leftovers on this
-# engine are removed by `down -v` below; only a running stack on
-# the other engine refuses. No containers on either engine is fine:
-# teardown is idempotent and `down -v` still removes the project's
-# volumes.)
+# a stack on the other one, and a stopped stack there still owns
+# the project's volumes, so it refuses just like a running one.
+# (Stopped leftovers on this engine are removed by `down -v` below.
+# No containers on either engine is fine: teardown is idempotent
+# and `down -v` still removes the project's volumes.)
 other="$(other_engine_command "$COMPOSE")"
 if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
-    echo "project ${COMPOSE_PROJECT_NAME:-live} has running containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
+    echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
     exit 1
 fi
 
