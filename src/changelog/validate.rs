@@ -1418,7 +1418,11 @@ fn scope_parsed(
             continue;
         }
         let file = &parsed.changes[name];
-        let spans = match target_parsed.and_then(|t| t.changes.get(name)) {
+        // The target pair is matched by stem,
+        // case-insensitively (`changes_for`), like the checks:
+        // an exact lookup would treat a case-only rename as a new
+        // file and give it the whole file's scope.
+        let spans = match target_parsed.and_then(|t| t.changes_for(name)) {
             None => vec![(0, usize::MAX)],
             Some(base) => added_parsed_spans(file, base),
         };
@@ -3984,7 +3988,11 @@ fn check_expected_refs(
     let mut location: Option<(String, usize)> = None;
     for (changes_name, file) in &parsed.changes {
         let searched: Vec<&Entry> = if submission {
-            match target_parsed.and_then(|target| target.changes.get(changes_name)) {
+            // The target pair is matched by stem,
+            // case-insensitively (`changes_for`): an exact lookup
+            // would treat a case-only rename as a new file and let
+            // the old entries satisfy the expected refs.
+            match target_parsed.and_then(|target| target.changes_for(changes_name)) {
                 Some(base) => added_entries(file, base),
                 None => file.entries.iter().collect(),
             }
@@ -7454,6 +7462,84 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::ChangesFileFormat),
+            "findings: {:?}",
+            submitted.findings
+        );
+    }
+
+    #[test]
+    fn expected_cve_in_a_case_renamed_changes_file_is_not_satisfied_from_history() {
+        // Plusky CR 6387535655 case 2: a case-only rename from
+        // foo.changes to Foo.changes is not a new file — the
+        // target pair is matched case-insensitively, like the
+        // sibling checks, so an unchanged old CVE cannot satisfy
+        // --expect-cve. An unrelated entry prepended above the
+        // old one is the only addition, and it never mentions
+        // the CVE, so the missing id is flagged on its header.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash in the parser\n\n{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("Foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "Foo.changes");
+        assert_eq!(missing[0].line, 2);
+    }
+
+    #[test]
+    fn case_renamed_changes_file_scopes_old_findings_like_its_target_pair() {
+        // Sibling of Plusky CR 6387535655 case 2: the submission
+        // scope pairs `.changes` files the same case-insensitive
+        // way, so a pure case-only rename carries no added
+        // entries and findings on the old history are scoped
+        // away — a renamed file is not a new file's worth of
+        // scope.
+        let sep = "-".repeat(67);
+        let changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n\n{sep}\nThu Nov 29 19:06:23 CET 2012 - sbrabec@suse.cz\n\n- Initial package\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("Foo.changes", &changes)]);
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &ExpectedRefs::default(),
+            true,
+        );
+        assert!(
+            submitted
+                .findings
+                .iter()
+                .all(|f| f.rule != Rule::EntrySequence),
             "findings: {:?}",
             submitted.findings
         );
