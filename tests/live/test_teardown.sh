@@ -64,7 +64,13 @@ case "${1:-}" in
             esac
         done
         case "$sub" in
-            ps) cat "$SCENARIO_DIR/containers.ps" 2>/dev/null || true ;;
+            ps)
+                if [ -f "$SCENARIO_DIR/containers.podman-ps-fail" ]; then
+                    echo "stub podman compose: simulated ps failure" >&2
+                    exit 1
+                fi
+                cat "$SCENARIO_DIR/containers.ps" 2>/dev/null || true
+                ;;
             down) printf 'podman compose %s\n' "$*" >> "$CALL_LOG" ;;
             *) echo "stub podman compose: unexpected: $*" >&2; exit 1 ;;
         esac
@@ -207,18 +213,47 @@ case "${1:-}" in
             *) printf '\n' ;;
         esac
         ;;
+    ps)
+        # Bare `podman ps` reads local storage without a socket
+        # (teardown's storage fallback when the compose listing
+        # fails): answer the project-filtered listing from
+        # containers.podman-storage-ps, failing when
+        # containers.podman-storage-ps-fail exists. The call must
+        # carry a project-label filter: an unfiltered listing
+        # would answer a different question than the fallback
+        # asks. The filter value itself is not modelled: the stub
+        # answers whatever the scenario file holds, as podman
+        # storage would for the filtered project.
+        case "$*" in
+            *"--filter label=com.docker.compose.project="*)
+                ;;
+            *)
+                echo "stub podman ps: expected a project-label filter: $*" >&2
+                exit 1
+                ;;
+        esac
+        if [ -f "$SCENARIO_DIR/containers.podman-storage-ps-fail" ]; then
+            echo "stub podman ps: simulated storage failure" >&2
+            exit 1
+        fi
+        cat "$SCENARIO_DIR/containers.podman-storage-ps" 2>/dev/null || true
+        ;;
     *) echo "stub podman: unexpected arguments: $*" >&2; exit 1 ;;
 esac
 STUB_EOF
     chmod +x "$STUBS/podman"
-    # Stub docker: the other engine for the teardown fixtures.
+    # Stub docker: the other engine for the teardown fixtures, and
+    # the primary engine for the podman-storage scenarios.
     # `compose ps` answers from containers.docker-ps (empty by
     # default: the other engine holds nothing), and fails when
     # containers.docker-ps-fail exists (both listings: the engine
     # answers neither), or only the `-a` listing when
     # containers.docker-ps-all-fail exists (a transient failure:
     # the plain listing still answers). `compose down` logs the
-    # call; teardown never runs it on docker.
+    # call. `inspect` answers labels and mounts like the podman
+    # stub, so a docker-primary scenario can verify its stack;
+    # `volume` is not modelled (no scenario mounts an /obs volume
+    # on docker) and fails loudly if reached.
     cat > "$STUBS/docker" <<'STUB_EOF'
 #!/usr/bin/env bash
 # Stub docker for test_teardown.sh: see the test header.
@@ -263,6 +298,80 @@ case "${1:-}" in
                 ;;
             down) printf 'docker compose %s\n' "$*" >> "$CALL_LOG" ;;
             *) echo "stub docker compose: unexpected: $*" >&2; exit 1 ;;
+        esac
+        ;;
+    inspect)
+        shift
+        fmt=""; req=""; prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--format" ]; then fmt="$arg"; fi
+            prev="$arg"; req="$arg"
+        done
+        if [ -f "$SCENARIO_DIR/containers.inspect-fail" ] && grep -qx "$req" "$SCENARIO_DIR/containers.inspect-fail" 2>/dev/null; then
+            echo "stub docker inspect: simulated failure for $req" >&2
+            exit 1
+        fi
+        # A label-only failure: the mounts inspect for the same
+        # container still succeeds, so only a label-inspect
+        # failure that refuses (rather than treating the container
+        # as unlabeled) is caught.
+        case "$fmt" in
+            *".Config.Labels"*)
+                if [ -f "$SCENARIO_DIR/containers.inspect-fail-label" ] && grep -qx "$req" "$SCENARIO_DIR/containers.inspect-fail-label" 2>/dev/null; then
+                    echo "stub docker inspect: simulated label failure for $req" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        case "$fmt" in
+            *".Config.Labels"*)
+                found=0
+                while read -r cid val; do
+                    if [ "$cid" = "$req" ]; then printf '%s\n' "$val"; found=1; break; fi
+                done < "$SCENARIO_DIR/containers.labels" 2>/dev/null || true
+                [ "$found" -eq 1 ] || printf '<no value>\n'
+                ;;
+            *".Mounts"*)
+                # The mounts template must terminate each record
+                # with a single-backslash NUL: a double-backslash
+                # template prints literal \x00 text, and a template
+                # without the terminator prints records no reader
+                # can split.
+                if printf '%s' "$fmt" | grep -qF '\\x00'; then
+                    echo "stub docker inspect: template has a double-backslash NUL terminator: $fmt" >&2
+                    exit 1
+                fi
+                if ! printf '%s' "$fmt" | grep -qF '\x00'; then
+                    echo "stub docker inspect: template lacks a NUL record terminator: $fmt" >&2
+                    exit 1
+                fi
+                while read -r cid src; do
+                    if [ "$cid" = "$req" ]; then
+                        if [ -f "$SCENARIO_DIR/containers.mounts-unterminated" ] && grep -qx "$req" "$SCENARIO_DIR/containers.mounts-unterminated" 2>/dev/null; then
+                            # The old double-backslash template printed
+                            # literal \x00 text instead of NUL bytes: no
+                            # record is NUL-terminated.
+                            printf '%s\\x00' "$src"
+                        else
+                            printf '%s\0' "$src"
+                        fi
+                    fi
+                done < "$SCENARIO_DIR/containers.mounts" 2>/dev/null || true
+                while read -r cid vol; do
+                    if [ "$cid" = "$req" ]; then
+                        if [ -f "$SCENARIO_DIR/containers.mounts-unterminated" ] && grep -qx "$req" "$SCENARIO_DIR/containers.mounts-unterminated" 2>/dev/null; then
+                            printf 'volume:%s\\x00' "$vol"
+                        else
+                            printf 'volume:%s\0' "$vol"
+                        fi
+                    fi
+                done < "$SCENARIO_DIR/containers.volumes" 2>/dev/null || true
+                # The engines append one newline after the formatted
+                # result, so a mount-less container yields a lone
+                # newline and every other output ends NUL-newline.
+                printf '\n'
+                ;;
+            *) echo "stub docker inspect: unexpected format: $fmt" >&2; exit 1 ;;
         esac
         ;;
     *) echo "stub docker: unexpected arguments: $*" >&2; exit 1 ;;
@@ -310,6 +419,7 @@ setup_scenario() {
     SCENARIOS=$((SCENARIOS + 1))
     FAILED=0
     unset TEARDOWN_COMPOSE
+    unset TEARDOWN_PROJECT
     WORK="$TEMP_ROOT/$CURRENT_SCENARIO"
     mkdir -p "$WORK/obs" "$WORK/foreign" "$WORK/stubs" "$WORK/scenario"
     CHECKOUT="$WORK/obs"
@@ -324,6 +434,7 @@ setup_scenario() {
     : > "$SCENARIO_DIR/containers.mounts"
     : > "$SCENARIO_DIR/containers.labels"
     : > "$SCENARIO_DIR/containers.docker-ps"
+    : > "$SCENARIO_DIR/containers.podman-storage-ps"
     write_stubs
 }
 
@@ -334,6 +445,7 @@ run_teardown() {
     # unset by setup_scenario, so the default holds elsewhere.
     env -i PATH="$STUBS:/usr/bin:/bin" HOME="$WORK" \
         OBS_SOURCE_DIR="$CHECKOUT" COMPOSE="${TEARDOWN_COMPOSE:-podman compose}" \
+        COMPOSE_PROJECT_NAME="${TEARDOWN_PROJECT:-}" \
         SCENARIO_DIR="$SCENARIO_DIR" CALL_LOG="$CALL_LOG" \
         bash "$TEARDOWN" >"$out_file" 2>&1
     TEARDOWN_RC=$?
@@ -686,8 +798,8 @@ scenario_other_engine_listing_fails() {
     # explicitly, not look empty: the all-containers listing fails
     # while the plain listing still answers, so the stopped state
     # is unknown and the listing status is checked before down -v.
-    # (An engine answering neither listing reads as empty instead,
-    # see scenario_other_engine_answers_neither.)
+    # (An engine answering neither listing refuses too, see
+    # scenario_other_engine_answers_neither.)
     setup_scenario other-engine-listing-fails
     set_containers db cache backend frontend
     printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
@@ -720,12 +832,17 @@ scenario_other_engine_answers_neither() {
 }
 
 scenario_other_engine_no_provider() {
-    # The CI environment, mirrored: the other engine's binary is
+    # A genuinely provider-less other engine: the binary is
     # installed but no Compose provider answers behind it, so its
     # `--help` fails (and its listings would fail too). Teardown
     # proceeds with a note instead of refusing on an engine that
-    # cannot hold a stack. A provider that IS there but fails to
-    # list still refuses, see scenario_other_engine_listing_fails.
+    # cannot hold a stack. (This is NOT the CI shape: the runner's
+    # podman has a discoverable docker-compose plugin, so `--help`
+    # passes there and the listings fail for lack of a socket --
+    # that case proceeds via the podman storage check, see
+    # scenario_other_engine_podman_storage_empty.) A provider that
+    # IS there but fails to list still refuses, see
+    # scenario_other_engine_listing_fails.
     setup_scenario other-engine-no-provider
     set_containers db cache backend frontend
     printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
@@ -736,6 +853,71 @@ scenario_other_engine_no_provider() {
     expect_rc 0 || return
     expect_out_contains "has no Compose provider" || return
     expect_log_contains "down -v" || return
+    pass
+}
+
+scenario_other_engine_podman_storage_empty() {
+    # The CI shape, mirrored: the other engine is podman compose
+    # with a discoverable provider, so `--help` passes, but no
+    # podman socket answers, so both listings fail. Podman storage
+    # is empty, so the storage fallback proves the other engine
+    # holds nothing and teardown proceeds instead of refusing.
+    # COMPOSE_PROJECT_NAME is unset here, as in the e2e teardown,
+    # so the filter name is derived from the compose file's
+    # directory: live.
+    setup_scenario other-engine-podman-storage-empty
+    TEARDOWN_COMPOSE="docker compose"
+    set_containers db cache backend frontend
+    printf 'db\ncache\nbackend\nfrontend\n' > "$SCENARIO_DIR/containers.docker-ps"
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    : > "$SCENARIO_DIR/containers.podman-ps-fail"
+    run_teardown
+    expect_rc 0 || return
+    expect_out_contains "holds no container for project live" || return
+    expect_log_contains "down -v" || return
+    pass
+}
+
+scenario_other_engine_podman_storage_holds_project() {
+    # The listing fails on a podman other-engine, but storage
+    # proves the project lives there: a stale container from an
+    # earlier podman provision. Teardown refuses rather than run
+    # `down -v` on the primary while the other engine still holds
+    # the project. COMPOSE_PROJECT_NAME is set here, as in the
+    # live-job teardown, so the filter uses it verbatim.
+    setup_scenario other-engine-podman-storage-holds-project
+    TEARDOWN_COMPOSE="docker compose"
+    TEARDOWN_PROJECT="geectl-live"
+    set_containers db cache backend frontend
+    printf 'db\ncache\nbackend\nfrontend\n' > "$SCENARIO_DIR/containers.docker-ps"
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    : > "$SCENARIO_DIR/containers.podman-ps-fail"
+    printf 'stale123\n' > "$SCENARIO_DIR/containers.podman-storage-ps"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "has containers in podman storage" || return
+    expect_log_absent "down -v" || return
+    pass
+}
+
+scenario_other_engine_podman_storage_unavailable() {
+    # The listing fails on a podman other-engine and the storage
+    # listing itself fails, so emptiness cannot be proven either
+    # way: teardown refuses.
+    setup_scenario other-engine-podman-storage-unavailable
+    TEARDOWN_COMPOSE="docker compose"
+    set_containers db cache backend frontend
+    printf 'db\ncache\nbackend\nfrontend\n' > "$SCENARIO_DIR/containers.docker-ps"
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    : > "$SCENARIO_DIR/containers.podman-ps-fail"
+    : > "$SCENARIO_DIR/containers.podman-storage-ps-fail"
+    run_teardown
+    expect_rc 1 || return
+    expect_out_contains "cannot list containers on podman compose" || return
+    expect_log_absent "down -v" || return
     pass
 }
 
@@ -762,6 +944,9 @@ for scenario in \
     scenario_other_engine_listing_fails \
     scenario_other_engine_answers_neither \
     scenario_other_engine_no_provider \
+    scenario_other_engine_podman_storage_empty \
+    scenario_other_engine_podman_storage_holds_project \
+    scenario_other_engine_podman_storage_unavailable \
 ; do
     # setup_scenario resets FAILED, so after a run FAILED != 0 means
     # this scenario recorded a failure; a non-zero exit with FAILED
