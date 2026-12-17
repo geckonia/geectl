@@ -118,8 +118,9 @@ fn has_leading_known_scheme(url: &str) -> bool {
 }
 
 /// Whether `scheme` names an SSH transport (`ssh`, `git+ssh`,
-/// `ssh+git`, case-insensitive): the one place that knows the SSH
-/// aliases. `parse_remote_url` uses it for its scheme match, and
+/// `ssh+git`, case-insensitive): the shared alias list for the
+/// parser and the base fetch. `parse_remote_url` uses it for its
+/// scheme match, and
 /// the working-copy base fetch uses `is_ssh_scheme_url` for its
 /// gate and URL building — both need the scheme reading without
 /// the authority validation the parser adds, so a malformed SSH
@@ -224,10 +225,15 @@ fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
 }
 
 /// Whether `url` is a Windows drive path (`C:\repo`): a single
-/// letter, a `:`, and a backslash path. Git treats that as a local
-/// path, and so does the scp split — without this check `gix-url`
-/// parses it as an scp-like remote with a one-letter host.
+/// letter, a `:`, and a backslash path — on Windows only. On Unix
+/// the same spelling is an scp-like remote (git invokes SSH for
+/// the one-letter host, and `gix-url` reads it as SSH there), so
+/// it must parse; on Windows git treats it as a local path and
+/// the parser refuses it here.
 fn is_windows_drive_path(url: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
     let mut chars = url.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
         && chars.next() == Some(':')
@@ -723,9 +729,27 @@ mod tests {
     }
 
     #[test]
-    fn windows_drive_path_is_not_a_remote() {
+    fn drive_letter_path_is_local_only_on_windows() {
+        // A drive-letter path is a local path, not a remote — on
+        // Windows only. On Unix the same spelling is an scp-like
+        // remote with a one-letter host: git invokes SSH for it.
+        #[cfg(windows)]
         assert_eq!(parse_remote_url("C:\\repo"), None);
+        #[cfg(windows)]
         assert_eq!(parse_remote_url("c:\\Users\\repo"), None);
+        #[cfg(not(windows))]
+        assert_eq!(parsed("C:\\repo").scheme, RemoteScheme::Ssh);
+        #[cfg(not(windows))]
+        assert_eq!(parsed("C:\\repo").host.as_deref(), Some("c"));
+        #[cfg(not(windows))]
+        assert_eq!(parsed("c:\\Users\\repo").scheme, RemoteScheme::Ssh);
+        #[cfg(not(windows))]
+        assert_eq!(parsed("c:\\Users\\repo").host.as_deref(), Some("c"));
+        // A forward-slash drive spelling parses the same way on Unix.
+        #[cfg(not(windows))]
+        assert_eq!(parsed("C:/repo").scheme, RemoteScheme::Ssh);
+        #[cfg(not(windows))]
+        assert_eq!(parsed("C:/repo").host.as_deref(), Some("c"));
         // A one-letter host with a plain relative path still parses —
         // except on Windows, where `c:repo` is a drive-relative local
         // path (git agrees): the library reads it as a file path, so
