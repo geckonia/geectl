@@ -117,6 +117,17 @@ fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
         return None;
     }
     let parsed = url::Url::parse(url).ok()?;
+    // The raw scheme must be the scheme the `url` crate parsed:
+    // the split above takes the FIRST `://`, which may sit in the
+    // query or fragment (`https:example.org/owner/repo?x=://abc`
+    // splits at the query's delimiter and checks `abc` as the
+    // authority) while WHATWG parsing recovers the real scheme
+    // (`https`, host `example.org`) — and git rejects that
+    // spelling's protocol, so the two must agree.
+    // Case-insensitive, so `HTTPS://` still classifies.
+    if !scheme_raw.eq_ignore_ascii_case(parsed.scheme()) {
+        return None;
+    }
     let scheme = match parsed.scheme() {
         "ssh" | "git+ssh" | "ssh+git" => RemoteScheme::Ssh,
         "http" => RemoteScheme::Http,
@@ -331,6 +342,41 @@ mod tests {
         assert_eq!(
             parsed("Http://github.com/owner/repo").scheme,
             RemoteScheme::Http
+        );
+    }
+
+    #[test]
+    fn scheme_url_rejects_misplaced_scheme_delimiter() {
+        // plusky CR (#1257): the raw split takes the FIRST `://`,
+        // which may sit in the query or fragment while WHATWG
+        // parsing recovers the real scheme — so
+        // `https:example.org/owner/repo?x=://abc` would otherwise
+        // check `abc` as the authority and classify as Https while
+        // git rejects the protocol
+        // `https:example.org/owner/repo?x=`. The raw scheme must
+        // equal the parsed scheme.
+        for bad in [
+            "https:example.org/owner/repo?x=://abc",
+            "https:example.org/owner/repo#x=://abc",
+            "ssh:example.org/owner/repo?x=://abc",
+            "file:example.org/owner/repo?x=://abc",
+        ] {
+            assert_eq!(parse_remote_url(bad), None, "{bad:?}");
+        }
+        // A `://` in the query AFTER a real scheme delimiter is
+        // fine: the first delimiter is the scheme's.
+        assert_eq!(
+            parsed("https://example.org/owner/repo?x=://abc").scheme,
+            RemoteScheme::Https
+        );
+        // Mixed-case schemes still classify.
+        assert_eq!(
+            parsed("HtTpS://github.com/owner/repo").scheme,
+            RemoteScheme::Https
+        );
+        assert_eq!(
+            parsed("GIT+SSH://git@github.com/owner/repo").scheme,
+            RemoteScheme::Ssh
         );
     }
 
