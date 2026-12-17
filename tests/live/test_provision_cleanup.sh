@@ -33,22 +33,38 @@ set -uo pipefail
 
 # Fixture prerequisites: fail fast with a diagnosis instead of
 # letting every scenario fail for an environmental reason. The
-# timeout check uses the PATH run_provision runs with, not the
-# caller's PATH (see the header), and verifies GNU provenance: a
-# non-coreutils timeout would not be the one the header promises.
-# `type -P` resolves an executable only, so a shell function named
-# timeout cannot stand in for it (run_provision's `env -i` would
-# strip such a function anyway).
-timeout_bin="$(PATH=/usr/bin:/bin type -P timeout 2>/dev/null)" || true
+# timeout check probes /usr/bin/timeout and /bin/timeout directly,
+# the non-stub part of the PATH run_provision runs with (see the
+# header), and verifies GNU provenance: a non-coreutils timeout
+# would not be the one the header promises. Probing literal paths
+# means no PATH lookup stands between the check and the binary
+# run_provision will use, and a shell function named timeout cannot
+# stand in for it (run_provision's `env -i` would strip such a
+# function anyway).
 # The version probe reads through a herestring, not a pipe: with
 # `set -o pipefail`, `grep -q` can close a pipe early and the
 # probe's exit code would race with the match.
-timeout_version=""
-if [ -n "$timeout_bin" ]; then
-    timeout_version="$(LC_ALL=C "$timeout_bin" --version 2>/dev/null)" || true
-fi
-if [ -z "$timeout_bin" ] || ! grep -q 'GNU coreutils' <<< "$timeout_version"; then
+timeout_bin=""
+for timeout_candidate in /usr/bin/timeout /bin/timeout; do
+    [ -x "$timeout_candidate" ] || continue
+    timeout_version="$(LC_ALL=C "$timeout_candidate" --version 2>/dev/null)" || true
+    if grep -q 'GNU coreutils' <<< "$timeout_version"; then
+        timeout_bin="$timeout_candidate"
+        break
+    fi
+done
+if [ -z "$timeout_bin" ]; then
     echo "test_provision_cleanup.sh: GNU timeout (coreutils) is required as /usr/bin/timeout or /bin/timeout, but no usable one was found" >&2
+    for timeout_candidate in /usr/bin/timeout /bin/timeout; do
+        if [ -x "$timeout_candidate" ]; then
+            timeout_version="$(LC_ALL=C "$timeout_candidate" --version 2>/dev/null)" || true
+            echo "  $timeout_candidate: present and executable, first version line: ${timeout_version%%$'\n'*}" >&2
+        elif [ -e "$timeout_candidate" ]; then
+            echo "  $timeout_candidate: present but not executable" >&2
+        else
+            echo "  $timeout_candidate: missing" >&2
+        fi
+    done
     exit 1
 fi
 if [ "$EUID" -eq 0 ]; then
