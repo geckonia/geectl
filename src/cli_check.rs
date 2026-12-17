@@ -523,9 +523,15 @@ fn source_files(
 /// One URL source's JSON object: the coordinates, the outcome, and
 /// the reason or detail when the outcome carries one.
 fn url_source_json(report: &UrlSourceReport) -> Value {
+    // Sanitized at the render boundary, not at construction:
+    // `url` is also the download URL, so the report keeps the
+    // original and only the diagnostics redact — a credentialed
+    // Source: URL must never reach stdout, JSON, or an error.
+    let source = crate::url::sanitize_url_for_error(&report.source);
+    let url = crate::url::sanitize_url_for_error(&report.url);
     let mut object = json!({
-        "source": report.source,
-        "url": report.url,
+        "source": source,
+        "url": url,
         "file": report.file,
         "status": report.status.as_str(),
     });
@@ -548,13 +554,16 @@ fn url_mismatch_message(target: &str, reports: &[UrlSourceReport]) -> String {
                 text.push('\n');
                 text.push_str(&format!(
                     "{}: differs — {}",
-                    report.source,
+                    crate::url::sanitize_url_for_error(&report.source),
                     report.detail.as_deref().unwrap_or("")
                 ));
             }
             UrlSourceStatus::Unreachable => {
                 text.push('\n');
-                text.push_str(&format!("{}: unreachable", report.source));
+                text.push_str(&format!(
+                    "{}: unreachable",
+                    crate::url::sanitize_url_for_error(&report.source)
+                ));
             }
             _ => {}
         }
@@ -576,7 +585,11 @@ fn url_sources_text(header: &str, reports: &[UrlSourceReport]) -> String {
     let mut text = header.to_string();
     for report in reports {
         text.push('\n');
-        text.push_str(&format!("{}: {}", report.source, report.status.as_str()));
+        text.push_str(&format!(
+            "{}: {}",
+            crate::url::sanitize_url_for_error(&report.source),
+            report.status.as_str()
+        ));
         if let Some(reason) = &report.reason {
             text.push_str(&format!(" ({reason})"));
         }
@@ -1708,6 +1721,65 @@ mod tests {
                 .any(|(called, _)| called == spec_url),
             "the spec read must not ride get: {:?}",
             http.get_calls()
+        );
+    }
+
+    #[test]
+    fn source_urls_remote_never_echoes_a_credentialed_source_url() {
+        // OCR 2c39c43 low: a Source: URL carrying userinfo for a
+        // private download host reached the JSON payload, the text
+        // rendering, and the mismatch error verbatim. The report
+        // keeps the original — the downloader fetches it — and only
+        // the diagnostics redact.
+        const CREDENTIALED_SPEC: &str = "Name: foo\nVersion: 2.0\nSource0: https://user:MARKER@files.example.com/foo-2.0.tar.gz\nPatch0: fix-crash.patch\n";
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &directory_xml(&["foo.spec", "foo-2.0.tar.gz", "fix-crash.patch"]),
+            )
+            .with_get(
+                "https://api.opensuse.org/source/home:alice/foo/foo.spec?expand=1&rev=7",
+                CREDENTIALED_SPEC,
+            );
+        let client = source_files_client(&http);
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: LISTING_MD5.to_string(),
+            size: 23,
+        }]);
+        let (payload, rendered) =
+            source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap();
+        assert_eq!(payload["verdict"], "pass");
+        assert_eq!(
+            payload["sources"][0]["url"],
+            "https://files.example.com/foo-2.0.tar.gz"
+        );
+        assert_eq!(
+            payload["sources"][0]["source"],
+            "https://files.example.com/foo-2.0.tar.gz"
+        );
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert!(!rendered.contains("MARKER"), "{rendered}");
+        assert!(rendered.contains("https://files.example.com/foo-2.0.tar.gz: match"));
+        // The download itself keeps the credential: only the
+        // diagnostics redact.
+        assert_eq!(
+            downloader.seen.borrow().as_slice(),
+            ["https://user:MARKER@files.example.com/foo-2.0.tar.gz".to_string()]
+        );
+        // The differs path renders through the mismatch message,
+        // not the clean text: same redaction there.
+        let downloader = FakeDownloader::with(vec![ServiceUrlOutcome::Downloaded {
+            md5: "00000000000000000000000000000000".to_string(),
+            size: 23,
+        }]);
+        let err = source_urls_remote(&client, &downloader, "home:alice", "foo").unwrap_err();
+        assert!(!err.context.contains("MARKER"), "{}", err.context);
+        assert!(err.context.contains("differs"), "{}", err.context);
+        assert!(
+            err.context
+                .contains("https://files.example.com/foo-2.0.tar.gz"),
+            "{}",
+            err.context
         );
     }
 

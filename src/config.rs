@@ -37,7 +37,7 @@ use crate::auth::{
 };
 use crate::error::{ErrorKind, GeectlError};
 use crate::http::is_loopback_url;
-use crate::url::UrlBuilder;
+use crate::url::{sanitize_url_for_error, UrlBuilder};
 use std::collections::{HashMap, HashSet};
 
 /// Environment variable overriding the OBS endpoint URL.
@@ -1472,7 +1472,19 @@ pub(crate) fn sanitize_alias(value: &str) -> String {
 /// naming the URL.
 pub fn alias_from_url(url: &str) -> Result<String, GeectlError> {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    // Userinfo is not the host: a credentialed apiurl
+    // (`https://user:pass@host`) must derive its alias from the
+    // host alone, or the password lands in the alias — and from
+    // there in the payload, the env-var names, and the config.
+    // Userinfo ends at the LAST `@` (RFC 3986), as in the
+    // sanitizers, so a password containing `@` strips fully.
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
     let host = if let Some(rest) = authority.strip_prefix('[') {
         // Bracketed host (IPv6): up to the closing bracket.
         rest.split(']').next().unwrap_or("")
@@ -1493,7 +1505,10 @@ pub fn alias_from_url(url: &str) -> Result<String, GeectlError> {
     if alias.is_empty() {
         return Err(GeectlError::new(
             ErrorKind::ConfigError,
-            format!("cannot derive an instance alias from {url:?}; pass --alias"),
+            format!(
+                "cannot derive an instance alias from {:?}; pass --alias",
+                sanitize_url_for_error(url)
+            ),
         ));
     }
     Ok(alias)
@@ -2904,6 +2919,19 @@ mod tests {
             "obs_example_com"
         );
         assert_eq!(alias_from_url("https://[::1]:3001").unwrap(), "1");
+        // OCR 2c39c43: userinfo is not the host — a credentialed
+        // apiurl derives its alias from the host alone, so the
+        // password never lands in the alias (and from there in the
+        // payload, the env-var names, and the config). A password
+        // holding `@` strips fully: userinfo ends at the last `@`.
+        assert_eq!(
+            alias_from_url("https://user:MARKER@api.example.org").unwrap(),
+            "api_example_org"
+        );
+        assert_eq!(
+            alias_from_url("https://user:p@ss@api.example.org").unwrap(),
+            "api_example_org"
+        );
         assert!(alias_from_url("https://").is_err());
         assert!(alias_from_url("").is_err());
     }
