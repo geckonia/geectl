@@ -409,9 +409,9 @@ fn debug_config_line(instance: Option<&str>) -> Option<String> {
     let gitea_url = config::gitea_base_url(&file_config).ok()?;
     Some(format!(
         "config: obs {} (auth: {}), gitea {} (auth: {})",
-        geectl::debug::url_host(&obs_url),
+        geectl::debug::url_host_normalized(&obs_url),
         obs_auth_kind(&obs_url, &file_config.instances, instance),
-        geectl::debug::url_host(&gitea_url),
+        geectl::debug::url_host_normalized(&gitea_url),
         gitea_auth_kind(&gitea_url, &file_config.instances, instance)
     ))
 }

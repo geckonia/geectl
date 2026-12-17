@@ -385,7 +385,11 @@ fn url_host(url: &str) -> Option<String> {
         "ssh" => "22",
         _ => return None,
     };
-    let authority = rest.split('/').next()?;
+    // The authority ends at the first `/`, `?`, or `#`, as in
+    // `debug::url_host`: a query or fragment after it is not part
+    // of the host, so a credential-named query value never lands
+    // in the host key (OCR on the libraries redo).
+    let authority = rest.split(['/', '?', '#']).next()?;
     // The userinfo strip is the shared decode-aware one: a
     // percent-encoded separator (`%40`, `%2540`) strips the same way
     // a literal `@` does, so the key never carries a password into
@@ -841,6 +845,22 @@ fn host_and_port(key: &str) -> (String, Option<String>) {
             .map(normalize_port);
         return (host.to_ascii_lowercase(), port);
     }
+    // A bare IPv6 literal with a port (`::1:3000`): the last segment
+    // is the port only when what precedes it parses as an IP address
+    // — `std::net::IpAddr` judges that, so `::1` reads as the host
+    // and `::1:3000` as host plus port, never the other way round.
+    if let Some((host, port)) = after_scheme.rsplit_once(':') {
+        if !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+            && host.chars().any(|c| c.is_ascii_alphanumeric())
+            && host.parse::<std::net::IpAddr>().is_ok()
+        {
+            return (host.to_ascii_lowercase(), Some(normalize_port(port)));
+        }
+    }
+    if after_scheme.parse::<std::net::IpAddr>().is_ok() {
+        return (after_scheme.to_ascii_lowercase(), None);
+    }
     match after_scheme.rsplit_once(':') {
         Some((host, port))
             if !port.is_empty()
@@ -1167,22 +1187,25 @@ fn token_url_covers_origin(token_url: &str, origin_url: &str) -> bool {
 /// for anything else — a local path, or a remote with any other
 /// number of segments. A trailing `.git` is stripped.
 fn parse_origin_repo(url: &str) -> Option<(String, String)> {
-    // The scheme match is case-insensitive: git treats schemes
-    // case-insensitively, and url_host lowercases the scheme the
-    // same way.
-    let path = if let Some(rest) = url.split_once("://").and_then(|(scheme, rest)| {
-        if scheme.eq_ignore_ascii_case("https")
-            || scheme.eq_ignore_ascii_case("http")
-            || scheme.eq_ignore_ascii_case("ssh")
-        {
-            Some(rest)
-        } else {
-            None
+    // The scheme match is case-insensitive: parse_remote_url
+    // classifies HTTPS:// and SSH:// the same as lowercase (the
+    // `url` crate normalizes the scheme), and git treats schemes
+    // case-insensitively.
+    let path = if url.contains("://") {
+        let remote = crate::remote_url::parse_remote_url(url)?;
+        match remote.scheme {
+            crate::remote_url::RemoteScheme::Ssh
+            | crate::remote_url::RemoteScheme::Http
+            | crate::remote_url::RemoteScheme::Https => {}
+            _ => return None,
         }
-    }) {
-        rest.split_once('/')?.1
+        remote
+            .path
+            .strip_prefix('/')
+            .unwrap_or(&remote.path)
+            .to_string()
     } else {
-        split_scp_like(url)?.1
+        split_scp_like(url)?.1.to_string()
     };
     let mut segments: Vec<&str> = path.split('/').collect();
     if segments.len() != 2 {
@@ -24669,6 +24692,26 @@ mod tests {
             ),
             Some(key)
         );
+        // An IPv6 literal and a host-plus-port never collide: the
+        // base names host ::1:3000, the origin names host ::1 port
+        // 3000 — different forges, so the key stays home, in both
+        // directions.
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://[::1:3000]",
+                Some("ssh://[::1]:3000/repo")
+            ),
+            None
+        );
+        assert_eq!(
+            ssh_key_for_origin(
+                Some(key),
+                "https://[::1]:3000",
+                Some("ssh://[::1:3000]/repo")
+            ),
+            None
+        );
     }
 
     #[test]
@@ -36275,6 +36318,16 @@ mod tests {
             url_host("http://[::1]:3000/owner/repo"),
             Some("http://[::1]:3000".to_string())
         );
+        // An IPv6 literal keeps its brackets in the key, so a bare
+        // literal and a host-plus-port never collide.
+        assert_eq!(
+            url_host("https://[::1:3000]/owner/repo"),
+            Some("https://[::1:3000]".to_string())
+        );
+        assert_ne!(
+            url_host("https://[::1:3000]/owner/repo"),
+            url_host("https://[::1]:3000/owner/repo")
+        );
         assert_eq!(
             url_host("https://src.opensuse.org"),
             Some("https://src.opensuse.org".to_string())
@@ -36386,6 +36439,31 @@ mod tests {
         assert_eq!(url_host("http://[::1]extra/owner/repo"), None);
         assert_eq!(url_host("https://host:notaport/owner/repo"), None);
         assert_eq!(url_host("https://host:/owner/repo"), None);
+        // An empty port hides behind a query or fragment the same
+        // way it hides behind a path: the authority ends at `?` or
+        // `#` too, so `host:` still refuses.
+        assert_eq!(url_host("https://host:?/owner/repo"), None);
+        assert_eq!(url_host("https://host:?x=1"), None);
+        assert_eq!(url_host("https://host:#/owner/repo"), None);
+        // A query or fragment ends the authority the same way a
+        // path does: a credential-named query value must never
+        // land in the host key (OCR on the libraries redo).
+        assert_eq!(
+            url_host("https://host?token=MARKER123"),
+            Some("https://host".to_string())
+        );
+        assert_eq!(
+            url_host("https://host#frag"),
+            Some("https://host".to_string())
+        );
+        assert_eq!(
+            url_host("https://host:8443?token=MARKER123"),
+            Some("https://host:8443".to_string())
+        );
+        assert_eq!(
+            url_host("https://user:pass@host?token=MARKER123"),
+            Some("https://host".to_string())
+        );
     }
 
     #[test]
@@ -36436,6 +36514,15 @@ mod tests {
         );
         assert_eq!(
             parse_origin_repo("SSH://git@code.opensuse.org/owner/repo.git"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+        // Dot segments resolve through the library: the url
+        // crate normalizes the path before the segment split, so an
+        // origin recorded with a dot segment still names its repo
+        // (the hand-rolled split counted the dot segment as a
+        // segment and refused it).
+        assert_eq!(
+            parse_origin_repo("https://code.opensuse.org/a/../owner/repo"),
             Some(("owner".to_string(), "repo".to_string()))
         );
         assert_eq!(parse_origin_repo("git@code.opensuse.org:owner"), None);
@@ -36966,6 +37053,51 @@ mod tests {
         );
         assert_eq!(strip_url_userinfo("user:MARKER@host:path"), "host:path");
         assert_eq!(strip_url_userinfo("git@host:owner/repo"), "host:owner/repo");
+        // An `@` in the query or fragment is data, not userinfo:
+        // the authority ends at `?` or `#` too.
+        assert_eq!(
+            strip_url_userinfo("https://host?next=user@evil/path"),
+            "https://host?next=user@evil/path"
+        );
+        assert_eq!(
+            strip_url_userinfo("https://host#frag@x/y"),
+            "https://host#frag@x/y"
+        );
+        // Extra slashes after `://` do not hide the authority:
+        // WHATWG ignores them, so the userinfo still strips.
+        assert_eq!(
+            strip_url_userinfo("https:///user:MARKER@host:bad/path"),
+            "https:///host:bad/path"
+        );
+        assert_eq!(
+            strip_url_userinfo("https:////user:MARKER@host:bad/path"),
+            "https:////host:bad/path"
+        );
+        // A `?` right after the ignored slash still bounds the
+        // authority: an `@` in the query is data.
+        assert_eq!(
+            strip_url_userinfo("https:///?user@host"),
+            "https:///?user@host"
+        );
+        // A `://` in the query does not select the branch: the
+        // leading scheme's own separator does, so the userinfo
+        // before the query still strips.
+        assert_eq!(
+            strip_url_userinfo("https:/user:token@host:bad/path?next=https://example.org"),
+            "https:/host:bad/path?next=https://example.org"
+        );
+        // A single-slash spelling strips through the shared
+        // single-slash strip.
+        assert_eq!(
+            strip_url_userinfo("https:/user:token@codeberg.org/owner/repo"),
+            "https:/codeberg.org/owner/repo"
+        );
+        // An scp-like remote strips its user the same way: the
+        // error contract names the host, not the user.
+        assert_eq!(
+            strip_url_userinfo("git@codeberg.org:owner/repo"),
+            "codeberg.org:owner/repo"
+        );
     }
 
     #[test]

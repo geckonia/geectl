@@ -400,10 +400,27 @@ pub struct BuildLogCoordinates {
 /// The host (with port, if any) of an `http(s)://` URL, or None
 /// when the URL has no `http(s)://` scheme.
 fn url_host(url: &str) -> Option<&str> {
+    // The scheme prefix compares case-insensitively, so a mixed-case
+    // `HTTPS://` still parses — the host comparison is what gates the
+    // API form — but a tab/LF/CR inside the scheme never matches, so
+    // `ht\ttps://...` returns no host instead of the API host.
+    // The authority itself is verbatim, userinfo included: a pasted
+    // `https://user:secret@host/...` must not compare equal to the
+    // configured API host.
     let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    Some(rest.split('/').next().unwrap_or(""))
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+        .or_else(|| {
+            url.get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                .map(|_| &url[7..])
+        })?;
+    // The authority ends at the first `/`, `?`, or `#`, as in
+    // `debug::url_host` and `working_copy::url_host`: a query or
+    // fragment after it is not part of the host (OCR on the
+    // libraries redo).
+    Some(rest.split(['/', '?', '#']).next().unwrap_or(""))
 }
 
 /// Parse a pasted build-log URL into its coordinates. Two forms,
@@ -544,7 +561,7 @@ pub fn package_show_url(
         let base = validate_bare_base(base, "web base URL")?;
         return Ok(format!("{base}/package/show/{project}/{package}"));
     }
-    let api_host = url_host(api_base.trim_end_matches('/')).unwrap_or("");
+    let api_host = url_host(api_base.trim_end_matches('/')).unwrap_or_default();
     if api_host != "api.opensuse.org" {
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
@@ -12126,6 +12143,27 @@ mod tests {
     }
 
     #[test]
+    fn url_host_ends_authority_at_query_or_fragment() {
+        // OCR on the libraries redo: a query or fragment ends the
+        // authority the same way a path does, so a credential-named
+        // query value never lands in the host comparison.
+        assert_eq!(
+            url_host("https://api.example.org?token=MARKER123"),
+            Some("api.example.org")
+        );
+        assert_eq!(
+            url_host("https://api.example.org#frag"),
+            Some("api.example.org")
+        );
+        // The userinfo stays verbatim by design — only the query
+        // boundary moves.
+        assert_eq!(
+            url_host("https://user:secret@api.example.org?x=1"),
+            Some("user:secret@api.example.org")
+        );
+    }
+
+    #[test]
     fn parse_build_log_url_accepts_the_api_form() {
         assert_eq!(
             parse_build_log_url(
@@ -12142,6 +12180,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_build_log_url_rejects_whatwg_ignored_characters_in_scheme() {
+        // The `url` crate strips tab/LF/CR anywhere, so
+        // `ht\ttps://api.opensuse.org/...` would otherwise read as
+        // an https URL against the configured API host.
+        for bad in [
+            "ht\ttps://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "ht\ntps://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "ht\rtps://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+        ] {
+            assert!(
+                parse_build_log_url(bad, "https://api.opensuse.org").is_err(),
+                "{bad:?}"
+            );
+        }
+        // A mixed-case scheme still parses: the host comparison is
+        // what gates the API form.
+        assert!(parse_build_log_url(
+            "HTTPS://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.opensuse.org"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn parse_build_log_url_rejects_whatwg_ignored_characters_in_authority() {
+        // The authority is compared against
+        // the configured API host, so a tab, newline, or carriage
+        // return in it must be rejected, not stripped to the API
+        // host — and a URL with no `://` must not return a host at
+        // all (the raw-scheme check is skipped for it).
+        for bad in [
+            "https://api.open\tsuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.open\nsuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.open\rsuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.opensuse.org\\evil.com/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.opensuse.org /build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https:/api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "ht\ttps:/api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+        ] {
+            assert!(
+                parse_build_log_url(bad, "https://api.opensuse.org").is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_build_log_url_malformed_error_never_echoes_credentials() {
+        // The malformed-URL diagnostic names the sanitized URL, so
+        // a pasted credential must never reach it — including the
+        // spellings the sanitizer misses: an opaque URL whose
+        // setters fail, a special scheme with no slashes, and a
+        // special scheme with extra slashes before the authority.
+        for bad in [
+            "custom:path://user:MARKER@host",
+            "https:user:MARKER@api.opensuse.org/build/p/r/a/pkg/_log",
+            "https:///user:MARKER@api.opensuse.org:bad/build/p/r/a/pkg/_log",
+        ] {
+            let err = parse_build_log_url(bad, "https://api.opensuse.org").unwrap_err();
+            assert!(
+                !err.to_string().contains("MARKER"),
+                "malformed build-log error echoes a credential for {bad:?}: {err}"
+            );
+            assert!(
+                !format!("{err:?}").contains("MARKER"),
+                "malformed build-log error (debug) echoes a credential for {bad:?}: {err:?}"
+            );
+        }
+    }
     #[test]
     fn parse_build_log_url_keeps_the_flavor_in_the_api_form() {
         assert_eq!(
@@ -12410,6 +12518,53 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn parse_build_log_url_never_echoes_credentials_in_errors() {
+        // L4 (#1257 follow-up): the error paths echoed the raw
+        // pasted URL, so a credential-bearing build-log URL that
+        // fails parsing leaked its userinfo into the error. The
+        // error names the sanitized URL - host and path, never the
+        // userinfo - the same way `sanitize_url_for_error` strips
+        // credentials elsewhere.
+        let api = "https://api.opensuse.org";
+        for url in [
+            // Userinfo on a well-formed URL, wrong path shape.
+            "https://user:s3cret@api.opensuse.org/not-a-build-log",
+            // Userinfo on a well-formed URL, refused query string.
+            "https://user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log?start=100",
+            // Userinfo on a well-formed URL, refused fragment.
+            "https://user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log#top",
+            // Userinfo with a credential-named query value.
+            "https://user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log?token=s3cret",
+            // Userinfo on a URL the library cannot parse (bad port).
+            "https://user:s3cret@api.opensuse.org:badport/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            // Userinfo on a URL with no `://` delimiter.
+            "https:/user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            // Userinfo on a URL pointing at another host.
+            "https://user:s3cret@evil.example.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            // Userinfo on a non-special scheme spelled with one
+            // slash: the sanitizer's single-slash strip must cover
+            // it too, not only http(s).
+            "ssh:/user:s3cret@api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+        ] {
+            let err = parse_build_log_url(url, api).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{url}");
+            let text = err.to_string();
+            assert!(
+                !text.contains("s3cret"),
+                "credential leaked; url: {url}; error: {text}"
+            );
+            assert!(
+                !text.contains("user:"),
+                "userinfo leaked; url: {url}; error: {text}"
+            );
+            assert!(
+                text.contains("api.opensuse.org") || text.contains("evil.example.org"),
+                "error still names the resource; url: {url}; error: {text}"
+            );
+        }
     }
 
     #[test]
