@@ -636,6 +636,17 @@ fn source_entries(new_files: &EffectivePackage) -> Vec<SourceEntry> {
     entries
 }
 
+/// Sanitize a Source: value (or a basename derived from one) for
+/// a diagnostic: URL-shaped values redact, plain file names render
+/// verbatim.
+fn sanitize_source_value(value: &str) -> String {
+    if crate::url::value_may_carry_credentials(value) {
+        crate::url::sanitize_url_for_error(value)
+    } else {
+        value.to_string()
+    }
+}
+
 impl SourceValidator for SourceFilesValidator {
     fn name(&self) -> &'static str {
         "source-files"
@@ -677,18 +688,14 @@ impl SourceValidator for SourceFilesValidator {
                     &file_names,
                 ));
             if !resolves {
-                // A URL Source: value is sanitized like the
+                // A URL-shaped Source: value is sanitized like the
                 // source-urls findings: a credentialed download URL
-                // must never reach the diagnostic. A plain file name
-                // carries no `://` and passes through verbatim — the
-                // error sanitizer would otherwise strip a `user@`
-                // from a bare file name as if it were scp-like
-                // userinfo.
-                let value = if entry.value.contains("://") {
-                    crate::url::sanitize_url_for_error(&entry.value)
-                } else {
-                    entry.value.clone()
-                };
+                // must never reach the diagnostic. The gate is the
+                // shared one — a scheme, a scheme-relative
+                // authority, or a `user:pass@` span — so schemeless
+                // and scp-like values sanitize too, while a plain
+                // file name renders verbatim.
+                let value = sanitize_source_value(&entry.value);
                 findings.push(Finding::error(
                     "source-entry-unresolved",
                     format!(
@@ -1676,10 +1683,13 @@ fn pure_skip_lines(scan: &UrlScan) -> Vec<String> {
         .iter()
         .filter(|report| report.status == UrlSourceStatus::Skipped && report.reason.is_some())
         .map(|report| {
+            // A pathless credentialed URL has the authority as its
+            // file name; the shared gate keeps plain file names
+            // verbatim.
             format!(
                 "skipped: source-urls: {}: {}",
                 report.reason.as_deref().unwrap_or(""),
-                report.file
+                sanitize_source_value(&report.file)
             )
         })
         .collect()
@@ -1837,12 +1847,21 @@ impl SourceValidator for SourceUrlValidator {
                             entry.version.as_deref(),
                         ) {
                             let (_, local) = split_url_rename(&expanded);
+                            // A pathless URL has the authority as its
+                            // local name; the shared gate keeps plain
+                            // file names verbatim.
+                            let local = sanitize_source_value(local);
                             lines.push(format!("skipped: source-urls: unresolved macro: {local}"));
                         } else {
                             downloadable = true;
                         }
                     } else if expanded.contains("://") {
                         let (_, local) = split_url_rename(&expanded);
+                        // A pathless credentialed URL has the
+                        // authority as its local name
+                        // (`git://user:pass@host`); the shared gate
+                        // keeps plain file names verbatim.
+                        let local = sanitize_source_value(local);
                         lines.push(format!("skipped: source-urls: non-http(s) URL: {local}"));
                     }
                 }
@@ -2273,6 +2292,31 @@ mod tests {
                 .iter()
                 .any(|line| line == "skipped: source-urls: non-http(s) URL: foo-2.0.tar.gz"),
             "the non-http skip is recorded: {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn source_url_validator_skips_a_pathless_credentialed_non_http_url() {
+        // A pathless non-http(s) URL has the authority as its local
+        // name: the skip line must not echo the credential.
+        let downloader = FakeDownloader::with(vec![]);
+        let committed = MapCommitted::new(&[], &[]);
+        let view = url_view("Name: foo\nVersion: 2.0\nSource0: git://user:MARKER@example.com\n");
+        let findings = SourceUrlValidator.validate(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            findings.is_empty(),
+            "a non-http URL is no finding: {findings:?}"
+        );
+        let skipped = SourceUrlValidator.skipped(&view, None, url_ctx(&downloader, &committed));
+        assert!(
+            skipped
+                .iter()
+                .any(|line| line == "skipped: source-urls: non-http(s) URL: example.com"),
+            "the credentialed skip redacts: {skipped:?}"
+        );
+        assert!(
+            !skipped.iter().any(|line| line.contains("MARKER")),
+            "{skipped:?}"
         );
     }
 
@@ -2935,6 +2979,37 @@ mod tests {
             "{}",
             findings[0].message
         );
+        // The schemeless, scheme-relative, and scp-like forms carry
+        // no `://` and sanitize the same way.
+        for (value, redacted) in [
+            (
+                "Source0: user:MARKER@files.example.com/foo-2.0.tar.gz",
+                "files.example.com/foo-2.0.tar.gz",
+            ),
+            (
+                "Source0: //user:MARKER@files.example.com/foo-2.0.tar.gz",
+                "//files.example.com/foo-2.0.tar.gz",
+            ),
+            (
+                "Source0: user:MARKER@files.example.com:foo-2.0.tar.gz",
+                "files.example.com:foo-2.0.tar.gz",
+            ),
+        ] {
+            let new = source_pair(&[value], &["foo-1.0.tar.gz"]);
+            let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+            assert_eq!(findings.len(), 2, "{value}: {findings:?}");
+            assert_eq!(findings[0].rule, "source-entry-unresolved");
+            assert!(
+                !findings[0].message.contains("MARKER"),
+                "{}",
+                findings[0].message
+            );
+            assert!(
+                findings[0].message.contains(redacted),
+                "{}",
+                findings[0].message
+            );
+        }
     }
 
     #[test]

@@ -634,6 +634,37 @@ mod tests {
     }
 
     #[test]
+    fn meta_set_result_sanitizes_a_reasserted_credentialed_url_in_fields() {
+        // The F1 defect on this path: a re-asserted stored
+        // credentialed --url is allowed (unchanged values are never
+        // re-validated), so the field list — which renders into the
+        // text line and the payload's fields — must redact it.
+        let fields = MetaFields {
+            url: Some("https://user:MARKER@example.com/foo".to_string()),
+            ..Default::default()
+        }
+        .field_list();
+        let set = sample_set(
+            MetaTarget::ObsProject {
+                project: "home:alice".to_string(),
+            },
+            Some("New description"),
+            Some("https://user:MARKER@example.com/foo"),
+        );
+        let (payload, text) = meta_set_result(
+            &set,
+            &fields,
+            DevelGuardBypass::from_flag(false),
+            false,
+            None,
+        );
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert_eq!(payload["fields"][0], "url: https://example.com/foo");
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(text.contains("url: https://example.com/foo"));
+    }
+
+    #[test]
     fn meta_set_result_carries_target_and_fields_in_both_formats() {
         let set = sample_set(
             MetaTarget::ObsProject {
