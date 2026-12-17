@@ -4412,11 +4412,18 @@ fn project_meta_fields(flags: &ProjectMetaFlags) -> Result<Vec<String>, GeectlEr
     if let Some(description) = &flags.description {
         fields.push(format!("description: {description}"));
     }
+    // A re-asserted stored value reaches this list unvalidated,
+    // so the list redacts it: the fields render into the result
+    // line and the payload, and a stored credential must not echo
+    // there. The write itself uses the merged meta, not this list.
     if let Some(url) = &flags.url {
-        fields.push(format!("url: {url}"));
+        fields.push(format!("url: {}", crate::url::sanitize_url_for_error(url)));
     }
     if let Some(scmsync) = &flags.scmsync {
-        fields.push(format!("scmsync: {scmsync}"));
+        fields.push(format!(
+            "scmsync: {}",
+            crate::url::sanitize_url_for_error(scmsync)
+        ));
     }
     if let Some(devel) = &flags.devel_project {
         fields.push(format!("devel-project: {devel}"));
@@ -4454,11 +4461,18 @@ fn package_meta_fields(flags: &PackageMetaFlags) -> Result<Vec<String>, GeectlEr
     if let Some(description) = &flags.description {
         fields.push(format!("description: {description}"));
     }
+    // A re-asserted stored value reaches this list unvalidated,
+    // so the list redacts it: the fields render into the result
+    // line and the payload, and a stored credential must not echo
+    // there. The write itself uses the merged meta, not this list.
     if let Some(url) = &flags.url {
-        fields.push(format!("url: {url}"));
+        fields.push(format!("url: {}", crate::url::sanitize_url_for_error(url)));
     }
     if let Some(scmsync) = &flags.scmsync {
-        fields.push(format!("scmsync: {scmsync}"));
+        fields.push(format!(
+            "scmsync: {}",
+            crate::url::sanitize_url_for_error(scmsync)
+        ));
     }
     if let Some(releasename) = &flags.releasename {
         fields.push(format!("releasename: {releasename}"));
@@ -10343,6 +10357,105 @@ mod tests {
         assert!(validate_person_logins(&["a".to_string()]).is_err());
         assert!(validate_person_logins(&["a/b".to_string()]).is_err());
         assert!(validate_person_logins(&["a:b".to_string()]).is_err());
+    }
+
+    #[test]
+    fn meta_fields_sanitize_a_reasserted_credentialed_url() {
+        // A flag naming the held value is never re-validated, so a
+        // stored credentialed URL reaches this list: the list renders
+        // into the result line and the payload, so it redacts.
+        let flags = ProjectMetaFlags {
+            title: None,
+            description: None,
+            url: Some("https://user:MARKER@example.com/foo".to_string()),
+            scmsync: Some("https://user:MARKER@github.com/openSUSE/foo".to_string()),
+            devel_project: None,
+            kind: None,
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        assert_eq!(
+            project_meta_fields(&flags).unwrap(),
+            vec![
+                "url: https://example.com/foo".to_string(),
+                "scmsync: https://github.com/openSUSE/foo".to_string(),
+            ]
+        );
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: Some("https://user:MARKER@example.com/foo".to_string()),
+            scmsync: Some("https://user:MARKER@github.com/openSUSE/foo".to_string()),
+            releasename: None,
+            devel_project: None,
+            devel_package: None,
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        assert_eq!(
+            package_meta_fields(&flags).unwrap(),
+            vec![
+                "url: https://example.com/foo".to_string(),
+                "scmsync: https://github.com/openSUSE/foo".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn set_project_meta_result_sanitizes_reasserted_fields() {
+        // The F1 defect: the fields list carried the raw flag value
+        // into the text line and the payload's fields, even though
+        // the payload's url/scmsync keys were sanitized.
+        let flags = ProjectMetaFlags {
+            title: None,
+            description: None,
+            url: Some("https://user:MARKER@example.com/foo".to_string()),
+            scmsync: Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string()),
+            devel_project: None,
+            kind: None,
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        let fields = project_meta_fields(&flags).unwrap();
+        let mut meta = sample_project_meta();
+        meta.url = Some("https://user:MARKER@example.com/foo".to_string());
+        meta.scmsync = Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string());
+        let (payload, text) = set_project_meta_result(&meta, &fields, false, None, None);
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(text.contains("url: https://example.com/foo"));
+        assert!(text.contains("scmsync: https://github.com/openSUSE/foo#main"));
+    }
+
+    #[test]
+    fn set_package_meta_result_sanitizes_reasserted_fields() {
+        let flags = PackageMetaFlags {
+            title: None,
+            description: None,
+            url: Some("https://user:MARKER@example.com/foo".to_string()),
+            scmsync: Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string()),
+            releasename: None,
+            devel_project: None,
+            devel_package: None,
+            add_person: vec![],
+            remove_person: vec![],
+        };
+        let fields = package_meta_fields(&flags).unwrap();
+        let mut meta = empty_package_meta("home:alice", "foo");
+        meta.url = Some("https://user:MARKER@example.com/foo".to_string());
+        meta.scmsync = Some("https://user:MARKER@github.com/openSUSE/foo#main".to_string());
+        let (payload, text) = set_package_meta_result(
+            &meta,
+            &fields,
+            DevelGuardBypass::from_flag(false),
+            false,
+            None,
+            None,
+        );
+        assert!(!payload.to_string().contains("MARKER"), "{payload}");
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(text.contains("url: https://example.com/foo"));
+        assert!(text.contains("scmsync: https://github.com/openSUSE/foo#main"));
     }
 
     #[test]

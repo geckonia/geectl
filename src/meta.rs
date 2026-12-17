@@ -163,13 +163,6 @@ impl MetaFields {
                 "--url must not be empty: use --clear url to clear it",
             ));
         }
-        if let Some(url) = &self.url {
-            // The Gitea arm has no other URL validation: the OBS arms
-            // re-validate a changed value at apply time, but the
-            // fields validate before any arm runs, so a credentialed
-            // --url refuses here, before any client resolves.
-            validate_meta_url(url)?;
-        }
         Ok(())
     }
 
@@ -185,7 +178,11 @@ impl MetaFields {
             fields.push("clear description".to_string());
         }
         if let Some(url) = &self.url {
-            fields.push(format!("url: {url}"));
+            // The list renders into the result line and the payload:
+            // a re-asserted stored credentialed URL is allowed —
+            // unchanged values are never re-validated — so the list
+            // redacts it instead of echoing the stored credential.
+            fields.push(format!("url: {}", crate::url::sanitize_url_for_error(url)));
         }
         if self.clear_url {
             fields.push("clear url".to_string());
@@ -270,6 +267,9 @@ impl<'a> MetaClient<'a> {
     /// arm runs, so an empty write fails as InvalidInput once the
     /// arm's client resolves; without credentials the call fails
     /// closed with MissingCredentials before the write runs.
+    /// A credentialed --url refuses on the Gitea arm, and on the
+    /// OBS arms when it would change the stored URL — re-asserting
+    /// the stored URL is a no-op success, like the `remote` leaves.
     ///
     /// `bypass` bypasses the opt-in devel-project write guard on
     /// the OBS package arm (`GEECTL_GUARD_DEVEL_WRITES=1`): the
@@ -300,6 +300,13 @@ impl<'a> MetaClient<'a> {
                 // snapshot's meta onto a second snapshot's body and
                 // revert a change landing between the reads.
                 let (snapshot, current) = obs.read_project_meta(project)?;
+                // The URL is validated only when it would change the
+                // stored value, like the `remote` leaves.
+                if let Some(url) = &fields.url {
+                    if current.url.as_deref() != Some(url.as_str()) {
+                        validate_meta_url(url)?;
+                    }
+                }
                 let merged = merge_project_meta(&current, fields);
                 obs.set_project_meta_from_snapshot(project, &merged, dry_run, &snapshot)?;
                 Ok(SetMeta {
@@ -325,6 +332,13 @@ impl<'a> MetaClient<'a> {
                 // snapshot's meta onto a second snapshot's body and
                 // revert a change landing between the reads.
                 let (snapshot, current) = obs.read_package_meta(project, package)?;
+                // The URL is validated only when it would change the
+                // stored value, like the `remote` leaves.
+                if let Some(url) = &fields.url {
+                    if current.url.as_deref() != Some(url.as_str()) {
+                        validate_meta_url(url)?;
+                    }
+                }
                 let merged = merge_package_meta(&current, fields);
                 obs.set_package_meta_from_snapshot(
                     project, package, &merged, dry_run, bypass, &snapshot,
@@ -338,6 +352,12 @@ impl<'a> MetaClient<'a> {
             }
             MetaTarget::GiteaRepo { owner, repo } => {
                 let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+                // The Gitea arm reads no stored value — repo_edit
+                // sends only the set fields — so any credentialed
+                // --url refuses here.
+                if let Some(url) = &fields.url {
+                    validate_meta_url(url)?;
+                }
                 let options = RepoEditOptions {
                     description: fields.description.clone(),
                     website: fields.url.clone(),
@@ -495,6 +515,8 @@ mod tests {
 
     const PACKAGE_META: &str = "<package name=\"foo\" project=\"home:scarabeus_iv\"><title>Old title</title><description>Old description</description><url>https://example.com/old</url><scmsync>https://github.com/openSUSE/foo.git</scmsync><releasename>foo</releasename><devel project=\"devel:languages:python\"/><person userid=\"alice\" role=\"maintainer\"/><lock><enable/></lock></package>";
 
+    const PROJECT_META_CREDENTIALED_URL: &str = "<project name=\"home:scarabeus_iv\"><title>Old title</title><description>Old description</description><url>https://user:MARKER@example.com/old</url><lock><enable/></lock><person userid=\"alice\" role=\"maintainer\"/><repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch><path project=\"openSUSE:Factory\" repository=\"snapshot\"/></repository><build><disable/></build></project>";
+
     const GITEA_BASE: &str = "https://src.opensuse.org";
 
     fn bearer() -> Credentials {
@@ -572,22 +594,112 @@ mod tests {
     }
 
     #[test]
-    fn validate_refuses_a_credentialed_url() {
-        // GO verdict L2 on #1255, the Gitea arm: `meta set --repo`
-        // never reaches the OBS validators, so the fields refuse a
-        // credentialed --url here, before any arm runs.
+    fn validate_no_longer_refuses_a_credentialed_url_itself() {
+        // The URL check moved to the arms: the OBS arms refuse only
+        // a changed credentialed value, so the fields accept one
+        // here and the arms decide.
         let fields = MetaFields {
-            url: Some("https://user:s3cret@example.com/foo".to_string()),
-            ..Default::default()
-        };
-        let err = fields.validate().unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(!err.to_string().contains("s3cret"));
-        let fields = MetaFields {
-            url: Some("https://example.com/foo".to_string()),
+            url: Some("https://user:MARKER@example.com/foo".to_string()),
             ..Default::default()
         };
         assert!(fields.validate().is_ok());
+    }
+
+    #[test]
+    fn obs_project_arm_allows_reasserting_the_stored_credentialed_url() {
+        // The remote leaves treat a flag naming the held value as a
+        // no-op: the OBS arm of `meta set` does the same, so a URL
+        // the server stored before credentialed URLs were refused
+        // can still be re-asserted.
+        let http = FakeHttp::new()
+            .with_get(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                PROJECT_META_CREDENTIALED_URL,
+            )
+            .with_put(
+                "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+                "<status code=\"ok\" />",
+            );
+        let obs = obs_client(&http);
+        let client = MetaClient::new(Some(&obs), None);
+        let set = client
+            .set_meta(
+                &MetaTarget::ObsProject {
+                    project: "home:scarabeus_iv".to_string(),
+                },
+                &fields(None, Some("https://user:MARKER@example.com/old")),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap();
+        assert_eq!(
+            set.url.as_deref(),
+            Some("https://user:MARKER@example.com/old")
+        );
+        // Nothing changed, so nothing is PUT.
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn obs_project_arm_refuses_a_changed_credentialed_url() {
+        let http = FakeHttp::new().with_get(
+            "https://api.opensuse.org/source/home:scarabeus_iv/_meta",
+            PROJECT_META_CREDENTIALED_URL,
+        );
+        let obs = obs_client(&http);
+        let client = MetaClient::new(Some(&obs), None);
+        let err = client
+            .set_meta(
+                &MetaTarget::ObsProject {
+                    project: "home:scarabeus_iv".to_string(),
+                },
+                &fields(None, Some("https://user:MARKER@example.com/new")),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!err.to_string().contains("MARKER"), "{err}");
+        // The read precedes the refusal, and no write is attempted.
+        assert_eq!(http.get_calls().len(), 1);
+        assert!(http.put_calls().is_empty());
+    }
+
+    #[test]
+    fn gitea_arm_refuses_a_credentialed_url() {
+        // The Gitea arm reads no stored value — repo_edit sends
+        // only the set fields — so any credentialed --url refuses.
+        let http = FakeHttp::new();
+        let gitea = gitea_client(&http);
+        let client = MetaClient::new(None, Some(&gitea));
+        let err = client
+            .set_meta(
+                &MetaTarget::GiteaRepo {
+                    owner: "pool".to_string(),
+                    repo: "systemd".to_string(),
+                },
+                &fields(None, Some("https://user:MARKER@example.com/foo")),
+                &DryRun::new(false),
+                DevelGuardBypass::Enforce,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!err.to_string().contains("MARKER"), "{err}");
+    }
+
+    #[test]
+    fn field_list_sanitizes_a_reasserted_credentialed_url() {
+        // The list renders into the result line and the payload: a
+        // re-asserted stored credentialed URL is allowed on the OBS
+        // arms, so the list redacts it.
+        let fields = MetaFields {
+            url: Some("https://user:MARKER@example.com/foo".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            fields.field_list(),
+            vec!["url: https://example.com/foo".to_string()]
+        );
     }
 
     #[test]

@@ -233,6 +233,17 @@ pub fn url_has_credentials(url: &str) -> bool {
     sanitize_url_for_error(url) != url
 }
 
+/// True when a spec Source: value (or a basename derived from one)
+/// looks like a URL that may carry credentials — as opposed to a
+/// plain file name: a scheme (`://`), a scheme-relative `//`
+/// authority, or a bare `user:pass@` span. A file name carrying an
+/// `@` (`foo@bar-2.0.tar.gz`) has no colon before the `@` and is
+/// not one; neither is a bare `user@host` without a password — the
+/// value is ambiguous with a relative path, so it renders verbatim.
+pub(crate) fn value_may_carry_credentials(value: &str) -> bool {
+    value.contains("://") || value.starts_with("//") || find_bare_userinfo_span(value).is_some()
+}
+
 /// The authority of a URL with userinfo stripped (`user:pass@host:port`
 /// becomes `host:port`): the host a `url_host` result carries for error
 /// context. Userinfo ends at the LAST `@` (RFC 3986), as in
@@ -658,10 +669,10 @@ fn redact_credentialed_segments(path: &str) -> String {
 /// Sanitize credentialed URLs nested in the fragment of a URL: the
 /// fragment gets the path's treatment — raw nested spans sanitized
 /// as whole URLs, then any segment that percent-decodes to a
-/// credentialed URL redacted wholesale. The query is not scanned
-/// here; a fragment `token=` value is not a credentialed URL and
-/// passes through (the credential-name rule redacts query values
-/// only).
+/// credentialed URL redacted wholesale — plus the query's
+/// credential-name rule: a fragment `token=...` value redacts like a
+/// query value, because the fragment is displayed wherever the URL
+/// is, even though it is never sent to the server.
 fn sanitize_nested_fragment(fragment: &str) -> String {
     let Some(content) = fragment.strip_prefix('#') else {
         return fragment.to_string();
@@ -669,7 +680,9 @@ fn sanitize_nested_fragment(fragment: &str) -> String {
     let scanned = sanitize_nested_spans_in(content, sanitize_url_for_error);
     let mut out = String::with_capacity(fragment.len());
     out.push('#');
-    out.push_str(&redact_credentialed_segments(&scanned));
+    out.push_str(&redact_credentialed_segments(&redact_credential_pairs(
+        &scanned,
+    )));
     out
 }
 
@@ -799,7 +812,11 @@ fn sanitize_display_nested_fragment(fragment: &str) -> String {
     let scanned = sanitize_nested_spans_in(content, sanitize_url_for_display);
     let mut out = String::with_capacity(fragment.len());
     out.push('#');
-    out.push_str(&strip_passwords_from_segments(&scanned));
+    // A credential-named fragment value redacts for display too,
+    // like a query value.
+    out.push_str(&strip_passwords_from_segments(&redact_credential_pairs(
+        &scanned,
+    )));
     out
 }
 /// Strip only the password from a scheme-relative URL for display
@@ -880,16 +897,14 @@ fn sanitize_nested_spans_in(segment: &str, sanitize: fn(&str) -> String) -> Stri
 /// a secret carried as a query value (the create-token `scm_token`)
 /// must read `[redacted]` there, never the value. Non-credential
 /// parameters pass through unchanged.
-fn redact_credential_query_values(url: &str) -> String {
-    let Some(query_start) = url.find('?') else {
-        return url.to_string();
-    };
-    let (head, query) = url.split_at(query_start + 1);
-    let query_end = query.find('#').unwrap_or(query.len());
-    let (query, tail) = query.split_at(query_end);
-    let mut out = String::with_capacity(url.len());
-    out.push_str(head);
-    for (index, pair) in query.split('&').enumerate() {
+/// Redact credential-carrying `name=value` pairs in a
+/// `&`-separated section — a query or a fragment: a credential-named
+/// value, or a value that percent-decodes to a credentialed URL,
+/// redacts wholesale. Shared by the query redactor and the fragment
+/// sanitizers, so both agree on what counts as a credential.
+fn redact_credential_pairs(section: &str) -> String {
+    let mut out = String::with_capacity(section.len());
+    for (index, pair) in section.split('&').enumerate() {
         if index > 0 {
             out.push('&');
         }
@@ -911,6 +926,19 @@ fn redact_credential_query_values(url: &str) -> String {
             _ => out.push_str(pair),
         }
     }
+    out
+}
+
+fn redact_credential_query_values(url: &str) -> String {
+    let Some(query_start) = url.find('?') else {
+        return url.to_string();
+    };
+    let (head, query) = url.split_at(query_start + 1);
+    let query_end = query.find('#').unwrap_or(query.len());
+    let (query, tail) = query.split_at(query_end);
+    let mut out = String::with_capacity(url.len());
+    out.push_str(head);
+    out.push_str(&redact_credential_pairs(query));
     out.push_str(tail);
     out
 }
@@ -1357,9 +1385,44 @@ mod tests {
         assert!(url_has_credentials(
             "https://example.com/next/https://user:s3cret@evil.example/x"
         ));
-        // A fragment `token=` is not a credential: the redactor
-        // redacts query values only.
-        assert!(!url_has_credentials("https://example.com/foo#token=s3cret"));
+        // A fragment `token=s3cret` is a credential like a query
+        // value: the fragment is displayed wherever the URL is,
+        // even though it is never sent to the server.
+        assert!(url_has_credentials("https://example.com/foo#token=s3cret"));
+        // A plain fragment without a credential-named value is not.
+        assert!(!url_has_credentials("https://example.com/foo#section-1"));
+        assert!(!url_has_credentials("https://example.com/foo#branch=main"));
+    }
+
+    #[test]
+    fn value_may_carry_credentials_separates_urls_from_file_names() {
+        // The Source: gate: a schemed, scheme-relative, or
+        // password-form schemeless value is URL-shaped and may
+        // carry credentials; a plain file name is not, even with
+        // an `@` in it.
+        assert!(value_may_carry_credentials(
+            "https://user:MARKER@example.com/foo-2.0.tar.gz"
+        ));
+        assert!(value_may_carry_credentials(
+            "//user:MARKER@example.com/foo-2.0.tar.gz"
+        ));
+        assert!(value_may_carry_credentials(
+            "user:MARKER@example.com/foo-2.0.tar.gz"
+        ));
+        assert!(value_may_carry_credentials(
+            "user:MARKER@example.com:foo-2.0.tar.gz"
+        ));
+        assert!(value_may_carry_credentials(
+            "https://example.com/foo.tar.gz?token=MARKER"
+        ));
+        assert!(!value_may_carry_credentials("foo@bar-2.0.tar.gz"));
+        assert!(!value_may_carry_credentials("foo-2.0.tar.gz"));
+        assert!(!value_may_carry_credentials("host:8080/foo.tar.gz"));
+        // A bare username without a password is ambiguous with a
+        // relative path and renders verbatim.
+        assert!(!value_may_carry_credentials(
+            "user@example.com/foo-2.0.tar.gz"
+        ));
     }
 
     #[test]
@@ -1755,6 +1818,11 @@ mod tests {
         assert_eq!(
             sanitize_url_for_display("https://user:secret@example.com/path?token=abc"),
             "https://user@example.com/path?token=[redacted]"
+        );
+        // So are credential-named fragment values.
+        assert_eq!(
+            sanitize_url_for_display("https://example.com/path#token=MARKER"),
+            "https://example.com/path#token=[redacted]"
         );
     }
 
@@ -2234,12 +2302,10 @@ mod tests {
             sanitize_url_for_error("https://host/p#section-1"),
             "https://host/p#section-1"
         );
-        // A fragment `token=` value is not a credentialed URL and
-        // passes through: the credential-name rule redacts query
-        // values, and does not extend to fragments.
+        // A fragment `token=...` value redacts like a query value.
         assert_eq!(
             sanitize_url_for_error("https://host/p#token=MARKER"),
-            "https://host/p#token=MARKER"
+            "https://host/p#token=[redacted]"
         );
         // The path helper inherits the fragment fix.
         assert_eq!(
