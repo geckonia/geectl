@@ -200,10 +200,12 @@ other_engine_command() {
 # underneath, so its plain `ps -q` already lists stopped containers,
 # and it rejects both `-a` and a service argument outright. The
 # docker-family providers list all containers with `ps -a -q`, so
-# try that first and fall back to plain `ps -q` — the fallback is
-# the all-containers listing under `podman-compose`, including when
-# it hides behind `podman compose` as the selected provider. The
-# fallback runs only when the provider rejects `-a`: a failure whose
+# try that first. A plain-`ps` fallback is the all-containers
+# listing only under a podman-family provider (`podman-compose`,
+# including when it hides behind `podman compose` as the selected
+# provider): a docker-family plain listing is running-only, so it
+# never falls back. The fallback runs only when a podman-family
+# provider rejects `-a`: a failure whose
 # stderr matches a specific rejection form with the flag in the
 # rejected-argument position (`unknown flag: -a`, cobra's `unknown
 # shorthand flag: 'a' in -a`, `unrecognized arguments: -a` as
@@ -270,16 +272,22 @@ compose_project_containers() {
     # assignment safe under `set -e`.
     diag_lines="$(grep -E '(unknown|Unknown) flag: -a([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(unknown|Unknown) shorthand flag: ('\''a'\''|"a")([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(unrecognized|Unrecognized) arguments?: ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(unrecognized|Unrecognized) option:? ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(invalid|Invalid) option -- ('\''a'\''|"a"|a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(invalid|Invalid) option: ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(flag|Flag) provided but not defined: ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(no|No) such option: ('\''-a'\''|"-a"|-a)([[:space:]]|$|[][,.;:!?)}]([[:space:]]|$))|(unexpected|Unexpected) argument ('\''-a'\''|"-a"|-a) found' "$err_file" || true)"
     if [ -n "$diag_lines" ]; then
-        # The provider rejects `-a`: fall back to its plain listing,
-        # which for such providers lists stopped containers by
-        # default. A failed fallback means the engine did not
-        # answer, so the listing stays empty, as before.
-        rm -f "$err_file"
-        # shellcheck disable=SC2086
-        if listing="$($compose -f "$compose_file" ps -q 2>/dev/null)"; then
-            [ -n "$listing" ] && printf '%s\n' "$listing"
+        # The provider rejects `-a`. Fall back to its plain listing
+        # only for a podman-family provider, whose plain listing
+        # already lists stopped containers. A docker-family plain
+        # listing is running-only, so a rejection there proves
+        # nothing about the stopped state: fall through to the
+        # transient probe below instead, which fails when the
+        # engine still answers. A failed fallback means the engine
+        # did not answer, so the listing stays empty, as before.
+        if compose_is_podman "$compose"; then
+            rm -f "$err_file"
+            # shellcheck disable=SC2086
+            if listing="$($compose -f "$compose_file" ps -q 2>/dev/null)"; then
+                [ -n "$listing" ] && printf '%s\n' "$listing"
+            fi
+            return 0
         fi
-        return 0
     fi
     rm -f "$err_file"
     # The all-containers listing failed for another reason. If the

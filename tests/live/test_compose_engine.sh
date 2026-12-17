@@ -570,18 +570,20 @@ expect_eq "$out" "" "A10d missing engine prints nothing"
 if compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" backend >/dev/null 2>&1; then
     fail "A10e a service argument must fail"
 fi
-# When `ps -a` fails because the provider rejects the flag, the
-# helper falls back to plain `ps`: that is the all-containers
-# listing under podman-compose, and the docker fallback still lists
-# what plain `ps` sees. The rejection must match a specific form
+# When `ps -a` fails because a podman-family provider rejects the
+# flag, the helper falls back to plain `ps`: that is the
+# all-containers listing under podman-compose (and under `podman
+# compose` when the provider behind it is podman-compose-like). A
+# docker-family provider never falls back — its plain listing is
+# running-only (see A28). The rejection must match a specific form
 # with `-a` in the rejected-argument position (here cobra's quoted
 # 'a'); a bare diagnostic word does not fall back (A19/A20/A21).
-export STUB_DOCKER_PS_ALL_EXIT=1
-export STUB_DOCKER_PS_ALL_ERR="unknown shorthand flag: 'a' in -a"
-printf 'fed789\n' > "$STUB_DOCKER_PS"
-expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml")" "fed789" "A10f -a failure falls back to ps"
-expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A10f tried -a first"
-expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -q" "A10f fell back to -q"
+export STUB_PODMAN_PS_ALL_EXIT=1
+export STUB_PODMAN_PS_ALL_ERR="unknown shorthand flag: 'a' in -a"
+printf 'fed789\n' > "$STUB_PODMAN_PS"
+expect_eq "$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml")" "fed789" "A10f -a failure falls back to ps"
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A10f tried -a first"
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml ps -q" "A10f fell back to -q"
 # Standalone podman-compose: `-a` is rejected, plain `ps -q`
 # lists every container, stopped ones included.
 make_standalone_podman_compose
@@ -685,23 +687,23 @@ fi
 expect_eq "$out" "" "A23 no output on failure"
 expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A23 tried -a first"
 
-scenario "A24 plain cobra rejection of -a falls back to the plain listing"
+scenario "A24 podman cobra rejection of -a falls back to the plain listing"
 reset_scenario_env
-export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
-export STUB_DOCKER_PS_ALL_ERR="unknown flag: -a"
-printf 'fed790\n' > "$STUB_DOCKER_PS"
-expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml")" "fed790" "A24 -a rejection falls back to ps"
-expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A24 tried -a first"
-expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -q" "A24 fell back to -q"
+export STUB_PODMAN_PS_EXIT=0 STUB_PODMAN_PS_ALL_EXIT=1
+export STUB_PODMAN_PS_ALL_ERR="unknown flag: -a"
+printf 'fed790\n' > "$STUB_PODMAN_PS"
+expect_eq "$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml")" "fed790" "A24 -a rejection falls back to ps"
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A24 tried -a first"
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml ps -q" "A24 fell back to -q"
 
-scenario "A25 getopt rejection of -a falls back to the plain listing"
+scenario "A25 podman getopt rejection of -a falls back to the plain listing"
 reset_scenario_env
-export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
-export STUB_DOCKER_PS_ALL_ERR="invalid option -- 'a'"
-printf 'fed791\n' > "$STUB_DOCKER_PS"
-expect_eq "$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml")" "fed791" "A25 -a rejection falls back to ps"
-expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A25 tried -a first"
-expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -q" "A25 fell back to -q"
+export STUB_PODMAN_PS_EXIT=0 STUB_PODMAN_PS_ALL_EXIT=1
+export STUB_PODMAN_PS_ALL_ERR="invalid option -- 'a'"
+printf 'fed791\n' > "$STUB_PODMAN_PS"
+expect_eq "$(compose_project_containers "podman compose" "$LIVE_DIR/docker-compose.yml")" "fed791" "A25 -a rejection falls back to ps"
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A25 tried -a first"
+expect_contains "$(cat "$CALL_LOG")" "podman compose -f $LIVE_DIR/docker-compose.yml ps -q" "A25 fell back to -q"
 
 scenario "A26 a dot-continued flag is transient, not a -a rejection"
 reset_scenario_env
@@ -733,6 +735,22 @@ if out="$(PATH="$SCENARIO_DIR/broken-mktemp:$PATH" compose_project_containers "d
     fail "A27 mktemp failure must fail the listing"
 fi
 expect_eq "$out" "" "A27 no output on failure"
+
+scenario "A28 a docker rejection of -a does not fall back to the running-only listing"
+reset_scenario_env
+export STUB_DOCKER_PS_EXIT=0 STUB_DOCKER_PS_ALL_EXIT=1
+export STUB_DOCKER_PS_ALL_ERR="unknown flag: -a"
+# The plain listing answers with a container, so a fallback would
+# have returned it as if it were the whole project — but a
+# docker-family plain listing is running-only, so the rejection
+# proves nothing about the stopped state and the helper must fail
+# instead of falling back to it.
+printf 'fed792\n' > "$STUB_DOCKER_PS"
+if out="$(compose_project_containers "docker compose" "$LIVE_DIR/docker-compose.yml" 2>/dev/null)"; then
+    fail "A28 docker rejection must fail"
+fi
+expect_eq "$out" "" "A28 no output on failure"
+expect_contains "$(cat "$CALL_LOG")" "docker compose -f $LIVE_DIR/docker-compose.yml ps -a -q" "A28 tried -a first"
 
 scenario "A11 podman override bounds keep-id (gh-1252)"
 # An unbounded keep-id consumes the whole subuid range, so a second
@@ -1248,6 +1266,23 @@ if [ "$down_status" -eq 0 ]; then
 fi
 expect_contains "$(cat "$SCENARIO_DIR/down.err")" "cannot list containers" "B24 refusal names the failed listing"
 expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B24 down must not run"
+
+scenario "B25 teardown refuses when the other engine is docker and rejects -a"
+reset_scenario_env
+export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
+export STUB_DOCKER_PS_ALL_EXIT=1 STUB_DOCKER_PS_ALL_ERR="unknown flag: -a"
+# The other engine is docker here (the default resolution picks
+# podman): its plain listing is running-only, so the `-a`
+# rejection is not a fallback trigger — the stopped state is
+# unknown while the engine answers, and teardown must refuse
+# rather than trust the running-only result.
+run_teardown geectl-live-test-b25
+down_status=$?
+if [ "$down_status" -eq 0 ]; then
+    fail "B25 teardown must refuse, but exited 0"
+fi
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "cannot list containers" "B25 refusal names the failed listing"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B25 down must not run"
 
 # --- Part C: gitea runtime derivation --------------------------------
 # The gitea provision runs the real script with stubbed runtimes:
