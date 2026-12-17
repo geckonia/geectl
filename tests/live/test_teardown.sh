@@ -44,6 +44,19 @@ set -uo pipefail
 case "${1:-}" in
     compose)
         shift
+        # `--help` answers whether a Compose provider is behind
+        # the engine (teardown's provider-availability probe): it
+        # succeeds unless the scenario models a missing provider
+        # with containers.podman-help-fail.
+        case "$*" in
+            *--help*)
+                if [ -f "$SCENARIO_DIR/containers.podman-help-fail" ]; then
+                    echo "stub podman compose: no compose provider" >&2
+                    exit 1
+                fi
+                exit 0
+                ;;
+        esac
         sub=""
         for arg in "$@"; do
             case "$arg" in
@@ -213,6 +226,19 @@ set -uo pipefail
 case "${1:-}" in
     compose)
         shift
+        # `--help` answers whether a Compose provider is behind
+        # the engine (teardown's provider-availability probe): it
+        # succeeds unless the scenario models a missing provider
+        # with containers.docker-help-fail.
+        case "$*" in
+            *--help*)
+                if [ -f "$SCENARIO_DIR/containers.docker-help-fail" ]; then
+                    echo "stub docker compose: no compose provider" >&2
+                    exit 1
+                fi
+                exit 0
+                ;;
+        esac
         sub=""
         for arg in "$@"; do
             case "$arg" in
@@ -692,6 +718,26 @@ scenario_other_engine_answers_neither() {
     pass
 }
 
+scenario_other_engine_no_provider() {
+    # The CI environment, mirrored: the other engine's binary is
+    # installed but no Compose provider answers behind it, so its
+    # `--help` fails (and its listings would fail too). Teardown
+    # proceeds with a note instead of refusing on an engine that
+    # cannot hold a stack. A provider that IS there but fails to
+    # list still refuses, see scenario_other_engine_listing_fails.
+    setup_scenario other-engine-no-provider
+    set_containers db cache backend frontend
+    printf 'backend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    printf 'frontend %s\n' "$CHECKOUT_RESOLVED" >> "$SCENARIO_DIR/containers.mounts"
+    : > "$SCENARIO_DIR/containers.docker-help-fail"
+    : > "$SCENARIO_DIR/containers.docker-ps-fail"
+    run_teardown
+    expect_rc 0 || return
+    expect_out_contains "has no Compose provider" || return
+    expect_log_contains "down -v" || return
+    pass
+}
+
 # --- runner -----------------------------------------------------------
 for scenario in \
     scenario_full_stack \
@@ -714,6 +760,7 @@ for scenario in \
     scenario_standalone_podman_compose \
     scenario_other_engine_listing_fails \
     scenario_other_engine_answers_neither \
+    scenario_other_engine_no_provider \
 ; do
     # setup_scenario resets FAILED, so after a run FAILED != 0 means
     # this scenario recorded a failure; a non-zero exit with FAILED

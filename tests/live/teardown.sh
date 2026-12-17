@@ -102,16 +102,25 @@ acquire_provision_lock
 # provision on the same checkout or project cannot start between
 # the check and `down -v`, so the listing cannot go stale while
 # waiting for the lock. The listing status is handled explicitly:
-# a failed listing is not an empty project. When the other engine
-# is not installed there is nothing to check — its binary cannot
-# have provisioned a stack this teardown could mistake — so the
-# check is skipped with a note; when the engine is present but the
-# listing fails, the teardown refuses rather than proceed on an
-# unverified other engine.
+# a failed listing is not an empty project. An unavailable
+# provider is told apart from a working provider failing to list:
+# when the other engine is not installed there is nothing to
+# check — its binary cannot have provisioned a stack this
+# teardown could mistake — so the check is skipped with a note,
+# and the same holds when the binary is there but no Compose
+# provider answers behind it (`--help` fails: the CI runner ships
+# Podman but no compose provider, so its other-engine listing
+# cannot succeed). `--help` is daemon-independent, so it probes
+# the provider, not the engine's liveness; when the provider is
+# present but the listing fails, the teardown refuses rather than
+# proceed on an unverified other engine.
 other="$(other_engine_command "$COMPOSE")"
 other_bin="${other%% *}"
+read -ra other_cmd <<<"$other"
 if ! command -v "$other_bin" >/dev/null 2>&1; then
     echo "note: $other is not installed; cannot check whether the project lives on the other engine — proceeding with $COMPOSE"
+elif ! "${other_cmd[@]}" --help >/dev/null 2>&1; then
+    echo "note: $other has no Compose provider; cannot check whether the project lives on the other engine — proceeding with $COMPOSE"
 elif ! other_containers="$(compose_project_containers "$other" "$COMPOSE_FILE")"; then
     echo "cannot list containers on $other; refusing to tear down a project that cannot be verified against the other engine" >&2
     exit 1
