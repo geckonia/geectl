@@ -166,8 +166,13 @@ pub fn sanitize_url_for_error(url: &str) -> String {
             let authority_end = after_slashes
                 .find(['/', '?', '#'])
                 .unwrap_or(after_slashes.len());
-            let stripped = match after_slashes[..authority_end].rfind('@') {
-                Some(at) => format!("//{}{}", &rest[..slash_run], &after_slashes[at + 1..]),
+            let stripped = match strip_userinfo_from_authority(&after_slashes[..authority_end]) {
+                Some(host) => format!(
+                    "//{}{}{}",
+                    &rest[..slash_run],
+                    host,
+                    &after_slashes[authority_end..]
+                ),
                 None => url.to_string(),
             };
             return redact_credential_query_values(&sanitize_nested_path_urls(&stripped));
@@ -207,13 +212,16 @@ pub fn sanitize_url_for_error(url: &str) -> String {
     // Userinfo ends at the LAST `@` in the authority (RFC 3986): a
     // password may itself contain `@` (e.g. user:p@ss@host), so
     // stripping at the first `@` would leave part of the password in
-    // the sanitized URL.
-    let stripped = match after_slashes[..authority_end].rfind('@') {
-        Some(at) => {
+    // the sanitized URL. The separator may itself be percent-encoded
+    // (`%40`, `%2540`): the strip is decode-aware, so an encoded
+    // userinfo strips the same way a literal one does.
+    let stripped = match strip_userinfo_from_authority(&after_slashes[..authority_end]) {
+        Some(host) => {
             let mut out = String::with_capacity(url.len());
             out.push_str(&url[..after_scheme]);
             out.push_str(&rest[..slash_run]);
-            out.push_str(&after_slashes[at + 1..]);
+            out.push_str(host);
+            out.push_str(&after_slashes[authority_end..]);
             out
         }
         None => url.to_string(),
@@ -248,12 +256,11 @@ pub(crate) fn value_may_carry_credentials(value: &str) -> bool {
 /// becomes `host:port`): the host a `url_host` result carries for error
 /// context. Userinfo ends at the LAST `@` (RFC 3986), as in
 /// `sanitize_url_for_error`, so a password containing `@` is fully stripped.
-/// A bare host or host:port has no `@` and passes through unchanged.
+/// The separator may itself be percent-encoded (`%40`, `%2540`): the strip
+/// is decode-aware, so an encoded userinfo strips the same way a literal
+/// one does. A bare host or host:port has no `@` and passes through unchanged.
 pub fn sanitize_authority_for_error(authority: &str) -> &str {
-    match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    }
+    strip_userinfo_from_authority(authority).unwrap_or(authority)
 }
 
 /// The user of a schemeless URL, stripped; anything else passes
@@ -268,8 +275,8 @@ pub fn sanitize_authority_for_error(authority: &str) -> &str {
 /// (`host?token=alice@MARKER` became `MARKER`).
 fn strip_scp_like_user(url: &str) -> String {
     let head_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-    match url[..head_end].rfind('@') {
-        Some(at) => url[at + 1..].to_string(),
+    match strip_userinfo_from_authority(&url[..head_end]) {
+        Some(host) => format!("{host}{}", &url[head_end..]),
         None => url.to_string(),
     }
 }
@@ -299,8 +306,8 @@ fn strip_single_slash_scheme_user(url: &str) -> String {
     let authority_end = after_slash
         .find(['/', '?', '#'])
         .unwrap_or(after_slash.len());
-    match after_slash[..authority_end].rfind('@') {
-        Some(at) => format!("{}:/{}", scheme, &after_slash[at + 1..]),
+    match strip_userinfo_from_authority(&after_slash[..authority_end]) {
+        Some(host) => format!("{}:/{}{}", scheme, host, &after_slash[authority_end..]),
         None => url.to_string(),
     }
 }
@@ -357,37 +364,22 @@ pub fn sanitize_url_for_display(url: &str) -> String {
     let authority_end = after_slashes
         .find(['/', '?', '#'])
         .unwrap_or(after_slashes.len());
-    let stripped = match after_slashes[..authority_end].rfind('@') {
-        Some(at) => match after_slashes[..at].find(':') {
-            Some(colon) => {
-                let mut out = String::with_capacity(url.len());
-                out.push_str(&url[..after_scheme]);
-                out.push_str(&rest[..slash_run]);
-                if colon == 0 {
-                    // Degenerate userinfo (`:pass@host`): no username
-                    // to keep, so drop the whole userinfo rather than
-                    // leaving a dangling `@`.
-                    out.push_str(&after_slashes[at + 1..]);
-                } else {
-                    out.push_str(&after_slashes[..colon]);
-                    out.push_str(&after_slashes[at..]);
-                }
-                out
-            }
-            None => {
-                if at == 0 {
-                    // Empty userinfo (`@host`): nothing to keep, drop
-                    // it rather than leaving a dangling `@`.
-                    let mut out = String::with_capacity(url.len());
-                    out.push_str(&url[..after_scheme]);
-                    out.push_str(&rest[..slash_run]);
-                    out.push_str(&after_slashes[at + 1..]);
-                    out
-                } else {
-                    url.to_string()
-                }
-            }
-        },
+    // The password strip is decode-aware: an encoded separator
+    // (`%40`) or an encoded colon (`%3A`) splits the same way a
+    // literal one does, so the password cannot survive into display
+    // output in an encoded spelling. A degenerate userinfo
+    // (`:pass@host`) has no username to keep, so the whole userinfo
+    // drops rather than leaving a dangling `@`, and an empty one
+    // (`@host`) drops the same way — as the literal split did.
+    let stripped = match strip_password_from_authority(&after_slashes[..authority_end]) {
+        Some(authority) => {
+            let mut out = String::with_capacity(url.len());
+            out.push_str(&url[..after_scheme]);
+            out.push_str(&rest[..slash_run]);
+            out.push_str(&authority);
+            out.push_str(&after_slashes[authority_end..]);
+            out
+        }
         None => url.to_string(),
     };
     redact_credential_query_values(&sanitize_display_nested_urls(&stripped))
@@ -547,40 +539,71 @@ fn scheme_span_start(text: &str, scheme_pos: usize) -> usize {
 /// `:` in the token and is left alone; `None` when no such span
 /// exists. The end is the first whitespace, quote, or angle
 /// bracket after the span start, like the other arms.
+/// The separator may itself be percent-encoded (`%40`, `%2540`):
+/// the token is decoded layer by layer and the `:` check runs in
+/// decoded space, so `user:pass%40host` and `user%3Apass%40host`
+/// redact the same way their literal twins do. The span passed to
+/// the whole-URL sanitizer strips through the decoded separator
+/// there.
 fn find_bare_userinfo_span(text: &str) -> Option<(usize, usize)> {
+    // Separator candidates in position order: a literal `@`, or an
+    // encoded one starting at a `%`. The first candidate whose
+    // token holds a `:` wins, as before.
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
     for (at, _) in text.match_indices('@') {
+        candidates.push((at, at + 1));
+    }
+    for (pos, _) in text.match_indices('%') {
+        if let Some(end) = encoded_at_separator(text, pos) {
+            candidates.push((pos, end));
+        }
+    }
+    candidates.sort_unstable();
+    for (sep_start, _) in candidates {
         // The maximal token: bounded by hard delimiters only, so a
         // soft delimiter inside the password (`user:pa=MARKER@host`)
         // cannot split the token and hide the colon. `/` bounds the
         // token too, so a `host:port` after a `/` is never mistaken
         // for a password, and a `prefix/user:pass@host` keeps its
         // prefix.
-        let token_start = text[..at]
+        let token_start = text[..sep_start]
             .char_indices()
             .rev()
             .find(|(_, c)| is_hard_delimiter(*c))
             .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
-        let token = &text[token_start..at];
-        // The FIRST colon: a soft delimiter after it (`=` in
-        // `user:MARKER=foo:bar@host`) sits inside the password
-        // candidate, not at a field boundary, so the last colon
-        // would move the redaction start past the credential and
-        // leave `user:MARKER=host` behind. The whole ambiguous
+        let token = &text[token_start..sep_start];
+        // The FIRST colon, in decoded space: a soft delimiter after
+        // it (`=` in `user:MARKER=foo:bar@host`) sits inside the
+        // password candidate, not at a field boundary, so the last
+        // colon would move the redaction start past the credential
+        // and leave `user:MARKER=host` behind. The whole ambiguous
         // candidate redacts instead; only a soft delimiter before
         // the first colon bounds the span (`url=user:pass@host`
         // keeps its `url=` key, `(user:pass@host` keeps its `(`).
-        let Some(colon) = token.find(':') else {
+        // The token starts after the last hard delimiter decoded
+        // before the colon, so an encoded `/` bounds it like a
+        // literal one (`a%2Fb:c@host` redacts from `b`).
+        let (decoded, spans) = fully_decode_with_spans(token);
+        let Some(colon) = decoded.iter().position(|&byte| byte == b':') else {
             continue;
         };
+        let begin = decoded[..colon]
+            .iter()
+            .rposition(|&byte| is_hard_delimiter_byte(byte))
+            .map(|i| i + 1)
+            .unwrap_or(0);
         // The span starts after the last soft delimiter (`=`, `,`,
-        // `;`, `&`, `|`, brackets) before the first colon, so
-        // `url=user:pass@host` strips only the userinfo and keeps
-        // the `url=` key, and `(user:pass@host` keeps its `(`.
-        let span_start = token[..colon]
-            .rfind(is_soft_delimiter)
-            .map(|i| token_start + i + 1)
-            .unwrap_or(token_start);
+        // `;`, `&`, `|`, brackets) before the first colon, mapped
+        // back to raw bytes, so `url=user:pass@host` strips only
+        // the userinfo and keeps the `url=` key, and
+        // `(user:pass@host` keeps its `(`.
+        let span_begin = decoded[begin..colon]
+            .iter()
+            .rposition(|&byte| is_soft_delimiter_byte(byte))
+            .map(|i| begin + i + 1)
+            .unwrap_or(begin);
+        let span_start = token_start + spans[span_begin].0;
         let end = text[span_start..]
             .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '<' || c == '>')
             .map(|i| span_start + i)
@@ -728,19 +751,8 @@ fn strip_single_slash_scheme_password(url: &str) -> String {
     let authority_end = after_slash
         .find(['/', '?', '#'])
         .unwrap_or(after_slash.len());
-    match after_slash[..authority_end].rfind('@') {
-        Some(at) => match after_slash[..at].find(':') {
-            Some(colon) if colon > 0 => {
-                format!(
-                    "{}:/{}{}",
-                    scheme,
-                    &after_slash[..colon],
-                    &after_slash[at..]
-                )
-            }
-            Some(_) => format!("{}:/{}", scheme, &after_slash[at + 1..]),
-            None => url.to_string(),
-        },
+    match strip_password_from_authority(&after_slash[..authority_end]) {
+        Some(authority) => format!("{}:/{}{}", scheme, authority, &after_slash[authority_end..]),
         None => url.to_string(),
     }
 }
@@ -850,19 +862,13 @@ fn strip_scheme_relative_password(url: &str) -> String {
     let authority_end = after_slashes
         .find(['/', '?', '#'])
         .unwrap_or(after_slashes.len());
-    match after_slashes[..authority_end].rfind('@') {
-        Some(at) => match after_slashes[..at].find(':') {
-            Some(colon) if colon > 0 => {
-                format!(
-                    "//{}{}{}",
-                    &rest[..slash_run],
-                    &after_slashes[..colon],
-                    &after_slashes[at..]
-                )
-            }
-            Some(_) => format!("//{}{}", &rest[..slash_run], &after_slashes[at + 1..]),
-            None => url.to_string(),
-        },
+    match strip_password_from_authority(&after_slashes[..authority_end]) {
+        Some(authority) => format!(
+            "//{}{}{}",
+            &rest[..slash_run],
+            authority,
+            &after_slashes[authority_end..]
+        ),
         None => url.to_string(),
     }
 }
@@ -874,14 +880,8 @@ fn strip_scheme_relative_password(url: &str) -> String {
 /// (`user@host:path`) has no password and passes through unchanged.
 fn strip_scp_like_password(url: &str) -> String {
     let head_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-    match url[..head_end].rfind('@') {
-        Some(at) => match url[..at].find(':') {
-            Some(colon) if colon > 0 => {
-                format!("{}{}", &url[..colon], &url[at..])
-            }
-            Some(_) => url[at + 1..].to_string(),
-            None => url.to_string(),
-        },
+    match strip_password_from_authority(&url[..head_end]) {
+        Some(authority) => format!("{authority}{}", &url[head_end..]),
         None => url.to_string(),
     }
 }
@@ -998,8 +998,68 @@ fn url_has_pair(url: &str, is_credential: impl Fn(&str, &str) -> bool) -> bool {
 /// instead of just its credential - a value that decodes to a
 /// credentialed URL is therefore not a gate here; the rescan
 /// catches it.
-fn url_has_credential_pair(url: &str) -> bool {
+pub(crate) fn url_has_credential_pair(url: &str) -> bool {
     url_has_pair(url, |name, _| is_credential_name(name))
+}
+
+/// Split `url` into its authority and the rest: after `://`, or
+/// after a leading `//`, the authority ends at the first `/`, `?`,
+/// or `#`; with no scheme the whole string is the rest, so a
+/// schemeless smuggle still scans as segments.
+fn split_url_authority(url: &str) -> (&str, &str) {
+    let Some(after_scheme) = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .or_else(|| url.strip_prefix("//"))
+    else {
+        return ("", url);
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    (
+        &after_scheme[..authority_end],
+        &after_scheme[authority_end..],
+    )
+}
+
+/// True when `url` smuggles a credentialed URL where the load-time
+/// refusals cannot see it: in the authority itself, in a query or
+/// fragment pair value, or in a `/`-separated segment after the
+/// authority. The shared gate for the load boundary
+/// (`as_instances_table`, `validate_endpoint_url`), so the two
+/// entry points to the verbatim merged render agree on what
+/// counts as nested.
+///
+/// The three positions: an encoded `?` in the authority
+/// (`api.example.org%3Fnext%3Dhttps%253A...`) hides a whole nested
+/// query where no pair or segment scan looks; a pair value holds a
+/// nested credentialed URL whole, literal or encoded
+/// (`?next=https://evil/?token=<redacted>`,
+/// `?next=https%3A%2F%2Fevil%2F%3Ftoken%3D...`); a segment holds
+/// one encoded (`/r/https%3A%2F%2Fevil%2F%3Ftoken%3D...`) or a
+/// literal credential piece (`/https://user:pass@evil/x`). All of
+/// them decode — one layer at a time — to a credentialed URL
+/// under [`decodes_to_credential_url`], which also covers
+/// doubly encoded values.
+///
+/// There is deliberately no `%` gate here, unlike the
+/// free-text `span_has_encoded_credential`: that gate exists
+/// because the rescan sanitizes a literal nested URL in place and
+/// keeps its shape, so only an encoded one is invisible to it.
+/// The load boundary has no rescan — the merged render prints
+/// the loaded string verbatim — so a literal nested credential
+/// leaks exactly like an encoded one and is refused the same
+/// way. A nested URL with no credential still passes.
+pub(crate) fn url_has_nested_credential_url(url: &str) -> bool {
+    let (authority, tail) = split_url_authority(url);
+    if decodes_to_credential_url(authority) {
+        return true;
+    }
+    if url_has_pair(url, |_, value| decodes_to_credential_url(value)) {
+        return true;
+    }
+    tail.split('/').any(decodes_to_credential_url)
 }
 
 /// True when a `//` span carries an encoded credential the literal
@@ -1015,11 +1075,15 @@ fn url_has_credential_pair(url: &str) -> bool {
 /// credential and keeps the shape — wholesale-sanitizing the span
 /// would redact the whole nested URL instead. Only an encoded value
 /// is invisible to the rescan, so only an encoded one takes this
-/// gate. The authority itself is not scanned: an encoded userinfo
-/// separator there (`//user:pass%40host`) is a whole-URL sanitizer
-/// gap, not a gate gap — wholesale sanitize leaves it unchanged —
-/// and belongs to follow-up work on the authority strip.
+/// gate. The authority is scanned too: an encoded userinfo separator
+/// there (`//user:pass%40host`) is invisible to the literal `@`
+/// check, and the whole-URL sanitizer now strips it, so the gate
+/// must trigger on it — that was the follow-up work on the authority
+/// strip (OCR follow-up on #1255, head a7c9576).
 fn span_has_encoded_credential(span: &str, authority_end: usize) -> bool {
+    if authority_has_userinfo(&span[2..authority_end]) {
+        return true;
+    }
     if span[authority_end..]
         .split('/')
         .any(|segment| segment.contains('%') && decodes_to_credential_url(segment))
@@ -1149,18 +1213,6 @@ fn decoded_contains_bare_userinfo(decoded: &str) -> bool {
 /// paths agree on what a token is.
 fn is_hard_delimiter(c: char) -> bool {
     c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '/' | '?' | '#')
-}
-
-/// A delimiter that bounds the start of a userinfo span but not the
-/// token: `=`, `,`, `;`, `&`, `|`, and brackets. The token extends
-/// past them (a password may hold `=` or `(`), but the span starts
-/// after the last one before the colon, so `url=user:pass@host`
-/// strips only the userinfo and `(user:pass@host` keeps its `(`.
-fn is_soft_delimiter(c: char) -> bool {
-    matches!(
-        c,
-        '=' | ',' | ';' | '&' | '|' | '(' | ')' | '[' | ']' | '{' | '}'
-    )
 }
 
 /// The path + query of `url`, with any userinfo stripped (a URL with
@@ -1305,10 +1357,14 @@ fn port_is_valid(authority: &str) -> bool {
 /// host if the closing bracket is followed by the end of the authority
 /// or a `:port`: without that, `[::1]evil.com` is not a host at all.
 /// A `:port`, when present, must be a decimal port number (see
-/// `port_is_valid`).
+/// `port_is_valid`). An `@` inside it is userinfo, and so is a
+/// percent-encoded one: the authority is decoded before the check,
+/// so `user:pass%40host` is refused the same way `user:pass@host`
+/// is.
 pub(crate) fn is_bare_authority(authority: &str) -> bool {
     !authority.is_empty()
         && !authority.contains(['/', '?', '#', '@'])
+        && !authority_has_userinfo(authority)
         && !authority
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
@@ -1361,12 +1417,10 @@ pub(crate) fn validate_bare_base(base: &str, what: &str) -> Result<String, Geect
 /// Strip what does not change which instance an authority names:
 /// userinfo (`user@host`) and the scheme's default port
 /// (`:443` for https, `:80` for http). A non-default port is
-/// kept — it names a different instance.
+/// kept — it names a different instance. An encoded userinfo
+/// (`user:pass%40host`) strips the same way: it names the same host.
 pub(crate) fn normalize_authority(authority: &str, scheme: &str) -> String {
-    let hostport = authority
-        .rsplit_once('@')
-        .map(|(_, after)| after)
-        .unwrap_or(authority);
+    let hostport = strip_userinfo_from_authority(authority).unwrap_or(authority);
     let default_port = match scheme {
         "https" => ":443",
         "http" => ":80",
@@ -1438,6 +1492,279 @@ pub(crate) fn normalize_repo_url(url: &str) -> Result<String, GeectlError> {
         return Err(invalid("no host/path"));
     }
     Ok(format!("{scheme}://{authority}/{path}"))
+}
+
+/// The value of one hex digit, for byte-level percent decoding.
+fn hex_digit_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` sequences one layer at a time until no valid sequence
+/// remains, tracking for each decoded byte the raw byte span it came
+/// from, so a separator found in decoded space maps back to the raw
+/// string: `%40` decodes to `@` with span (0, 3), `%2540` decodes
+/// once to `%40` and again to `@` with span (0, 5). Byte-level, not
+/// `percent_decode`: only ASCII `@` (0x40) and `:` (0x3A) are ever
+/// searched for, and a decoded byte is never re-interpreted as
+/// UTF-8 — a malformed sequence stays literal, as there. A layer
+/// that decodes anything strictly shortens the value, and a layer
+/// with none is a fixed point, so the walk terminates, like
+/// `decodes_to_credential_url`.
+fn fully_decode_with_spans(value: &str) -> (Vec<u8>, Vec<(usize, usize)>) {
+    let mut bytes = value.as_bytes().to_vec();
+    let mut spans: Vec<(usize, usize)> = (0..bytes.len()).map(|i| (i, i + 1)).collect();
+    loop {
+        let mut next = Vec::with_capacity(bytes.len());
+        let mut next_spans = Vec::with_capacity(bytes.len());
+        let mut decoded_any = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) =
+                    (hex_digit_value(bytes[i + 1]), hex_digit_value(bytes[i + 2]))
+                {
+                    next.push(hi * 16 + lo);
+                    next_spans.push((spans[i].0, spans[i + 2].1));
+                    decoded_any = true;
+                    i += 3;
+                    continue;
+                }
+            }
+            next.push(bytes[i]);
+            next_spans.push(spans[i]);
+            i += 1;
+        }
+        if !decoded_any {
+            return (bytes, spans);
+        }
+        bytes = next;
+        spans = next_spans;
+    }
+}
+
+/// The raw byte index where the host starts in `authority` — just
+/// past the last userinfo separator — or `None` when the authority
+/// carries no userinfo. A literal `@` wins: the raw parse defines
+/// the split, and an encoded `@` after it is host data (`user@ho%40st`
+/// names host `ho%40st`, not `st`). With no literal `@`, the
+/// authority is decoded layer by layer and the last `@` in the
+/// decoded form is the separator, mapped back to the raw string
+/// through the decode spans: `user:MARKER%40host` strips to `host`,
+/// and so does `user:MARKER%2540host`. The host itself is returned
+/// in its raw spelling — only the userinfo is gone.
+fn authority_host_start(authority: &str) -> Option<usize> {
+    if let Some(at) = authority.rfind('@') {
+        return Some(at + 1);
+    }
+    let (decoded, spans) = fully_decode_with_spans(authority);
+    decoded
+        .iter()
+        .rposition(|&byte| byte == b'@')
+        .map(|at| spans[at].1)
+}
+
+/// The authority with any userinfo stripped, or `None` when it
+/// carries none: the host alone, in its raw spelling. The shared
+/// strip every authority handler uses — the error and display
+/// sanitizers, the authority validator, and the host extractors —
+/// so an encoded userinfo cannot pass one of them while another
+/// strips it.
+fn strip_userinfo_from_authority(authority: &str) -> Option<&str> {
+    authority_host_start(authority).map(|start| &authority[start..])
+}
+
+/// True when `authority` carries userinfo — a literal `@`, or a
+/// percent-encoded one (`%40`, `%2540`) that decodes to one. The
+/// check the validators and debug guards share, so an encoded
+/// userinfo cannot pass a gate the literal form would fail.
+pub(crate) fn authority_has_userinfo(authority: &str) -> bool {
+    authority_host_start(authority).is_some()
+}
+
+/// True when a malformed single-slash scheme URL
+/// (`https:/user:pass@host/path`) carries userinfo in the first
+/// segment after the one slash. The scheme check mirrors
+/// `strip_single_slash_scheme_user`: at least two characters, so
+/// a drive-letter path (`C:/user@host`) never counts.
+fn single_slash_scheme_has_userinfo(text: &str) -> bool {
+    let Some(slash) = text.find('/') else {
+        return false;
+    };
+    let Some(scheme) = text[..slash].strip_suffix(':') else {
+        return false;
+    };
+    if scheme.len() < 2
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return false;
+    }
+    let after_slash = &text[slash + 1..];
+    let authority_end = after_slash
+        .find(['/', '?', '#'])
+        .unwrap_or(after_slash.len());
+    authority_has_userinfo(&after_slash[..authority_end])
+}
+
+/// True when `text` carries userinfo in any position a URL reader
+/// could take for the authority: the `scheme://` authority, a
+/// scheme-relative `//` authority, or — when the authority is empty
+/// — the first path segment (`https:///user:pass@host`), where the
+/// credential sits one `/` past where the authority check looks.
+/// A malformed single-slash scheme (`https:/user:pass@host/path`)
+/// puts the authority after the one slash, so the first segment
+/// there counts too. The check is decode-aware, like
+/// `authority_has_userinfo`, so an encoded `@` counts; an `@` in a
+/// later path segment is data, not userinfo, and never counts.
+/// Extra slashes do not hide the authority: the sanitizer reads it
+/// after the slash run, and so does this check.
+pub(crate) fn url_text_has_userinfo(text: &str) -> bool {
+    // Scheme-relative (`//user:pass@host`): the authority follows
+    // the `//`, after any extra slashes.
+    if let Some(rest) = text.strip_prefix("//") {
+        let slash_run = rest.len() - rest.trim_start_matches('/').len();
+        let after_slashes = &rest[slash_run..];
+        let authority_end = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        return authority_has_userinfo(&after_slashes[..authority_end]);
+    }
+    let Some(after_scheme) = text.split("://").nth(1) else {
+        // No `://`: a malformed single-slash scheme
+        // (`https:/user:pass@host/path`) still carries its
+        // authority after the one slash — the first segment
+        // there, not a later one. The scheme shape mirrors
+        // `strip_single_slash_scheme_user`, so a drive-letter
+        // path (`C:/user@host`) is not a scheme and passes
+        // through.
+        return single_slash_scheme_has_userinfo(text);
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    if authority_has_userinfo(&after_scheme[..authority_end]) {
+        return true;
+    }
+    // Empty authority (`https:///user:pass@host`): the credential
+    // sits in the first path segment. A `?` or `#` first means
+    // there is no path segment to check.
+    if authority_end == 0 {
+        let slash_run = after_scheme.len() - after_scheme.trim_start_matches('/').len();
+        let after_slashes = &after_scheme[slash_run..];
+        let segment_end = after_slashes
+            .find(['/', '?', '#'])
+            .unwrap_or(after_slashes.len());
+        return authority_has_userinfo(&after_slashes[..segment_end]);
+    }
+    false
+}
+
+/// The authority with only the password stripped, for display:
+/// `user:pass@host` becomes `user@host`, and a bare username is
+/// kept. Returns `None` when there is no password to strip (no
+/// userinfo, or a bare username).
+/// A literal `@` defines the split, as before: userinfo splits on
+/// the raw `:` (RFC 3986 section 3.2.1), so an encoded `:` in the
+/// userinfo is username data, not a password separator —
+/// `user%3As3cret-pw@host` keeps its username whole. Only with no
+/// literal `@` does the split run in decoded space, mapped back to
+/// raw bytes: the username is the raw spelling of the decoded text
+/// before the first `:` in the userinfo, the host the raw spelling
+/// after the last `@`. A decoded `://` before the separator is a
+/// scheme, not a username: the userinfo starts after it, so a
+/// doubly encoded segment (which decodes to a whole URL) splits at
+/// its userinfo colon, not its scheme colon. A userinfo starting
+/// with `:` (`:pass@host`) has no username to keep, so the whole
+/// userinfo drops, as does an empty userinfo (`@host`) — the same
+/// degenerate cases the literal split handled.
+fn strip_password_from_authority(authority: &str) -> Option<String> {
+    // A literal `@` wins: the raw parse defines the split, and an
+    // encoded `@` after it is host data.
+    if let Some(at) = authority.rfind('@') {
+        return match authority[..at].find(':') {
+            Some(colon) if colon > 0 => {
+                Some(format!("{}@{}", &authority[..colon], &authority[at + 1..]))
+            }
+            Some(_) => Some(authority[at + 1..].to_string()),
+            None if at == 0 => Some(authority[at + 1..].to_string()),
+            None => None,
+        };
+    }
+    // No literal `@`: the separator is encoded, so the split runs
+    // in decoded space.
+    let (decoded, spans) = fully_decode_with_spans(authority);
+    let at = decoded.iter().rposition(|&byte| byte == b'@')?;
+    let scheme_end = decoded[..at]
+        .windows(3)
+        .rposition(|window| window == b"://")
+        .map(|i| i + 3)
+        .unwrap_or(0);
+    let colon = decoded[scheme_end..at]
+        .iter()
+        .position(|&byte| byte == b':')
+        .map(|i| i + scheme_end);
+    match colon {
+        Some(c) if c == scheme_end => Some(authority[spans[at].1..].to_string()),
+        Some(c) => Some(format!(
+            "{}@{}",
+            &authority[..spans[c].0],
+            &authority[spans[at].1..]
+        )),
+        None if at == scheme_end => Some(authority[spans[at].1..].to_string()),
+        None => None,
+    }
+}
+
+/// The raw byte end of an encoded `@` starting at `start` in `text`,
+/// or `None` when no encoded `@` starts there: the maximal run of
+/// `%` and hex digits from `start` is decoded layer by layer, and
+/// when its first decoded byte is `@` the span of that byte is the
+/// separator. A `%` that starts no encoded `@` (`100% off`, `%4G`)
+/// is not a separator.
+fn encoded_at_separator(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes[start] != b'%' {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && (bytes[end] == b'%' || bytes[end].is_ascii_hexdigit()) {
+        end += 1;
+    }
+    let (decoded, spans) = fully_decode_with_spans(&text[start..end]);
+    if decoded.first() == Some(&b'@') {
+        Some(start + spans[0].1)
+    } else {
+        None
+    }
+}
+
+/// Byte-level twin of `is_hard_delimiter`, for decoded bytes: a
+/// decoded byte is a hard delimiter when it is ASCII whitespace or
+/// one of `" ' < > / ? #`. Only ASCII is consulted — a delimiter
+/// reached through decoding comes from a `%XX` sequence, which
+/// decodes to one byte.
+fn is_hard_delimiter_byte(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'<' | b'>' | b'/' | b'?' | b'#')
+}
+
+/// A delimiter that bounds the start of a userinfo span but not the
+/// token: `=`, `,`, `;`, `&`, `|`, and brackets. The token extends
+/// past them (a password may hold `=` or `(`), but the span starts
+/// after the last one before the colon, so `url=user:pass@host`
+/// strips only the userinfo and keeps the `url=` key, and `(user:pass@host` keeps its `(`.
+/// Byte-level, for decoded bytes — see `is_hard_delimiter_byte`.
+fn is_soft_delimiter_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'=' | b',' | b';' | b'&' | b'|' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
+    )
 }
 
 /// Decode `%XX` sequences in a branch value (the fragment or the
@@ -1723,6 +2050,221 @@ mod tests {
             sanitize_url_for_error("https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"),
             "https://api.opensuse.org/search/project/id?match=starts-with%28scmsync%2C%27https%3A%2F%2Fgithub.com%2FopenSUSE%2F%27%29&limit=1"
         );
+    }
+
+    #[test]
+    fn authority_encoded_userinfo_is_stripped_from_error_urls() {
+        // OCR follow-up on #1255 (head a7c9576): the authority strip
+        // keyed on a literal `@`, so a percent-encoded separator
+        // (`%40`, `%2540`) left the password in the string the error
+        // sanitizer returned byte-identical - the free-text gate and
+        // the meta validators (which compare sanitizer output to
+        // input) missed it the same way.
+        // Singly encoded `@`, literal and encoded `:`.
+        assert_eq!(sanitize_url_for_error("//user:MARKER%40host/r"), "//host/r");
+        assert_eq!(
+            sanitize_url_for_error("//user%3AMARKER%40host/r"),
+            "//host/r"
+        );
+        // Doubly encoded `@`, and doubly encoded `:` and `@`.
+        assert_eq!(
+            sanitize_url_for_error("//user:MARKER%2540host/r"),
+            "//host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_error("//user%253AMARKER%2540host/r"),
+            "//host/r"
+        );
+        // The same shape after a scheme, and in the malformed
+        // single-slash and schemeless forms.
+        assert_eq!(
+            sanitize_url_for_error("https://user:MARKER%40host/r"),
+            "https://host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https://user%3AMARKER%2540host/r"),
+            "https://host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:/user:MARKER%40host/r"),
+            "https:/host/r"
+        );
+        assert_eq!(sanitize_url_for_error("user:MARKER%40host/r"), "host/r");
+        assert_eq!(
+            sanitize_url_for_error("user%3AMARKER%40host:path"),
+            "host:path"
+        );
+        // A bare encoded username counts in the authority, like a
+        // bare literal one; an encoded `@` inside the password, and
+        // an empty userinfo, strip the same way.
+        assert_eq!(sanitize_url_for_error("//user%40host/r"), "//host/r");
+        assert_eq!(sanitize_url_for_error("//user:p%40ss%40host/r"), "//host/r");
+        // Triple-encoded `@`, and an encoded `@` inside the password
+        // at a different depth than the separator.
+        assert_eq!(
+            sanitize_url_for_error("//user:MARKER%252540host/r"),
+            "//host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_error("//user:p%2540ss%40host/r"),
+            "//host/r"
+        );
+        assert_eq!(sanitize_url_for_error("//%40host/r"), "//host/r");
+        // A nested span sanitizes through the same strip.
+        assert_eq!(
+            sanitize_url_for_error("https://host/r/https://user:MARKER%40host/x"),
+            "https://host/r/https://host/x"
+        );
+        // The detector the meta validators use must see the same
+        // credentials.
+        for url in [
+            "//user:MARKER%40host/r",
+            "//user%3AMARKER%40host/r",
+            "//user:MARKER%2540host/r",
+            "//user%253AMARKER%2540host/r",
+            "https://user:MARKER%40host/r",
+            "https:/user:MARKER%40host/r",
+            "user:MARKER%40host/r",
+            "//user%40host/r",
+            "//user:MARKER%252540host/r",
+        ] {
+            assert!(url_has_credentials(url), "{url}");
+        }
+        // Controls: a literal `@` still wins - an encoded `@` after
+        // it is host data, not a separator - and encoded characters
+        // that are not `@` never strip.
+        assert_eq!(sanitize_url_for_error("//user@ho%40st/r"), "//ho%40st/r");
+        assert_eq!(sanitize_url_for_error("//ho%73t/r"), "//ho%73t/r");
+        assert_eq!(
+            sanitize_url_for_error("https://example.com/path%40segment"),
+            "https://example.com/path%40segment"
+        );
+        assert_eq!(
+            sanitize_url_for_error("//example.com:8080/r"),
+            "//example.com:8080/r"
+        );
+        assert_eq!(
+            sanitize_url_for_error("//host/r?next=a%40b"),
+            "//host/r?next=a%40b"
+        );
+        assert!(!url_has_credentials("//ho%73t/r"));
+        assert!(!url_has_credentials("https://example.com/path%40segment"));
+    }
+
+    #[test]
+    fn authority_encoded_userinfo_keeps_only_the_username_for_display() {
+        // Display keeps the username and strips the password, so an
+        // encoded separator must split the same way a literal one
+        // does - otherwise the password survives into display output.
+        assert_eq!(
+            sanitize_url_for_display("//user:MARKER%40host/r"),
+            "//user@host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_display("//user%3AMARKER%40host/r"),
+            "//user@host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://user:MARKER%2540host/r"),
+            "https://user@host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:/user:MARKER%40host/r"),
+            "https:/user@host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_display("user:MARKER%40host/r"),
+            "user@host/r"
+        );
+        assert_eq!(
+            sanitize_url_for_display("//user:p%2540ss%40host/r"),
+            "//user@host/r"
+        );
+        // A bare encoded username is kept, like a bare literal one;
+        // an empty username drops the whole userinfo.
+        assert_eq!(
+            sanitize_url_for_display("//user%40host/r"),
+            "//user%40host/r"
+        );
+        assert_eq!(sanitize_url_for_display("//%3AMARKER%40host/r"), "//host/r");
+        // A doubly encoded segment decodes to the same credentialed
+        // URL, so display strips its password and re-encodes it.
+        assert_eq!(
+            sanitize_url_for_display("https://host/r/user%253AMARKER%2540host"),
+            "https://host/r/user%40host"
+        );
+        // Controls: a literal `@` still wins, and a bare literal
+        // username is kept.
+        assert_eq!(
+            sanitize_url_for_display("//user@ho%40st/r"),
+            "//user@ho%40st/r"
+        );
+        assert_eq!(sanitize_url_for_display("//user@host/r"), "//user@host/r");
+    }
+
+    #[test]
+    fn authority_encoded_userinfo_is_redacted_in_free_text() {
+        // The `//` gate checked only a literal `@` in the authority,
+        // so an encoded separator left the whole span in the line -
+        // and wholesale sanitize returned it byte-identical.
+        assert_eq!(
+            redact_credentials_in_text("see //user:MARKER%40host/r end"),
+            "see //host/r end"
+        );
+        assert_eq!(
+            redact_credentials_in_text("see //user%3AMARKER%2540host/r end"),
+            "see //host/r end"
+        );
+        // A bare schemeless span with an encoded separator redacts
+        // the same way as its literal twin.
+        assert_eq!(
+            redact_credentials_in_text("fetch user:MARKER%40host/repo now"),
+            "fetch host/repo now"
+        );
+        assert_eq!(
+            redact_credentials_in_text("fetch user%3AMARKER%40host/repo now"),
+            "fetch host/repo now"
+        );
+        // A triple-slash span redacts through the same strip
+        // (its userinfo lands in a path segment for the gate).
+        assert_eq!(
+            redact_credentials_in_text("see ///user:MARKER%40host/r end"),
+            "see ///host/r end"
+        );
+        // The `url=` key survives an encoded separator, and an
+        // encoded `=` bounds the span the same way a literal one
+        // does.
+        assert_eq!(
+            redact_credentials_in_text("fetch url=user:MARKER%40host/repo now"),
+            "fetch url=host/repo now"
+        );
+        assert_eq!(
+            redact_credentials_in_text("fetch url%3Duser%3AMARKER%40host/repo now"),
+            "fetch url%3Dhost/repo now"
+        );
+        // Controls: a literal `@` still wins, and an encoded `@`
+        // that is not a separator leaves the span alone.
+        assert_eq!(
+            redact_credentials_in_text("see //user@ho%40st/r end"),
+            "see //ho%40st/r end"
+        );
+        assert_eq!(
+            redact_credentials_in_text("see //ho%73t/r for details"),
+            "see //ho%73t/r for details"
+        );
+    }
+
+    #[test]
+    fn authority_helpers_see_encoded_userinfo() {
+        assert_eq!(sanitize_authority_for_error("user:MARKER%40host"), "host");
+        assert_eq!(sanitize_authority_for_error("user:MARKER%2540host"), "host");
+        assert_eq!(sanitize_authority_for_error("user@ho%40st"), "ho%40st");
+        assert_eq!(sanitize_authority_for_error("host"), "host");
+        assert!(!is_bare_authority("user:MARKER%40host"));
+        assert!(!is_bare_authority("user%3AMARKER%2540host"));
+        assert!(is_bare_authority("api.opensuse.org"));
+        assert_eq!(normalize_authority("user:MARKER%40host", "https"), "host");
+        assert_eq!(normalize_authority("user@host:443", "https"), "host");
     }
 
     #[test]
@@ -2524,6 +3066,26 @@ mod tests {
             sanitize_url_for_error("///user:MARKER@host/repo"),
             "///host/repo"
         );
+    }
+
+    #[test]
+    fn single_slash_scheme_url_has_userinfo() {
+        // Plusky CR on #1255: `url_text_has_userinfo` returns
+        // false when neither `//` at the start nor `://` is
+        // present, so a malformed single-slash alias survives
+        // loading and can reach merged output. The first segment
+        // after the one slash is authority-like, so a credential
+        // there counts — a bare username too, like the
+        // `scheme://` authority.
+        assert!(url_text_has_userinfo("https:/user:MARKER@example.org/path"));
+        assert!(url_text_has_userinfo("https:/user@example.org/path"));
+        // No userinfo: a plain single-slash path is not one.
+        assert!(!url_text_has_userinfo("https:/path/to/file"));
+        // A drive-letter path is not a scheme: it passes through,
+        // the same way the error sanitizer treats it.
+        assert!(!url_text_has_userinfo("C:/user@host"));
+        // An `@` in a later path segment is data, not userinfo.
+        assert!(!url_text_has_userinfo("https://api.example.org/path@x"));
     }
 
     #[test]

@@ -183,8 +183,9 @@ pub fn url_host(url: &str) -> &str {
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
     // Strip any userinfo first: an `@` in it must not be mistaken
-    // for the host separator.
-    let without_userinfo = authority.rsplit('@').next().unwrap_or(authority);
+    // for the host separator. The strip is decode-aware, so an
+    // encoded userinfo (`user:pass%40host`) strips the same way.
+    let without_userinfo = crate::url::sanitize_authority_for_error(authority);
     if let Some(bracketed) = without_userinfo.strip_prefix('[') {
         match bracketed.split_once(']') {
             Some((inside, _)) => inside,
@@ -1196,6 +1197,12 @@ Host: api.opensuse.org";
         );
         assert_eq!(
             url_host("https://user:secret@example.com:8443/source/foo"),
+            "example.com"
+        );
+        // An encoded separator strips the same way: only the host
+        // is ever printed, never the password.
+        assert_eq!(
+            url_host("https://user:MARKER%40example.com:8443/source/foo"),
             "example.com"
         );
         assert_eq!(url_host("http://[::1]:8080/test"), "::1");

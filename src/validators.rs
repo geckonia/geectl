@@ -1368,6 +1368,28 @@ pub(crate) struct UrlSourceReport {
     pub(crate) detail: Option<String>,
 }
 
+impl UrlSourceReport {
+    /// The file name for display (JSON/text): the derived fallback
+    /// comes from the sanitized URL, so a pathless credentialed
+    /// Source: URL (`https://user:MARKER@example.org`, whose
+    /// derived name is the authority itself) never exposes the
+    /// credential in the complete output. An explicit `#/` rename
+    /// is a packager-chosen plain file name and stays verbatim.
+    /// Only the display derives from the sanitized URL — the
+    /// comparison keeps the true derived name, which is the file
+    /// the download actually produces.
+    pub(crate) fn display_file(&self) -> String {
+        let (_, derived) = split_url_rename(&self.url);
+        if self.file == derived {
+            let sanitized = crate::url::sanitize_url_for_error(&self.url);
+            let (_, fallback) = split_url_rename(&sanitized);
+            fallback.to_string()
+        } else {
+            self.file.clone()
+        }
+    }
+}
+
 /// The outcome for one URL `Source:`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UrlSourceStatus {

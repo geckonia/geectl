@@ -2375,6 +2375,38 @@ mod tests {
     }
 
     #[test]
+    fn validate_meta_url_refuses_authority_encoded_userinfo() {
+        // OCR follow-up on #1255: an authority whose userinfo
+        // separator is percent-encoded (`%40`, `%2540`) passed
+        // validation - the sanitizer returned it byte-identical -
+        // and would have been stored verbatim and echoed back.
+        for url in [
+            "https://user:MARKER%40host/owner/repo",
+            "https://user%3AMARKER%40host/owner/repo",
+            "https://user:MARKER%2540host/owner/repo",
+            "https://user%253AMARKER%2540host/owner/repo",
+        ] {
+            let err = validate_meta_url(url).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(!err.context.contains("MARKER"), "{}", err.context);
+        }
+        // Control: encoded characters that are not a separator pass.
+        assert!(validate_meta_url("https://ho%73t.example/owner/repo").is_ok());
+    }
+
+    #[test]
+    fn validate_meta_scmsync_refuses_authority_encoded_userinfo() {
+        for scmsync in [
+            "https://user:MARKER%40github.com/openSUSE/foo.git",
+            "https://user%3AMARKER%2540github.com/openSUSE/foo.git",
+        ] {
+            let err = validate_meta_scmsync(scmsync).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(!err.context.contains("MARKER"), "{}", err.context);
+        }
+    }
+
+    #[test]
     fn validate_meta_scmsync_refuses_a_credentialed_url() {
         // Same L2, the --scmsync half: `normalize_repo_url` strips
         // userinfo for comparison, so a credentialed scmsync would

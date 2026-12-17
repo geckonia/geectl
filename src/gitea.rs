@@ -62,6 +62,7 @@ use crate::obs::ScmHead;
 use crate::obs::{MaintainershipReadError, MaintainershipReader};
 use crate::obs_name::valid_obs_name;
 use crate::plan::{force_suffix, truncate_plan_text};
+use crate::url::authority_has_userinfo;
 use crate::url::build_url;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
@@ -7220,7 +7221,7 @@ pub(crate) fn convert_scmsync_url(
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         &rest[..end]
     }) {
-        if authority.contains('@') {
+        if authority_has_userinfo(authority) {
             return Err(GeectlError::new(
                 ErrorKind::ServerError,
                 format!(
@@ -15635,6 +15636,30 @@ mod tests {
             assert!(
                 !err.to_string().contains("user:pass"),
                 "a userinfo refusal must never echo the credential; base: {base:?}; error: {err}"
+            );
+        }
+        // An encoded separator counts as userinfo too: the refusal
+        // must fire, and the diagnostic must name the sanitized URL.
+        for base in [None, Some("http://geectl-gitea-live:3000")] {
+            let err = convert_scmsync_url(
+                "http://user:MARKER%40127.0.0.1:3002/alice/foo.git",
+                base,
+                "main",
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ServerError);
+            assert!(
+                err.to_string().contains("userinfo"),
+                "an encoded-userinfo clone URL must be refused naming it; base: {base:?}; error: {err}"
+            );
+            let text = err.to_string();
+            assert!(
+                !text.contains("MARKER"),
+                "an encoded-userinfo refusal must never echo the credential; base: {base:?}; error: {text}"
+            );
+            assert!(
+                text.contains("http://127.0.0.1:3002/alice/foo.git"),
+                "the refusal names the sanitized URL; base: {base:?}; error: {text}"
             );
         }
     }
