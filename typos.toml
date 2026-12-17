@@ -19,3 +19,15 @@ extend-exclude = ["tests/local_build_e2e/tumbleweed.conf"]
 [type.euc-jp-fixture]
 extend-glob = ["**/changes.rs"]
 extend-words = { ba = "ba" }
+
+# `teh` is the intentional typo in the CR 6387535655 case 1
+# regression test in changelog/validate.rs: the target entry's sole
+# bullet spells it, the submission fixes it to "the". The test data
+# must spell it. Scoped to that file so the allow-list does not
+# silence a real "teh" typo repo-wide. The glob stays a single
+# component: "**/changelog/validate.rs" does not match (verified
+# 2026-12-17), while "**/validate.rs" does — and it is the only
+# validate.rs in the tree, so the scope is the same file.
+[type.changelog-validate-typo-fixture]
+extend-glob = ["**/validate.rs"]
+extend-words = { teh = "teh" }
