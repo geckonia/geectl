@@ -1043,9 +1043,18 @@ pub fn update(
     // clears pending state, so a token-less refusal leaves both
     // exactly as they were. A caller with an independently
     // authenticated reader preflights its own credential instead.
-    if matches!(gate.wc.backend, Backend::Git) {
-        working_copy::require_pr_token(&gate.wc, rev, auth.as_ref())?;
-    }
+    // The preflight returns the checked record, so the plan and
+    // the live update use that value instead of reading the record
+    // again: one `git config` read per update, not one per step.
+    let checked_submitted = if matches!(gate.wc.backend, Backend::Git) {
+        Some(working_copy::require_pr_token(
+            &gate.wc,
+            rev,
+            auth.as_ref(),
+        )?)
+    } else {
+        None
+    };
     // The pull-request target read for the update: built from the
     // gate-resolved Gitea credentials, and read only when the
     // checkout backs a recorded pull request — a checkout without
@@ -1070,7 +1079,7 @@ pub fn update(
             target: pr.target,
         })
     };
-    let report = working_copy::update(
+    let report = working_copy::update_checked(
         &mut gate.wc,
         gate.client.as_ref(),
         &gate.obs_base,
@@ -1078,6 +1087,7 @@ pub fn update(
         auth.as_ref(),
         &dry_run,
         &pr_target,
+        checked_submitted,
     )?;
     Ok(update_result(
         &gate.wc,

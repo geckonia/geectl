@@ -10226,6 +10226,11 @@ pub(crate) fn update_needs_obs_client(wc: &WorkingCopy) -> bool {
     matches!(wc.backend, Backend::Obs) || scmsync_pinned_sha(wc).is_some()
 }
 
+/// The seven-argument entry point v0.4.0 shipped: a caller
+/// that did not preflight the recorded pull request reads it in
+/// the plan and the live update. A caller that preflighted it
+/// calls [`update_checked`] and passes the checked record, so the
+/// plan and the live update use one read instead of three.
 pub fn update(
     wc: &mut WorkingCopy,
     client: Option<&ObsClient>,
@@ -10234,6 +10239,36 @@ pub fn update(
     gitea_auth: Option<&GiteaAuth<'_>>,
     dry_run: &DryRun,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
+) -> Result<Option<UpdateReport>, GeectlError> {
+    update_checked(
+        wc,
+        client,
+        instance_base,
+        rev,
+        gitea_auth,
+        dry_run,
+        pr_target,
+        None,
+    )
+}
+
+/// The update with the caller's checked record: the plan and the
+/// live update use this value instead of reading the record again.
+/// `None` when the caller did not preflight — the plan and the
+/// live update read the record themselves — `Some(None)` when the
+/// preflight found no recorded pull request, and
+/// `Some(Some(reference))` when it found one. A separate-reader
+/// caller passes `None` and keeps the read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_checked(
+    wc: &mut WorkingCopy,
+    client: Option<&ObsClient>,
+    instance_base: &str,
+    rev: Option<&str>,
+    gitea_auth: Option<&GiteaAuth<'_>>,
+    dry_run: &DryRun,
+    pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
+    checked_submitted: Option<Option<PullRequestRef>>,
 ) -> Result<Option<UpdateReport>, GeectlError> {
     // The instance check needs no credentials: the configured
     // base string alone proves the checkout belongs to this
@@ -10264,14 +10299,23 @@ pub fn update(
         "update working copy {}/{}",
         wc.project, wc.package
     )) {
-        record_update_plan(wc, client, instance_base, rev, dry_run)?;
+        record_update_plan(wc, client, instance_base, rev, dry_run, checked_submitted)?;
         return Ok(None);
     }
     match wc.backend {
         Backend::Obs => {
             update_obs(wc, require_matched_obs_client(client, instance_base)?, rev).map(Some)
         }
-        Backend::Git => update_git(wc, client, instance_base, rev, gitea_auth, pr_target).map(Some),
+        Backend::Git => update_git(
+            wc,
+            client,
+            instance_base,
+            rev,
+            gitea_auth,
+            pr_target,
+            checked_submitted,
+        )
+        .map(Some),
     }
 }
 
@@ -10346,6 +10390,7 @@ fn record_update_plan(
     instance_base: &str,
     rev: Option<&str>,
     dry_run: &DryRun,
+    checked_submitted: Option<Option<PullRequestRef>>,
 ) -> Result<(), GeectlError> {
     match wc.backend {
         Backend::Obs => {
@@ -10422,7 +10467,15 @@ fn record_update_plan(
             // without a network read: the base of the pull request
             // this checkout filed, if it is still open.
             if pin.is_none() {
-                if let Some(reference) = submitted_pull_request(&wc.root)? {
+                // The checked record arrives with the call when the
+                // caller preflighted it, so the plan uses that value
+                // instead of reading the record again; a caller that
+                // did not preflight reads it here.
+                let reference = match checked_submitted {
+                    Some(record) => record,
+                    None => submitted_pull_request(&wc.root)?,
+                };
+                if let Some(reference) = reference {
                     let PullRequestRef::Gitea { .. } = reference else {
                         return Err(GeectlError::new(
                             ErrorKind::WorkingCopyInconsistent,
@@ -11145,22 +11198,29 @@ enum GitUpdateTarget {
 /// needs no token: key-only updates without a PR keep working.
 /// A non-Gitea record is the reading path's inconsistency error,
 /// not a missing token: leave it to that path.
+/// Returns the checked record, so the caller passes it to the plan
+/// and the live update instead of reading it again: `None` when no
+/// PR path is taken (an explicit `--rev` pin, or no recorded pull
+/// request), `Some(reference)` when a pull request is recorded and
+/// the token is present — including a non-Gitea record, which the
+/// plan or the resolver refuses from the passed value exactly as it
+/// would from a fresh read.
 pub fn require_pr_token(
     wc: &WorkingCopy,
     pin: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
-) -> Result<(), GeectlError> {
+) -> Result<Option<PullRequestRef>, GeectlError> {
     if pin.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(reference) = submitted_pull_request(&wc.root)? else {
-        return Ok(());
+        return Ok(None);
     };
     let PullRequestRef::Gitea { .. } = reference else {
-        return Ok(());
+        return Ok(Some(reference));
     };
     if gitea_auth.and_then(|auth| auth.token).is_some() {
-        return Ok(());
+        return Ok(Some(reference));
     }
     // The message matches the CLI's `update_needs_gitea_credentials`:
     // the library must not name the CLI layer (see the
@@ -11184,8 +11244,17 @@ fn resolve_git_update_target(
     client: Option<&ObsClient>,
     instance_base: &str,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
+    checked_submitted: Option<Option<PullRequestRef>>,
 ) -> Result<GitUpdateTarget, GeectlError> {
-    if let Some(reference) = submitted_pull_request(&wc.root)? {
+    // The checked record arrives with the call when the caller
+    // preflighted it, so the resolver uses that value instead of
+    // reading the record again; a caller that did not preflight
+    // reads it here.
+    let reference = match checked_submitted {
+        Some(record) => record,
+        None => submitted_pull_request(&wc.root)?,
+    };
+    if let Some(reference) = reference {
         let PullRequestRef::Gitea { .. } = reference else {
             // `submitted-pr` only ever records Gitea handles; an
             // OBS handle here is a corrupt record, not a fallback.
@@ -11262,6 +11331,7 @@ fn update_git(
     rev: Option<&str>,
     gitea_auth: Option<&GiteaAuth<'_>>,
     pr_target: &dyn Fn(&PullRequestRef) -> Result<PullRequestTarget, GeectlError>,
+    checked_submitted: Option<Option<PullRequestRef>>,
 ) -> Result<UpdateReport, GeectlError> {
     // The credential gate runs in `update`, before the revision
     // parses: a key-only credential against an http(s) origin
@@ -11348,7 +11418,8 @@ fn update_git(
             (sha.clone(), None)
         }
         None => {
-            let resolution = resolve_git_update_target(wc, client, instance_base, pr_target)?;
+            let resolution =
+                resolve_git_update_target(wc, client, instance_base, pr_target, checked_submitted)?;
             git_network(&wc.root, "fetch", &["origin"], &env, ssh_key)?;
             match resolution {
                 GitUpdateTarget::PrBase { sha, repo, branch } => {
