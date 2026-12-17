@@ -144,6 +144,16 @@ reset_scenario_env() {
 #   STUB_<ENGINE>_EXEC_EXIT: exit code of `compose exec -T <service> <cmd>`
 #   STUB_<STANDALONE>_PS(_ALL)(_EXIT) / _EXEC_EXIT: the same knobs
 #   for the standalone stubs (STUB_PODMANCOMPOSE_* / STUB_DOCKERCOMPOSE_*).
+#   STUB_<ENGINE>_ENGINE_PS_EXIT: exit code of bare `<engine> ps -q`
+#     (the in-use listing provision.sh runs against the engine
+#     directly, not through compose; defaults to 0 — the compose
+#     probe's exit code must not decide it, see B4)
+#   STUB_<ENGINE>_ENGINE_PS: file whose contents bare `ps -q` prints
+#   STUB_<ENGINE>_INSPECT_LABEL: checkout path the label inspect
+#     answers (default `<no value>`, i.e. no label)
+#   STUB_<ENGINE>_INSPECT_MOUNT: /obs bind source the mounts inspect
+#     answers as one NUL-terminated record (default: none)
+#   STUB_<ENGINE>_INSPECT_EXIT: exit code of bare `inspect`
 # (The stub engines answer `ls` too, but no script probes with it:
 # `ls` is not implemented by every provider the scripts support.)
 # `compose exec -T <service> <cmd>` answers the commands the live
@@ -227,6 +237,31 @@ case "\${1:-}" in
         case "\$*" in
             *generate-access-token*) printf 'Access token was successfully created: testtoken1234567890\n' ;;
         esac
+        ;;
+    ps)
+        # Bare `<engine> ps -q`: the in-use listing provision.sh runs
+        # against the engine directly (not through compose). Its exit
+        # code is separate from the compose probe's: a failed compose
+        # probe must not fail this listing (B4).
+        log "\$*"
+        cat "\${STUB_${upper}_ENGINE_PS:-/dev/null}" 2>/dev/null || true
+        exit "\${STUB_${upper}_ENGINE_PS_EXIT:-0}"
+        ;;
+    inspect)
+        # Bare `<engine> inspect`: teardown's label and mounts
+        # verification. The label query answers the checkout the
+        # container was started from; the mounts query answers one
+        # /obs bind source as a single NUL-terminated record.
+        log "\$*"
+        case "\$*" in
+            *Config.Labels*) printf '%s\n' "\${STUB_${upper}_INSPECT_LABEL:-<no value>}" ;;
+            *.Mounts*)
+                if [ -n "\${STUB_${upper}_INSPECT_MOUNT:-}" ]; then
+                    printf '%s\0' "\${STUB_${upper}_INSPECT_MOUNT}"
+                fi
+                ;;
+        esac
+        exit "\${STUB_${upper}_INSPECT_EXIT:-0}"
         ;;
     *)
         echo "stub $engine: unexpected arguments: \$*" >&2
@@ -517,7 +552,16 @@ grep -q 'userns_mode: keep-id:size=1024' "$LIVE_DIR/docker-compose.podman.yml" \
 make_fake_checkout() {
     local dir="$1"
     mkdir -p "$dir/src/api" "$dir/src/backend"
+    # The commit must not be empty: git tracks no empty directory.
+    : > "$dir/src/api/.gitkeep"
     git -C "$dir" init -q
+    # A reused checkout must prove it is the OBS repo and complete:
+    # provision.sh refuses a git checkout with a foreign (or no)
+    # origin, and one whose HEAD does not resolve — so the fake
+    # checkout carries the OBS origin and a commit.
+    git -C "$dir" remote add origin https://github.com/openSUSE/open-build-service.git
+    git -C "$dir" -c user.name=test -c user.email=test@example.com add -A
+    git -C "$dir" -c user.name=test -c user.email=test@example.com commit -qm "fake checkout"
 }
 
 # A stub podman reachable by an absolute path, so the
@@ -601,7 +645,13 @@ run_teardown() {
 scenario "B5 teardown reuses the recorded engine"
 reset_scenario_env
 export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
+# The container proves itself with a label naming this checkout.
+export STUB_PODMAN_INSPECT_LABEL="$SCENARIO_DIR/checkout"
+# The container is running, so it appears in both listings — and
+# teardown verifies with `ps -a -q`, which the stub answers from
+# STUB_PODMAN_PS_ALL, so it must be listed there too.
 printf 'abc123\n' > "$STUB_PODMAN_PS"
+printf 'abc123\n' > "$STUB_PODMAN_PS_ALL"
 printf 'podman compose\n' > "$LIVE_DIR/.compose-engine-geectl-live-test-b5"
 run_teardown geectl-live-test-b5
 down_status=$?
@@ -623,15 +673,21 @@ fi
 expect_contains "$(cat "$SCENARIO_DIR/down.err")" "docker compose" "B6 refusal names docker"
 expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B6 down must not run"
 
-scenario "B7 teardown with no containers anywhere is idempotent"
+# A project with no containers cannot be verified against the
+# checkout, so teardown refuses instead of running down -v on an
+# unverified project name (same rule as test_teardown.sh's `empty`
+# scenario: a wrong or stale COMPOSE_PROJECT_NAME must not remove
+# another stack's volumes).
+scenario "B7 teardown with no containers anywhere refuses without a project to verify"
 reset_scenario_env
 export STUB_PODMAN_PS_EXIT=0 STUB_DOCKER_PS_EXIT=0
 run_teardown geectl-live-test-b7
 down_status=$?
-if [ "$down_status" -ne 0 ]; then
-    fail "B7 teardown exited $down_status: $(cat "$SCENARIO_DIR/down.err")"
+if [ "$down_status" -eq 0 ]; then
+    fail "B7 teardown must refuse, but exited 0"
 fi
-expect_contains "$(cat "$CALL_LOG")" "down -v" "B7 down ran"
+expect_contains "$(cat "$SCENARIO_DIR/down.err")" "no containers found" "B7 refusal names the missing containers"
+expect_not_contains "$(cat "$CALL_LOG")" "down -v" "B7 down must not run"
 
 run_fixture() {
     # $1 = project name; env COMPOSE (optional) and STUB_* already set.

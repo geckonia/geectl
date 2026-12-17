@@ -507,6 +507,9 @@ check_checkout_not_in_use() {
         # whitespace.
         # shellcheck disable=SC2086
         for container_id in $ids; do
+            # shellcheck disable=SC2154
+            # (provision_scratch_dir is assigned in the sourced
+            # provision-lock.sh)
             inspect_out="$provision_scratch_dir/inspect.out"
             if ! "${engine_cmd[@]}" inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{printf "\x00"}}{{else if eq .Type "volume"}}volume:{{.Name}}{{printf "\x00"}}{{end}}{{end}}' "$container_id" >"$inspect_out" 2>/dev/null; then
                 if ! still_running="$("${ps_cmd[@]}" ps -q 2>/dev/null)"; then
@@ -1499,7 +1502,8 @@ if [ -n "${LIVE_ENABLE_DOD:-}" ]; then
 fi
 
 export OBS_SOURCE_DIR
-export CONTAINER_USERID="$(id -u)"
+CONTAINER_USERID="$(id -u)"
+export CONTAINER_USERID
 export FRONTEND_PORT
 
 # A second stack gets its own compose project (its own containers
