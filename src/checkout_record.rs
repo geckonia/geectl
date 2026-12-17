@@ -239,7 +239,7 @@ fn open_inner(dir: &Path, heal: bool) -> Result<WorkingCopy, GeectlError> {
             "the directory is not a geectl working copy",
         ));
     }
-    let (is_repo, _, _) = record_git_status(dir, "rev-parse", &["--git-dir"])?;
+    let (is_repo, _, _, _) = record_git_status(dir, "rev-parse", &["--git-dir"])?;
     if !is_repo {
         return Err(GeectlError::new(
             ErrorKind::WorkingCopyNotFound,
@@ -424,25 +424,20 @@ pub(crate) fn root_message(dir: &Path, root: &str) -> Result<String, GeectlError
 /// the NUL-delimited `--get-regexp` output as a map. Like
 /// `--get`, the last value wins when a key is set more than
 /// once, and only NUL separates records, so a value carrying
-/// newlines cannot inject a key. A stderr on failure is an error —
-/// the same rule as `git_config_get`. Usually that means the config
-/// itself is broken, but under trace output a repo with no `geectl.*` key fails the
-/// same way. `--get-regexp` succeeds when any key
-/// matches, so a missing key is simply absent from the map,
-/// never a Git error — even when the invocation writes trace
-/// output to stderr. That holds only when at least one key
-/// matches: with no `geectl.*` key at all, `--get-regexp` exits 1,
-/// and under trace output the reader returns a Git error for a
-/// repo with no `geectl.*` key, the same rule as `git_config_get`.
+/// newlines cannot inject a key. A failure is an error — the same
+/// rule as `git_config_get` — except exit 1, which is how
+/// `--get-regexp` reports no match: a repo with no `geectl.*` key
+/// simply yields an empty map, even when the invocation writes
+/// trace output to stderr.
 fn git_config_read_all(
     dir: &Path,
 ) -> Result<std::collections::HashMap<String, String>, GeectlError> {
-    let (success, stdout, stderr) = record_git_status(
+    let (success, code, stdout, stderr) = record_git_status(
         dir,
         "config",
         &["--local", "--null", "--get-regexp", r"^geectl\.[^.]+$"],
     )?;
-    if !success && !stderr.trim().is_empty() {
+    if !success && code != Some(1) {
         return Err(git_error("config", stderr.as_bytes()));
     }
     // Like --get, keep the last value; only NUL separates records.
@@ -457,20 +452,40 @@ fn git_config_read_all(
 }
 
 /// Read one `geectl.*` config key. `Ok(None)` when the key is not
-/// set (a missing key is silent on stderr); a stderr on failure
-/// means the config itself is broken, and that is an error. Trace
-/// output counts as stderr here: under `GIT_TRACE=1` a missing key
-/// writes trace output, so the read returns a Git error instead.
+/// set: `git config --get` exits 1 for a missing key, whatever
+/// trace output lands on stderr. Any other failure means the
+/// config itself is broken, and that is an error.
 pub(crate) fn git_config_get(dir: &Path, key: &str) -> Result<Option<String>, GeectlError> {
-    let (success, stdout, stderr) = record_git_status(
+    let (success, code, stdout, stderr) = record_git_status(
         dir,
         "config",
         &["--local", "--get", &format!("geectl.{key}")],
     )?;
     if success {
         Ok(Some(stdout.trim_end_matches('\n').to_string()))
-    } else if stderr.trim().is_empty() {
+    } else if code == Some(1) {
         Ok(None)
+    } else {
+        Err(git_error("config", stderr.as_bytes()))
+    }
+}
+
+/// Unset one `geectl.*` config key. `Ok(())` whether the key was
+/// set or already absent: `--unset-all` exits 5 for a missing key.
+/// Any other failure means the config itself is broken, and that
+/// is an error. `--unset-all`, not `--unset`: these keys are
+/// singletons, and `--unset` exits 5 on a duplicated key while
+/// leaving every value in place — a duplicated handle would
+/// survive the clear while its provenance went away. `--unset-all`
+/// removes every value, and exits 5 only when the key is absent.
+pub(crate) fn git_config_unset(dir: &Path, key: &str) -> Result<(), GeectlError> {
+    let (success, code, _, stderr) = record_git_status(
+        dir,
+        "config",
+        &["--local", "--unset-all", &format!("geectl.{key}")],
+    )?;
+    if success || code == Some(5) {
+        Ok(())
     } else {
         Err(git_error("config", stderr.as_bytes()))
     }
@@ -478,10 +493,8 @@ pub(crate) fn git_config_get(dir: &Path, key: &str) -> Result<Option<String>, Ge
 
 /// Read several `geectl.*` config keys in one `git config` call:
 /// one entry per requested key, in order, `None` for a missing
-/// key — when at least one key matches; see the shared record
-/// reader for the empty-repo trace case. The read goes through
-/// the shared record reader, so the three provenance keys cost
-/// one invocation, not three.
+/// key. The read goes through the shared record reader, so the
+/// three provenance keys cost one invocation, not three.
 pub(crate) fn git_config_get_many<const N: usize>(
     dir: &Path,
     keys: [&str; N],
@@ -599,20 +612,21 @@ fn record_git(dir: &Path, subcommand: &str, args: &[&str]) -> Result<String, Gee
     }
 }
 
-/// Run `git` and return whether it succeeded with its stdout and
-/// stderr as text. A spawn failure is an error; a non-zero exit is
-/// reported through the success flag, so the caller can tell a
-/// missing key from a broken config — as long as no trace output is
-/// written: under `GIT_TRACE=1` a missing key also carries stderr,
-/// so the two cases are indistinguishable.
-fn record_git_status(
+/// Run `git` and return whether it succeeded, its exit code,
+/// and its stdout and stderr as text. A spawn failure is an error;
+/// a non-zero exit is reported through the success flag and the
+/// code, so the caller can tell a missing key from a broken
+/// config: `git config --get` exits 1 for a missing key and 128
+/// for a broken config, whatever trace output lands on stderr.
+pub(crate) fn record_git_status(
     dir: &Path,
     subcommand: &str,
     args: &[&str],
-) -> Result<(bool, String, String), GeectlError> {
+) -> Result<(bool, Option<i32>, String, String), GeectlError> {
     let output = run_git(dir, subcommand, args, &[])?;
     Ok((
         output.success,
+        output.code,
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     ))

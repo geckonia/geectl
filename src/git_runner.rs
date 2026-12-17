@@ -17,10 +17,14 @@ use std::time::{Duration, Instant};
 /// never should.
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The outcome of one `git` run: whether it succeeded, and the
-/// captured stdout and stderr.
+/// The outcome of one `git` run: whether it succeeded, the
+/// captured stdout and stderr, and the exit code. The code is
+/// what tells a missing key (`git config --get` exits 1, `--unset`
+/// exits 5) from a broken config (exit 128): trace output on
+/// stderr makes the two indistinguishable without it.
 pub(crate) struct GitOutput {
     pub(crate) success: bool,
+    pub(crate) code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
 }
@@ -206,6 +210,7 @@ pub(crate) fn run_git_inner(
                     .unwrap_or_default();
                 return Ok(GitOutput {
                     success: status.success(),
+                    code: status.code(),
                     stdout,
                     stderr,
                 });
