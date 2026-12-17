@@ -92,9 +92,10 @@ struct GiteaCredentials {
 }
 
 /// The Gitea credentials for the configured instance. `None` when
-/// neither a token nor a key is configured: a public git-backed
-/// checkout needs neither, and the push is what fails closed with
-/// neither configured. The URL scopes the token (see
+/// neither a token nor a key is configured: a clone from a public
+/// origin needs neither, and the leaves that do git network I/O
+/// fail closed at their own gate with neither configured. The URL
+/// scopes the token (see
 /// `working_copy::GiteaAuth`): git only sends it to that
 /// instance. The URL is the effective Gitea URL, not the flagged
 /// alias's URL: the working-copy leaves are dual-backend — the

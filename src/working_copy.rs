@@ -11594,8 +11594,7 @@ fn record_update_plan(
             // The credential gate runs in `update`, before the
             // dry-run plan records anything: a refused update
             // leaves the plan empty, so this path names the fetch
-            // like before whether a credential is configured or
-            // not.
+            // only once the gate has cleared the credential.
             let pin = match rev {
                 Some(rev) => match RevisionSpec::parse(rev)? {
                     RevisionSpec::Sha(sha) => Some(sha),
@@ -12525,8 +12524,9 @@ fn update_git(
     // The credential gate runs in `update`, before the revision
     // parses: a key-only credential against an http(s) origin
     // fails as MissingCredentials, not InvalidInput, and a
-    // credential-less update fetches a public origin anonymously,
-    // like before.
+    // credential-less update refuses as MissingCredentials:
+    // everything must be authenticated, so there is no
+    // anonymous fetch, for a public origin or any other.
     let pin = match rev {
         Some(rev) => match RevisionSpec::parse(rev)? {
             RevisionSpec::Sha(sha) => Some(sha),
@@ -29487,11 +29487,14 @@ mod tests {
     }
 
     #[test]
-    fn update_with_empty_auth_behaves_like_no_auth() {
+    fn update_with_empty_auth_refuses_like_no_auth() {
         // A credential struct naming neither a token nor a key is
-        // the same as no credential: the update plans (and runs)
-        // like a credential-less one, instead of failing the gate
-        // a missing credential would fail.
+        // the same as no credential — and both refuse: everything
+        // must be authenticated, so there is no anonymous fetch,
+        // for a public origin or any other. The refusal runs in
+        // the shared preflight, before the dry-run plan records
+        // anything, so a refused update leaves the plan empty in
+        // both modes.
         let dir = TempDirGuard::new("git-update-empty-auth");
         let origin = git_origin(&dir.path);
         let http = git_checkout_http(&origin.url);
@@ -29502,64 +29505,35 @@ mod tests {
             url: "https://src.opensuse.org",
             ssh_key: None,
         };
-        // Dry-run: the plan names the fetch, identical to the
-        // credential-less plan.
-        let dry_run = DryRun::new(true);
-        let report = update(
-            &mut wc,
-            Some(&client),
-            &client.base,
-            None,
-            Some(&empty),
-            &dry_run,
-            &no_pr_target,
-        )
-        .unwrap();
-        assert!(report.is_none());
-        let empty_plan = dry_run.plan();
-        assert!(
-            empty_plan
-                .iter()
-                .any(|line| line.contains("would fetch origin")),
-            "plan: {empty_plan:?}"
-        );
-        let dry_run = DryRun::new(true);
-        let report = update(
-            &mut wc,
-            Some(&client),
-            &client.base,
-            None,
-            None,
-            &dry_run,
-            &no_pr_target,
-        )
-        .unwrap();
-        assert!(report.is_none());
-        assert_eq!(dry_run.plan(), empty_plan);
-        // Live: the anonymous fetch runs like a credential-less
-        // one — the remote moves, the rebase lands.
-        let work = dir.path.join("work");
-        write_file(&work, "foo.spec", "Name: remote\n");
-        git_ok(&work, &["add", "-A"]);
-        git_ok(&work, &["commit", "--quiet", "-m", "remote change"]);
-        git_ok(&work, &["push", "--quiet", "origin", "main"]);
-        let new_head = git(&work, "rev-parse", &["HEAD"], &[])
-            .unwrap()
-            .trim()
-            .to_string();
-        let report = update(
-            &mut wc,
-            Some(&client),
-            &client.base,
-            None,
-            Some(&empty),
-            &DryRun::new(false),
-            &no_pr_target,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(report.updated);
-        assert_eq!(report.new_base.as_git(), Some(new_head.as_str()));
+        for update_auth in [None, Some(&empty)] {
+            // Dry-run: the gate refuses before the plan records
+            // anything.
+            let dry_run = DryRun::new(true);
+            let err = update(
+                &mut wc,
+                Some(&client),
+                &client.base,
+                None,
+                update_auth,
+                &dry_run,
+                &no_pr_target,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+            assert!(dry_run.plan().is_empty(), "plan: {:?}", dry_run.plan());
+            // Live: the same refusal, before any fetch.
+            let err = update(
+                &mut wc,
+                Some(&client),
+                &client.base,
+                None,
+                update_auth,
+                &DryRun::new(false),
+                &no_pr_target,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        }
         let _ = origin;
     }
 
