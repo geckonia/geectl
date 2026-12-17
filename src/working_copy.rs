@@ -1055,9 +1055,11 @@ fn resolve_dot_segments(path: &[u8]) -> Option<Vec<u8>> {
 /// scheme's default port stripped); a query or fragment names a
 /// branch, not the instance, and is ignored; a single trailing
 /// slash on the token URL is ignored, but an empty path component
-/// is not: a scope of `/team//` covers only paths under the empty
-/// component, the way git matches them. The paths compare the way git
-/// matches them too: each path is byte-normalized — escapes for
+/// is not: a scope of `/team//` covers paths under the empty
+/// component, and the bare `/team` and `/team/` destinations — the
+/// scope minus exactly one trailing separator — the way git matches
+/// them. The paths compare the way git matches them too: each path
+/// is byte-normalized — escapes for
 /// reserved bytes stay escaped with uppercase hex, every other
 /// escape decodes to its byte, and no lossy UTF-8 conversion
 /// ever merges distinct bytes — then `.` and `..` segments are
