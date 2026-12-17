@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn bracket_in_path_is_not_the_host() {
-        // CR7 (#1239): a `[` in the path must not be read as part
+        // A `[` in the path must not be read as part
         // of the authority.
         let remote = parsed("git@other.invalid:repo[1].git");
         assert_eq!(remote.scheme, RemoteScheme::Ssh);
@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn double_colon_is_ssh_with_a_user_and_a_helper_without() {
-        // CR6 (#1239): git invokes SSH for `git@host::cmd` and
+        // Git invokes SSH for `git@host::cmd` and
         // treats bare `host::cmd` as a remote-helper transport.
         assert_eq!(parsed("git@host::cmd").scheme, RemoteScheme::Ssh);
         assert_eq!(parsed("git@host::cmd").path, ":cmd");
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn scheme_url_rejects_whatwg_ignored_characters_in_scheme() {
-        // CR (#1257): the `url` crate strips tab/LF/CR anywhere, so
+        // The `url` crate strips tab/LF/CR anywhere, so
         // `ht\ttps://...` would classify as Https while the raw
         // spelling is no https URL.
         for bad in [
@@ -316,7 +316,7 @@ mod tests {
         ] {
             assert_eq!(parse_remote_url(bad), None, "{bad:?}");
         }
-        // OCR NO-GO on 825b203: WHATWG also trims leading/trailing
+        // WHATWG also trims leading/trailing
         // C0 controls and spaces, so a leading space, vertical tab,
         // form feed, NUL, or other C0 byte before the scheme must be
         // rejected too — and a space or control byte inside the raw
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn scheme_url_rejects_misplaced_scheme_delimiter() {
-        // plusky CR (#1257): the raw split takes the FIRST `://`,
+        // The raw split takes the FIRST `://`,
         // which may sit in the query or fragment while WHATWG
         // parsing recovers the real scheme — so
         // `https:example.org/owner/repo?x=://abc` would otherwise
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn scheme_url_rejects_whatwg_ignored_characters_in_authority() {
-        // OCR NO-GO on 825b203: tab, newline, and carriage return
+        // Tab, newline, and carriage return
         // are removed anywhere by the `url` crate, a backslash is a
         // `/` for special schemes, and leading/trailing C0 controls
         // and spaces are trimmed, so `https://git\thub.com/...`
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn scp_like_remote_rejects_leading_whatwg_ignored_characters() {
-        // Area audit on the OCR NO-GO round: gix-url trims leading
+        // Gix-url trims leading
         // whitespace/C0 before the host, so ` git@github.com:...`
         // would otherwise read as host github.com — git treats it
         // as a local path, and the host must come from the raw
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn malformed_bracketed_authority_is_rejected_not_rewritten() {
-        // CR3 (#1257): `git@other[::1]:owner/repo` names a host the
+        // `git@other[::1]:owner/repo` names a host the
         // rewrite would silently drop — the remote is rejected, not
         // rewritten to `ssh://git@[::1]/owner/repo`, and the library
         // on its own reads it as host `other[` with path
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn slash_before_the_authority_is_a_local_path_not_an_ssh_host() {
-        // CR (#1257): dir/git@[::1]:owner/repo is a local path —
+        // `dir/git@[::1]:owner/repo` is a local path —
         // git invokes local upload-pack for it, not SSH — so the
         // bracket rewrite must not invent an SSH host for it. The
         // library reads the slash before the first `:` as local.
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn bracketed_ipv6_and_bare_literal_stay_distinct() {
-        // CR3 (#1248): `[::1]:2222` is host ::1 port 2222;
+        // `[::1]:2222` is host ::1 port 2222;
         // `[::1:2222]` is the literal ::1:2222 with no port.
         let with_port = parsed("https://[::1]:2222/x");
         assert_eq!(with_port.host.as_deref(), Some("::1"));

@@ -200,16 +200,27 @@ pub fn url_host(url: &str) -> &str {
 /// The same host, normalized through the `url` crate (lowercased,
 /// IDNA-canonicalized): the form the instance matching compares
 /// against. Owned, because normalization allocates.
+///
+/// A host is reported only for a URL the API-URL validation accepts
+/// (see `crate::auth::split_api_url`): the `url` crate repairs an
+/// empty authority, so `https:///api.example.org` would otherwise
+/// read as host `api.example.org` while instance validation refuses
+/// that spelling — and the debug line would name a host for a URL
+/// no API call can use. Anything the validation refuses — a
+/// repaired authority, an empty port, a query or fragment, userinfo —
+/// reports no host here. A host carrying a control character (the
+/// one shape the validation lets through, so a mistyped URL can
+/// round-trip into its TOML example) reports no host either: the
+/// debug line is terminal output, and a control byte in it is not
+/// a host a human can read.
 pub fn url_host_normalized(url: &str) -> String {
-    let Ok(parsed) = url::Url::parse(url) else {
+    let Ok((_, host, _)) = crate::auth::split_api_url(url) else {
         return String::new();
     };
-    match parsed.host() {
-        Some(url::Host::Domain(domain)) => domain.to_string(),
-        Some(url::Host::Ipv4(addr)) => addr.to_string(),
-        Some(url::Host::Ipv6(addr)) => addr.to_string(),
-        None => String::new(),
+    if host.chars().any(|c| c.is_control()) {
+        return String::new();
     }
+    host
 }
 
 /// True when `name` is the `Authorization` header (any case or
@@ -1189,6 +1200,9 @@ Host: api.opensuse.org";
         );
         assert_eq!(url_host("http://[::1]:8080/test"), "::1");
         assert_eq!(url_host("not-a-url"), "");
+        // A repaired authority names no host: the authority before
+        // the first `/` is empty, so there is nothing to report.
+        assert_eq!(url_host("https:///api.example.org"), "");
     }
 
     #[test]
@@ -1198,5 +1212,49 @@ Host: api.opensuse.org";
             "api.opensuse.org"
         );
         assert_eq!(url_host_normalized("not-a-url"), "");
+    }
+
+    #[test]
+    fn url_host_normalized_matches_instance_validation() {
+        // The debug line must not name a host for a URL instance
+        // validation refuses: the `url` crate repairs an empty
+        // authority (`https:///api.example.org` reads as host
+        // `api.example.org`), an empty port, and a tab in the
+        // scheme, while `split_api_url` refuses all of them — and
+        // a URL with a query, a fragment, or userinfo never names
+        // an API base either. A host carrying a control character
+        // (the one shape the validation lets through, so a
+        // mistyped URL can round-trip into its TOML example)
+        // reports no host either: the debug line is terminal
+        // output, and a control byte in it is not a host a human
+        // can read.
+        for bad in [
+            "https:///api.example.org",
+            "https://api.example.org:",
+            "https://api.example.org:0",
+            "https://api.example.org:notaport",
+            "https://api.example.org?x=1",
+            "https://api.example.org#frag",
+            "https://user:secret@api.example.org",
+            "ht\ttps://api.example.org",
+            "https://api.example.org\\other",
+            "https://exa\tmple.org",
+            "http://127.0.0.1\u{1}x:3000",
+        ] {
+            assert_eq!(url_host_normalized(bad), "", "{bad:?}");
+        }
+        // Valid bases still report their host: the default port
+        // folds, an explicit port is dropped, and a loopback http
+        // base is a base too.
+        assert_eq!(
+            url_host_normalized("https://api.example.org:443/source/foo"),
+            "api.example.org"
+        );
+        assert_eq!(
+            url_host_normalized("https://api.example.org:8443/source/foo"),
+            "api.example.org"
+        );
+        assert_eq!(url_host_normalized("http://127.0.0.1:3001"), "127.0.0.1");
+        assert_eq!(url_host_normalized("https://[::1]:8443/x"), "::1");
     }
 }

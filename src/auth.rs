@@ -2583,7 +2583,7 @@ mod tests {
 
     #[test]
     fn same_api_url_rejects_invalid_bracketed_hosts() {
-        // CR3 (#1257): `[example.org]` is not an IPv6 literal —
+        // `[example.org]` is not an IPv6 literal —
         // the brackets must not be stripped to read it as host
         // `example.org`, or it would compare equal to the
         // unbracketed URL and share its credentials.
@@ -2601,7 +2601,7 @@ mod tests {
 
     #[test]
     fn same_api_url_rejects_backslash_in_authority() {
-        // CR (#1257): the `url` crate normalizes a backslash in a
+        // The `url` crate normalizes a backslash in a
         // special-scheme URL to a slash, so
         // https://example.org\other would read as host example.org
         // and compare equal to https://example.org, sharing its
@@ -2622,7 +2622,7 @@ mod tests {
 
     #[test]
     fn same_api_url_rejects_whatwg_ignored_characters_in_authority() {
-        // OCR NO-GO on 9f29a4d: tab, newline, and carriage return
+        // Tab, newline, and carriage return
         // are removed anywhere by the `url` crate, and leading /
         // trailing C0 controls and spaces are trimmed, so
         // https://exa\tmple.org would read as host example.org and
@@ -2650,7 +2650,7 @@ mod tests {
 
     #[test]
     fn same_api_url_rejects_whatwg_ignored_characters_in_scheme() {
-        // CR (#1257): tab, newline, and carriage return are removed
+        // Tab, newline, and carriage return are removed
         // anywhere by the `url` crate, so `ht\ttps://example.org`
         // would parse with scheme `https` and compare equal to
         // `https://example.org`, sharing its credentials — the same

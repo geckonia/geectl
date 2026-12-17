@@ -1520,6 +1520,45 @@ fn debug_config_line_reports_the_flagged_obs_auth() {
 }
 
 #[test]
+fn debug_config_line_reports_no_host_for_malformed_alias_urls() {
+    // A malformed `[instances]` URL loads (it fails only when the
+    // instance is read), and the debug line must not name a host
+    // for it: the `url` crate repairs `https:///api.example.org`
+    // into host `api.example.org`, while instance validation
+    // refuses that spelling, so reporting the repaired host would
+    // name a server no API call can use. The line still prints,
+    // with an empty host slot, and no host spelling appears
+    // anywhere on the line.
+    for bad in [
+        "https:///api.example.org",
+        "https://api.example.org:notaport",
+        "https://api.example.org:0",
+        "https://api.example.org?x=1",
+    ] {
+        let dir = TempDir::new();
+        write_instances_config(&dir, &format!("[instances]\nexample = \"{bad}\"\n"));
+        let out = geectl_isolated(&dir)
+            .args(["--instance", "example", "--debug", "version"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{bad}: stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("config: obs  (auth: none), gitea src.opensuse.org (auth: none)"),
+            "{bad}: stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("api.example.org"),
+            "{bad}: stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn debug_config_line_reports_the_flagged_gitea_account_on_the_effective_host() {
     // With `--instance`, the debug config line names the effective
     // Gitea host with the alias token's kind — not the plain

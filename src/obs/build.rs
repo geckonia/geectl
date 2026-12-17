@@ -12161,7 +12161,7 @@ mod tests {
 
     #[test]
     fn parse_build_log_url_rejects_whatwg_ignored_characters_in_scheme() {
-        // CR (#1257): the `url` crate strips tab/LF/CR anywhere, so
+        // The `url` crate strips tab/LF/CR anywhere, so
         // `ht\ttps://api.opensuse.org/...` would otherwise read as
         // an https URL against the configured API host.
         for bad in [
@@ -12185,7 +12185,7 @@ mod tests {
 
     #[test]
     fn parse_build_log_url_rejects_whatwg_ignored_characters_in_authority() {
-        // OCR NO-GO on 825b203: the authority is compared against
+        // The authority is compared against
         // the configured API host, so a tab, newline, or carriage
         // return in it must be rejected, not stripped to the API
         // host — and a URL with no `://` must not return a host at

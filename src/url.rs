@@ -917,7 +917,7 @@ mod tests {
         assert!(UrlBuilder::new("http://api.opensuse.org").is_err());
         assert!(UrlBuilder::new("api.opensuse.org").is_err());
         assert!(UrlBuilder::new("https://api.opensuse.org").is_ok());
-        // CR (#1257): a tab, newline, or carriage return in the
+        // A tab, newline, or carriage return in the
         // scheme is stripped by the `url` crate, so `ht\ttps://...`
         // would otherwise read as an https base; the raw scheme
         // must be https. Mixed case still passes.
@@ -928,7 +928,7 @@ mod tests {
 
     #[test]
     fn base_authority_rejects_whatwg_ignored_characters() {
-        // OCR NO-GO on 825b203: the base is used verbatim when
+        // The base is used verbatim when
         // building, so a tab, newline, or carriage return in the
         // authority — or a backslash, or a leading/trailing control
         // character or space — must be rejected, not stripped to a
@@ -1160,7 +1160,7 @@ mod tests {
         );
         // Credential-named query values are redacted for display too.
         assert_eq!(
-            sanitize_url_for_display("https://user:secret@example.com/path?token=abc"),
+            sanitize_url_for_display("https://user:secret@example.com/path?token=tok-fake-123"),
             "https://user@example.com/path?token=[redacted]"
         );
     }
@@ -1336,7 +1336,7 @@ mod tests {
 
     #[test]
     fn normalize_repo_url_rejects_whatwg_ignored_characters_in_authority() {
-        // OCR NO-GO on 825b203: the reparse below would otherwise
+        // The reparse below would otherwise
         // read `https://git\thub.com/owner/repo` as host github.com
         // while the raw spelling names no such host.
         for bad in [
