@@ -1557,6 +1557,11 @@ impl<'a> Checker<'a> {
         obs_reviewers: &BTreeSet<String>,
     ) -> Result<ForwardRole, GeectlError> {
         let unreadable = |why: String| ForwardRole::Unreadable { why };
+        // The scmsync URL comes from project meta: a credentialed
+        // one must never reach a why-string. The raw URL still
+        // drives the matching below; only the diagnostics name the
+        // sanitized form.
+        let display = crate::url::sanitize_url_for_error(url);
         // The gate reads `https://src.opensuse.org/<owner>/<repo>`
         // only: anything else — another host, a `scmsync://`
         // scheme, a path past the repo — its maintainers cannot be
@@ -1573,19 +1578,19 @@ impl<'a> Checker<'a> {
         let base = lowercase_scheme_and_host(base);
         let Some(rest) = base.strip_prefix("https://src.opensuse.org/") else {
             return Ok(unreadable(format!(
-                "{} is kept in {url}, whose maintainers this cannot read",
+                "{} is kept in {display}, whose maintainers this cannot read",
                 self.project
             )));
         };
         let Some((owner, repo)) = rest.split_once('/') else {
             return Ok(unreadable(format!(
-                "{} is kept in {url}, whose maintainers this cannot read",
+                "{} is kept in {display}, whose maintainers this cannot read",
                 self.project
             )));
         };
         if repo.contains('/') || !valid_git_owner(owner) || !valid_git_repo(repo) {
             return Ok(unreadable(format!(
-                "{} is kept in {url}, whose maintainers this cannot read",
+                "{} is kept in {display}, whose maintainers this cannot read",
                 self.project
             )));
         }
@@ -1596,7 +1601,7 @@ impl<'a> Checker<'a> {
             // refused.
             if fragment.contains('/') {
                 return Ok(unreadable(format!(
-                    "{} is kept in {url}, whose ref this cannot read",
+                    "{} is kept in {display}, whose ref this cannot read",
                     self.project
                 )));
             }
@@ -1610,14 +1615,14 @@ impl<'a> Checker<'a> {
         if let Some(git_ref) = git_ref.as_deref() {
             if validate_git_branch_name(git_ref).is_err() {
                 return Ok(unreadable(format!(
-                    "{} is kept in {url}, whose ref this cannot read",
+                    "{} is kept in {display}, whose ref this cannot read",
                     self.project
                 )));
             }
         }
         let Some(reader) = self.reader else {
             return Ok(unreadable(format!(
-                "{} is kept in {url}, whose maintainers need a maintainership reader to read",
+                "{} is kept in {display}, whose maintainers need a maintainership reader to read",
                 self.project
             )));
         };
@@ -4512,6 +4517,38 @@ mod tests {
                 "factory".to_string(),
                 Some("factory".to_string()),
             )]
+        );
+    }
+
+    #[test]
+    fn forward_check_git_role_never_echoes_a_credentialed_scmsync_url() {
+        // OCR 2c39c43 nit: the git_role why-strings echoed the
+        // project-meta scmsync URL verbatim. A credentialed scmsync
+        // URL must redact there while the host still names the
+        // resource.
+        let http = git_role_http("https://user:MARKER@github.com/openSUSE/foo#main");
+        let client = obs_client(&http);
+        let reader = FakeMaintainershipReader::new(Ok(GIT_ROLE_MAINTAINERSHIP), Ok(None));
+        let result = client
+            .forward_check(
+                PROJECT,
+                PACKAGE,
+                USER,
+                Some(&reader),
+                &AtomicBool::new(false),
+            )
+            .expect("forward check decides");
+        assert_eq!(result.verdict, ForwardCheckVerdict::Unknown);
+        assert!(!result.detail.contains("MARKER"), "{}", result.detail);
+        assert!(
+            result.detail.contains("github.com"),
+            "sanitized host must still name the resource: {}",
+            result.detail
+        );
+        assert!(
+            result.detail.contains("whose maintainers this cannot read"),
+            "{}",
+            result.detail
         );
     }
 

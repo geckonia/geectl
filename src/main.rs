@@ -742,8 +742,9 @@ fn config_import_oscrc_payload(
                     return Err(GeectlError::new(
                         ErrorKind::ConfigError,
                         format!(
-                            "{}: no oscrc section for {wanted}; found: {}",
+                            "{}: no oscrc section for {}; found: {}",
                             oscrc_path.display(),
+                            geectl::url::sanitize_url_for_error(wanted),
                             list_apiurls(&sections),
                         ),
                     ));
@@ -752,8 +753,9 @@ fn config_import_oscrc_payload(
                     return Err(GeectlError::new(
                         ErrorKind::ConfigError,
                         format!(
-                            "{}: oscrc section {wanted} has no username; add a `user` line to it or pick another section",
-                            oscrc_path.display()
+                            "{}: oscrc section {} has no username; add a `user` line to it or pick another section",
+                            oscrc_path.display(),
+                            geectl::url::sanitize_url_for_error(wanted)
                         ),
                     ));
                 }
@@ -802,9 +804,10 @@ fn config_import_oscrc_payload(
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
                     format!(
-                        "{}: oscrc sections {other_url} and {} both derive the alias {section_alias:?}; pass --apiurl to import one with --alias",
+                        "{}: oscrc sections {} and {} both derive the alias {section_alias:?}; pass --apiurl to import one with --alias",
                         oscrc_path.display(),
-                        section.apiurl
+                        geectl::url::sanitize_url_for_error(other_url),
+                        geectl::url::sanitize_url_for_error(&section.apiurl)
                     ),
                 ));
             }
@@ -812,9 +815,10 @@ fn config_import_oscrc_payload(
                 return Err(GeectlError::new(
                     ErrorKind::ConfigError,
                     format!(
-                        "{}: oscrc sections {other_url} and {} name the same instance; pass --apiurl to import one",
+                        "{}: oscrc sections {} and {} name the same instance; pass --apiurl to import one",
                         oscrc_path.display(),
-                        section.apiurl
+                        geectl::url::sanitize_url_for_error(other_url),
+                        geectl::url::sanitize_url_for_error(&section.apiurl)
                     ),
                 ));
             }
@@ -838,7 +842,11 @@ fn config_import_oscrc_payload(
         let (username_var, password_var, _, _, _) = obs_alias_vars(section_alias);
         imports_json.push(json!({
             "alias": section_alias,
-            "apiurl": apiurl,
+            // The payload is diagnostics, not the import: the raw
+            // apiurl still drives the import above, so a credentialed
+            // apiurl redacts here and in the text rendering below,
+            // which reads this payload.
+            "apiurl": geectl::url::sanitize_url_for_error(apiurl),
             "username": username,
             "username_var": username_var,
             "password_var": password_var,
@@ -850,7 +858,7 @@ fn config_import_oscrc_payload(
     let mut sections_json = Vec::new();
     for section in &sections {
         sections_json.push(json!({
-            "apiurl": section.apiurl,
+            "apiurl": geectl::url::sanitize_url_for_error(&section.apiurl),
             "username": section.username,
         }));
     }
@@ -893,11 +901,12 @@ fn config_import_oscrc_payload(
 }
 
 /// The apiurls of oscrc sections, comma-separated, for error
-/// messages. Apiurls are not secrets.
+/// messages. An apiurl can embed userinfo, so each one is
+/// sanitized: the list names the instances, never a credential.
 fn list_apiurls(sections: &[oscrc::OscrcSection]) -> String {
     sections
         .iter()
-        .map(|s| s.apiurl.as_str())
+        .map(|s| geectl::url::sanitize_url_for_error(&s.apiurl))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1894,6 +1903,88 @@ pass = fake-password-9ZQ4
         assert!(
             text.contains("set: export GEECTL_OBS_USERNAME_API_SUSE_DE=otheruser"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn config_import_oscrc_credentialed_apiurl_is_refused_without_echo() {
+        // OCR 2c39c43 nit: a credentialed apiurl never reaches the
+        // payload — check_add_instance refuses userinfo first — so
+        // the refusal itself must name no credential.
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("credentialed-refused");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(
+            &dir,
+            "[https://user:MARKER@api.example.org]\nuser = fakeuser@example.com\npass = fake-password-7XQ2\n",
+        );
+        let err = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap_err();
+        assert!(!err.context.contains("MARKER"), "{}", err.context);
+        assert!(
+            err.context.contains("must not contain userinfo"),
+            "{}",
+            err.context
+        );
+        // The --apiurl selection refusal echoes the wanted URL too.
+        let err = config_import_oscrc_payload(
+            Some(&oscrc),
+            Some("https://user:MARKER@api.example.org"),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(!err.context.contains("MARKER"), "{}", err.context);
+    }
+
+    #[test]
+    fn config_import_oscrc_duplicate_alias_never_echoes_a_credentialed_apiurl() {
+        // Two sections on one host derive the same alias: the
+        // duplicate-alias refusal must name the sanitized apiurls,
+        // never the credentials. The clean section plans first; the
+        // credentialed one collides with it.
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("credentialed-dup");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(
+            &dir,
+            "[https://api.example.org]\nuser = a@example.com\npass = fake-password-7XQ2\n\n[https://user:MARKER@api.example.org]\nuser = b@example.com\npass = fake-password-9ZQ4\n",
+        );
+        let err = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap_err();
+        assert!(!err.context.contains("MARKER"), "{}", err.context);
+        assert!(
+            err.context.contains("both derive the alias"),
+            "{}",
+            err.context
+        );
+        assert!(
+            err.context.contains("https://api.example.org"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn config_import_oscrc_same_instance_never_echoes_a_credentialed_apiurl() {
+        // Same host, different alias: the same-instance check
+        // fails closed on userinfo (split_api_url refuses it), so
+        // the import refuses at check_add_instance instead — and
+        // that refusal names no credential either. The
+        // same-instance error's sanitization is defence in depth
+        // for a path this function cannot reach with a credential.
+        let _lock = IMPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = ImportTempDir::new("credentialed-same");
+        let _config = guard_import_config(&dir);
+        let oscrc = write_import_oscrc(
+            &dir,
+            "[https://api.example.org]\nuser = a@example.com\npass = fake-password-7XQ2\n\n[https://user:MARKER@api.example.org]\nuser = b@example.com\npass = fake-password-9ZQ4\naliases = other-name\n",
+        );
+        let err = config_import_oscrc_payload(Some(&oscrc), None, None, false, false).unwrap_err();
+        assert!(!err.context.contains("MARKER"), "{}", err.context);
+        assert!(
+            err.context.contains("must not contain userinfo"),
+            "{}",
+            err.context
         );
     }
 
