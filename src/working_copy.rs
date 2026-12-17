@@ -396,7 +396,7 @@ fn url_host(url: &str) -> Option<String> {
         .is_some_and(|pos| !url[..pos].contains(['/', '?', '#']));
     let url = strip_scheme_authority_userinfo(url);
     // The rest routes through the shared parser (`remote_url`):
-    // its scheme match is the one place that knows the SSH aliases
+    // its scheme match is the shared alias reading
     // (`git+ssh://`, `ssh+git://`), and its scp-like branch is the
     // one place that classifies scp-like remotes — the separate
     // scheme match here used to refuse both aliases before
@@ -2067,7 +2067,7 @@ fn pr_base_fetch_url(
     // fetches the base over SSH: the origin's user and port, the
     // base host, the base repo as the path. The scheme match is
     // the shared parser's (`remote_url`): its `is_ssh_scheme_url`
-    // is the one place that knows the SSH aliases — the literal
+    // is the shared alias reading — the literal
     // `ssh://` check here refused both aliases, sending them
     // down the HTTP fallback when an instance is recorded (plusky
     // CR on #1264). The spelling normalizes to `ssh://`: git
@@ -12744,8 +12744,8 @@ fn update_git(
                                 let origin = origin_url.as_deref().unwrap_or("");
                                 // The SSH reading is the shared
                                 // parser's (`remote_url`): its
-                                // `is_ssh_scheme_url` is the one
-                                // place that knows the SSH aliases
+                                // `is_ssh_scheme_url` is the shared
+                                // alias reading
                                 // (`git+ssh://`, `ssh+git://`) —
                                 // the literal `ssh://` check here
                                 // refused both aliases, so a
