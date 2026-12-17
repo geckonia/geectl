@@ -555,27 +555,41 @@ fn path_traverses_above_root(path: &str) -> bool {
 /// matches the configured remote before issuing the request,
 /// so a bare `/team/` remote under a `/team//` scope receives
 /// the header on GET `/team/info/refs` (plusky CR, loopback
-/// `git ls-remote` probe). Repeated separators are never
-/// collapsed: a scope of `/team//` covers `/team//repo` and
-/// not `/team/repo` — Git withholds the header from the second
-/// (`git config --get-urlmatch` exits 1 there) — so stripping
-/// more than one trailing slash from the scope would pass
-/// destinations the push reaches without the token.
+/// `git ls-remote` probe). The bare destination without its own
+/// trailing slash passes too: a bare `/team` remote under a
+/// `/team//` scope receives the header the same way (loopback
+/// probe, git 2.53.1 and 2.56.1), even though `git config
+/// --get-urlmatch` on the bare URL exits 1. Repeated separators
+/// are never collapsed: a scope of `/team//` covers `/team//repo`
+/// and not `/team/repo` — Git withholds the header from the
+/// second (`git config --get-urlmatch` exits 1 there) — so
+/// stripping more than one trailing slash from the scope would
+/// pass destinations the push reaches without the token, and the
+/// bare arm is exact: `/team/` under `/team///` does not pass.
 fn path_is_under_scope_path(url_p: &str, scope_p: &str) -> bool {
-    if let Some(without_slash) = scope_p.strip_suffix('/') {
-        if url_p.starts_with(scope_p) {
+    // Git appends a slash to the request before matching, and
+    // only one: a request already ending in `/` gets no second
+    // slash, and a request with no path at all is treated as `/`.
+    // The match then has two arms: the scope is a prefix of the
+    // request at a boundary, or the scope is the request plus
+    // exactly one separator — the bare `/team` destination under
+    // a `/team//` scope.
+    let request = if url_p.is_empty() {
+        "/".to_string()
+    } else if url_p.ends_with('/') {
+        url_p.to_string()
+    } else {
+        format!("{url_p}/")
+    };
+    if let Some(rest) = request.strip_prefix(scope_p) {
+        if scope_p.ends_with('/') || rest.is_empty() || rest.starts_with('/') {
             return true;
         }
-        // The scope without its single trailing separator: the
-        // destination's own requests append `/info/refs` under
-        // it. Exactly one separator is removed: a bare
-        // destination that is the scope minus that separator
-        // passes even when the remainder ends in a slash, since
-        // Git matches the configured remote first.
-        url_p == without_slash
-    } else {
-        url_p == scope_p || url_p.starts_with(&format!("{scope_p}/"))
     }
+    // Bare request: the scope is the request plus exactly one `/`.
+    scope_p.len() == request.len() + 1
+        && scope_p.starts_with(request.as_str())
+        && scope_p.ends_with('/')
 }
 
 /// True when `url` is under the token scope `scope`: the same
@@ -589,8 +603,9 @@ fn path_is_under_scope_path(url_p: &str, scope_p: &str) -> bool {
 /// is outside it. Repeated separators in the scope are kept, not
 /// collapsed (see [`path_is_under_scope_path`]): a `/team//`
 /// scope covers `/team//repo`, not `/team/repo`, and the bare
-/// `/team/` destination, the scope minus exactly one trailing
-/// separator. `false` when
+/// `/team/` and `/team` destinations, the scope minus exactly one
+/// trailing separator (with or without the destination's own
+/// trailing slash). `false` when
 /// either URL has no host to read.
 fn url_is_under_scope(url: &str, scope: &str) -> bool {
     let (Some(url_key), Some(scope_key)) = (url_host(url), url_host(scope)) else {
@@ -1146,23 +1161,36 @@ fn token_url_covers_origin(token_url: &str, origin_url: &str) -> bool {
         _ => {}
     }
     // Git appends a slash to the request URL before matching a
-    // scoped header: a scope ending in `/` matches a request
-    // ending at the same point (`/team/` covers `/team`), while
-    // an empty component in the scope stays significant (`/team//`
-    // covers `/team//repo` but not `/team/repo` — the header is
-    // only sent where git sends it). A request with no path at all
-    // is treated as `/` before the slash is appended. A scope
-    // ending in `/` needs only the prefix; any other scope must
-    // end at a path boundary (verified against git 2.56.1).
+    // scoped header, and only one: a request already ending in
+    // `/` gets no second slash, and a request with no path at all
+    // is treated as `/`. The match then has two arms. A scope
+    // ending in `/` matches a request ending at the same point
+    // (`/team/` covers `/team`), while an empty component in the
+    // scope stays significant (`/team//` covers `/team//repo`
+    // but not `/team/repo` — the header is only sent where git
+    // sends it); any other scope must end at a path boundary.
+    // The second arm is the bare request: the scope is the
+    // request plus exactly one separator, so a bare `/team`
+    // origin under a `/team//` scope matches — Git sends the
+    // header there (loopback `git ls-remote` probe, git 2.53.1
+    // and 2.56.1), even though `git config --get-urlmatch` on
+    // the bare URL exits 1: urlmatch does not append the slash,
+    // so it must not ground a refusal here. The arm is exact:
+    // `/team/` under `/team///` does not match, and neither does
+    // `/team/repo` under `/team//`.
     let mut request_path = origin_path.clone();
-    if request_path.is_empty() {
+    if request_path.last() != Some(&b'/') {
         request_path.push(b'/');
     }
-    request_path.push(b'/');
-    let Some(rest) = request_path.strip_prefix(token_path.as_slice()) else {
-        return false;
-    };
-    token_path.last() == Some(&b'/') || rest.is_empty() || rest.starts_with(b"/")
+    if let Some(rest) = request_path.strip_prefix(token_path.as_slice()) {
+        if token_path.last() == Some(&b'/') || rest.is_empty() || rest.starts_with(b"/") {
+            return true;
+        }
+    }
+    // Bare request: the scope is the request plus exactly one `/`.
+    let mut scoped = request_path.clone();
+    scoped.push(b'/');
+    token_path.as_slice() == scoped.as_slice()
 }
 
 /// Split a remote URL into its owner and repo: an `http(s)://` or
@@ -25122,6 +25150,25 @@ mod tests {
             "https://forge.example/team/",
             "https://forge.example/team///"
         ));
+        // The bare destination without its own trailing slash
+        // passes too: Git sends the header for a bare `/team`
+        // origin under a `/team//` scope (loopback `git ls-remote`
+        // probe, git 2.53.1 and 2.56.1), even though `git config
+        // --get-urlmatch` on the bare URL exits 1.
+        assert!(url_is_under_scope(
+            "https://forge.example/team",
+            "https://forge.example/team//"
+        ));
+        assert!(url_is_under_scope(
+            "https://forge.example/team/repo",
+            "https://forge.example/team/repo//"
+        ));
+        // The bare arm is exact: `/team/repo/` under
+        // `/team/repo///` does not pass.
+        assert!(!url_is_under_scope(
+            "https://forge.example/team/repo/",
+            "https://forge.example/team/repo///"
+        ));
     }
 
     #[test]
@@ -25329,6 +25376,60 @@ mod tests {
                 "https://forge.example/team//bob/bar.git".to_string(),
             ],
             scope,
+            "push",
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn token_scope_bare_destination_matches_git_transport() {
+        // Plusky CR on #1239: a bare `/team` origin under a
+        // `/team//` scope receives the scoped header — Git matches
+        // the configured remote before issuing the request — so
+        // the gate must cover it, even though `git config
+        // --get-urlmatch` on the bare URL exits 1. This test
+        // measures Git directly: a loopback `git ls-remote`
+        // against a server recording the `X-Scope-Check` header,
+        // and the gate's answer for the same URLs must agree with
+        // what Git sent. The `/team/repo` refusal is retained, and
+        // the multi-destination gate accepts a bare `/team`
+        // destination under the same scope.
+        let probe = |repo_path: &str| {
+            let (port, rx) = scope_header_recorder();
+            let base = format!("http://127.0.0.1:{port}");
+            let scope = format!("{base}/team//");
+            let url = format!("{base}{repo_path}");
+            let out = std::process::Command::new("git")
+                .args(["ls-remote", &url])
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", format!("http.{scope}.extraHeader"))
+                .env("GIT_CONFIG_VALUE_0", "X-Scope-Check: probe")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git ls-remote {url} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let header = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert_eq!(
+                header.is_some(),
+                token_url_covers_origin(&scope, &url),
+                "gate disagrees with git for {url} under {scope}"
+            );
+            header
+        };
+        assert_eq!(probe("/team"), Some("probe".to_string()));
+        assert_eq!(probe("/team/"), Some("probe".to_string()));
+        assert_eq!(probe("/team//repo"), Some("probe".to_string()));
+        assert_eq!(probe("/team/repo"), None);
+        assert!(refuse_unsupported_push_destinations(
+            &[
+                "https://forge.example/team".to_string(),
+                "https://forge.example/team//bob/foo.git".to_string(),
+            ],
+            Some("https://forge.example/team//"),
             "push",
         )
         .is_ok());
@@ -26418,6 +26519,49 @@ mod tests {
                     }
                 }
                 let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            }
+            let _ = tx.send(found);
+        });
+        (port, rx)
+    }
+
+    /// A one-shot HTTP server on 127.0.0.1 that records the
+    /// `X-Scope-Check` header of the first request it sees, then
+    /// answers with an empty refs advertisement, so `git ls-remote`
+    /// exits 0. The recorded value arrives on the channel after the
+    /// request is handled. Used to measure what header Git actually
+    /// sends for a scope, rather than what `git config
+    /// --get-urlmatch` reports for a URL: the two disagree on a
+    /// bare destination without a trailing slash.
+    fn scope_header_recorder() -> (u16, std::sync::mpsc::Receiver<Option<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut found = None;
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    for line in request.lines() {
+                        if let Some(value) = line.strip_prefix("X-Scope-Check: ") {
+                            found = Some(value.to_string());
+                            break;
+                        }
+                    }
+                }
+                let mut body: Vec<u8> = b"001e# service=git-upload-pack\n0000".to_vec();
+                body.extend_from_slice(b"0000");
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.write_all(&body);
             }
             let _ = tx.send(found);
         });
@@ -42516,6 +42660,19 @@ esac
             // a trailing-slash scope covers a request ending at the
             // same point — but a single trailing slash is still
             // ignored (verified against git 2.56.1).
+            // The bare origin under a double-slash scope passes
+            // too: Git sends the header for a bare `/team` origin
+            // under a `/team//` scope (loopback `git ls-remote`
+            // probe, git 2.53.1 and 2.56.1), even though `git
+            // config --get-urlmatch` on the bare URL exits 1. The
+            // arm is exact: `/team/` under `/team///` does not
+            // pass, and neither does `/team/repo` under `/team//`.
+            ("https://forge.example/team//", "https://forge.example/team"),
+            (
+                "https://forge.example/team/repo//",
+                "https://forge.example/team/repo",
+            ),
+            ("https://forge.example//", "https://forge.example/"),
             (
                 "https://forge.example/team//",
                 "https://forge.example/team//repo.git",
@@ -42728,7 +42885,6 @@ esac
                 "https://forge.example/team//",
                 "https://forge.example/team/repo.git",
             ),
-            ("https://forge.example/team//", "https://forge.example/team"),
             (
                 "https://forge.example//",
                 "https://forge.example/team/repo.git",
@@ -42744,6 +42900,17 @@ esac
             (
                 "https://forge.example/team///",
                 "https://forge.example/team//repo.git",
+            ),
+            // The bare arm is exact: `/team/` under `/team///`
+            // does not pass, and neither does `/team/repo/`
+            // under `/team/repo///` (verified against git 2.56.1).
+            (
+                "https://forge.example/team///",
+                "https://forge.example/team/",
+            ),
+            (
+                "https://forge.example/team/repo///",
+                "https://forge.example/team/repo/",
             ),
             ("https://forge.example/team", "https://forge.example"),
             ("https://forge.example/team//", "https://forge.example"),
