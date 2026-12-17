@@ -1341,9 +1341,19 @@ fn strip_scp_like_password(url: &str) -> String {
     // stripped there still keeps its username — this arm only sees
     // strings it left untouched. A bare `user:pass@host` head has
     // no scheme to confuse it with, so it still strips.
+    // The comparison is literal (case-insensitive), not the
+    // WHATWG-cleaned `is_special_scheme`: a schemeless head has
+    // no URL scheme for WHATWG to normalize, so a token corrupted
+    // with a tab, CR, LF, or space (`ht\ttps:`, ` https:`) must
+    // not read as special — the cleaned comparison exempted it
+    // and the password-shaped token leaked into display output
+    // while the error path stripped it (OCR NO-GO on 77a3364).
     if let Some(colon) = url[..head_end].find(':') {
         let scheme = &url[..colon];
-        if is_special_scheme(scheme) {
+        if matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ws" | "wss" | "ftp" | "file"
+        ) {
             return url.to_string();
         }
     }
@@ -3376,6 +3386,22 @@ mod tests {
             redact_credentials_in_text("see git:MARKER@example.org/owner/repo here"),
             "see example.org/owner/repo here"
         );
+        // A scheme token corrupted with a WHATWG-ignored character
+        // (tab/CR/LF, leading/trailing space) is not a special
+        // scheme: the schemeless head has no URL scheme for WHATWG
+        // to normalize, so the corrupted spelling must not read as
+        // one — the password-shaped token strips in display the
+        // same way it does in error form (OCR NO-GO on 77a3364).
+        for (input, display) in [
+            ("ht\ttps:user@host/path", "ht\ttps@host/path"),
+            ("ht\ntps:user@host/path", "ht\ntps@host/path"),
+            ("ht\rtps:user@host/path", "ht\rtps@host/path"),
+            (" https:user@host/path", " https@host/path"),
+            ("https :user@host/path", "https @host/path"),
+        ] {
+            assert_eq!(sanitize_url_for_display(input), display, "{input}");
+            assert_eq!(sanitize_url_for_error(input), "host/path", "{input}");
+        }
     }
 
     #[test]
