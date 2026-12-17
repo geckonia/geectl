@@ -3035,6 +3035,56 @@ mod tests {
     }
 
     #[test]
+    fn source_files_validator_redacts_a_schemeless_credential_query() {
+        // A schemeless Source: with a credential in the query:
+        // no `://`, no leading `//`, no bare userinfo, so the
+        // gate leaves it verbatim and the finding echoes the
+        // credential (plusky CR on #1255). The complete finding
+        // must omit the credential while ordinary file names
+        // still render verbatim.
+        let new = source_pair(
+            &["Source0: example.org/archive?token=MARKER"],
+            &["foo-1.0.tar.gz"],
+        );
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert_eq!(findings.len(), 2, "findings: {findings:?}");
+        assert_eq!(findings[0].rule, "source-entry-unresolved");
+        assert!(
+            !findings[0].message.contains("MARKER"),
+            "{}",
+            findings[0].message
+        );
+        assert!(
+            findings[0]
+                .message
+                .contains("example.org/archive?token=[redacted]"),
+            "{}",
+            findings[0].message
+        );
+        // A credential smuggled as an encoded nested URL in a
+        // query value redacts the same way.
+        let new = source_pair(
+            &["Source0: example.org/archive?next=https%3A%2F%2Fuser%3ASECRET%40evil.example%2Fx"],
+            &["foo-1.0.tar.gz"],
+        );
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert_eq!(findings[0].rule, "source-entry-unresolved");
+        assert!(
+            !findings[0].message.contains("SECRET"),
+            "{}",
+            findings[0].message
+        );
+        // An ordinary file name still renders verbatim.
+        let new = source_pair(&["Source0: foo-2.0.tar.gz"], &["foo-1.0.tar.gz"]);
+        let findings = SourceFilesValidator.validate(&new, None, ValidationCtx::default());
+        assert!(
+            findings[0].message.contains("foo-2.0.tar.gz"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
     fn source_files_validator_flags_a_stray_file() {
         let new = source_pair(
             &["Source0: foo-1.0.tar.gz"],

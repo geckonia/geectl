@@ -241,6 +241,22 @@ pub fn url_has_credentials(url: &str) -> bool {
     sanitize_url_for_error(url) != url
 }
 
+/// The part of `text` after a LEADING `scheme://` delimiter: the
+/// `://` counts only when it comes before any `/`, `?`, or `#`, so
+/// it is the scheme delimiter and not one a query or fragment
+/// supplied (`https:/user:pass@host/path?next=https://other` has
+/// no leading scheme — the `://` belongs to the nested URL). The
+/// same discipline `sanitize_url_for_error` already uses. Every
+/// check that splits on `://` to find the authority must use this:
+/// splitting on the first `://` anywhere reads the nested host
+/// instead of the original authority, and a credential in the
+/// original authority goes unseen.
+pub(crate) fn after_leading_scheme(text: &str) -> Option<&str> {
+    text.find("://")
+        .filter(|&pos| !text[..pos].contains(['/', '?', '#']))
+        .map(|pos| &text[pos + 3..])
+}
+
 /// True when a spec Source: value (or a basename derived from one)
 /// looks like a URL that may carry credentials — as opposed to a
 /// plain file name: a scheme (`://`), a scheme-relative `//`
@@ -248,8 +264,16 @@ pub fn url_has_credentials(url: &str) -> bool {
 /// `@` (`foo@bar-2.0.tar.gz`) has no colon before the `@` and is
 /// not one; neither is a bare `user@host` without a password — the
 /// value is ambiguous with a relative path, so it renders verbatim.
+/// A credential-named query or fragment pair (`?token=...`,
+/// `#token=...`) counts too, and so does a credential smuggled as
+/// a nested URL in a query value — the sanitizer redacts both, so
+/// the gate must open for them (plusky CR on #1255).
 pub(crate) fn value_may_carry_credentials(value: &str) -> bool {
-    value.contains("://") || value.starts_with("//") || find_bare_userinfo_span(value).is_some()
+    value.contains("://")
+        || value.starts_with("//")
+        || find_bare_userinfo_span(value).is_some()
+        || url_has_credential_pair(value)
+        || url_has_nested_credential_url(value)
 }
 
 /// The authority of a URL with userinfo stripped (`user:pass@host:port`
@@ -999,16 +1023,15 @@ pub(crate) fn url_has_credential_pair(url: &str) -> bool {
     url_has_pair(url, |name, _| is_encoded_credential_name(name))
 }
 
-/// Split `url` into its authority and the rest: after `://`, or
-/// after a leading `//`, the authority ends at the first `/`, `?`,
-/// or `#`; with no scheme the whole string is the rest, so a
-/// schemeless smuggle still scans as segments.
+/// Split `url` into its authority and the rest: after a leading
+/// `://`, or after a leading `//`, the authority ends at the first
+/// `/`, `?`, or `#`; with no scheme the whole string is the rest,
+/// so a schemeless smuggle still scans as segments. A `://` in
+/// the query or fragment is not the scheme delimiter (see
+/// [`after_leading_scheme`]), so the whole string scans instead of
+/// the nested URL's tail.
 fn split_url_authority(url: &str) -> (&str, &str) {
-    let Some(after_scheme) = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .or_else(|| url.strip_prefix("//"))
-    else {
+    let Some(after_scheme) = after_leading_scheme(url).or_else(|| url.strip_prefix("//")) else {
         return ("", url);
     };
     let authority_end = after_scheme
@@ -1654,7 +1677,10 @@ fn single_slash_scheme_has_userinfo(text: &str) -> bool {
 /// `authority_has_userinfo`, so an encoded `@` counts; an `@` in a
 /// later path segment is data, not userinfo, and never counts.
 /// Extra slashes do not hide the authority: the sanitizer reads it
-/// after the slash run, and so does this check.
+/// after the slash run, and so does this check. A `://` in the
+/// query or fragment is not the scheme delimiter: the check reads
+/// the leading scheme first, so a query-supplied delimiter cannot
+/// hide the original userinfo (plusky CR on #1255).
 pub(crate) fn url_text_has_userinfo(text: &str) -> bool {
     // Scheme-relative (`//user:pass@host`): the authority follows
     // the `//`, after any extra slashes.
@@ -1666,7 +1692,11 @@ pub(crate) fn url_text_has_userinfo(text: &str) -> bool {
             .unwrap_or(after_slashes.len());
         return authority_has_userinfo(&after_slashes[..authority_end]);
     }
-    let Some(after_scheme) = text.split("://").nth(1) else {
+    // The `://` counts only when it is the leading scheme
+    // delimiter: a query-supplied one belongs to the nested URL,
+    // and splitting on it reads the nested host instead of the
+    // original authority (plusky CR on #1255).
+    let Some(after_scheme) = after_leading_scheme(text) else {
         // No `://`: a malformed single-slash scheme
         // (`https:/user:pass@host/path`) still carries its
         // authority after the one slash — the first segment
@@ -1882,6 +1912,20 @@ mod tests {
         ));
         assert!(value_may_carry_credentials(
             "https://example.com/foo.tar.gz?token=MARKER"
+        ));
+        // A credential-named query or fragment value counts even
+        // when the value has no scheme: the sanitizer redacts it,
+        // so the gate must open for it (plusky CR on #1255).
+        assert!(value_may_carry_credentials(
+            "example.org/archive?token=MARKER"
+        ));
+        assert!(value_may_carry_credentials(
+            "example.org/archive#token=SECRET"
+        ));
+        // A credential smuggled as an encoded nested URL in a
+        // query value counts the same way.
+        assert!(value_may_carry_credentials(
+            "example.org/archive?next=https%3A%2F%2Fuser%3ASECRET%40evil.example%2Fx"
         ));
         assert!(!value_may_carry_credentials("foo@bar-2.0.tar.gz"));
         assert!(!value_may_carry_credentials("foo-2.0.tar.gz"));
@@ -3205,6 +3249,35 @@ mod tests {
     }
 
     #[test]
+    fn query_supplied_scheme_delimiter_does_not_hide_credentials() {
+        // The nested-credential detector splits on the first `://`
+        // anywhere, so a query-supplied delimiter drops the real
+        // authority from the scan (plusky CR on #1255).
+        assert!(url_has_nested_credential_url(
+            "user:MARKER@example.org/path?next=https://other.example.org"
+        ));
+        assert!(url_has_nested_credential_url(
+            "https:/user:MARKER@example.org/path?next=https://other.example.org"
+        ));
+        assert!(!url_has_nested_credential_url(
+            "https:/path?next=https://other.example.org"
+        ));
+        // The error sanitizer already redacts these shapes — the
+        // gap is the gate, not the sanitizer — so these pass
+        // before the fix and pin the sanitizer's half.
+        assert_eq!(
+            sanitize_url_for_error("example.org/archive?token=<redacted>"),
+            "example.org/archive?token=[redacted]"
+        );
+        assert_eq!(
+            sanitize_url_for_error(
+                "https:/user:MARKER@example.org/path?next=https://other.example.org"
+            ),
+            "https:/example.org/path?next=https://other.example.org"
+        );
+    }
+
+    #[test]
     fn single_slash_scheme_url_has_userinfo() {
         // Plusky CR on #1255: `url_text_has_userinfo` returns
         // false when neither `//` at the start nor `://` is
@@ -3215,6 +3288,13 @@ mod tests {
         // `scheme://` authority.
         assert!(url_text_has_userinfo("https:/user:MARKER@example.org/path"));
         assert!(url_text_has_userinfo("https:/user@example.org/path"));
+        // A `://` in the query must not stand in for the scheme:
+        // the query supplies the delimiter, so the check looks at
+        // the nested host instead of the original userinfo
+        // (plusky CR on #1255).
+        assert!(url_text_has_userinfo(
+            "https:/user:MARKER@example.org/path?next=https://other.example.org"
+        ));
         // No userinfo: a plain single-slash path is not one.
         assert!(!url_text_has_userinfo("https:/path/to/file"));
         // A drive-letter path is not a scheme: it passes through,
@@ -3222,6 +3302,11 @@ mod tests {
         assert!(!url_text_has_userinfo("C:/user@host"));
         // An `@` in a later path segment is data, not userinfo.
         assert!(!url_text_has_userinfo("https://api.example.org/path@x"));
+        // A nested credentialed URL in the query is data, not the
+        // outer authority: the outer URL carries no userinfo.
+        assert!(!url_text_has_userinfo(
+            "https://example.org/path?next=https://user:MARKER@evil.example/x"
+        ));
     }
 
     #[test]

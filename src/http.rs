@@ -2969,9 +2969,14 @@ fn read_error_body_capped(reader: impl Read, cap: usize) -> String {
 /// `user:pass` before the last `@`). Only the authority is inspected:
 /// an `@` in the path or query is not userinfo. The last `@`
 /// separates userinfo from the host, so an `@` inside a password
-/// does not end the userinfo.
+/// does not end the userinfo. A `://` in the query or fragment is
+/// not the scheme delimiter (see `crate::url::after_leading_scheme`).
 fn url_has_userinfo(url: &str) -> bool {
-    let Some(after_scheme) = url.split("://").nth(1) else {
+    // The `://` counts only when it is the leading scheme
+    // delimiter: a query-supplied one belongs to the nested URL,
+    // and splitting on it reads the nested host instead of the
+    // original authority (plusky CR on #1255).
+    let Some(after_scheme) = crate::url::after_leading_scheme(url) else {
         // No `://`: a malformed single-slash scheme
         // (`http:/user:pass@host/path`) still carries its
         // authority after the one slash — the WHATWG URL parser
@@ -3053,12 +3058,17 @@ fn require_credentials_transport(url: &str, credentials: &Credentials) -> Result
 /// Only the authority is inspected; a loopback string in the path or
 /// query does not count, and a DNS name that merely starts with
 /// "127." (e.g. `127.0.0.1.evil.com`) is not loopback — the host must
-/// parse as an IP in the loopback range, or be localhost.
+/// parse as an IP in the loopback range, or be localhost. A
+/// `://` in the query or fragment is not the scheme delimiter
+/// (see `crate::url::after_leading_scheme`).
 ///
 /// Public so the live-test harness (`tests/gitea.rs`) shares the one
 /// check the transport guard uses, instead of a copy that can drift.
 pub fn is_loopback_url(url: &str) -> bool {
-    let Some(after_scheme) = url.split("://").nth(1) else {
+    // The `://` counts only when it is the leading scheme
+    // delimiter: a query-supplied loopback host is not the
+    // transport host (plusky CR on #1255).
+    let Some(after_scheme) = crate::url::after_leading_scheme(url) else {
         return false;
     };
     let authority_end = after_scheme
@@ -7127,6 +7137,16 @@ mod tests {
         // parser normalises it away, so the guard must see it.
         assert!(url_has_userinfo("http:/user:pass@example.com/path"));
         assert!(url_has_userinfo("http:/user@example.com/path"));
+        // A `://` in the query must not stand in for the scheme
+        // (plusky CR on #1255): the query supplies the delimiter,
+        // so the guard looks at the nested host instead of the
+        // original userinfo.
+        assert!(url_has_userinfo(
+            "http:/user:MARKER@example.org/path?next=https://other.example.org"
+        ));
+        assert!(!url_has_userinfo(
+            "http:/path?next=https://other.example.org"
+        ));
         assert!(!url_has_userinfo("http:/path/to/file"));
         assert!(!url_has_userinfo("C:/user@host"));
         assert!(!url_has_userinfo("http://example.com/@user"));
@@ -7570,6 +7590,16 @@ mod tests {
         // A loopback string in the path or query does not count.
         assert!(!is_loopback_url("http://example.com/127.0.0.1"));
         assert!(!is_loopback_url("http://example.com/?x=127.0.0.1"));
+        // A `://` in the query must not stand in for the scheme:
+        // a query-supplied loopback host is not the transport
+        // host, so a cleartext fetch to a remote host must not
+        // pass as loopback (plusky CR on #1255).
+        assert!(!is_loopback_url(
+            "http:/evil.example/path?next=http://127.0.0.1/x"
+        ));
+        assert!(!is_loopback_url(
+            "http:/evil.example/path?next=http://localhost/x"
+        ));
         // A bracketed host needs its closing bracket followed by the
         // end of the authority or a port: `[::1]evil.com` is a
         // different host, not loopback; an unterminated bracket is

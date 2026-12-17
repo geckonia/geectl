@@ -62,7 +62,6 @@ use crate::obs::ScmHead;
 use crate::obs::{MaintainershipReadError, MaintainershipReader};
 use crate::obs_name::valid_obs_name;
 use crate::plan::{force_suffix, truncate_plan_text};
-use crate::url::authority_has_userinfo;
 use crate::url::build_url;
 use crate::url::is_bare_authority;
 use crate::url::normalize_authority;
@@ -7215,23 +7214,22 @@ pub(crate) fn convert_scmsync_url(
     // owner/repo, but the push wires the clone URL verbatim into
     // `git remote add origin` either way, so a credential in the
     // clone URL would reach git config with --scmsync-base set.
-    // The parse strips userinfo for comparison only. The
-    // authority ends at the first '/', '?' or '#', like the
-    // sanitizer's, so a userinfo URL with no path slash is refused
-    // here and not left to the parse's shape error.
-    if let Some(authority) = clone_url.split_once("://").map(|(_, rest)| {
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        &rest[..end]
-    }) {
-        if authority_has_userinfo(authority) {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!(
-                    "unexpected Gitea clone URL {}: a userinfo part must not reach the scmsync URL",
-                    crate::url::sanitize_url_for_error(clone_url)
-                ),
-            ));
-        }
+    // The parse strips userinfo for comparison only. The check
+    // is the shared one (`url_text_has_userinfo`): a userinfo URL
+    // with no path slash is refused here, and so is a single-slash
+    // scheme or an empty authority — a `://` in the query is not
+    // the scheme delimiter, so a query-supplied delimiter cannot
+    // hide the original userinfo, and a scheme with no `://` at
+    // all is not missed by splitting on one (plusky CR on #1255).
+    // None of them is left to the parse's shape error.
+    if crate::url::url_text_has_userinfo(clone_url) {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "unexpected Gitea clone URL {}: a userinfo part must not reach the scmsync URL",
+                crate::url::sanitize_url_for_error(clone_url)
+            ),
+        ));
     }
     match scmsync_base {
         Some(base) => {
@@ -15689,6 +15687,31 @@ mod tests {
                 text.contains("http://127.0.0.1:3002/alice/foo.git"),
                 "the refusal names the sanitized URL; base: {base:?}; error: {text}"
             );
+        }
+        // A `://` in the query must not stand in for the scheme:
+        // the query supplies the delimiter, so the check looks at
+        // the nested host instead of the original userinfo
+        // (plusky CR on #1255). The single-slash shape with no
+        // query is missed the same way: there is no `://` at all,
+        // so the old check never fires — and neither is the empty
+        // authority, where the credential sits one slash past.
+        for clone in [
+            "https:/user:MARKER@example.org/alice/foo.git?next=https://other.example.org",
+            "https:/user:MARKER@example.org/alice/foo.git",
+            "https:///user:MARKER@example.org/alice/foo.git",
+        ] {
+            for base in [None, Some("http://geectl-gitea-live:3000")] {
+                let err = convert_scmsync_url(clone, base, "main").unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::ServerError);
+                assert!(
+                    err.to_string().contains("userinfo"),
+                    "a query-masked userinfo clone URL must be refused naming it; clone: {clone}; base: {base:?}; error: {err}"
+                );
+                assert!(
+                    !err.to_string().contains("MARKER"),
+                    "a userinfo refusal must never echo the credential; clone: {clone}; base: {base:?}; error: {err}"
+                );
+            }
         }
     }
 
