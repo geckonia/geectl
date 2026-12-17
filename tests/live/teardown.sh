@@ -78,8 +78,9 @@ fi
 # a stack on the other one, and a stopped stack there still owns
 # the project's volumes, so it refuses just like a running one.
 # (Stopped leftovers on this engine are removed by `down -v` below.
-# No containers on either engine is fine: teardown is idempotent
-# and `down -v` still removes the project's volumes.)
+# A project with no containers cannot be verified against the
+# checkout, so it is refused too — remove its volumes by hand once
+# the project name is confirmed.)
 other="$(other_engine_command "$COMPOSE")"
 if [ -n "$(compose_project_containers "$other" "$COMPOSE_FILE")" ]; then
     echo "project ${COMPOSE_PROJECT_NAME:-live} has containers on $other; it was provisioned under a different engine — set COMPOSE to the engine that provisioned it (e.g. COMPOSE=\"$other\") and run teardown again" >&2
