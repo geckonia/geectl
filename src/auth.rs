@@ -710,8 +710,8 @@ fn resolve_obs_bearer_with(
 /// scheme and host lowercased, the port the explicit one when the URL
 /// carries one. `http` and `https` only; a missing scheme, a missing
 /// host, userinfo (`@` in the authority — a credential in the URL),
-/// a query or fragment after the authority, and a malformed port
-/// are `InvalidInput`. The URL itself is never
+/// a backslash in the authority, a query or fragment after the
+/// authority, and a malformed port are `InvalidInput`. The URL itself is never
 /// echoed in the error: it could carry userinfo. IPv6 hosts
 /// arrive without their brackets.
 pub(crate) fn split_api_url(url: &str) -> Result<(String, String, Option<u16>), GeectlError> {
@@ -734,6 +734,17 @@ pub(crate) fn split_api_url(url: &str) -> Result<(String, String, Option<u16>), 
     }
     if authority.ends_with(':') {
         return Err(invalid("invalid port"));
+    }
+    // A backslash in the authority is a slash to the `url` crate
+    // (WHATWG normalization for special schemes), so
+    // https://example.org\other would read as host example.org
+    // and compare equal to https://example.org in the credential
+    // comparison — while the raw input names a different authority.
+    // Reject it here, on the raw input, before any normalization:
+    // the lenient split below only runs after this check, so it is
+    // covered too.
+    if authority.contains('\\') {
+        return Err(invalid("must not contain a backslash"));
     }
     // The `url` crate owns every URL it can represent. The one
     // class it cannot is a host carrying a control character (for
@@ -2557,6 +2568,27 @@ mod tests {
         assert!(
             same_api_url("http://127.0.0.1\u{1}x:3000", "http://127.0.0.1\u{1}x:3000").unwrap()
         );
+    }
+
+    #[test]
+    fn same_api_url_rejects_backslash_in_authority() {
+        // CR (#1257): the `url` crate normalizes a backslash in a
+        // special-scheme URL to a slash, so
+        // https://example.org\other would read as host example.org
+        // and compare equal to https://example.org, sharing its
+        // credentials. The raw authority must not contain one.
+        for bad in [
+            "https://example.org\\other",
+            "https://example.org\\",
+            "https://\\example.org",
+        ] {
+            let err = same_api_url(bad, "https://example.org").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad}");
+        }
+        // A backslash after the authority is path text, not the
+        // authority: the host still compares, and the path is not
+        // part of the comparison.
+        assert!(same_api_url("https://example.org/a\\b", "https://example.org").unwrap());
     }
 
     #[test]

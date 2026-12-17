@@ -22,6 +22,9 @@
 //!   comes from the library. A bracket that does not open the host
 //!   immediately after the user separator is a malformed authority
 //!   and the remote is rejected, not rewritten to a different host.
+//!   A slash before the user separator (dir/git@[::1]:...) is a
+//!   path, not an authority, so the rewrite is skipped and the
+//!   library reads the input as a local path.
 //! * A one-letter host with a backslash path (`C:\repo`) is a
 //!   Windows drive path, not an scp-like remote with a one-letter
 //!   host; `gix-url` parses it as the latter, so it is rejected
@@ -146,6 +149,9 @@ fn is_windows_drive_path(url: &str) -> bool {
 /// through is no better, the library reads it as host `other[`
 /// with path `:1]:owner/repo`. A bracket the rewrite cannot close
 /// (`git@[::1]extra:...`, unclosed `[`) is malformed the same way.
+/// A slash before the user separator (dir/git@[::1]:owner/repo)
+/// is a path, not an authority: the input passes through unchanged
+/// and the library reads it as a local path.
 fn rewrite_bracketed_scp_host(url: &str) -> Option<String> {
     let Some(bracket_at) = url.find('[') else {
         return Some(url.to_string());
@@ -156,6 +162,14 @@ fn rewrite_bracketed_scp_host(url: &str) -> Option<String> {
     let Some(at) = url[..bracket_at].rfind('@') else {
         return Some(url.to_string());
     };
+    // A slash before the user separator means the `@` sits in a
+    // path, not an authority: dir/git@[::1]:owner/repo is a local
+    // path (git invokes local upload-pack for it, not SSH), and
+    // rewriting it would invent an SSH host for it. Leave it for
+    // the library, which reads a slash before the first `:` as local.
+    if url[..at].contains('/') {
+        return Some(url.to_string());
+    }
     // The bracket must open immediately after the user separator.
     if at + 1 != bracket_at {
         return None;
@@ -294,6 +308,19 @@ mod tests {
         assert_eq!(remote.scheme, RemoteScheme::Ssh);
         assert_eq!(remote.host.as_deref(), Some("::1"));
         assert_eq!(remote.path, "owner/repo");
+    }
+
+    #[test]
+    fn slash_before_the_authority_is_a_local_path_not_an_ssh_host() {
+        // CR (#1257): dir/git@[::1]:owner/repo is a local path —
+        // git invokes local upload-pack for it, not SSH — so the
+        // bracket rewrite must not invent an SSH host for it. The
+        // library reads the slash before the first `:` as local.
+        let remote = parsed("dir/git@[::1]:owner/repo");
+        assert_eq!(remote.scheme, RemoteScheme::Local);
+        assert_eq!(remote.host, None);
+        // The plain user@host form still rewrites.
+        assert_eq!(parsed("git@[::1]:owner/repo").host.as_deref(), Some("::1"));
     }
 
     #[test]
