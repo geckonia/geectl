@@ -2573,6 +2573,26 @@ fn check_target_rules(
                 });
                 break;
             }
+            // No header twin and no exact body twin — but a near
+            // body twin means the entry survives edited (re-headed
+            // with a body edit, e.g. a typo fix), not removed: it
+            // reports as differing, like the twin branches above.
+            // A genuinely removed entry has no near twin either and
+            // still reports as removed below.
+            if let Some(twin) = local_prefix
+                .iter()
+                .find(|local_entry| near_same_body(local_entry, target_entry))
+            {
+                report.findings.push(Finding {
+                    rule: Rule::ChangesFileFormat,
+                    file: name.clone(),
+                    line: twin.separator_line,
+                    upper_line: None,
+                    message: "an older entry differs from the target beyond the whole-file normalization `generate --write` applies — never alter a previous entry (sanctioned exceptions only: a typo fix, an added bug reference, or a header the source validator itself rejects)"
+                        .to_string(),
+                });
+                break;
+            }
             report.findings.push(Finding {
                 rule: Rule::ChangesFileFormat,
                 file: name.clone(),
@@ -4083,9 +4103,10 @@ fn check_expected_refs(
 /// supplying its old citation with zero additions. A line counts
 /// as shared when it is identical or near-identical — the same
 /// CVE/bug ids (leading zeros stripped, so CVE-2026-012345 is
-/// CVE-2026-12345), at most one word different in either direction —
-/// so a typo fix on the sole CVE-bearing bullet of a one-line
-/// body matches too. At the floor,
+/// CVE-2026-12345), sharing at least half of the shorter line's
+/// words — so a typo fix on the sole CVE-bearing bullet of a
+/// one-line body matches too, and so does a rewording that keeps
+/// the line's substance. At the floor,
 /// where the candidates already number the growth, no drop is
 /// demanded, so a re-headed old entry in the prefix counts as
 /// added: the boundary and the growth agree, so there is no excess
@@ -4277,10 +4298,11 @@ fn same_body(a: &Entry, b: &Entry) -> bool {
 /// still matches its target entry; a genuinely new entry shares few
 /// lines with any target entry, so it does not. The half is a line
 /// count, not a similarity score. A one-line body matches when its
-/// sole line keeps the target line's ids and differs by at most one
-/// word — a typo fix on the CVE-bearing bullet — not only when it is
-/// the identical twin the exact rule already drops. A body-less
-/// entry never matches, like `same_body`.
+/// sole line keeps the target line's ids and shares at least half
+/// of the shorter line's words — a typo fix on the CVE-bearing
+/// bullet, or a rewording that keeps the line's substance — not
+/// only when it is the identical twin the exact rule already drops.
+/// A body-less entry never matches, like `same_body`.
 fn near_same_body(a: &Entry, b: &Entry) -> bool {
     let a_lines = entry_body_lines(a);
     let b_lines = entry_body_lines(b);
@@ -4344,13 +4366,15 @@ fn line_ids(text: &str) -> BTreeSet<String> {
 /// carrying the same CVE/bug ids — leading zeros stripped, so
 /// `CVE-2026-012345` is `CVE-2026-12345`, and reference tokens
 /// normalized before the word overlap, so a padding-only change
-/// on two ids in one line still near-matches — while differing in
-/// at most one word in either direction. A typo fix on the sole CVE-bearing
+/// on two ids in one line still near-matches — while sharing at
+/// least half of the shorter line's words. A typo fix on the sole CVE-bearing
 /// bullet keeps its ids and changes one word, so it still matches
-/// its target entry; a version-bump replacement line
+/// its target entry, and so does a rewording that keeps the line's
+/// substance; a version-bump replacement line
 /// ("- Update to 9.9" vs "- Update to 1.0") shares no id and never
-/// matches, and a reworded line citing the same ids differs in more
-/// than one word, so a genuine replacement still counts. An added
+/// matches, and a reworded line citing the same ids that shares
+/// less than half of the shorter line's words is a genuine
+/// replacement and still counts. An added
 /// id on the line breaks the match — the line now mentions an id
 /// the old line never did, so it is a new mention, not a typo fix,
 /// and the entry carrying it counts, its new citation included.
@@ -4366,8 +4390,8 @@ fn near_same_line(a: &str, b: &str) -> bool {
     // Reference tokens are normalized before the overlap: a
     // zero-padded id names the same id, so a line that changes
     // only the padding of its ids still counts the same words —
-    // without this, two padded ids on one bullet differ in two
-    // raw words and the one-word threshold fails. Anything that
+    // without this, the padded words are not shared, and a short
+    // line heavy with ids falls below half. Anything that
     // is not a reference token compares as written.
     let a_words: Vec<String> = a.split_whitespace().map(canonicalize_ref_tokens).collect();
     let b_words: Vec<String> = b.split_whitespace().map(canonicalize_ref_tokens).collect();
@@ -4376,11 +4400,13 @@ fn near_same_line(a: &str, b: &str) -> bool {
     }
     // Multiset word intersection, like `near_same_body`: a word
     // repeated in one line must be repeated in the other to count
-    // twice. Within one word of BOTH lines means at most one word
-    // differs in either direction — a typo fix, not a rewording,
-    // and not an appended clause: a line that keeps the old line's
-    // words and adds more differs by more than one word on its own
-    // side, so it is a new mention.
+    // twice. Sharing at least half of the shorter line's words
+    // means the same line edited — a typo fix, or a rewording that
+    // keeps the line's substance — not a new mention: a genuinely
+    // new line citing the same ids shares few words with the old
+    // one, so it still counts. The half is a word count, not a
+    // similarity score, like the line-count half in
+    // `near_same_body`.
     let mut b_remaining: Vec<String> = b_words.clone();
     let mut shared = 0;
     for word in &a_words {
@@ -4389,7 +4415,7 @@ fn near_same_line(a: &str, b: &str) -> bool {
             shared += 1;
         }
     }
-    shared + 1 >= a_words.len() && shared + 1 >= b_words.len()
+    shared * 2 >= a_words.len().min(b_words.len())
 }
 
 /// The first target entry `entry`'s body matches whose body has
@@ -4756,29 +4782,57 @@ fn check_release_range(
         });
         return;
     }
-    let target_headers: BTreeSet<&str> = target_file
-        .entries
-        .iter()
-        .map(|e| e.header_raw.as_str())
-        .collect();
-    let mut fresh: Vec<&Entry> = Vec::new();
-    for entry in &file.entries {
-        if target_headers.contains(entry.header_raw.as_str()) {
-            break;
-        }
-        fresh.push(entry);
-    }
+    // The new entries are the reconciled added set
+    // (`added_entries`), not the header-boundary prefix: a
+    // re-headed old entry naming a crossed release in its body is
+    // not new, so it must not satisfy MISSING — or trigger
+    // REPEATED — for a release the submission never names in a new
+    // entry. The amended-top fallback below still applies when the
+    // reconciled set is empty and the top entry carries a target
+    // header; a re-headed top keeps only its header for the
+    // finding location, with coverage empty.
+    let mut fresh: Vec<&Entry> = added_entries(file, target_file);
     let mut amended: Option<&str> = None;
+    // A fallback location for a nonempty prefix reconciled down
+    // to zero: the top entry is a re-headed old entry, not a new
+    // one, so it must not supply coverage — but the findings
+    // still need a location, and that is the top header.
+    let mut location: Option<usize> = None;
     if fresh.is_empty() {
         if let Some(top) = file.entries.first() {
-            fresh.push(top);
-            amended = Some(top.header_raw.as_str());
+            // Restore the top entry only for a same-header
+            // amendment of the target's top entry: the top entry
+            // carries the target top entry's header, so it is the
+            // amended top entry and its coverage counts. Any other
+            // top entry — its header matches no target header, it
+            // matches only an older target entry's header, or it
+            // has no parsed header at all — is a re-headed old
+            // entry: the prefix held it, and reconciliation
+            // dropped it. A mangled header line is itself such a
+            // re-head, yielding no parsed header, so a headerless
+            // top cannot be a same-header amendment. Keep coverage
+            // empty and still run MISSING, using only its header
+            // for the finding location.
+            if top.header.is_some()
+                && target_file
+                    .entries
+                    .first()
+                    .is_some_and(|e| e.header == top.header)
+            {
+                fresh.push(top);
+                amended = Some(top.header_raw.as_str());
+            } else {
+                location = Some(top.header_line);
+            }
         }
     }
-    let Some(first) = fresh.first() else {
-        return;
+    let line = match fresh.first() {
+        Some(first) => first.header_line,
+        None => match location {
+            Some(line) => line,
+            None => return,
+        },
     };
-    let line = first.header_line;
     // `REPEATED`: a version heading the new entries describe that
     // the target's `.changes` already does. The target headings
     // exclude the amended top entry, whose version moved — its
@@ -7625,8 +7679,8 @@ mod tests {
         // Guard for the one-line near match: a genuinely new
         // one-line entry that cites the expected CVE in different
         // words is a replacement, not a typo fix — its line shares
-        // the id but differs in more than one word, so it is not
-        // near-identical and its citation counts.
+        // the id but only 2 of the shorter line's 5 words, below
+        // half, so it is not near-identical and its citation counts.
         let sep = "-".repeat(67);
         let target_changes = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a heap overflow (CVE-2026-12345)\n"
@@ -7658,6 +7712,54 @@ mod tests {
             "findings: {:?}",
             submitted.findings
         );
+    }
+
+    #[test]
+    fn expected_cve_in_a_reheaded_and_reworded_old_entry_does_not_satisfy() {
+        // OCR nit 2 on merged #1256 (head ecd576b): a re-headed old
+        // entry whose body is reworded by more than one word
+        // counted as added, so its old citation satisfied the
+        // expected-refs check. A reworded line that keeps the ids
+        // and at least half of the shorter line's words is the same
+        // entry edited, not a new one - the entry drops in
+        // reconciliation and the expected CVE is reported missing.
+        // The genuinely-new guard is
+        // expected_cve_in_a_reworded_one_line_replacement_entry_counts,
+        // whose rewording shares too few words to match.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix teh crash (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix the CVE-2026-12345 crash issue now in parser module\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let (cves, _) = expected_sets(&["CVE-2026-12345"], &[]);
+        let expected = ExpectedRefs {
+            cves: Some(&cves),
+            ..Default::default()
+        };
+        let submitted = validate_prepared(
+            PreparedValidation::new(&local, Some(&target)),
+            &ValidateOptions {
+                entries: 2,
+                ..Default::default()
+            },
+            &expected,
+            true,
+        );
+        let missing: Vec<&Finding> = submitted
+            .findings
+            .iter()
+            .filter(|f| {
+                f.rule == Rule::BugReferences && f.message.contains("do not mention expected")
+            })
+            .collect();
+        assert_eq!(missing.len(), 1, "findings: {:?}", submitted.findings);
+        assert!(missing[0].message.contains("CVE-2026-12345"));
+        assert_eq!(missing[0].file, "foo.changes");
+        assert_eq!(missing[0].line, 0);
     }
 
     #[test]
@@ -7886,13 +7988,12 @@ mod tests {
     fn expected_cve_and_bug_with_only_padding_changed_on_a_reheaded_entry_are_missing() {
         // Plusky CR 6395130621: the CVE padding case and the bug
         // padding case combined — both ids on one bullet, both
-        // re-padded. The canonical id sets agree, but two of the
-        // four raw words differ, so the one-word threshold fails
-        // and the edited entry counts as new, supplying both
-        // historical citations. With reference tokens normalized
-        // before the word overlap, the entry drops in
-        // reconciliation and both ids are reported missing at zero
-        // growth.
+        // re-padded. The canonical id sets agree and the line
+        // matches, so the entry drops in reconciliation and both
+        // ids are reported missing at zero growth. (The
+        // normalization mechanism itself is pinned by the
+        // near_same_line unit test — this four-word line shares
+        // half its words even unnormalized.)
         let sep = "-".repeat(67);
         let target_changes = format!(
             "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix CVE-2026-12345 boo#123\n"
@@ -8011,10 +8112,21 @@ mod tests {
             "- Fix CVE-2026-012345 boo#00123",
             "- Fix CVE-2026-12345 boo#123"
         ));
+        // Half-rule note (OCR nit on merged #1256): a four-word
+        // line with two padded ids shares half its words even
+        // unnormalized, so the padding cases above no longer
+        // discriminate the normalization — this shorter line does:
+        // without it only "-" is shared (1 of 3), with it all
+        // three words match.
+        assert!(near_same_line(
+            "- CVE-2026-012345 boo#00123",
+            "- CVE-2026-12345 boo#123"
+        ));
         // OCR NO-GO on 099a5cc: case is normalized for the id
         // sets but not for the words — a re-cased id must still
-        // near-match, and it must not consume the one-word budget
-        // a genuine typo fix needs.
+        // near-match: without the normalization the "Fixes" pair
+        // below shares only "-", below half, so the match would
+        // fail.
         assert!(near_same_line(
             "- Fix CVE-2026-12345 boo#123",
             "- Fix cve-2026-12345 BOO#123"
@@ -8022,6 +8134,25 @@ mod tests {
         assert!(near_same_line(
             "- Fixes CVE-2026-12345 boo#123",
             "- Fix cve-2026-12345 BOO#123"
+        ));
+    }
+
+    #[test]
+    fn near_same_line_matches_a_reworded_line_sharing_half_its_words() {
+        // OCR nit 2 on merged #1256 (head ecd576b): the one-word
+        // budget only matched a typo fix, so a reworded line
+        // citing the same ids counted as new. A line counts as
+        // near-identical when it keeps the ids and shares at
+        // least half of the shorter line's words - the reworded
+        // probe shares 3 of 5, the genuinely-new replacement
+        // shares 2 of 5 and still does not match.
+        assert!(near_same_line(
+            "- Fix the CVE-2026-12345 crash issue now in parser module",
+            "- Fix teh crash (CVE-2026-12345)"
+        ));
+        assert!(!near_same_line(
+            "- Update to 2.1 (CVE-2026-12345)",
+            "- Fix a heap overflow (CVE-2026-12345)"
         ));
     }
 
@@ -8618,6 +8749,45 @@ mod tests {
         );
         assert!(
             report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("was removed")),
+            "findings: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn target_rules_reheaded_and_typo_fixed_old_entry_reports_differs_not_removed() {
+        // OCR nit 1 on merged #1256 (head ecd576b): a re-headed old
+        // entry whose body also differs - a typo fix - has no
+        // header twin and no exact body twin, so the loop fell
+        // through to the 'removed' branch. The entry is present
+        // and edited, so it reports as differing, like the
+        // header-twin and body-twin branches; a genuinely removed
+        // entry still reports as removed (see
+        // target_rules_old_entries_do_not_compare_a_new_entry_against_a_removed_old_entry).
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix teh crash (CVE-2026-12345)\n"
+        );
+        let local_changes = format!(
+            "{sep}\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix the crash (CVE-2026-12345)\n"
+        );
+        let target = snapshot(&[("foo.spec", SPEC), ("foo.changes", &target_changes)]);
+        let local = snapshot(&[("foo.spec", SPEC), ("foo.changes", &local_changes)]);
+        let report = validate(&local, Some(&target), &ValidateOptions::default());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule == Rule::ChangesFileFormat
+                    && f.message.contains("older entry differs")),
+            "findings: {:?}",
+            report.findings
+        );
+        assert!(
+            !report
                 .findings
                 .iter()
                 .any(|f| f.rule == Rule::ChangesFileFormat && f.message.contains("was removed")),
@@ -12002,6 +12172,157 @@ mod tests {
         assert_eq!(findings.len(), 1, "findings: {findings:?}");
         assert!(findings[0].message.contains("1.1"));
         assert!(findings[0].message.contains("never name it"));
+    }
+
+    #[test]
+    fn upstream_releases_missing_not_satisfied_by_a_reheaded_old_entry() {
+        // OCR nit 3 on merged #1256 (head ecd576b):
+        // check_release_range computed its `fresh` new-entry set
+        // by header_raw boundary only, so a re-headed old entry
+        // naming a crossed release in its body satisfied
+        // upstream-releases MISSING. The fresh set is the
+        // reconciled added set now, so the re-headed entry drops
+        // and the crossed release is reported missing.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.2\n\n{sep}\nTue May 26 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.0\n- Version 1.1:\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            ("foo.changes", &local_changes),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            ("foo.changes", &target_changes),
+        ]);
+        let options = ValidateOptions {
+            releases: Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        let findings = upstream_releases_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("1.1"));
+        assert!(findings[0].message.contains("never name it"));
+    }
+
+    #[test]
+    fn upstream_releases_missing_when_a_reheaded_top_is_the_only_candidate() {
+        // Plusky CR on #1265 (review 6399405397): a zero-growth
+        // re-headed top entry — the target's "- Update to 1.1" with
+        // only its header changed — reconciles the prefix down to
+        // zero, and the amended-top fallback restored it, so 1.1
+        // counted as covered and reported REPEATED instead of
+        // MISSING. A same-header amendment still restores the top
+        // (see the amended-top controls below); a re-headed top
+        // keeps only its header for the finding location, with
+        // coverage empty so MISSING still runs.
+        let report = upstream_releases(
+            "1.2",
+            "1.0",
+            "- Update to 1.1",
+            "- Update to 1.1",
+            Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+        );
+        let findings = upstream_releases_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("1.1"));
+        assert!(findings[0].message.contains("never name it"));
+        assert_eq!(findings[0].line, 2, "findings: {findings:?}");
+    }
+
+    #[test]
+    fn upstream_releases_missing_when_a_headerless_top_is_the_only_candidate() {
+        // OCR NO-GO on #1265 (head 8f61d6e, medium): a top entry
+        // whose header does not parse (header None) took the
+        // amended-top path, so its body supplied coverage and
+        // reported REPEATED instead of MISSING. A headerless top
+        // cannot be a same-header amendment — there is no header
+        // to match — so it takes the location-only path like any
+        // other re-headed top. The unparsable header itself is
+        // refused by the EntrySequence rule; this pins only the
+        // release-range verdict.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.1\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nWed May 27 99:99:99 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.1\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            ("foo.changes", &local_changes),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            ("foo.changes", &target_changes),
+        ]);
+        let options = ValidateOptions {
+            releases: Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        let findings = upstream_releases_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("1.1"));
+        assert!(findings[0].message.contains("never name it"));
+        assert_eq!(findings[0].line, 2, "findings: {findings:?}");
+    }
+
+    #[test]
+    fn upstream_releases_missing_when_top_reuses_an_older_target_header() {
+        // OCR NO-GO on #1265 (head 756f2af, low): the restore
+        // matched any target header, so a top entry re-headed with
+        // the exact header of an older (non-top) target entry was
+        // restored as amended-top and reported REPEATED instead of
+        // MISSING. Only the target's top header marks a same-header
+        // amendment. The submission is refused anyway — the newest
+        // local entry predates the target's newest — but the
+        // release-range verdict must still be MISSING, not REPEATED.
+        let sep = "-".repeat(67);
+        let target_changes = format!(
+            "{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.1\n\n{sep}\nMon May 25 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local_changes = format!(
+            "{sep}\nMon May 25 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 1.1\n\n{sep}\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n"
+        );
+        let local = snapshot(&[
+            ("foo.spec", &spec_with("1.2")),
+            ("foo.changes", &local_changes),
+        ]);
+        let target = snapshot(&[
+            ("foo.spec", &spec_with("1.0")),
+            ("foo.changes", &target_changes),
+        ]);
+        let options = ValidateOptions {
+            releases: Some(fetched(vec![
+                release("1.0", Some("2026-01-01T00:00:00+00:00")),
+                release("1.1", Some("2026-03-01T00:00:00+00:00")),
+                release("1.2", Some("2026-05-20T00:00:00+00:00")),
+            ])),
+            ..ValidateOptions::default()
+        };
+        let report = validate(&local, Some(&target), &options);
+        let findings = upstream_releases_findings(&report);
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert!(findings[0].message.contains("1.1"));
+        assert!(findings[0].message.contains("never name it"));
+        assert_eq!(findings[0].line, 2, "findings: {findings:?}");
     }
 
     #[test]

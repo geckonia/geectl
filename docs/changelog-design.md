@@ -155,11 +155,12 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   dropped — exactly, or near, keeping at least half of the shorter
   body's lines, where a line counts as shared when it is identical
   or near-identical (the same CVE/bug ids — leading zeros
-  stripped, so CVE-2026-012345 is CVE-2026-12345 — at most one word
-  different in either direction), so a re-headed old entry with a
-  typo fix in one bullet — even on the sole CVE-bearing bullet of a
-  one-line body — is dropped too and
-  cannot supply a citation while a genuinely new entry past the
+  stripped, so CVE-2026-012345 is CVE-2026-12345 — sharing at
+  least half of the shorter line's words), so a re-headed old entry
+  with a typo fix in one bullet — even on the sole CVE-bearing
+  bullet of a one-line body — is dropped too, and so is one whose
+  body is reworded while keeping the line's substance, and neither
+  can supply a citation while a genuinely new entry past the
   growth still counts.
   One target entry explains at most one dropped candidate, so duplicated bodies cannot shield a re-headed entry; a target entry retained in the local file is reserved before matching, so a genuinely new entry repeating its body counts instead of being dropped — a retained entry cannot also explain a drop. A genuinely new entry whose body is identical to a removed target entry's body is dropped conservatively instead. Two entries
   sharing one header can hide an added entry behind the boundary;
@@ -171,7 +172,9 @@ itself uses): `1.0` and `1.0.0` are different releases (`1.0 <
   half does not run.
 - upstream-releases — upstream-release coverage (target only): every upstream
   release strictly between the target and the checkout `Version:`
-  is named in the new entries; a prerelease between them counts
+  is named in the new entries — the reconciled added set, as in
+  bug-references, so a re-headed old entry naming a crossed release
+  in its body does not satisfy the coverage; a prerelease between them counts
   only when the target or the checkout version is itself a
   prerelease, and a release dated after the new one does not
   count; a version heading the new entries
