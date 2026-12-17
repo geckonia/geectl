@@ -72,19 +72,30 @@ impl UrlBuilder {
         // The base must be `https://` with a host: an `http://` base
         // would send credentials in cleartext, and a hostless
         // `https://` names no server, so both fail fast here instead
-        // of at the first request. The `url` crate judges the
-        // scheme, host, and port — including the empty-authority
-        // check, since it reads `https:///path` as a host named
-        // `path` — and the base itself is still used verbatim when
-        // building.
-        let authority = base
-            .split_once("://")
-            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
-            .unwrap_or("");
+        // of at the first request. The scheme is checked on the raw
+        // input below — the `url` crate strips tab, newline, and
+        // carriage return anywhere, so `ht\ttps://host` would
+        // otherwise read as an https base while the raw spelling
+        // names no https URL (the same normalization gap as
+        // `split_api_url`); case-insensitive, so `HTTPS://` is the
+        // same base. The `url` crate judges the host and port —
+        // including the empty-authority check, since it reads
+        // `https:///path` as a host named `path` — and the base
+        // itself is still used verbatim when building.
+        let (scheme, authority) = match base.split_once("://") {
+            Some((scheme, rest)) => (scheme, rest.split(['/', '?', '#']).next().unwrap_or("")),
+            None => ("", ""),
+        };
         if authority.is_empty() {
             return Err(GeectlError::new(
                 ErrorKind::InvalidInput,
                 "URL base must have a host",
+            ));
+        }
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "URL base must use https://",
             ));
         }
         let parsed = url::Url::parse(&base)
@@ -720,6 +731,13 @@ mod tests {
         assert!(UrlBuilder::new("http://api.opensuse.org").is_err());
         assert!(UrlBuilder::new("api.opensuse.org").is_err());
         assert!(UrlBuilder::new("https://api.opensuse.org").is_ok());
+        // CR (#1257): a tab, newline, or carriage return in the
+        // scheme is stripped by the `url` crate, so `ht\ttps://...`
+        // would otherwise read as an https base; the raw scheme
+        // must be https. Mixed case still passes.
+        assert!(UrlBuilder::new("ht\ttps://api.opensuse.org").is_err());
+        assert!(UrlBuilder::new("ht\ntps://api.opensuse.org").is_err());
+        assert!(UrlBuilder::new("HTTPS://api.opensuse.org").is_ok());
     }
 
     #[test]

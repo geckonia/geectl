@@ -93,8 +93,27 @@ fn parse_scheme_url(url: &str) -> Option<ParsedRemote> {
     // parsing. A `file://` URL is the exception: its authority is
     // empty by construction and it names a local path.
     let (scheme_raw, after_scheme) = url.split_once("://")?;
+    // The raw scheme must carry no C0 control character or space:
+    // the `url` crate strips tab, newline, and carriage return
+    // anywhere and trims leading/trailing C0 controls and spaces,
+    // so ` https://host/...` would otherwise classify as Https
+    // while the raw spelling names no https URL — the same
+    // normalization gap as the authority check below. A scheme can
+    // never legitimately contain such a byte, so any byte at or
+    // below a space rejects the input.
+    if scheme_raw.bytes().any(|b| b <= b' ') {
+        return None;
+    }
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() && !scheme_raw.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    // The raw authority must carry no character the `url` crate
+    // normalizes away (see
+    // `crate::url::raw_authority_has_ignored_characters`):
+    // `https://git\thub.com/owner/repo` would otherwise read as
+    // host github.com while the raw spelling names no such host.
+    if crate::url::raw_authority_has_ignored_characters(authority) {
         return None;
     }
     let parsed = url::Url::parse(url).ok()?;
@@ -188,6 +207,15 @@ fn parse_scp_like(url: &str) -> Option<ParsedRemote> {
     let rewritten = rewrite_bracketed_scp_host(url)?;
     let was_rewritten = rewritten != url;
     let parsed = gix_url::parse(rewritten.as_bytes()).ok()?;
+    // gix-url trims leading whitespace and C0 controls before the
+    // host, so ` git@github.com:owner/repo` would otherwise read
+    // as host github.com while the raw spelling — and git — treat
+    // it as a local path. A host derived from a junk-prefixed input
+    // is rejected; a local path is unaffected, its path is read
+    // verbatim and names no host.
+    if parsed.host_unbracketed().is_some() && url.bytes().next().is_some_and(|b| b <= b' ') {
+        return None;
+    }
     let scheme = match parsed.scheme {
         gix_url::Scheme::Ssh => RemoteScheme::Ssh,
         gix_url::Scheme::Http => RemoteScheme::Http,
@@ -263,6 +291,103 @@ mod tests {
     #[test]
     fn ext_is_a_distinct_helper_not_ssh() {
         assert_eq!(parsed("ext::/bin/true").scheme, RemoteScheme::Other);
+    }
+
+    #[test]
+    fn scheme_url_rejects_whatwg_ignored_characters_in_scheme() {
+        // CR (#1257): the `url` crate strips tab/LF/CR anywhere, so
+        // `ht\ttps://...` would classify as Https while the raw
+        // spelling is no https URL.
+        for bad in [
+            "ht\ttps://github.com/owner/repo",
+            "ht\ntps://github.com/owner/repo",
+            "ht\rtps://github.com/owner/repo",
+        ] {
+            assert_eq!(parse_remote_url(bad), None, "{bad:?}");
+        }
+        // OCR NO-GO on 825b203: WHATWG also trims leading/trailing
+        // C0 controls and spaces, so a leading space, vertical tab,
+        // form feed, NUL, or other C0 byte before the scheme must be
+        // rejected too — and a space or control byte inside the raw
+        // scheme is no scheme at all.
+        for bad in [
+            " https://github.com/owner/repo",
+            "\u{b}https://github.com/owner/repo",
+            "\u{c}https://github.com/owner/repo",
+            "\u{0}https://github.com/owner/repo",
+            "\u{1}https://github.com/owner/repo",
+            "\u{1f}https://github.com/owner/repo",
+            "\thttps://github.com/owner/repo",
+            "ht tps://github.com/owner/repo",
+            "https ://github.com/owner/repo",
+        ] {
+            assert_eq!(parse_remote_url(bad), None, "{bad:?}");
+        }
+        // Mixed-case schemes still classify.
+        assert_eq!(
+            parsed("HTTPS://github.com/owner/repo").scheme,
+            RemoteScheme::Https
+        );
+        assert_eq!(
+            parsed("Http://github.com/owner/repo").scheme,
+            RemoteScheme::Http
+        );
+    }
+
+    #[test]
+    fn scheme_url_rejects_whatwg_ignored_characters_in_authority() {
+        // OCR NO-GO on 825b203: tab, newline, and carriage return
+        // are removed anywhere by the `url` crate, a backslash is a
+        // `/` for special schemes, and leading/trailing C0 controls
+        // and spaces are trimmed, so `https://git\thub.com/...`
+        // would otherwise read as host github.com — the same
+        // normalization gap as the scheme check above.
+        for bad in [
+            "https://git\thub.com/owner/repo",
+            "https://git\nhub.com/owner/repo",
+            "https://git\rhub.com/owner/repo",
+            "https://user:pass@git\thub.com/owner/repo",
+            "https://example.org:44\t3/owner/repo",
+            "https://github.com\\evil.com/owner/repo",
+            "https://git\\hub.com/owner/repo",
+            "https://\u{1}github.com/owner/repo",
+            "https://github.com /owner/repo",
+        ] {
+            assert_eq!(parse_remote_url(bad), None, "{bad:?}");
+        }
+        // The real spelling still classifies.
+        assert_eq!(
+            parsed("https://github.com/owner/repo").host.as_deref(),
+            Some("github.com")
+        );
+    }
+
+    #[test]
+    fn scp_like_remote_rejects_leading_whatwg_ignored_characters() {
+        // Area audit on the OCR NO-GO round: gix-url trims leading
+        // whitespace/C0 before the host, so ` git@github.com:...`
+        // would otherwise read as host github.com — git treats it
+        // as a local path, and the host must come from the raw
+        // spelling.
+        for bad in [
+            " git@github.com:owner/repo",
+            "\tgit@github.com:owner/repo",
+            "\u{b}git@github.com:owner/repo",
+            "\u{c}git@github.com:owner/repo",
+            "\u{0}git@github.com:owner/repo",
+        ] {
+            assert_eq!(parse_remote_url(bad), None, "{bad:?}");
+        }
+        // A local path keeps its spelling, junk included: no host
+        // is derived from it, so there is nothing to confuse.
+        assert_eq!(
+            parsed(" ./relative/path").path,
+            " ./relative/path".to_string()
+        );
+        assert_eq!(
+            parsed("git@github.com:owner/repo").host.as_deref(),
+            Some("github.com")
+        );
     }
 
     #[test]

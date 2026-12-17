@@ -711,8 +711,8 @@ fn resolve_obs_bearer_with(
 /// carries one. `http` and `https` only; a missing scheme, a missing
 /// host, userinfo (`@` in the authority — a credential in the URL),
 /// a backslash in the authority, a tab, newline, or carriage
-/// return in the authority, a leading/trailing control character
-/// or space in the authority, a query or fragment after the
+/// return in the scheme or the authority, a leading/trailing control
+/// character or space in the authority, a query or fragment after the
 /// authority, and a malformed port are `InvalidInput`. The URL itself is never
 /// echoed in the error: it could carry userinfo. IPv6 hosts
 /// arrive without their brackets.
@@ -727,9 +727,19 @@ pub(crate) fn split_api_url(url: &str) -> Result<(String, String, Option<u16>), 
     // as the host) and `https://host:` (empty port read as the
     // default), which the old split refused; a missing `://`
     // (`https:host`) fails here too, as before.
-    let Some((_, rest)) = url.split_once("://") else {
+    // The scheme is checked on the raw input, before parsing: the
+    // `url` crate strips tab, newline, and carriage return anywhere,
+    // so `ht\ttps://example.org` would otherwise parse with scheme
+    // `https` and compare equal to `https://example.org` in the
+    // credential comparison — the same normalization gap as the
+    // backslash and the authority checks below. Case-insensitive:
+    // `HTTPS://` names the same instance as `https://`.
+    let Some((raw_scheme, rest)) = url.split_once("://") else {
         return Err(invalid("expected scheme://host"));
     };
+    if !raw_scheme.eq_ignore_ascii_case("http") && !raw_scheme.eq_ignore_ascii_case("https") {
+        return Err(invalid("scheme must be http or https"));
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() {
         return Err(invalid("must have a host"));
@@ -2636,6 +2646,30 @@ mod tests {
         assert!(
             same_api_url("http://127.0.0.1\u{1}x:3000", "http://127.0.0.1\u{1}x:3000").unwrap()
         );
+    }
+
+    #[test]
+    fn same_api_url_rejects_whatwg_ignored_characters_in_scheme() {
+        // CR (#1257): tab, newline, and carriage return are removed
+        // anywhere by the `url` crate, so `ht\ttps://example.org`
+        // would parse with scheme `https` and compare equal to
+        // `https://example.org`, sharing its credentials — the same
+        // normalization gap as the authority. The raw scheme is
+        // checked before parsing.
+        for bad in [
+            "ht\ttps://example.org",
+            "ht\ntps://example.org",
+            "ht\rtps://example.org",
+            "htt\tps://example.org",
+            "https\t://example.org",
+        ] {
+            let err = same_api_url(bad, "https://example.org").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad:?}");
+        }
+        // Mixed-case HTTP(S) still names the same instance.
+        assert!(same_api_url("HTTPS://api.example.org", "https://api.example.org").unwrap());
+        assert!(same_api_url("Http://api.example.org", "http://api.example.org").unwrap());
+        assert!(same_api_url("hTTpS://API.EXAMPLE.ORG", "https://api.example.org").unwrap());
     }
 
     #[test]

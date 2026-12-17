@@ -400,6 +400,16 @@ pub struct BuildLogCoordinates {
 /// The host (with port, if any) of an `http(s)://` URL, or None
 /// when the URL has no `http(s)://` scheme.
 fn url_host(url: &str) -> Option<String> {
+    // The scheme is checked on the raw input, before parsing: the
+    // `url` crate strips tab, newline, and carriage return anywhere,
+    // so `ht\ttps://host/...` would otherwise read as an https URL
+    // for the host the configured API host is compared against —
+    // the same normalization gap as `split_api_url`.
+    if let Some((scheme, _)) = url.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+    }
     let parsed = url::Url::parse(url).ok()?;
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return None;
@@ -12125,6 +12135,30 @@ mod tests {
                 arch: "x86_64".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn parse_build_log_url_rejects_whatwg_ignored_characters_in_scheme() {
+        // CR (#1257): the `url` crate strips tab/LF/CR anywhere, so
+        // `ht\ttps://api.opensuse.org/...` would otherwise read as
+        // an https URL against the configured API host.
+        for bad in [
+            "ht\ttps://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "ht\ntps://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "ht\rtps://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+        ] {
+            assert!(
+                parse_build_log_url(bad, "https://api.opensuse.org").is_err(),
+                "{bad:?}"
+            );
+        }
+        // A mixed-case scheme still parses: the host comparison is
+        // what gates the API form.
+        assert!(parse_build_log_url(
+            "HTTPS://api.opensuse.org/build/openSUSE:Factory/standard/x86_64/vim/_log",
+            "https://api.opensuse.org"
+        )
+        .is_ok());
     }
 
     #[test]
