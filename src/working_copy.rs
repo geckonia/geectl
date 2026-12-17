@@ -1730,26 +1730,6 @@ pub(crate) fn live_origin_urls(wc: &WorkingCopy) -> Result<Vec<String>, GeectlEr
     }
 }
 
-/// The full set of effective transport URLs for an operation
-/// that both fetches and pushes (`commit`, `push`): the push
-/// destinations plus the fetch URL, each once. The fetch URL is
-/// the one `git fetch origin` uses; the push destinations are
-/// the ones `git push origin` writes to. A checkout with no
-/// `origin` remote contributes no URL; the caller then withholds
-/// the key.
-fn effective_transport_urls(
-    wc: &WorkingCopy,
-    push_urls: &[String],
-) -> Result<Vec<String>, GeectlError> {
-    let mut urls: Vec<String> = push_urls.to_vec();
-    if let Some(fetch) = live_origin_url(wc, OriginUrlKind::Fetch)? {
-        if !urls.contains(&fetch) {
-            urls.push(fetch);
-        }
-    }
-    Ok(urls)
-}
-
 /// Refuse a remote with multiple push destinations geectl cannot
 /// authenticate as one set: git pushes to every configured
 /// destination, so an SSH-first, HTTPS-second remote would
@@ -10181,6 +10161,29 @@ fn check_gitea_auth_for_origin<'a, 'b>(
                     sanitize_url_for_error(origin.unwrap_or_default()),
                 ),
             ));
+        }
+        // A raw path that sits under the scope but normalizes
+        // outside it is not covered, even though the byte-level
+        // coverage check below reads it as under the scope:
+        // `resolve_dot_segments` splits on `/` only, so a
+        // backslash-delimited `..` never resolves there — while
+        // git treats a literal backslash as an ordinary character
+        // and matches nothing under the scope for such a URL
+        // (plusky CR7). The escape check refuses exactly that
+        // class: raw under the scope, normalized outside it, or
+        // normalization failed. Loopback origins are exempt, like
+        // the coverage check below.
+        let escapes = match &origin_key {
+            Some(origin_key) => {
+                !is_loopback_host(origin_key)
+                    && origin.is_some_and(|origin| {
+                        url_path_escapes_scope_by_normalization(origin, auth.url)
+                    })
+            }
+            None => false,
+        };
+        if escapes {
+            return Err(refuse_normalized_scope_escape(operation));
         }
         // A token authenticates only the host it was issued for.
         // After repointing origin to a different private host, a
@@ -24772,38 +24775,6 @@ mod tests {
     }
 
     #[test]
-    fn effective_transport_urls_cover_fetch_and_push_once() {
-        // The fetch URL plus every push destination, each once:
-        // the common single-remote checkout lists its URL once,
-        // not twice.
-        let dir = TempDirGuard::new("effective-transport-urls");
-        let wc = git_submit_checkout(&dir);
-        let push = live_origin_urls(&wc).unwrap();
-        assert_eq!(
-            effective_transport_urls(&wc, &push).unwrap(),
-            vec!["https://src.opensuse.org/scarabeus_iv/foo".to_string()]
-        );
-        // A push URL distinct from the fetch URL joins it.
-        git_ok(
-            &dir.path,
-            &[
-                "config",
-                "--local",
-                "remote.origin.pushurl",
-                "git@src.opensuse.org:scarabeus_iv/foo.git",
-            ],
-        );
-        let push = live_origin_urls(&wc).unwrap();
-        assert_eq!(
-            effective_transport_urls(&wc, &push).unwrap(),
-            vec![
-                "git@src.opensuse.org:scarabeus_iv/foo.git".to_string(),
-                "https://src.opensuse.org/scarabeus_iv/foo".to_string(),
-            ]
-        );
-    }
-
-    #[test]
     fn refuse_unsupported_push_destinations_needs_one_credential_set() {
         // Zero or one destination always passes.
         assert!(refuse_unsupported_push_destinations(&[], None, "commit").is_ok());
@@ -26083,6 +26054,48 @@ mod tests {
             ),
             Err(err) if err.kind() == ErrorKind::MissingCredentials
         ));
+    }
+
+    #[test]
+    fn require_gitea_auth_for_origin_refuses_backslash_scope_escape() {
+        // Plusky CR7, through the single-origin gate: a literal
+        // backslash is an ordinary character in a Git URL path,
+        // not a separator, so git matches nothing under the scope
+        // for `gitea/bob\..\other` — but the byte-level coverage
+        // check reads it as under the scope, because
+        // `resolve_dot_segments` splits on `/` only and never
+        // sees a backslash-delimited `..`. The escape check
+        // refuses it as a scope escape, not as a missing
+        // credential. The same holds for a slash-delimited `..`
+        // that leaves the scope, while an interior `..` that
+        // stays under it still clears.
+        let mut auth = test_auth();
+        auth.url = "https://forge.example/gitea";
+        for origin in [
+            "https://forge.example/gitea/bob\\..\\other/repo.git",
+            "https://forge.example/gitea/../other/repo.git",
+        ] {
+            let err = match require_gitea_auth_for_origin(
+                Some(&auth),
+                || Ok(Some(origin.to_string())),
+                "commit",
+                "the push authenticates",
+            ) {
+                Ok(_) => panic!("{origin} must not clear the gate"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{origin}");
+            assert!(err.context.contains("escapes"), "{origin}: {}", err.context);
+        }
+        assert!(require_gitea_auth_for_origin(
+            Some(&auth),
+            || Ok(Some(
+                "https://forge.example/gitea/foo/../gitea/repo.git".to_string()
+            )),
+            "commit",
+            "the push authenticates",
+        )
+        .is_ok());
     }
 
     #[test]
