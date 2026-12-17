@@ -268,14 +268,17 @@ fn named_remote_repo(
 /// A URL with any userinfo removed, for error messages: a remote
 /// URL can embed credentials (`https://user:token@host/owner/repo`),
 /// and those must never land in stderr or a pasted log. The `@`
-/// only counts inside the authority (before the first `/`); one in
-/// a path segment is data, not userinfo.
+/// only counts inside the authority (before the first `/`, `?`, or
+/// `#`); one in a path segment — or in the query or fragment — is
+/// data, not userinfo.
 fn strip_url_userinfo(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
     };
     let after_scheme = &url[scheme_end + 3..];
-    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
     let Some(at) = after_scheme[..authority_end].rfind('@') else {
         return url.to_string();
     };
@@ -298,9 +301,11 @@ fn strip_url_userinfo(url: &str) -> String {
 fn url_host(url: &str) -> Option<String> {
     // An empty port (`https://host:/path`) is malformed: the `url`
     // crate reads it as the default port, but the key must refuse
-    // it, as before.
+    // it, as before. The authority ends at `/`, `?`, or `#`, so
+    // `https://host:?/owner/repo` refuses the same way — bounding
+    // at `/` alone lets the `?` hide the trailing `:`.
     if let Some(after_scheme) = url.split_once("://").map(|(_, rest)| rest) {
-        let authority = after_scheme.split('/').next().unwrap_or("");
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
         if authority.ends_with(':') {
             return None;
         }
@@ -31324,6 +31329,12 @@ mod tests {
         assert_eq!(url_host("http://[::1]extra/owner/repo"), None);
         assert_eq!(url_host("https://host:notaport/owner/repo"), None);
         assert_eq!(url_host("https://host:/owner/repo"), None);
+        // An empty port hides behind a query or fragment the same
+        // way it hides behind a path: the authority ends at `?` or
+        // `#` too, so `host:` still refuses.
+        assert_eq!(url_host("https://host:?/owner/repo"), None);
+        assert_eq!(url_host("https://host:?x=1"), None);
+        assert_eq!(url_host("https://host:#/owner/repo"), None);
     }
 
     #[test]
@@ -31431,6 +31442,16 @@ mod tests {
             "https://codeberg.org/owner/repo@2"
         );
         assert_eq!(strip_url_userinfo("/tmp/origin"), "/tmp/origin");
+        // An `@` in the query or fragment is data, not userinfo:
+        // the authority ends at `?` or `#` too.
+        assert_eq!(
+            strip_url_userinfo("https://host?next=user@evil/path"),
+            "https://host?next=user@evil/path"
+        );
+        assert_eq!(
+            strip_url_userinfo("https://host#frag@x/y"),
+            "https://host#frag@x/y"
+        );
     }
 
     #[test]

@@ -24,7 +24,9 @@
 //!   and the remote is rejected, not rewritten to a different host.
 //!   A slash before the user separator (dir/git@[::1]:...) is a
 //!   path, not an authority, so the rewrite is skipped and the
-//!   library reads the input as a local path.
+//!   library reads the input as a local path. On Windows a
+//!   backslash counts as that separator too
+//!   (dir\git@[::1]:...); on Unix it is a filename character.
 //! * A one-letter host with a backslash path (`C:\repo`) is a
 //!   Windows drive path, not an scp-like remote with a one-letter
 //!   host; `gix-url` parses it as the latter, so it is rejected
@@ -181,7 +183,10 @@ fn is_windows_drive_path(url: &str) -> bool {
 /// (`git@[::1]extra:...`, unclosed `[`) is malformed the same way.
 /// A slash before the user separator (dir/git@[::1]:owner/repo)
 /// is a path, not an authority: the input passes through unchanged
-/// and the library reads it as a local path.
+/// and the library reads it as a local path. On Windows a backslash
+/// before the separator counts the same way
+/// (dir\git@[::1]:owner/repo); on Unix it does not, since a
+/// backslash there is a filename character.
 fn rewrite_bracketed_scp_host(url: &str) -> Option<String> {
     let Some(bracket_at) = url.find('[') else {
         return Some(url.to_string());
@@ -195,9 +200,13 @@ fn rewrite_bracketed_scp_host(url: &str) -> Option<String> {
     // A slash before the user separator means the `@` sits in a
     // path, not an authority: dir/git@[::1]:owner/repo is a local
     // path (git invokes local upload-pack for it, not SSH), and
-    // rewriting it would invent an SSH host for it. Leave it for
-    // the library, which reads a slash before the first `:` as local.
-    if url[..at].contains('/') {
+    // rewriting it would invent an SSH host for it. On Windows a
+    // backslash is a path separator too, so dir\git@[::1]:... is a
+    // local path there as well; on Unix a backslash is a filename
+    // character (a domain user, `DOMAIN\user@...`, is still an SSH
+    // remote), so only the slash counts. Leave it for the library,
+    // which reads a slash before the first `:` as local.
+    if url[..at].contains('/') || (cfg!(windows) && url[..at].contains('\\')) {
         return Some(url.to_string());
     }
     // The bracket must open immediately after the user separator.
@@ -493,6 +502,41 @@ mod tests {
         assert_eq!(remote.host, None);
         // The plain user@host form still rewrites.
         assert_eq!(parsed("git@[::1]:owner/repo").host.as_deref(), Some("::1"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn backslash_before_the_authority_is_a_local_path_not_an_ssh_host() {
+        // On Windows a backslash is a path separator too, so
+        // `dir\git@[::1]:owner/repo` is a local path — git invokes
+        // local upload-pack for it, not SSH — and the bracket
+        // rewrite must not invent an SSH host for it. The rewrite
+        // is skipped, so the input passes through unchanged; the
+        // library then rejects the bracketed scp-like spelling
+        // (it splits the authority at the first `:` — inside the
+        // brackets), so the remote is refused, not rewritten.
+        assert_eq!(
+            rewrite_bracketed_scp_host("dir\\git@[::1]:owner/repo"),
+            Some("dir\\git@[::1]:owner/repo".to_string())
+        );
+        assert_eq!(parse_remote_url("dir\\git@[::1]:owner/repo"), None);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn backslash_user_still_rewrites_on_unix() {
+        // On Unix a backslash is a filename character, not a path
+        // separator, so the rewrite still runs for
+        // `dir\git@...` (a domain user): the Windows-only guard
+        // must not change Unix behaviour. The parse still refuses
+        // the rewritten form — gix-url rejects the raw backslash
+        // ("invalid domain character") — so the end-to-end outcome
+        // stays None on both platforms; only the rewrite differs.
+        assert_eq!(
+            rewrite_bracketed_scp_host("dir\\git@[::1]:owner/repo"),
+            Some("ssh://dir\\git@[::1]/owner/repo".to_string())
+        );
+        assert_eq!(parse_remote_url("dir\\git@[::1]:owner/repo"), None);
     }
 
     #[test]

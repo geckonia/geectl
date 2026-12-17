@@ -12207,6 +12207,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_build_log_url_malformed_error_never_echoes_credentials() {
+        // The malformed-URL diagnostic names the sanitized URL, so
+        // a pasted credential must never reach it — including the
+        // spellings the sanitizer misses: an opaque URL whose
+        // setters fail, and a special scheme with no slashes.
+        for bad in [
+            "custom:path://user:MARKER@host",
+            "https:user:MARKER@api.opensuse.org/build/p/r/a/pkg/_log",
+        ] {
+            let err = parse_build_log_url(bad, "https://api.opensuse.org").unwrap_err();
+            assert!(
+                !err.to_string().contains("MARKER"),
+                "malformed build-log error echoes a credential for {bad:?}: {err}"
+            );
+            assert!(
+                !format!("{err:?}").contains("MARKER"),
+                "malformed build-log error (debug) echoes a credential for {bad:?}: {err:?}"
+            );
+        }
+    }
+    #[test]
     fn parse_build_log_url_keeps_the_flavor_in_the_api_form() {
         assert_eq!(
             parse_build_log_url(

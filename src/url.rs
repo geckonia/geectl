@@ -189,10 +189,18 @@ fn without_serialized_empty_path(original: &str, serialized: String) -> String {
         return serialized;
     };
     let after = &serialized[scheme_end + 3..];
-    let Some(slash) = after.find('/') else {
+    // Remove the slash only when it is the serialized empty path:
+    // the first `/` after the authority, before any `?` or `#`. A
+    // non-special scheme serializes `ssh://host?next=/a` with no
+    // empty-path slash, so the first `/` there belongs to the query
+    // and must stay.
+    let Some(first) = after.find(['/', '?', '#']) else {
         return serialized;
     };
-    let cut = scheme_end + 3 + slash;
+    if after.as_bytes()[first] != b'/' {
+        return serialized;
+    }
+    let cut = scheme_end + 3 + first;
     let mut out = serialized;
     out.remove(cut);
     out
@@ -228,9 +236,16 @@ pub fn sanitize_url_for_error(url: &str) -> String {
     let stripped = if url.contains("://") {
         match url::Url::parse(url) {
             Ok(mut parsed) => {
-                let _ = parsed.set_username("");
-                let _ = parsed.set_password(None);
-                without_serialized_empty_path(url, parsed.to_string())
+                // The setters fail on an opaque URL
+                // (`custom:path://user@host`): its userinfo cannot be
+                // removed through the parsed form, so fall back to
+                // the raw strip — silently keeping the credential is
+                // never an option.
+                if parsed.set_username("").is_err() || parsed.set_password(None).is_err() {
+                    strip_scheme_userinfo(url)
+                } else {
+                    without_serialized_empty_path(url, parsed.to_string())
+                }
             }
             // A scheme URL the library cannot parse (a malformed
             // port, an unclosed bracket) still goes through the
@@ -329,18 +344,19 @@ fn has_one_letter_scheme(url: &str) -> bool {
 }
 
 /// Strip userinfo from a URL spelled with a single slash
-/// (`https:/user:pass@host/...`): the `://` branch in
-/// `sanitize_url_for_error` never sees the spelling, and the scp
-/// strip never looks past the first `/`, so its userinfo would pass
-/// through unstripped. A one-letter scheme is a Windows drive path
+/// (`https:/user:pass@host/...`), with no slash
+/// (`https:user:pass@host/...`), or with backslashes
+/// (`https:\user:pass@host/...`) for a special scheme: the `://`
+/// branch in `sanitize_url_for_error` never sees the spelling, and
+/// the scp strip never looks past the first `/`, so its userinfo
+/// would pass through unstripped. A one-letter scheme is a Windows drive path
 /// (`C:/...`), not a URL, so it never strips. A special scheme
-/// reads the segment after the slash as an authority, so any
-/// userinfo in it strips; any other scheme reads it as a path, so
-/// only a `user:pass@` spelling - a colon before the userinfo
-/// separator - strips, and a bare `user@` stays (it is path data,
-/// as in `ssh:/user@host/...`). The segment ends at the first `/`,
-/// `?`, or `#`, and userinfo ends at the LAST `@` in it, as in
-/// `strip_scheme_userinfo`.
+/// reads the segment as an authority, so any userinfo in it strips;
+/// any other scheme reads it as a path, so only a `user:pass@`
+/// spelling - a colon before the userinfo separator - strips, and a
+/// bare `user@` stays (it is path data, as in `ssh:/user@host/...`).
+/// The segment ends at the first `/`, `?`, or `#`, and userinfo ends
+/// at the LAST `@` in it, as in `strip_scheme_userinfo`.
 fn strip_single_slash_scheme_userinfo(url: &str) -> String {
     let Some(colon) = url.find(':') else {
         return url.to_string();
@@ -350,8 +366,20 @@ fn strip_single_slash_scheme_userinfo(url: &str) -> String {
     }
     let scheme = &url[..colon];
     let rest = &url[colon + 1..];
-    let slashes = rest.len() - rest.trim_start_matches('/').len();
-    if slashes == 0 {
+    // For a special scheme WHATWG reads a backslash as a slash, so
+    // leading backslashes count as the authority slashes too
+    // (`https:\user@host` carries userinfo); for any other scheme a
+    // backslash is path data and only `/` counts. With no slashes at
+    // all a special scheme still reads `scheme:user@host` as an
+    // authority URL, while any other scheme reads it as an opaque
+    // path — so only the special spelling proceeds.
+    let special = is_special_scheme(scheme);
+    let slashes = if special {
+        rest.len() - rest.trim_start_matches(['/', '\\']).len()
+    } else {
+        rest.len() - rest.trim_start_matches('/').len()
+    };
+    if slashes == 0 && !special {
         return url.to_string();
     }
     let after_slashes = &rest[slashes..];
@@ -372,8 +400,9 @@ fn strip_single_slash_scheme_userinfo(url: &str) -> String {
 }
 
 /// Strip only the password from a URL spelled with a single slash
-/// (`https:/user:pass@host/...` becomes `https:/user@host/...`):
-/// the display counterpart of `strip_single_slash_scheme_userinfo`.
+/// (`https:/user:pass@host/...` becomes `https:/user@host/...`), with
+/// no slash, or with backslashes for a special scheme: the display
+/// counterpart of `strip_single_slash_scheme_userinfo`.
 /// Only a `user:pass@` spelling strips - the inner logic already
 /// keeps a bare username - and a one-letter scheme is a Windows
 /// drive path (`C:/...`), not a URL, so it never strips. The
@@ -388,8 +417,16 @@ fn strip_single_slash_scheme_password(url: &str) -> String {
         return url.to_string();
     }
     let rest = &url[colon + 1..];
-    let slashes = rest.len() - rest.trim_start_matches('/').len();
-    if slashes == 0 {
+    // As in `strip_single_slash_scheme_userinfo`: a backslash
+    // counts as a slash, and no slash at all still carries
+    // userinfo, for a special scheme only.
+    let special = is_special_scheme(&url[..colon]);
+    let slashes = if special {
+        rest.len() - rest.trim_start_matches(['/', '\\']).len()
+    } else {
+        rest.len() - rest.trim_start_matches('/').len()
+    };
+    if slashes == 0 && !special {
         return url.to_string();
     }
     let after_slashes = &rest[slashes..];
@@ -456,11 +493,18 @@ pub fn sanitize_url_for_display(url: &str) -> String {
     let stripped = if url.contains("://") {
         match url::Url::parse(url) {
             Ok(mut parsed) => {
-                let _ = parsed.set_password(None);
-                if parsed.username().is_empty() {
-                    let _ = parsed.set_username("");
+                // As in `sanitize_url_for_error`: the setter fails on
+                // an opaque URL, so a password there cannot be
+                // removed through the parsed form — fall back to the
+                // raw strip instead of displaying it.
+                if parsed.set_password(None).is_err() {
+                    strip_scheme_password(url)
+                } else {
+                    if parsed.username().is_empty() {
+                        let _ = parsed.set_username("");
+                    }
+                    without_serialized_empty_path(url, parsed.to_string())
                 }
-                without_serialized_empty_path(url, parsed.to_string())
             }
             // As in `sanitize_url_for_error`: a URL the library
             // cannot parse still goes through the string strip, so
@@ -1103,6 +1147,137 @@ mod tests {
         );
     }
 
+    #[test]
+    fn opaque_url_setter_failure_falls_back_to_raw_strip() {
+        // `custom:path://user:MARKER@host` parses as an opaque URL,
+        // so `set_username`/`set_password` fail: ignoring those
+        // failures leaves the credential in the sanitized form. The
+        // raw strip must remove it instead.
+        assert_eq!(
+            sanitize_url_for_error("custom:path://user:MARKER@host"),
+            "custom:path://host"
+        );
+        assert_eq!(
+            sanitize_url_for_error("custom:path://user:MARKER@host?x=1"),
+            "custom:path://host?x=1"
+        );
+        // No userinfo, no strip: an opaque path without `@` passes
+        // through unchanged, as does a scheme with no `://`.
+        assert_eq!(
+            sanitize_url_for_error("custom:path://host"),
+            "custom:path://host"
+        );
+        assert_eq!(
+            sanitize_url_for_error("mailto:user@example.com"),
+            "mailto:user@example.com"
+        );
+        // Display keeps the username and strips only the password.
+        assert_eq!(
+            sanitize_url_for_display("custom:path://user:SECRET@host"),
+            "custom:path://user@host"
+        );
+        assert_eq!(
+            sanitize_url_for_display("custom:path://user@host"),
+            "custom:path://user@host"
+        );
+        assert_eq!(
+            sanitize_url_for_display("mailto:user@example.com"),
+            "mailto:user@example.com"
+        );
+    }
+
+    #[test]
+    fn zero_slash_and_backslash_special_scheme_spellings_strip_userinfo() {
+        // WHATWG reads a special scheme with no slashes
+        // (`https:user@host`) and with backslashes
+        // (`https:\user@host`) as an authority URL, so both carry
+        // userinfo the `://` branch never sees. The error form
+        // strips the whole userinfo; the display form keeps the
+        // username and strips the password.
+        assert_eq!(
+            sanitize_url_for_error("https:user:MARKER@host/path"),
+            "https:host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:user@host/path"),
+            "https:host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:\\user:MARKER@host/path"),
+            "https:\\host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:\\\\user:MARKER@host/path"),
+            "https:\\\\host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:/\\user:MARKER@host/path"),
+            "https:/\\host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_error("https:user:MARKER@host?next=/a"),
+            "https:host?next=/a"
+        );
+        // A non-special scheme with no slashes is an opaque path,
+        // not an authority URL, so its `user:pass@` shape stays.
+        assert_eq!(
+            sanitize_url_for_error("ssh:user:MARKER@host/path"),
+            "ssh:user:MARKER@host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:user:SECRET@host/path"),
+            "https:user@host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:\\user:SECRET@host/path"),
+            "https:\\user@host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https:user@host/path"),
+            "https:user@host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https::SECRET@host/path"),
+            "https:host/path"
+        );
+        assert_eq!(
+            sanitize_url_for_display("ssh:user:SECRET@host/path"),
+            "ssh:user:SECRET@host/path"
+        );
+    }
+
+    #[test]
+    fn serialized_empty_path_slash_is_never_a_query_slash() {
+        // A non-special scheme serializes `ssh://host?next=/a`
+        // with no empty-path slash, so the first `/` after the
+        // authority belongs to the query and must stay. The same
+        // holds for a fragment, and for the display helper, which
+        // shares the helper.
+        assert_eq!(
+            sanitize_url_for_error("ssh://host?next=/a"),
+            "ssh://host?next=/a"
+        );
+        assert_eq!(
+            sanitize_url_for_display("ssh://host?next=/a"),
+            "ssh://host?next=/a"
+        );
+        assert_eq!(
+            sanitize_url_for_error("ssh://host#frag/x"),
+            "ssh://host#frag/x"
+        );
+        // A special scheme does serialize the empty-path slash, so
+        // it still drops — with and without userinfo.
+        assert_eq!(
+            sanitize_url_for_error("https://host?next=/a"),
+            "https://host?next=/a"
+        );
+        assert_eq!(
+            sanitize_url_for_error("ssh://user:MARKER@host?next=/a"),
+            "ssh://host?next=/a"
+        );
+        assert_eq!(sanitize_url_for_error("ssh://host"), "ssh://host");
+        assert_eq!(sanitize_url_for_error("https://host"), "https://host");
+    }
     #[test]
     fn display_keeps_user_strips_password() {
         // Display keeps the username — an SSH user name is not a
