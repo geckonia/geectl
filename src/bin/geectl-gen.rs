@@ -21,6 +21,8 @@
 //! Usage: `cargo run --features gen --bin geectl-gen -- <out-dir>`
 //! (defaults to `.` when run from the repo root).
 
+// The generator entry point reads argv directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;

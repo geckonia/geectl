@@ -10,6 +10,8 @@
 //! timing an error path. Run with `cargo bench`; compile-check
 //! with `cargo bench --no-run`.
 
+// Benchmarks sit outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use geectl::changelog::changes::parse_changes;
 use geectl::error::{ErrorKind, RetryAfterSignal};

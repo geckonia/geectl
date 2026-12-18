@@ -72,6 +72,7 @@
 //! requests unless explicitly authorised) is documented on
 //! `ObsClient::change_state` in `src/obs.rs`, and the server stays
 //! the authority on who may move a request.
+
 //
 //! The working-copy tests (`live_working_copy_checkout_edit_commit_update`,
 //! `live_working_copy_checkout_by_md5_records_the_numeric_revision`,
@@ -80,6 +81,8 @@
 //! and commit, then read the committed content back from the server; the
 //! git-backed path has no live test — the ephemeral instance serves no
 //! scmsync package.
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 

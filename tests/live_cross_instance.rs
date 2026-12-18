@@ -34,6 +34,8 @@
 //! instances are plain HTTP on localhost, and the bootstrap admin
 //! credentials go only to them.
 
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use geectl::auth::Credentials;
 use geectl::error::ErrorKind;
 use geectl::http::{HttpClient, Timeout, UreqClient};

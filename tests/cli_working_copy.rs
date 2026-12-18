@@ -9,6 +9,8 @@
 //! update fetch, and the commit push as the same alias `pr_get`
 //! uses.
 
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

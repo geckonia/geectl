@@ -76,6 +76,8 @@
 //! sharing: the two live files already duplicate the whole
 //! URL-validation harness.
 
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};

@@ -36,6 +36,8 @@
 //! header. That is the point: the auth resolution, the transport guard,
 //! and the status mapping are all exercised against a real server.
 
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use geectl::auth::{AuthProvider, Credentials, EnvGiteaAuth, resolve_gitea_bearer_for_url};
 use geectl::debug::Debug;
 use geectl::error::ErrorKind;

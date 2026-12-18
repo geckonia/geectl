@@ -7,6 +7,8 @@
 //! literally, so the public contract (these codes are pending, those
 //! are not) is pinned even if the internal set ever changes.
 
+// Integration tests drive the binary and the process environment directly, outside the library env seam.
+#![allow(clippy::disallowed_methods)]
 use geectl::obs::is_pending_code;
 
 #[test]
