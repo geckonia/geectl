@@ -2178,7 +2178,7 @@ impl EnvObsAuth {
     /// a status display reads the alias as unconfigured, like the
     /// no-flag path when nothing is configured at all. A
     /// set-but-misconfigured alias still fails closed, like
-    /// [`credentials_for_instance`], and an unknown alias fails
+    /// [`Self::credentials_for_instance`], and an unknown alias fails
     /// naming the known aliases.
     pub fn credentials_for_instance_optional(
         alias: &str,
@@ -2206,7 +2206,7 @@ impl EnvObsAuth {
     /// Whether any credential variable is set for one named instance
     /// from the process environment — the `--instance` presence
     /// check (see [`obs_instance_vars_set`]). The alias variables
-    /// are the same variable set [`credentials_for_instance`]
+    /// are the same variable set [`Self::credentials_for_instance`]
     /// resolves, snapshotted again for this check. The resolver
     /// itself still fails closed on a missing credential.
     pub fn obs_instance_has_any_credential(alias: &str) -> Result<bool, GeectlError> {
@@ -2293,7 +2293,7 @@ impl EnvGiteaAuth {
     /// The environment variable names a Gitea URL resolution reads:
     /// the plain token variables, plus the alias token variables
     /// when an alias matches the URL. Shared by
-    /// [`credentials_for_url`] and the scmsync client, so the
+    /// [`Self::credentials_for_url`] and the scmsync client, so the
     /// snapshot covers the same names in both.
     pub(crate) fn snapshot_names_for_url(
         url: &str,
@@ -2386,7 +2386,7 @@ impl EnvGiteaAuth {
     /// proceeds without one, like the no-flag path when nothing is
     /// configured at all. A set-but-misconfigured alias token (both
     /// variables set, an unreadable token file) still fails closed,
-    /// like [`credentials_for_instance`], and an unknown alias fails
+    /// like [`Self::credentials_for_instance`], and an unknown alias fails
     /// naming the known aliases.
     pub fn credentials_for_instance_optional(
         alias: &str,
