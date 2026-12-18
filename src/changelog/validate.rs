@@ -3973,8 +3973,13 @@ pub fn parse_expected_bug_ref(value: &str) -> Result<String, GeectlError> {
 /// those are depends on the mode: in submission mode the entries
 /// the submission demonstrably adds over the target (see
 /// [`added_entries`]) — a mention in frozen history never
-/// satisfies it, not even in an edited old entry. Local-only, the
-/// newest `entries` entries of each file. The searched text joins
+/// satisfies it, not even in an edited old entry. A file the
+/// target snapshot lacks is the submission whole, so every entry
+/// counts. With no target snapshot at all there is no added set
+/// to demonstrate and the file may carry full history, so the
+/// newest `entries` entries are searched, like local-only: the
+/// submission may carry that many new entries, and a mention
+/// deeper in the file is history, not the submission. The searched text joins
 /// the entries' bullet groups — the same text `check_bug_refs` reads,
 /// so an id sitting whole on a bullet's continuation line still
 /// counts (an id split mid-token across lines does not — neither
@@ -4014,9 +4019,12 @@ fn check_expected_refs(
             // case-insensitively (`changes_for`): an exact lookup
             // would treat a case-only rename as a new file and let
             // the old entries satisfy the expected refs.
-            match target_parsed.and_then(|target| target.changes_for(changes_name)) {
-                Some(base) => added_entries(file, base),
-                None => file.entries.iter().collect(),
+            match target_parsed {
+                Some(target) => match target.changes_for(changes_name) {
+                    Some(base) => added_entries(file, base),
+                    None => file.entries.iter().collect(),
+                },
+                None => file.entries.iter().take(entries).collect(),
             }
         } else {
             file.entries.iter().take(entries).collect()

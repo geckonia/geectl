@@ -2931,6 +2931,7 @@ impl<'a> PullRequestClient<'a> {
             target_kind: target.as_ref().map(|(project, _)| target_kind_for(project)),
             downloader: None,
             committed: Some(&head_view.committed as &(dyn CommittedFiles + Send + Sync)),
+            ..ValidationCtx::default()
         };
         // A base tree with no files is a first submission: the
         // package is new on the base branch, so there is no base
