@@ -410,8 +410,8 @@ impl<'a> MembershipClient<'a> {
         // A lookup from lowercased repository name to its row,
         // built once: scanning the rows and lowercasing each name
         // on every repository is O(n^2) on the combined list.
-        // Rows already present seed
-        // it, so a repository listed before this arm still merges.
+        // Rows already present seed the lookup, so a repository
+        // listed before this arm still merges.
         let mut seen: HashMap<String, usize> = rows
             .iter()
             .enumerate()

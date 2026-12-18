@@ -401,8 +401,7 @@ fn url_host(url: &str) -> Option<String> {
     // one place that classifies scp-like remotes — a separate
     // scheme match here refuses both aliases before repository
     // parsing. The transport-prefix handling above stays: the
-    // shared parser
-    // does not strip `<transport>::` prefixes.
+    // shared parser does not strip `<transport>::` prefixes.
     let remote = crate::remote_url::parse_remote_url(&url)?;
     let (scheme, default_port) = match remote.scheme {
         crate::remote_url::RemoteScheme::Ssh => ("ssh", 22),
@@ -7291,8 +7290,7 @@ fn is_unmerged(x: char, y: char) -> bool {
 /// The second return value is the skipped-link note: when the
 /// link-target read fails, the plain halves still stand and the
 /// note names the failure (the caller prints it to stderr) —
-/// the plain local-git halves stand, and a failed target read
-/// must not discard them.
+/// a failed target read must not discard them.
 pub fn diff(
     wc: &WorkingCopy,
     client: Option<&ObsClient>,

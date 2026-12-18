@@ -88,8 +88,8 @@ jobs:
       - name: Assert the chroot tests exist
         # The `live_chroot` filter matches zero tests if the chroot
         # tests are renamed or removed — cargo test exits 0 with
-        # 0 passed either way. Fail
-        # the job unless exactly the two chroot tests are listed;
+        # 0 passed either way, so fail the job unless exactly the
+        # two chroot tests are listed;
         # update the count when a chroot test is added or removed.
         run: |
           set -euo pipefail

@@ -41,9 +41,8 @@ fi
 # validation failures restore too — ERR never fires for an explicit
 # exit, so a post-edit drift/mismatch/stale failure restores the
 # tree instead of leaving it dirty. Installed after the clean-tree
-# precondition: a failure before this point has edited nothing, so
-# there is nothing
-# to restore.
+# precondition: a failure before this point has edited nothing,
+# so there is nothing to restore.
 subst_tmp=""
 stale_tmp=""
 gen_tmp=""
