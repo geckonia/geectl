@@ -21,10 +21,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+      - uses: geckonia/shared-ci-actions/dependency-review@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         with:
-          fail-on-severity: high
-          comment-summary-in-pr: on-failure
           # Mirrors deny.toml.
           allow-licenses: '0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib'
           # rust-cache is CI-only; r-efi is OR-licensed with a

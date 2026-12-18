@@ -1,17 +1,14 @@
 # CodeQL code scanning.
 #
-# Runs on every PR, on push to main, and weekly. Findings appear in the
-# repo's Security tab, and the workflow fails the PR when it finds
-# issues (default behaviour — not suppressed).
+# Runs on every PR, on push to main, and weekly. Findings appear in
+# the repo's Security tab, and the workflow fails the PR when it
+# finds issues (default behaviour, not suppressed).
 #
-# Rust and GitHub Actions are both analysed (matching rpmcrab's matrix):
-# CodeQL does not support `autobuild` for Rust, so both languages are
-# extracted without a build (`build-mode: none`). That is the correct
-# CodeQL setup, not a weakening.
-#
-# Query suite is `security-and-quality` (security plus code quality),
-# the strictest suite — not security-only. No rule is disabled or
-# weakened.
+# Rust and GitHub Actions are both analysed. CodeQL does not
+# support `autobuild` for Rust, so both languages are extracted
+# without a build (`build-mode: none`). The shared codeql action
+# runs the `security-and-quality` query suite; no rule is disabled
+# or weakened.
 
 name: CodeQL
 
@@ -26,9 +23,9 @@ on:
 permissions:
   contents: read
 
-# Cancel a superseded run of the same workflow on the same ref, but only
-# for pull requests: a push to main must never cancel a running main
-# build. Added per plusky's review of PR #1.
+# Cancel a superseded run of the same workflow on the same ref, but
+# only for pull requests: a push to main must never cancel a
+# running main build.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -50,18 +47,10 @@ jobs:
           - language: actions
             build-mode: none
     steps:
-      # Pinned to the v4 tag's commit so the actions cannot move under us;
-      # Dependabot tracks SHA pins and proposes updates.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+      - uses: geckonia/shared-ci-actions/codeql@ada578f7bec39b32b79a1f9d853e718080fb3518 # v1.2.0
         with:
-          languages: ${{ matrix.language }}
+          language: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
-          queries: security-and-quality
-      - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
-        with:
-          category: "/language:${{ matrix.language }}"
