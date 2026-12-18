@@ -221,25 +221,25 @@ PATTERNS = [
     ("pending-state", r"\bfor\s+the\s+time\s+being\b"),
     ("pending-state", r"\bin\s+the\s+meantime\b"),
     # Protocol and naming uses stay clean: 1xx heads, responses,
-    # certificates, and hyphenated names such as a dir suffix.
+    # certificates, and hyphenated names such as interim-cache.
     (
         "interim",
         r"\binterim\b(?!\s+`?1xx\b)(?!\s+heads?\b)"
         r"(?!\s+responses?\b)(?!\s+certificates?\b)"
-        r"(?![-\s]free\b)"
-        r"(?![-](?:dirs?|director(?:y|ies)|files?|paths?|names?)\b)",
+        r"(?![-\s]free\b)(?![-]\w)",
     ),
     (
         "interim",
-        r"\bwork[\s-]?arounds?\b(?![-\s]free\b)(?!\s+flags?\b)",
+        r"\bwork[\s-]?arounds?\b(?![-\s]free\b)(?!\s+flags?\b)(?![-]\w)",
     ),
-    ("interim", r"\bstop[\s-]?gaps?\b(?![-\s]free\b)"),
-    ("interim", r"\bband[\s-]?aids?\b(?![-\s]free\b)"),
+    ("interim", r"\bstop[\s-]?gaps?\b(?![-\s]free\b)(?![-]\w)"),
+    ("interim", r"\bband[\s-]?aids?\b(?![-\s]free\b)(?![-]\w)"),
     ("interim", r"\b(?:just|simply|keep|keeps|keeping)\s+paper(?:s|ing)?\s+over\b"),
     (
         "interim",
         # Program Temporary Fix is a product term, not narration.
-        r"(?<!program )\btemporary\s+(?:fix(?:e?s)?|hacks?|patch(?:e?s)?|solutions?|work[\s-]?arounds?|measures?|shims?|code|pins?|exceptions?|overrides?|allowlists?|branch(?:e?s)?(?!\s+names?\b)|checks?|flags?|gates?|rules?)\b",
+        # A runtime branch or check file is a domain object.
+        r"(?<!program )\btemporary\s+(?:fix(?:e?s)?|hacks?|patch(?:e?s)?|solutions?|work[\s-]?arounds?|measures?|shims?|code|pins?|exceptions?|overrides?|allowlists?|branch(?:e?s)?(?!\s+(?:names?|is|was|created)\b)|checks?(?!\s+(?:files?|dirs?|director(?:y|ies)|paths?|names?)\b)|flags?|gates?|rules?)\b",
     ),
     ("interim", r"\b(?:is|are|was|were)\s+temporary\b"),
     ("interim", r"\btemporary\s+until\b"),
@@ -773,12 +773,24 @@ def _double_frame(lang, family, line, i, prev):
             return _string_frame('"""', multi=True), 3
         return _string_frame('"'), 1
     if lang == "just":
+        # A recipe line is shell, so a substitution in its
+        # quotes is code beside the {{ }} interpolation.
+        shell = ("$(", "`") if line[:1] in (" ", "\t") else ()
         if triple:
             frame = _string_frame(
-                '"""', multi=True, interps=("{{",), close="}}", open_="{{"
+                '"""',
+                multi=True,
+                interps=("{{",) + shell,
+                close="}}",
+                open_="{{",
             )
             return frame, 3
-        return _string_frame('"', interps=("{{",), close="}}", open_="{{"), 1
+        return (
+            _string_frame(
+                '"', interps=("{{",) + shell, close="}}", open_="{{"
+            ),
+            1,
+        )
     if lang == "rb":
         return _string_frame('"', multi=True, interps=("#{",)), 1
     if lang == "pl":
@@ -791,8 +803,17 @@ def _double_frame(lang, family, line, i, prev):
         # A # in a make variable value starts a comment even inside
         # quotes; only recipe lines lex as shell.
         return None
-    # Shell-shaped and fish double quotes span lines.
-    return _string_frame('"', multi=True), 1
+    # Shell-shaped and fish double quotes span lines. In shell
+    # shapes a substitution inside the quotes is code, and a
+    # heredoc opener there queues its literal lines.
+    shell_line = lang in ("sh", "spec", "mk") or (
+        lang == "dockerfile"
+        and re.match(
+            r"(?:RUN|CMD|ENTRYPOINT)\b", line.lstrip(), re.IGNORECASE
+        )
+    )
+    interps = ("$(", "`") if shell_line else ()
+    return _string_frame('"', multi=True, interps=interps), 1
 
 
 def _single_frame(lang, family, line, i, prev):
@@ -911,11 +932,510 @@ HEREDOC_PATTERNS = {
         r"|\\([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))"
     ),
 }
-SHELL_SUBSCRIPT_ASSIGN = re.compile(
-    r"\s*(?:(?:do|then|else|time|command|builtin)\s+)*"
-    r"(?:(?:declare|typeset|local|readonly|export)\s+(?:-\w+\s+)*)?"
-    r"[A-Za-z_]\w*\[[^\]]*$"
-)
+SHELL_KEYWORDS = {
+    "if",
+    "then",
+    "elif",
+    "else",
+    "while",
+    "until",
+    "do",
+    "!",
+    "time",
+    "for",
+    "case",
+    "esac",
+    "in",
+    "select",
+    "function",
+}
+SHELL_BUILTINS = {"declare", "typeset", "local", "readonly", "export"}
+SHELL_ASSIGN_WORD = re.compile(r"[A-Za-z_]\w*(?:\[.*\])?\+?=.*", re.DOTALL)
+SHELL_SUBSCRIPT_WORD = re.compile(r"[A-Za-z_]\w*\[")
+
+
+def _shell_arith_ahead(line, j):
+    """True when the (( at j opens an arithmetic command.
+
+    A nested subshell pair closes with a separator at depth one
+    before its second close; an arithmetic command reaches its
+    )) first, with for-loop separators at depth two.
+    """
+    depth = 2
+    k = j + 2
+    while k < len(line):
+        ch = line[k]
+        if ch == "\\":
+            k += 2
+            continue
+        if ch in "'\"":
+            segment = _quoted_segment(line, k)
+            if segment is None:
+                return True
+            k = segment[1]
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return True
+        elif ch in ";&|" and depth < 2:
+            return False
+        k += 1
+    return True
+
+
+def _shell_segment_tokens(segment):
+    """Words and redirection tokens in a shell command segment."""
+    tokens = []
+    j = 0
+    target_next = False
+    while j < len(segment):
+        if segment[j] in " \t":
+            j += 1
+            continue
+        operator = re.match(
+            r"(?:\d*(?:>>|<<<|<<|<>|>&|<&|>\||>|<)|&>>|&>)", segment[j:]
+        )
+        if operator and not target_next:
+            j += operator.end()
+            # An attached target is part of the redirection; a
+            # separated target is the next token.
+            start = j
+            while j < len(segment) and segment[j] not in " \t;|&<>()":
+                if segment[j] in "'\"":
+                    quoted = _quoted_segment(segment, j)
+                    j = quoted[1] if quoted else len(segment)
+                elif segment[j] == "\\":
+                    j += 2
+                else:
+                    j += 1
+            tokens.append(("redir", segment[start:j]))
+            target_next = start == j
+            continue
+        if segment[j] in ";|&<>(){}":
+            tokens.append(("op", segment[j]))
+            j += 1
+            target_next = False
+            continue
+        start = j
+        parens = braces = 0
+        while j < len(segment):
+            ch = segment[j]
+            if ch == "\\":
+                j += 2
+                continue
+            if ch in "'\"":
+                if ch == "'" and j > start and segment[j - 1] == "$":
+                    j += 1
+                    while j < len(segment) and segment[j] != "'":
+                        j += 2 if segment[j] == "\\" else 1
+                    j += 1
+                else:
+                    quoted = _quoted_segment(segment, j)
+                    j = quoted[1] if quoted else len(segment)
+                continue
+            if ch == "`":
+                end = segment.find("`", j + 1)
+                j = len(segment) if end < 0 else end + 1
+                continue
+            if ch == "(":
+                # A compound assignment or substitution word keeps
+                # its parentheses; a subshell is an operator.
+                word = segment[start:j]
+                if parens or braces or word.endswith(("=", "+", "$")):
+                    parens += 1
+                    j += 1
+                    continue
+                break
+            if ch == ")":
+                if not parens:
+                    break
+                parens -= 1
+                j += 1
+                continue
+            if ch == "{":
+                braces += 1
+                j += 1
+                continue
+            if ch == "}":
+                if not braces:
+                    break
+                braces -= 1
+                j += 1
+                continue
+            if not parens and not braces and ch in " \t;|&<>":
+                break
+            j += 1
+        tokens.append(("target" if target_next else "word", segment[start:j]))
+        target_next = False
+    return tokens
+
+
+def _shell_subscript_decline(segment):
+    """True when a segment ends in a subscript assignment word.
+
+    Only a plain assignment statement reads a[i<<j]=x with an
+    arithmetic subscript: keywords, assignment prefixes, and
+    redirections may precede it, a command word may not. After
+    declare and its kin the same text is a heredoc redirection.
+    """
+    tokens = _shell_segment_tokens(segment)
+    # A case body starts after the pattern close.
+    if tokens and tokens[0] == ("word", "case"):
+        for index in range(len(tokens) - 1, -1, -1):
+            if tokens[index] == ("op", ")"):
+                tokens = tokens[index + 1 :]
+                break
+    index = 0
+    while index < len(tokens):
+        kind, text = tokens[index]
+        if kind in ("redir", "target"):
+            index += 1
+            continue
+        if kind == "word" and text in SHELL_KEYWORDS:
+            index += 1
+            if text == "time":
+                while index < len(tokens) and tokens[index][1] in (
+                    "-p",
+                    "--",
+                ):
+                    index += 1
+            continue
+        if kind == "word" and SHELL_ASSIGN_WORD.fullmatch(text):
+            index += 1
+            continue
+        if (
+            kind == "word"
+            and index == len(tokens) - 1
+            and SHELL_SUBSCRIPT_WORD.match(text)
+        ):
+            # An unclosed subscript: a[i with the << inside it.
+            depth = 0
+            quoted = None
+            for ch in text:
+                if quoted:
+                    if ch == quoted:
+                        quoted = None
+                elif ch in "'\"":
+                    quoted = ch
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+            return depth > 0
+        return False
+    return False
+
+
+def _shell_heredoc_context(line, i):
+    """Context of a shell << at i as (decline, close).
+
+    The prefix lexes with quote and substitution state, so a
+    quoted (( or [[ opens nothing and a heredoc inside a command
+    substitution nested in arithmetic, test, or parameter
+    context is a heredoc. Decline means the << is a shift, a
+    comparison, or a subscript operator. Close is the command
+    substitution or backtick close that can end the heredoc
+    after its marker, or None.
+    """
+    # Each frame: kind, segment start, command position, first
+    # command word, word start, redirection target pending, and
+    # the close for an arithmetic frame.
+    stack = [
+        {
+            "kind": "root",
+            "seg": 0,
+            "at_cmd": True,
+            "first": None,
+            "word": None,
+            "target": False,
+            "close": None,
+            "last": None,
+            "brace_ok": False,
+        }
+    ]
+
+    def push(kind, seg=None, at_cmd=None, close=None):
+        frame = stack[-1]
+        stack.append(
+            {
+                "kind": kind,
+                "seg": frame["seg"] if seg is None else seg,
+                "at_cmd": frame["at_cmd"] if at_cmd is None else at_cmd,
+                "first": frame["first"],
+                "word": None,
+                "target": False,
+                "close": close,
+                "last": None,
+                "brace_ok": False,
+            }
+        )
+
+    def end_word(j, redir=False):
+        frame = stack[-1]
+        if frame["word"] is None:
+            return
+        text = line[frame["word"] : j]
+        frame["word"] = None
+        if frame["target"]:
+            frame["target"] = False
+            return
+        if redir and text.isdigit():
+            return
+        if frame["kind"] not in ("root", "cmdsub", "paren", "brace", "backtick"):
+            return
+        if frame["at_cmd"]:
+            if text in SHELL_KEYWORDS:
+                if text == "function":
+                    frame["brace_ok"] = True
+            elif text in ("-p", "--") and frame["last"] == "time":
+                pass
+            elif SHELL_ASSIGN_WORD.fullmatch(text):
+                pass
+            else:
+                frame["at_cmd"] = False
+                if frame["first"] is None:
+                    frame["first"] = text
+        elif frame["first"] is None:
+            frame["first"] = text
+        frame["last"] = text
+
+    def start_word(j):
+        frame = stack[-1]
+        if frame["word"] is None:
+            frame["word"] = j
+
+    j = 0
+    while j < i:
+        frame = stack[-1]
+        kind = frame["kind"]
+        ch = line[j]
+        if kind == "dq":
+            if ch == '"':
+                stack.pop()
+                j += 1
+            elif ch == "\\" and j + 1 < len(line) and line[j + 1] in '$`"\\':
+                j += 2
+            elif line.startswith("$((", j):
+                push("arith", at_cmd=False, close="))")
+                j += 3
+            elif line.startswith("$(", j):
+                push("cmdsub", seg=j + 2, at_cmd=True)
+                stack[-1]["first"] = None
+                j += 2
+            elif ch == "`":
+                push("backtick", seg=j + 1, at_cmd=True)
+                stack[-1]["first"] = None
+                j += 1
+            else:
+                j += 1
+            continue
+        if ch in " \t":
+            end_word(j)
+            j += 1
+            continue
+        if ch == "\\":
+            start_word(j)
+            j += 2
+            continue
+        if ch == "'":
+            start_word(j)
+            if j and line[j - 1] == "$":
+                j += 1
+                while j < i and line[j] != "'":
+                    j += 2 if line[j] == "\\" else 1
+                j += 1
+            else:
+                end = line.find("'", j + 1)
+                j = i if end < 0 else end + 1
+            continue
+        if ch == '"':
+            start_word(j)
+            push("dq", at_cmd=False)
+            j += 1
+            continue
+        if ch == "`":
+            if kind == "backtick":
+                end_word(j)
+                stack.pop()
+            else:
+                start_word(j)
+                push("backtick", seg=j + 1, at_cmd=True)
+                stack[-1]["first"] = None
+            j += 1
+            continue
+        if ch == "$":
+            start_word(j)
+            if line.startswith("$((", j):
+                push("arith", at_cmd=False, close="))")
+                j += 3
+            elif line.startswith("$(", j):
+                push("cmdsub", seg=j + 2, at_cmd=True)
+                stack[-1]["first"] = None
+                j += 2
+            elif line.startswith("${", j):
+                push("param", at_cmd=False)
+                j += 2
+            elif line.startswith("$[", j):
+                push("arith", at_cmd=False, close="]")
+                j += 2
+            else:
+                j += 1
+            continue
+        if ch == "#" and frame["word"] is None and kind in (
+            "root",
+            "cmdsub",
+            "paren",
+            "brace",
+            "backtick",
+            "compound",
+        ):
+            # The << sits in a comment, not in code.
+            return True, None
+        if line.startswith("((", j) and frame["at_cmd"] and kind in (
+            "root",
+            "cmdsub",
+            "paren",
+            "brace",
+            "backtick",
+        ) and _shell_arith_ahead(line, j):
+            end_word(j)
+            push("arith", at_cmd=False, close="))")
+            j += 2
+            continue
+        if (
+            line.startswith("[[", j)
+            and frame["at_cmd"]
+            and kind in ("root", "cmdsub", "paren", "brace", "backtick")
+            and (j + 2 >= len(line) or line[j + 2] in " \t(!")
+        ):
+            end_word(j)
+            push("test", at_cmd=False)
+            j += 2
+            continue
+        if line.startswith("]]", j) and kind == "test":
+            end_word(j)
+            stack.pop()
+            j += 2
+            continue
+        if ch == "]" and kind == "arith" and frame["close"] == "]":
+            end_word(j)
+            stack.pop()
+            j += 1
+            continue
+        if ch == ")":
+            if kind == "arith" and frame["close"] == "))" and line.startswith(
+                "))", j
+            ):
+                end_word(j)
+                stack.pop()
+                j += 2
+                continue
+            end_word(j)
+            if kind in ("paren", "cmdsub", "compound"):
+                stack.pop()
+                if kind == "paren":
+                    stack[-1]["brace_ok"] = True
+            j += 1
+            continue
+        if ch == "}":
+            end_word(j)
+            if kind in ("param", "brace"):
+                stack.pop()
+            else:
+                start_word(j)
+            j += 1
+            continue
+        if ch == "{":
+            if (
+                frame["word"] is None
+                and kind in ("root", "cmdsub", "paren", "brace", "backtick")
+                and (frame["at_cmd"] or frame["brace_ok"])
+                and j + 1 < len(line)
+                and line[j + 1] in " \t;"
+            ):
+                push("brace", seg=j + 1, at_cmd=True)
+                stack[-1]["first"] = None
+            else:
+                start_word(j)
+            j += 1
+            continue
+        if ch == "(":
+            word = (
+                line[frame["word"] : j] if frame["word"] is not None else ""
+            )
+            if (
+                kind in ("root", "cmdsub", "paren", "brace", "backtick")
+                and re.fullmatch(r"[A-Za-z_]\w*\+?=", word)
+                and (frame["at_cmd"] or frame["first"] in SHELL_BUILTINS)
+            ):
+                push("compound", at_cmd=False)
+            elif kind in ("root", "cmdsub", "paren", "brace", "backtick"):
+                end_word(j)
+                push("paren", seg=j + 1, at_cmd=True)
+                stack[-1]["first"] = None
+                frame["target"] = False
+            else:
+                end_word(j)
+                push("paren", at_cmd=False)
+            j += 1
+            continue
+        if ch in ";&|":
+            if kind in ("root", "cmdsub", "paren", "brace", "backtick"):
+                if line.startswith(("&>>", "&>"), j):
+                    end_word(j, redir=True)
+                    frame["target"] = True
+                    j += 3 if line.startswith("&>>", j) else 2
+                    continue
+                end_word(j)
+                operator = re.match(r";;&|;;|;&|&&|\|\||\|&|[;&|]", line[j:])
+                j += operator.end()
+                frame["seg"] = j
+                frame["at_cmd"] = True
+                frame["first"] = None
+                frame["target"] = False
+                frame["brace_ok"] = False
+            else:
+                end_word(j)
+                j += 2 if line.startswith(("&&", "||"), j) else 1
+            continue
+        if ch in "<>":
+            end_word(j, redir=True)
+            if kind in ("arith", "test", "param", "compound"):
+                operator = re.match(r"<<<|<<|>>|<=|>=|<>|[<>]", line[j:])
+                j += operator.end()
+            else:
+                operator = re.match(r"<<<|<<|>>|<>|>&|<&|>\||[<>]", line[j:])
+                frame["target"] = True
+                j += operator.end()
+            continue
+        start_word(j)
+        j += 1
+
+    close = None
+    blocked = False
+    for frame in reversed(stack[1:]):
+        kind = frame["kind"]
+        if kind in ("cmdsub", "backtick"):
+            if not blocked:
+                close = ")" if kind == "cmdsub" else "`"
+            break
+        if kind in ("arith", "test", "param", "compound"):
+            return True, None
+        if kind in ("paren", "brace"):
+            blocked = True
+    seg = 0
+    for frame in reversed(stack):
+        if frame["kind"] in ("root", "cmdsub", "paren", "brace", "backtick"):
+            seg = frame["seg"]
+            break
+    if _shell_subscript_decline(line[seg:i]):
+        return True, None
+    return False, close
+
+
 
 
 def _lt_run(line, i):
@@ -1005,7 +1525,7 @@ def _ansi_c_segment(line, i):
     return None
 
 
-def _shell_heredoc_word(line, i):
+def _shell_heredoc_word(line, i, stop_backtick=False):
     """Delimiter word at i as (marker, width), or None.
 
     The delimiter is a shell word with quote removal and no
@@ -1018,6 +1538,9 @@ def _shell_heredoc_word(line, i):
     while j < len(line):
         ch = line[j]
         if ch in " \t;|&<>()":
+            break
+        if ch == "`" and stop_backtick:
+            # The backtick closes the substitution, not the word.
             break
         if ch == "\\":
             if j + 1 >= len(line):
@@ -1088,12 +1611,12 @@ def _heredoc_at(lang, family, line, i, prev):
     run = _lt_run(line, i)
     if family == "slash" and lang == "php":
         if run >= 4:
-            # A shift by a heredoc is five characters; other
-            # runs of four or more have no heredoc form.
+            # A shift by a heredoc is five characters, two shifts
+            # seven; other runs of four or more have no heredoc form.
             if (
-                run == 5
+                run % 2 == 1
                 and prev == "operand"
-                and HEREDOC_PATTERNS["php"].match(line, i + 2)
+                and HEREDOC_PATTERNS["php"].match(line, i + run - 3)
             ):
                 return None
             return None, run, False
@@ -1148,6 +1671,14 @@ def _heredoc_at(lang, family, line, i, prev):
         return frame, match.end() - i, True
     if lang == "pl":
         if run >= 3:
+            # A shift by a heredoc is four characters; other runs
+            # of three or more have no heredoc form.
+            if (
+                run == 4
+                and prev == "operand"
+                and HEREDOC_PATTERNS["pl"].match(line, i + 2)
+            ):
+                return None
             return None, run, False
         match = HEREDOC_PATTERNS["pl"].match(line, i)
         if not match:
@@ -1166,18 +1697,45 @@ def _heredoc_at(lang, family, line, i, prev):
             return None, run, False
         if lang == "fish" or run != 2:
             return None
-        prefix = line[:i]
-        if prefix.count("((") > prefix.count("))"):
-            return None
-        if prefix.count("[[") > prefix.count("]]"):
-            return None
-        if prefix.count("${") > prefix.count("}"):
-            return None
-        if prefix.count("$[") > prefix.count("]"):
-            return None
-        segment = re.split(r"[;|&(){}]", prefix)[-1]
-        if SHELL_SUBSCRIPT_ASSIGN.match(segment):
-            return None
+        # A recipe, RUN, or shell line lexes by shell context.
+        # Other lines of the shell-shaped types are not shell:
+        # an unclosed ((, [[, ${, or $[ there is literal text,
+        # and a subscript assignment shape declines as before.
+        stripped = line.lstrip()
+        shell_line = (
+            lang in ("sh", "spec")
+            or (lang == "mk" and line.startswith("\t"))
+            or (lang == "just" and line[:1] in (" ", "\t"))
+            or (
+                lang == "dockerfile"
+                and re.match(
+                    r"(?:RUN|CMD|ENTRYPOINT|COPY|ADD)\b",
+                    stripped,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        close = None
+        if shell_line:
+            decline, close = _shell_heredoc_context(line, i)
+            if decline:
+                return None
+        else:
+            prefix = line[:i]
+            if prefix.count("((") > prefix.count("))"):
+                return None
+            if prefix.count("[[") > prefix.count("]]"):
+                return None
+            if prefix.count("${") > prefix.count("}"):
+                return None
+            if prefix.count("$[") > prefix.count("]"):
+                return None
+            segment = re.split(r"[;|&(){}]", prefix)[-1]
+            if re.match(
+                r"\s*(?:(?:do|then|else|time)\s+)*[A-Za-z_]\w*\[[^\]]*$",
+                segment,
+            ):
+                return None
         j = i + 2
         strip = "exact"
         if j < len(line) and line[j] == "-":
@@ -1185,7 +1743,7 @@ def _heredoc_at(lang, family, line, i, prev):
             j += 1
         while j < len(line) and line[j] in " \t":
             j += 1
-        word = _shell_heredoc_word(line, j)
+        word = _shell_heredoc_word(line, j, stop_backtick=close == "`")
         if word is None:
             return None
         marker, width = word
@@ -1198,6 +1756,7 @@ def _heredoc_at(lang, family, line, i, prev):
             "marker": marker,
             "strip": strip,
             "rest": False,
+            "close": close,
         }
         if lang == "dockerfile" and line.lstrip().upper().startswith("RUN"):
             frame["shell"] = True
@@ -1290,14 +1849,33 @@ def _lex_line(line, family, lang, state):
             if i != 0:
                 return segments, state
             marker = top["marker"]
-            if top["strip"] == "exact":
-                candidate = line.rstrip()
-                rest_at = len(marker)
-                matched = candidate == marker
-            elif top["strip"] == "tabs":
-                candidate = line.lstrip("\t").rstrip()
-                rest_at = len(line) - len(line.lstrip("\t")) + len(marker)
-                matched = candidate == marker
+            close = top.get("close")
+            closed = False
+            if top["strip"] in ("exact", "tabs"):
+                # Trailing whitespace in the marker is significant:
+                # <<'EOF ' ends at a line carrying the space, and
+                # only a marker without it tolerates trailing
+                # whitespace on the terminator line. Inside a
+                # command substitution the close after the marker
+                # ends the heredoc and the rest of the line is code.
+                if top["strip"] == "tabs":
+                    base = line.lstrip("\t")
+                    offset = len(line) - len(base)
+                else:
+                    base = line
+                    offset = 0
+                rest_at = offset + len(marker)
+                matched = base == marker
+                if not matched and close and base.startswith(marker):
+                    tail = re.match(
+                        r"[ \t]*" + re.escape(close), base[len(marker) :]
+                    )
+                    if tail:
+                        matched = True
+                        closed = True
+                        rest_at += tail.end()
+                if not matched and marker == marker.rstrip():
+                    matched = base.rstrip() == marker
             else:
                 stripped = line.lstrip()
                 rest_at = len(line) - len(stripped) + len(marker)
@@ -1317,6 +1895,17 @@ def _lex_line(line, family, lang, state):
                 return segments, state
             stack.pop()
             state["prev"] = "operand"
+            if closed:
+                # The close consumed the substitution opener; an
+                # interpolation frame for it is done as well.
+                if (
+                    stack
+                    and stack[-1]["t"] == "interp"
+                    and stack[-1].get("close") == close
+                ):
+                    stack.pop()
+                i = rest_at
+                continue
             if not top["rest"]:
                 return segments, state
             i = rest_at
@@ -1410,11 +1999,18 @@ def _lex_line(line, family, lang, state):
                     j += 2
                     continue
                 if opener is not None:
+                    # A $( substitution closes with ), a ${ with }.
+                    if opener == "$(":
+                        open_, close = "(", ")"
+                    elif opener == "`":
+                        open_, close = "`", "`"
+                    else:
+                        open_, close = frame["open"], frame["close"]
                     stack.append(
                         {
                             "t": "interp",
-                            "open": frame["open"],
-                            "close": frame["close"],
+                            "open": open_,
+                            "close": close,
                             "depth": 0,
                         }
                     )
@@ -2063,10 +2659,17 @@ def _scan_added(path, kind, added, contents, cache):
                 # Seed a wrapped phrase from the comment lines
                 # directly above, unless they already match alone.
                 seed = []
+                seed_chars = 0
                 index = line_no - 2
-                while index >= 0 and texts[index] is not None:
+                while (
+                    index >= 0
+                    and texts[index] is not None
+                    and seed_chars < 240
+                    and line_no - 2 - index < 128
+                ):
                     if texts[index]:
                         seed.append(texts[index])
+                        seed_chars += len(texts[index]) + 1
                     index -= 1
                 if seed:
                     joined = " ".join(reversed(seed))[-240:]
@@ -2111,16 +2714,23 @@ def _scan_added(path, kind, added, contents, cache):
             and line_no + 1 not in added_nos
         ):
             below = []
+            below_chars = 0
             index = line_no
             while (
                 index < len(texts)
                 and texts[index] is not None
                 and index + 1 not in added_nos
+                and below_chars < 240
+                and index - line_no < 128
             ):
                 if texts[index]:
                     below.append(texts[index])
+                    below_chars += len(texts[index]) + 1
                 index += 1
-            if below:
+            # A below run filling the window leaves no room for
+            # the pending text in the joined cap, so it cannot
+            # complete the phrase.
+            if below and below_chars < 240:
                 below_joined = " ".join(below)
                 combined = f"{pending[0]} {below_joined}"[-240:]
                 if not _search_joined(below_joined):
@@ -2780,6 +3390,12 @@ def self_test():
         ("src/lib.rs", ["// Interim certificates are validated."]),
         ("src/lib.rs", ["// The workaround flag disables the check."]),
         ("src/lib.rs", ["// A temporary branch name is generated."]),
+        ("src/lib.rs", ["// The interim-cache is cleaned on drop."]),
+        ("src/lib.rs", ["// The interim-state is cleaned on drop."]),
+        ("src/lib.rs", ["// The workaround-mode is cleaned on drop."]),
+        ("src/lib.rs", ["// The stopgap-mode is cleaned on drop."]),
+        ("src/lib.rs", ["// A temporary branch is created for the build."]),
+        ("src/lib.rs", ["// The temporary check file is removed on drop."]),
         ("src/lib.rs", ["// The temporary file is removed on drop."]),
         ("src/lib.rs", ["// Historically significant dates parse as-is."]),
         ("src/lib.rs", ["// The formerly-known-as field is preserved."]),
@@ -3257,8 +3873,200 @@ def self_test():
             ["for i in x; do a[i<<j]=x; done # for now", "# temporary fix"],
             [1, 2],
         ),
+        # A subscript assignment statement declines the shift;
+        # the same text after a builtin is a heredoc redirection,
+        # and a compound assignment subscript is literal either way.
+        ("scripts/tool.sh", ["if a[i<<j]=x; then echo; fi", "# for now"], [2]),
+        ("scripts/tool.sh", ["while a[i<<j]=x; do echo; done", "# for now"], [2]),
+        ("scripts/tool.sh", ["until a[i<<j]=x; do echo; done", "# for now"], [2]),
+        (
+            "scripts/tool.sh",
+            ["if true; then echo; elif a[i<<j]=x; then echo; fi", "# for now"],
+            [2],
+        ),
+        ("scripts/tool.sh", ["! a[i<<j]=x", "# for now"], [2]),
+        ("scripts/tool.sh", ["FOO=bar a[i<<j]=x", "# for now"], [2]),
+        ("scripts/tool.sh", ["a=([i<<j]=x)", "# for now"], [2]),
+        ("scripts/tool.sh", ["a+=([i<<j]=x)", "# for now"], [2]),
+        ("scripts/tool.sh", ["declare -A a=([i<<j]=x)", "# for now"], [2]),
+        ("scripts/tool.sh", ["export a=([i<<j]=x)", "# for now"], [2]),
+        ("scripts/tool.sh", ["local a=([i<<j]=x)", "# for now"], [2]),
+        (
+            "scripts/tool.sh",
+            ["declare a[i<<j]=x", "# for now", "j]=x", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["typeset a[i<<j]=x", "# for now", "j]=x", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["local a[i<<j]=x", "# for now", "j]=x", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["export a[i<<j]=x", "# for now", "j]=x", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["readonly a[i<<j]=x", "# for now", "j]=x", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["command a[i<<j]=x", "# for now", "j]=x", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["builtin a[i<<j]=x", "# for now", "j]=x", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["let a[i<<j]=x", "# for now", "j]=x", "# temporary fix"],
+            [4],
+        ),
+        # Quoted arithmetic, test, and expansion openers open
+        # nothing; a heredoc in a substitution nested inside
+        # those contexts is a heredoc with a literal body.
+        (
+            "scripts/tool.sh",
+            ['echo "((" ; cat <<EOF', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ['echo "[[" ; cat <<EOF', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ['echo "${" ; cat <<EOF', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ['echo "$[" ; cat <<EOF', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ['[[ $x == "[[" ]] && cat <<EOF', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ['echo "$((1)) ((" ; cat <<EOF', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["echo ${x:-$(cat <<EOF", "# for now", "EOF", ")}", "# temporary fix"],
+            [5],
+        ),
+        (
+            "scripts/tool.sh",
+            ["[[ $(cat <<EOF", "# for now", "EOF", ") == x ]]", "# temporary fix"],
+            [5],
+        ),
+        (
+            "scripts/tool.sh",
+            ['echo "$(cat <<EOF)"', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ['echo "${x:-$(cat <<EOF)}"', "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["((cat <<EOF); echo after)", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["echo [[ <<EOF", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        # A shift by a heredoc: Perl four characters, PHP five
+        # and seven.
+        (
+            "src/app.pl",
+            ["my $x = 1 <<<<EOF;", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.pl",
+            ["my $x = 1 <<<<~EOF;", "  # for now", "  EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.pl",
+            ["my $x = 1 <<<<'EOF';", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
+        (
+            "src/app.php",
+            ["<?php $x = $a <<<<<<<EOT;", "// for now", "EOT;", "// temporary fix"],
+            [4],
+        ),
+        # Marker whitespace is significant, and a substitution
+        # close after the marker ends the heredoc as code.
+        (
+            "scripts/tool.sh",
+            ["cat <<'EOF '", "# for now", "EOF ", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            [r"cat <<EOF\ ", "# for now", "EOF ", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["cat <<'EOF\t'", "# for now", "EOF\t", "# temporary fix"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["x=$(cat <<EOF", "body", "EOF)", "# for now"],
+            [4],
+        ),
+        (
+            "scripts/tool.sh",
+            ["x=`cat <<EOF`", "# for now", "EOF", "# temporary fix"],
+            [4],
+        ),
     ]
     failures = []
+    # Separated comment hunks: the seed and completion walks are
+    # bounded to the joined-phrase window, so a thousand hunks
+    # over a long comment run scan in well under the bound.
+    import time
+
+    timing_lines = []
+    timing_diff = [
+        "diff --git a/src/lib.rs b/src/lib.rs",
+        "--- a/src/lib.rs",
+        "+++ b/src/lib.rs",
+    ]
+    for index in range(1000):
+        timing_lines.append(f"// existing comment line {index} with words")
+        timing_lines.append(f"// added comment line {index} with words")
+        timing_diff.append(f"@@ -{2 * index + 1},1 +{2 * index + 1},2 @@")
+        timing_diff.append(f"+{timing_lines[-1]}")
+    started = time.monotonic()
+    scan_diff(
+        "\n".join(timing_diff) + "\n", {"src/lib.rs": timing_lines}
+    )
+    if time.monotonic() - started > 10:
+        failures.append("separated comment hunks scan too slowly")
     # Invalid UTF-8 scans with replacement, never skipped.
     import tempfile
 
