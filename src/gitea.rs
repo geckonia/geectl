@@ -6842,7 +6842,7 @@ impl<'a> GiteaClient<'a> {
     /// POST is unretryable. The creation is therefore followed by
     /// a bounded poll of the public project-meta read until the
     /// project is visible, the same registration race
-    /// [`ObsClient::create_package`] papers over with
+    /// [`ObsClient::create_package`] handles with
     /// `put_with_registration_retry`, before the caller forks into
     /// it. In dry-run nothing is created, so there is nothing to
     /// wait for. The budget bounds the registration wait; a wait

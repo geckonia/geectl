@@ -1056,8 +1056,8 @@ fn search_query(args: &SearchArgs) -> Result<(PullRequestSearch, String), Geectl
 /// no OBS credentials are configured: the merge's own arm is
 /// Gitea, so the OBS client only verifies the forward. The
 /// library skips the forward preflight in dry-run without one
-/// and fails closed live, so the absence is carried, not papered
-/// over with a credential-less client. Only an absent
+/// and fails closed live, so the absence is carried, not masked
+/// by a credential-less client. Only an absent
 /// resolution reads as absent: a credential resolution error
 /// still fails the merge, even in dry-run — a broken credential
 /// file is not an unconfigured arm.
