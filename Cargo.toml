@@ -22,6 +22,10 @@ name = "geectl-gen"
 path = "src/bin/geectl-gen.rs"
 required-features = ["gen"]
 
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [dependencies]
 base64 = "0.23"
 chardetng = "1"
@@ -65,6 +69,10 @@ ureq = { version = "3", default-features = false, features = ["rustls", "socks-p
 url = "2.5.9"
 
 [dev-dependencies]
+# Benchmarks (benches/hot_paths.rs). Default features off: the
+# plotters/rayon tree is not needed to time the parsers, and the
+# smaller tree keeps the deny and vendoring surface down.
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Used only by the #[cfg(test)] test_scan module.
 unicode-ident = "1"
 
