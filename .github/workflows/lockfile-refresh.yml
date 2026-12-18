@@ -280,7 +280,7 @@ jobs:
       # Updated crates for the PR body, parsed from the lockfile
       # diff by the shared lockfile-crates action — not from
       # `cargo update` human output, whose format is unstable.
-      - uses: geckonia/shared-ci-actions/lockfile-crates@49ed8f8d0cf02ba5e00ddff141cf4c9ea91a4bea # v1.0.0
+      - uses: geckonia/shared-ci-actions/lockfile-crates@f1bc1ef5c0e536af74336112baba7d852abb0298 # v1.2.0
         if: steps.refresh.outputs.changed == 'true'
         with:
           base: origin/${{ github.event.repository.default_branch }}
