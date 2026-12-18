@@ -11,7 +11,7 @@
 //! (`read_ranged_body` in `http.rs`).
 //!
 //! The capture is a wrapping connector (`RecordingConnector`)
-//! around ureq's default connector chain. It wraps each transport
+//! around the client's connector chain. It wraps each transport
 //! in a `RecordingTransport` that pumps bytes between ureq's
 //! buffers and the inner transport's buffers and feeds the response
 //! head to a `ResponseHeadRecorder`. The recorder parses the head
@@ -43,7 +43,7 @@
 
 use std::sync::{Arc, Mutex};
 use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, LazyBuffers, NextTimeout, Transport,
+    Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport,
 };
 
 /// The `Content-Encoding` declaration the origin sent on a
@@ -407,32 +407,32 @@ impl Transport for RecordingTransport {
     }
 }
 
-/// A connector that wraps ureq's default connector chain
-/// (SOCKS, CONNECT proxy, TCP, TLS, as the features select) and
-/// records the origin's `Content-Encoding` declaration from each
-/// response head, publishing it into `slot`. The inner chain is
-/// consulted at connect time exactly as the default connector
-/// consults it, so proxy and TLS behaviour are unchanged — only
-/// the transport is wrapped.
+/// A connector that wraps the client's connector chain
+/// (SOCKS, CONNECT proxy, TCP, TLS) and records the origin's
+/// `Content-Encoding` declaration from each response head,
+/// publishing it into `slot`. The inner chain is consulted at
+/// connect time exactly as it would be unwrapped, so proxy and
+/// TLS behaviour are unchanged — only the transport is wrapped.
 #[derive(Debug)]
-pub struct RecordingConnector {
-    inner: DefaultConnector,
+pub struct RecordingConnector<C> {
+    inner: C,
     slot: Arc<Mutex<Option<OriginalCoding>>>,
     input_size: usize,
     output_size: usize,
 }
 
-impl RecordingConnector {
-    /// Wrap the default connector chain; `slot` receives the
-    /// recorded coding, `input_size`/`output_size` size the
-    /// recording transport's buffers (the agent config's sizes).
+impl<C> RecordingConnector<C> {
+    /// Wrap `inner`; `slot` receives the recorded coding,
+    /// `input_size`/`output_size` size the recording transport's
+    /// buffers (the agent config's sizes).
     pub fn new(
+        inner: C,
         slot: Arc<Mutex<Option<OriginalCoding>>>,
         input_size: usize,
         output_size: usize,
     ) -> Self {
         Self {
-            inner: DefaultConnector::default(),
+            inner,
             slot,
             input_size,
             output_size,
@@ -440,7 +440,7 @@ impl RecordingConnector {
     }
 }
 
-impl Connector for RecordingConnector {
+impl<C: Connector> Connector for RecordingConnector<C> {
     type Out = RecordingTransport;
 
     fn connect(
@@ -452,7 +452,7 @@ impl Connector for RecordingConnector {
             return Ok(None);
         };
         Ok(Some(RecordingTransport::new(
-            transport,
+            transport.boxed(),
             Arc::clone(&self.slot),
             self.input_size,
             self.output_size,
