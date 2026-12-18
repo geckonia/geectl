@@ -18,11 +18,30 @@
 //! (a `_service` parameter value, a title) is text too: the library
 //! scans it as a tag, the name check refuses the name, and the scan
 //! resumes past the `<` as character data.
+//!
+//! The shared walk classifies every `<` once, and each consumer
+//! judges the class in its own terms — the policy split the
+//! hand-rolled scanner had. A terminated `<!...>` construct that is
+//! neither a comment, a CDATA section, nor a DOCTYPE is opaque
+//! markup: the descendant and child searches skip it and keep
+//! scanning, so an element after it is never silently dropped; the
+//! stray-text gate rejects only a modeled tag hidden inside it; a
+//! declaration or DOCTYPE is stricter (the gate and the document
+//! parser refuse it). Inside an element's raw span, markup and
+//! bare-`<` fragments (`</ b`, `<!-`, `<![CDATA` with no bracket)
+//! are character data the span preserves verbatim, while a direct
+//! child of the root is judged strictly. A close tag's name is its
+//! first name token and junk after it up to `>` is ignored
+//! (`</b junk>` closes `b`), and a tag whose last unquoted token
+//! is a slash is an empty element however the slash is spaced or
+//! repeated (`<b / >`, `<b//>`): one rule for every scan, instead
+//! of one shape erroring and the next silently vanishing.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use quick_xml::escape::{resolve_xml_entity, EscapeError};
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::Reader;
 
 use crate::error::{ErrorKind, GeectlError};
@@ -76,39 +95,102 @@ fn is_valid_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
-/// True when a quote at this point opens an attribute value: it
-/// follows `=` modulo whitespace. An apostrophe in an unquoted
-/// token (`a=don't`) opens nothing, so it cannot hide a following
-/// construct or marker from the scans that share this rule.
-fn quote_opens_value(prev_non_ws: Option<char>) -> bool {
-    prev_non_ws == Some('=')
+/// Quote state for the scans that judge tag text character by
+/// character: a quoted section opens at a token start (a stray
+/// quoted token, a value after whitespace), after a stray
+/// punctuation run (`/'a <b>'`), or directly after `=` with no
+/// quote earlier in the segment since the last section or token
+/// boundary — the same rule `token_scan` segments by.
+/// An apostrophe in an unquoted token (`a=don't`) opens nothing,
+/// and neither do the later quotes of garbage carrying a `="`
+/// sequence (`"a="junk"b="junk`) or an in-word quote before `=`
+/// (`bad'a='junk`): judging those by the preceding `=` alone
+/// opened a section at the garbage's closing quote and hid a
+/// following construct, marker, or tag boundary from every scan
+/// sharing the rule, so an attribute after a construct that
+/// followed garbage was lost while the same construct without
+/// the garbage listed and resumed. A `<` or `>` inside a section
+/// is quoted text, stray token or value alike.
+struct QuoteTracker {
+    quote: Option<char>,
+    prev_non_ws: Option<char>,
+    segment_has_quote: bool,
+    segment_punct_only: bool,
+    at_token_start: bool,
+}
+
+impl QuoteTracker {
+    fn new() -> Self {
+        Self {
+            quote: None,
+            prev_non_ws: None,
+            segment_has_quote: false,
+            segment_punct_only: true,
+            at_token_start: true,
+        }
+    }
+
+    fn in_quote(&self) -> bool {
+        self.quote.is_some()
+    }
+
+    /// Feed one character. Callers judge a boundary character
+    /// (`<`, `>`, a marker) before feeding it, while
+    /// `in_quote` still describes the text before it.
+    fn feed(&mut self, c: char) {
+        if let Some(q) = self.quote {
+            if c == q {
+                self.quote = None;
+                self.segment_has_quote = false;
+                self.segment_punct_only = true;
+                self.at_token_start = false;
+                self.prev_non_ws = Some(c);
+            }
+            return;
+        }
+        if c.is_whitespace() {
+            self.at_token_start = true;
+            self.segment_has_quote = false;
+            self.segment_punct_only = true;
+            return;
+        }
+        if matches!(c, '\'' | '"') {
+            // A quote after a stray punctuation run (`/'a <b>'`)
+            // starts that run's quoted token; a slash inside a
+            // word (`bad/'a'`) starts nothing.
+            if self.at_token_start
+                || (matches!(self.prev_non_ws, Some('=' | '/'))
+                    && !self.segment_has_quote
+                    && (self.prev_non_ws == Some('=') || self.segment_punct_only))
+            {
+                self.quote = Some(c);
+            } else {
+                self.segment_has_quote = true;
+            }
+            self.segment_punct_only = false;
+        } else if c == '>' {
+            self.at_token_start = true;
+            self.segment_has_quote = false;
+            self.segment_punct_only = true;
+            self.prev_non_ws = Some(c);
+            return;
+        } else if !matches!(c, '/' | '=') {
+            self.segment_punct_only = false;
+        }
+        self.at_token_start = false;
+        self.prev_non_ws = Some(c);
+    }
 }
 
 /// The index of the first `<` at or after `from` in `text` that is
-/// not inside a quoted attribute value, if any.
+/// not inside a quoted section, if any.
 fn bare_lt_index(text: &str, from: usize) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    let mut prev_non_ws: Option<char> = None;
+    let mut tracker = QuoteTracker::new();
     for (at, c) in text.char_indices() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                    prev_non_ws = Some(c);
-                }
-            }
-            None => {
-                if c == '<' && at >= from {
-                    return Some(at);
-                }
-                if matches!(c, '\'' | '"') && quote_opens_value(prev_non_ws) {
-                    quote = Some(c);
-                }
-                if !c.is_whitespace() {
-                    prev_non_ws = Some(c);
-                }
-            }
+        if c == '<' && at >= from && !tracker.in_quote() {
+            return Some(at);
         }
+        tracker.feed(c);
     }
     None
 }
@@ -119,6 +201,114 @@ fn bare_lt_index(text: &str, from: usize) -> Option<usize> {
 /// it is bare text, not a tag. A `<` inside quotes is a value.
 fn tag_has_bare_lt(content: &str) -> bool {
     bare_lt_index(content, 0).is_some()
+}
+
+/// True when `c` can start a name this layer accepts.
+fn is_name_start_char(c: char) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, '_' | ':')
+}
+
+/// The length of the name token at the start of `text`: ASCII
+/// alphanumerics plus `_`, `-`, `.`, `:`.
+fn name_token_len(text: &str) -> usize {
+    text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .unwrap_or(text.len())
+}
+
+/// The end of a `<!...>` markup construct at the start of `rest`
+/// (neither a comment, a CDATA section, nor a DOCTYPE — the library
+/// scans those), just past its closing `>`. A bracketed section
+/// (`<![INCLUDE[...]]>`, `<!FOO [ <b> ]>`) runs to the `>` after
+/// its matching `]`, and a quoted section may carry `<` and `>`.
+/// None when the construct never terminates as markup: a `<`
+/// outside brackets and quotes, or the end of input, makes the
+/// opener a bare fragment (`<!-`, `<![CDATA` with no bracket)
+/// instead of a construct that swallows what follows it.
+fn markup_construct_end(rest: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    for (at, c) in rest.char_indices().skip(2) {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                '>' if depth == 0 => return Some(at + 1),
+                '<' if depth == 0 => return None,
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// The first unquoted `<` or `>` in `rest` at or after `from`, as
+/// its offset and the character, judged by the shared quote
+/// rule so an apostrophe or garbage quote in a token hides
+/// nothing. Scanning only to the next boundary is what keeps a
+/// bare-`<` fragment linear: the classification never rescans to a
+/// distant `>` the way resuming the library reader past each
+/// failed tag did.
+fn first_tag_boundary(rest: &str, from: usize) -> Option<(usize, char)> {
+    let mut tracker = QuoteTracker::new();
+    for c in rest[..from].chars() {
+        tracker.feed(c);
+    }
+    for (at, c) in rest.char_indices().skip_while(|(at, _)| *at < from) {
+        if matches!(c, '<' | '>') && !tracker.in_quote() {
+            return Some((at, c));
+        }
+        tracker.feed(c);
+    }
+    None
+}
+
+/// What an unscannable construct at the start of `rest` is called
+/// in an error message, so a refusal names the construct that
+/// failed instead of a generic element.
+fn unterminated_construct_name(rest: &str) -> &'static str {
+    if rest.starts_with("<!--") {
+        "unterminated comment"
+    } else if rest.starts_with("<![CDATA[") {
+        "unterminated CDATA section"
+    } else if rest.starts_with("<?") {
+        "unterminated processing instruction"
+    } else if rest
+        .get(2..9)
+        .is_some_and(|word| word.eq_ignore_ascii_case("doctype"))
+    {
+        "unterminated DOCTYPE"
+    } else {
+        "unterminated element"
+    }
+}
+
+/// One step of the shared walk: a library event, or a construct
+/// the library cannot scan that this layer classifies itself.
+/// Each consumer judges the class in its own terms (see the module
+/// policy); the walk only guarantees the span and that the next
+/// step starts after it — past the whole construct for markup, an
+/// empty tag, and a junk-carrying close tag, and past the `<`
+/// alone for a bare fragment or an invalid tag, so a consumer that
+/// resumes there never loops and never rescans a distant `>`.
+enum WalkEvent<'a> {
+    Event(Event<'a>),
+    /// A terminated `<!...>` construct that is neither a comment,
+    /// a CDATA section, nor a DOCTYPE, as its whole span.
+    Markup,
+    /// A `<` that starts no construct: character data.
+    BareLt,
+    /// A tag-like span whose name is invalid or which carries a
+    /// bare `<` before its `>`: the `>` belongs to a later
+    /// construct, so the span is the `<` alone.
+    InvalidTag,
+    /// A tag with no name at all (`<>`, `< >`), as its whole span.
+    EmptyTag,
 }
 
 /// An event walk over `xml` (or a fragment of it): each event with
@@ -166,15 +356,171 @@ impl<'a> EventWalk<'a> {
 
     /// The next event and its raw span, None at the end of input, or
     /// the offset of a construct the reader could not scan.
-    fn next_event(&mut self) -> Option<Result<(usize, usize, Event<'a>), usize>> {
+    fn next_event(&mut self) -> Option<Result<(usize, usize, WalkEvent<'a>), usize>> {
         let start = self.base + self.reader.buffer_position() as usize;
+        let rest = &self.xml[start..];
+        if rest.starts_with('<') {
+            if let Some((len, event)) = Self::synthetic_event(rest) {
+                let end = start + len;
+                self.resume_at(end);
+                return Some(Ok((start, end, event)));
+            }
+        }
         match self.reader.read_event() {
             Ok(Event::Eof) => None,
             Ok(event) => {
                 let end = self.base + self.reader.buffer_position() as usize;
-                Some(Ok((start, end, event)))
+                let event = Self::normalize_tag_event(event, &self.xml[start..end]);
+                Some(Ok((start, end, WalkEvent::Event(event))))
             }
             Err(_) => Some(Err(start)),
+        }
+    }
+
+    /// The construct at the start of `rest` (its `<`) that this
+    /// layer classifies itself, as its length and event, or None
+    /// when the library reader scans it. Classifying here, before
+    /// the reader, is what keeps the scans linear and consistent:
+    /// the reader errors on non-DOCTYPE markup (dropping every
+    /// element after it in a search that treats the error as the
+    /// end), scans a bare-`<` fragment to a distant `>` on every
+    /// resume (quadratic in a title full of `< `), and reads a
+    /// junk-carrying close tag's name as the whole junk, so the
+    /// element it closes never closes.
+    fn synthetic_event(rest: &'a str) -> Option<(usize, WalkEvent<'a>)> {
+        let after = &rest[1..];
+        let Some(first) = after.chars().next() else {
+            return Some((1, WalkEvent::BareLt));
+        };
+        match first {
+            '!' => {
+                // A comment, a CDATA section, and a DOCTYPE (the
+                // library reads the word case-insensitively) are
+                // the reader's; other markup is opaque here.
+                if after.starts_with("!--")
+                    || after.starts_with("![CDATA[")
+                    || after
+                        .get(1..8)
+                        .is_some_and(|word| word.eq_ignore_ascii_case("doctype"))
+                {
+                    return None;
+                }
+                match markup_construct_end(rest) {
+                    Some(end) => Some((end, WalkEvent::Markup)),
+                    None => Some((1, WalkEvent::BareLt)),
+                }
+            }
+            '?' => None,
+            '/' => {
+                let name_at = 2;
+                let name_len = name_token_len(&rest[name_at..]);
+                let name = &rest[name_at..name_at + name_len];
+                if is_valid_name(name) {
+                    return match first_tag_boundary(rest, name_at + name_len) {
+                        Some((at, '>')) => {
+                            let junk = &rest[name_at + name_len..at];
+                            if xml_content_blank(junk) {
+                                // A plain close tag: the reader's.
+                                None
+                            } else {
+                                Some((at + 1, WalkEvent::Event(Event::End(BytesEnd::new(name)))))
+                            }
+                        }
+                        _ => Some((1, WalkEvent::BareLt)),
+                    };
+                }
+                // No name: `</>` and `</ >` close nothing, and any
+                // other `</` fragment is character data.
+                match first_tag_boundary(rest, name_at) {
+                    Some((at, '>')) if xml_content_blank(&rest[name_at..at]) => {
+                        Some((at + 1, WalkEvent::Event(Event::End(BytesEnd::new("")))))
+                    }
+                    _ => Some((1, WalkEvent::BareLt)),
+                }
+            }
+            c if is_name_start_char(c) => {
+                // A valid name whose tag carries a bare `<` before
+                // its `>` is not a tag: the `>` belongs to a later
+                // construct. Judging that from the boundary scan
+                // alone keeps a title full of `<b ` linear.
+                match first_tag_boundary(rest, 1) {
+                    Some((_, '<')) => Some((1, WalkEvent::InvalidTag)),
+                    _ => None,
+                }
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') => {
+                // A name token with an invalid start (`<7devel>`):
+                // the reader judges it when its `>` comes first;
+                // a bare `<` or the end of input first is the
+                // invalid-tag class, without a distant rescan.
+                match first_tag_boundary(rest, 1) {
+                    Some((_, '>')) => None,
+                    _ => Some((1, WalkEvent::InvalidTag)),
+                }
+            }
+            _ => {
+                // No name at all: `<>` and `< >` are an empty tag;
+                // anything else (`< b`, `<= b`, `<<`) is text.
+                match first_tag_boundary(rest, 1) {
+                    Some((at, '>')) if xml_content_blank(&rest[1..at]) => {
+                        Some((at + 1, WalkEvent::EmptyTag))
+                    }
+                    _ => Some((1, WalkEvent::BareLt)),
+                }
+            }
+        }
+    }
+
+    /// A start or empty tag event with this layer's name and
+    /// empty-element rules applied. The library reads `<b//>` as
+    /// an empty tag named `b/` and `<b / >` as a start tag, so one
+    /// malformed shape was silently skipped and the other never
+    /// closed; here a tag whose last unquoted token is a slash is
+    /// an empty element however the slash is spaced or repeated,
+    /// and a slash abutting the name (`<b/ x="1">`) is a stray
+    /// token after the name, not part of it. The attribute text
+    /// is carried over whole, so the attribute scan reads the
+    /// same occurrences either way.
+    fn normalize_tag_event(event: Event<'a>, span: &'a str) -> Event<'a> {
+        let (start, empty) = match &event {
+            Event::Start(start) => (start, false),
+            Event::Empty(start) => (start, true),
+            _ => return event,
+        };
+        let Some(content) = span
+            .strip_prefix('<')
+            .and_then(|rest| rest.strip_suffix('>'))
+        else {
+            return event;
+        };
+        let name_len = name_token_len(content);
+        if !is_valid_name(&content[..name_len]) {
+            return event;
+        }
+        // The last unquoted, non-whitespace character: a slash
+        // there is the empty-element slash, a slash inside a
+        // quoted section (`name="a/"`) is quoted text.
+        let mut tracker = QuoteTracker::new();
+        let mut last: Option<(usize, char)> = None;
+        for (at, c) in content.char_indices() {
+            if !tracker.in_quote() && !matches!(c, ' ' | '\t' | '\r' | '\n') {
+                last = Some((at, c));
+            }
+            tracker.feed(c);
+        }
+        let slash_empty = last.is_some_and(|(at, c)| c == '/' && at >= name_len);
+        let name_differs = start.name().as_ref() != &content[..name_len];
+        if slash_empty && !empty {
+            Event::Empty(BytesStart::from_content(content, name_len))
+        } else if name_differs && (empty || content[name_len..].starts_with('/')) {
+            let rebuilt = BytesStart::from_content(content, name_len);
+            if empty {
+                Event::Empty(rebuilt)
+            } else {
+                Event::Start(rebuilt)
+            }
+        } else {
+            event
         }
     }
 }
@@ -182,14 +528,31 @@ impl<'a> EventWalk<'a> {
 /// Scan a tag starting at `start` (the `<`) to just past its closing
 /// `>`, respecting quoted attribute values (a `>` inside quotes does
 /// not end the tag). Returns the end index and whether the tag is
-/// self-closing (`/>`). None when the tag never closes.
+/// self-closing (its last unquoted token is a slash, however
+/// spaced: `<b / >` and `<b//>` are self-closing). A markup
+/// construct (`<!FOO bar>`) scans whole, never self-closing. None
+/// when `start` is not at a construct — text, a bare `<`, an
+/// invalid or empty tag — or the tag never closes: callers pass a
+/// `<` they have already identified, and a non-construct start is
+/// a refusal, not a scan to some later `>`.
 pub(crate) fn scan_tag(xml: &str, start: usize) -> Option<(usize, bool)> {
     let mut walk = EventWalk::from_offset(xml, start);
     match walk.next_event()? {
-        Ok((_, end, Event::Empty(_))) => Some((end, true)),
-        Ok((_, end, Event::Start(_) | Event::End(_))) => Some((end, false)),
-        Ok((_, end, Event::Comment(_) | Event::PI(_) | Event::Decl(_))) => Some((end, false)),
-        Ok((_, end, Event::CData(_) | Event::DocType(_))) => Some((end, false)),
+        Ok((_, end, WalkEvent::Event(Event::Empty(_)))) => Some((end, true)),
+        Ok((
+            _,
+            end,
+            WalkEvent::Event(
+                Event::Start(_)
+                | Event::End(_)
+                | Event::Comment(_)
+                | Event::PI(_)
+                | Event::Decl(_)
+                | Event::CData(_)
+                | Event::DocType(_),
+            ),
+        ))
+        | Ok((_, end, WalkEvent::Markup)) => Some((end, false)),
         _ => None,
     }
 }
@@ -307,7 +670,15 @@ fn bare_attr_bound(tag: &str) -> usize {
 /// punctuation. A crossing value carrying `<` that starts no
 /// construct resyncs the same way; one carrying a construct
 /// start still ends the scan, so a following construct's
-/// attributes never leak.
+/// attributes never leak. A construct inside the tag, outside
+/// a quoted value — a comment, a processing instruction, a
+/// CDATA section, other `<!...>` markup, or a bare `<` —
+/// segments the scan the same
+/// way: the construct is listed verbatim for the gate, attributes
+/// inside it are never read, and attributes after it still are,
+/// instead of every later attribute vanishing silently. A child
+/// element or a closing tag ends the tag's attributes: it is
+/// listed, and nothing after it is read as this tag's attribute.
 fn scan_attributes(tag: &str) -> Vec<AttrOccurrence> {
     // A leading BOM is not attribute text: scan past it and shift
     // the spans back into the caller's coordinates.
@@ -325,6 +696,159 @@ fn scan_attributes(tag: &str) -> Vec<AttrOccurrence> {
         }
         return occurrences;
     }
+    let mut occurrences = Vec::new();
+    let mut rest = tag;
+    let mut shift = 0usize;
+    loop {
+        let Some(boundary) = attr_boundary(rest) else {
+            for mut occurrence in scan_attributes_segment(rest) {
+                occurrence.span.0 += shift;
+                occurrence.span.1 += shift;
+                if let Some(value) = &mut occurrence.value {
+                    value.0 += shift;
+                    value.1 += shift;
+                }
+                occurrences.push(occurrence);
+            }
+            return occurrences;
+        };
+        for mut occurrence in scan_attributes_segment(&rest[..boundary.at]) {
+            occurrence.span.0 += shift;
+            occurrence.span.1 += shift;
+            if let Some(value) = &mut occurrence.value {
+                value.0 += shift;
+                value.1 += shift;
+            }
+            occurrences.push(occurrence);
+        }
+        if let Some(name) = boundary.name {
+            occurrences.push(AttrOccurrence {
+                name,
+                value: None,
+                span: (shift + boundary.at, shift + boundary.end),
+                has_eq: true,
+            });
+        }
+        if !boundary.resume {
+            return occurrences;
+        }
+        shift += boundary.end;
+        rest = &rest[boundary.end..];
+    }
+}
+
+/// One construct boundary inside a tag's text: where it starts,
+/// where it ends, the verbatim opener listed for the gate, and
+/// whether attribute text resumes after it. A comment, processing
+/// instruction, CDATA section, markup construct, or bare `<`
+/// resumes; a child element or closing tag does not — attributes
+/// after one belong to that construct, never to this tag. A
+/// construct after the tag's own closing `>` is not listed and
+/// does not resume: the tag simply ended, and attributes after
+/// its close are not its attributes.
+struct AttrBoundary {
+    at: usize,
+    end: usize,
+    name: Option<String>,
+    resume: bool,
+}
+
+/// The first construct boundary in a tag's text, if any: the first
+/// `<` outside a quoted section that is not the tag's own opener.
+/// A `<` inside a quoted section is quoted text, and a quote
+/// closed only by a following construct's quote keeps that
+/// construct inside the quote here, so the crossing-quote
+/// recovery in the segment scan still judges it. Garbage before
+/// the construct (`"a="junk <!-- c -->`) opens no section at its
+/// later quotes, so the construct still segments and the
+/// attributes after it still read.
+fn attr_boundary(tag: &str) -> Option<AttrBoundary> {
+    let mut tracker = QuoteTracker::new();
+    let mut tag_closed = false;
+    for (at, c) in tag.char_indices() {
+        if !tracker.in_quote() {
+            if c == '<' && !(at == 0 && tag[1..].starts_with(is_name_start_char)) {
+                let rest = &tag[at..];
+                if tag_closed {
+                    return Some(AttrBoundary {
+                        at,
+                        end: at,
+                        name: None,
+                        resume: false,
+                    });
+                }
+                let boundary = |end: usize, name: String, resume: bool| AttrBoundary {
+                    at,
+                    end,
+                    name: Some(name),
+                    resume,
+                };
+                if let Some(content) = rest.strip_prefix("<!--") {
+                    let end = content
+                        .find("-->")
+                        .map(|rel| at + 4 + rel + 3)
+                        .unwrap_or(tag.len());
+                    return Some(boundary(end, "<!--".to_string(), true));
+                }
+                if let Some(content) = rest.strip_prefix("<![CDATA[") {
+                    let end = content
+                        .find("]]>")
+                        .map(|rel| at + 9 + rel + 3)
+                        .unwrap_or(tag.len());
+                    return Some(boundary(end, "<![CDATA[".to_string(), true));
+                }
+                if let Some(content) = rest.strip_prefix("<?") {
+                    let end = content
+                        .find("?>")
+                        .map(|rel| at + 2 + rel + 2)
+                        .unwrap_or(tag.len());
+                    return Some(boundary(end, "<?".to_string(), true));
+                }
+                if let Some(after) = rest.strip_prefix("<!") {
+                    if let Some(len) = markup_construct_end(rest) {
+                        let token = name_token_len(after);
+                        let name = if token > 0 {
+                            rest[..2 + token].to_string()
+                        } else {
+                            rest[..3.min(rest.len())].to_string()
+                        };
+                        return Some(boundary(at + len, name, true));
+                    }
+                    return Some(boundary(at + 1, "<".to_string(), true));
+                }
+                if let Some(after) = rest.strip_prefix("</") {
+                    let token = name_token_len(after);
+                    if is_valid_name(&after[..token]) {
+                        return Some(boundary(
+                            at + 2 + token,
+                            format!("</{}", &after[..token]),
+                            false,
+                        ));
+                    }
+                    return Some(boundary(at + 1, "<".to_string(), true));
+                }
+                if rest[1..].starts_with(is_name_start_char) {
+                    let token = name_token_len(&rest[1..]);
+                    return Some(boundary(
+                        at + 1 + token,
+                        format!("<{}", &rest[1..1 + token]),
+                        false,
+                    ));
+                }
+                return Some(boundary(at + 1, "<".to_string(), true));
+            }
+            if c == '>' {
+                tag_closed = true;
+            }
+        }
+        tracker.feed(c);
+    }
+    None
+}
+
+/// Scan one segment of a tag's text with no construct boundary in
+/// it: a whole tag, an open tag, or bare attribute text.
+fn scan_attributes_segment(tag: &str) -> Vec<AttrOccurrence> {
     let (candidate, offset, tag_len, synthetic_close) = if tag.starts_with('<') {
         // Bound a whole-tag candidate at a bare `<` inside it: the
         // library scans `<entry name= <child .../>` as one tag and
@@ -395,32 +919,33 @@ fn scan_candidate_attributes(
     // unclosed value, and the occurrence is still malformed.
     let mut walk = EventWalk::new(candidate);
     let start = match walk.next_event() {
-        Some(Ok((_, _, Event::Start(start) | Event::Empty(start)))) => start,
+        Some(Ok((_, _, WalkEvent::Event(Event::Start(start) | Event::Empty(start))))) => start,
         _ => {
-            // The unclosed value quote, judged by the shared rule
-            // (an apostrophe in an unquoted token opens nothing);
-            // when no value quote is unclosed the library still
-            // refuses the tag for a quote it tracks naively, so
-            // fall back to its view for the repair alone.
-            let unclosed = |value_only: bool| {
+            // The unclosed section quote, judged by the shared
+            // rule (an apostrophe or garbage quote in a token
+            // opens nothing); when no section quote is unclosed
+            // the library still refuses the tag for a quote it
+            // tracks naively, so fall back to its view for the
+            // repair alone.
+            let unclosed = |section_only: bool| {
+                if section_only {
+                    let mut tracker = QuoteTracker::new();
+                    for c in candidate.chars() {
+                        tracker.feed(c);
+                    }
+                    return tracker.quote;
+                }
                 let mut quote: Option<char> = None;
-                let mut prev_non_ws: Option<char> = None;
                 for c in candidate.chars() {
                     match quote {
                         Some(q) => {
                             if c == q {
                                 quote = None;
-                                prev_non_ws = Some(c);
                             }
                         }
                         None => {
-                            if matches!(c, '\'' | '"')
-                                && (!value_only || quote_opens_value(prev_non_ws))
-                            {
+                            if matches!(c, '\'' | '"') {
                                 quote = Some(c);
-                            }
-                            if !c.is_whitespace() {
-                                prev_non_ws = Some(c);
                             }
                         }
                     }
@@ -435,7 +960,7 @@ fn scan_candidate_attributes(
             fixed.push('>');
             let mut walk = EventWalk::new(&fixed);
             match walk.next_event() {
-                Some(Ok((_, _, Event::Start(start) | Event::Empty(start)))) => {
+                Some(Ok((_, _, WalkEvent::Event(Event::Start(start) | Event::Empty(start))))) => {
                     return scan_attribute_list(
                         &fixed,
                         start,
@@ -1057,6 +1582,27 @@ fn segment_run(candidate: &str, offset: usize, synthetic_close: bool) -> Option<
     }
 }
 
+/// True when any consumed span satisfies `check`, pruning spans
+/// that end at or before `pos` from future checks. Pruning is
+/// sound only while positions advance, so a position behind the
+/// last pruned one checks the whole list instead.
+fn consumed_any(
+    consumed: &[(usize, usize)],
+    head: &mut usize,
+    pruned_at: &mut usize,
+    pos: usize,
+    mut check: impl FnMut(usize, usize) -> bool,
+) -> bool {
+    if pos < *pruned_at {
+        return consumed.iter().any(|&(from, to)| check(from, to));
+    }
+    while *head < consumed.len() && consumed[*head].1 <= pos {
+        *head += 1;
+    }
+    *pruned_at = pos;
+    consumed[*head..].iter().any(|&(from, to)| check(from, to))
+}
+
 /// Walk the library's attribute iterator over one candidate tag,
 /// recording well-formed and malformed occurrences alike.
 fn scan_attribute_list(
@@ -1230,6 +1776,14 @@ fn scan_attribute_list(
     // (the `=other` in `name=bad =other='v'` is not listed, and
     // removing `other` does not reach inside the run).
     let mut consumed: Vec<(usize, usize)> = Vec::new();
+    // Spans ending at or before the current item's position can
+    // never contain a later item, so the consumed check prunes
+    // them instead of rescanning every span per item — quadratic
+    // in a tag full of malformed occurrences. Item positions
+    // advance through the tag; a position that ever went
+    // backwards falls back to the whole list.
+    let mut consumed_head = 0usize;
+    let mut consumed_pruned_at = 0usize;
     for item in items {
         match item {
             Ok(attribute) => {
@@ -1295,10 +1849,13 @@ fn scan_attribute_list(
                         at
                     },
                 );
-                if consumed
-                    .iter()
-                    .any(|&(from, to)| from < name_start && name_start < to)
-                {
+                if consumed_any(
+                    &consumed,
+                    &mut consumed_head,
+                    &mut consumed_pruned_at,
+                    name_start,
+                    |from, to| from < name_start && name_start < to,
+                ) {
                     continue;
                 }
                 let mut occurrence = AttrOccurrence {
@@ -1413,10 +1970,13 @@ fn scan_attribute_list(
                         .unwrap_or(name_end);
                 }
                 if token_start < name_end && (punctuation || !has_eq) {
-                    if consumed
-                        .iter()
-                        .any(|&(from, to)| from <= token_start && token_end <= to)
-                    {
+                    if consumed_any(
+                        &consumed,
+                        &mut consumed_head,
+                        &mut consumed_pruned_at,
+                        token_start,
+                        |from, to| from <= token_start && token_end <= to,
+                    ) {
                         continue;
                     }
                     let span = (
@@ -1451,10 +2011,13 @@ fn scan_attribute_list(
                 if name_start >= name_end {
                     continue;
                 }
-                if consumed
-                    .iter()
-                    .any(|&(from, to)| from < name_start && name_start < to)
-                {
+                if consumed_any(
+                    &consumed,
+                    &mut consumed_head,
+                    &mut consumed_pruned_at,
+                    name_start,
+                    |from, to| from < name_start && name_start < to,
+                ) {
                     continue;
                 }
                 let name = candidate[name_start..name_end].to_string();
@@ -1486,9 +2049,15 @@ fn scan_attribute_list(
                         // merely contains `=` (`name=foo=bar`) is
                         // this occurrence's value, not a recovery.
                         let value_at = pos.min(candidate.len());
+                        // Judged on the assignment prefix alone:
+                        // bounding the whole rest first rescanned
+                        // the tag for every malformed occurrence,
+                        // quadratic in a tag full of `x= `. An
+                        // assignment prefix carries no `<` before
+                        // its quote, so the decision cannot cross
+                        // into a child; the retry text itself is
+                        // bounded below, once.
                         let rest = &candidate[value_at..];
-                        let rest = &rest[..bare_attr_bound(rest)];
-                        let rest = rest.trim_end_matches(['>', '/']);
                         // The retry starts at the value position
                         // when it is itself the next attribute, or
                         // after an unquoted token carrying a quote
@@ -1689,10 +2258,14 @@ pub(crate) fn find_attr_raw<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 /// the unmodeled-content gate must see it, or a typed rewrite would
 /// drop it silently. A bare name with no `=` is not an attribute.
 pub(crate) fn xml_attr_names(tag: &str) -> Vec<String> {
+    // Deduplication through a set, not a scan of the names so
+    // far: a tag with thousands of attributes listed quadratically.
+    let occurrences = scan_attributes(tag);
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut names: Vec<String> = Vec::new();
-    for occurrence in scan_attributes(tag) {
-        if occurrence.has_eq && !names.contains(&occurrence.name) {
-            names.push(occurrence.name);
+    for occurrence in &occurrences {
+        if occurrence.has_eq && seen.insert(occurrence.name.as_str()) {
+            names.push(occurrence.name.clone());
         }
     }
     names
@@ -1736,8 +2309,15 @@ pub(crate) fn xml_content_blank(text: &str) -> bool {
 /// (`&#65;`, `&#x41;`, `&#X41;`). Anything else is left verbatim: an
 /// unknown entity or a bare `&` is a server response the library
 /// does not understand, and passing it through beats inventing a
-/// character. The library decodes; the splice around its errors is
-/// what keeps the unrecognized parts verbatim.
+/// character. That includes non-standard reference spellings the
+/// former hand-rolled decoder accepted — `&#0;` (NUL is not an XML
+/// character) and signed numbers (`&#+65;`, `&#x+41;`) stay
+/// verbatim, deliberately stricter: only the standard spellings
+/// decode. The library decodes; the splice around its errors is
+/// what keeps the unrecognized parts verbatim, and an
+/// unterminated entity resumes after the `;` it consumed instead
+/// of poisoning the rest of the string (`&foo&#65; &#66;` keeps
+/// the first part verbatim and still decodes `B`).
 pub(crate) fn xml_unescape(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
@@ -1772,8 +2352,22 @@ pub(crate) fn xml_unescape(s: &str) -> String {
                 {
                     out.push_str(&prefix);
                 }
-                out.push_str(&rest[range.start..]);
-                return out;
+                // The library reports the whole tail as the
+                // unterminated entity, but the entity it consumed
+                // ends at the first `;`: keep that much verbatim
+                // and resume after it, so a later reference still
+                // decodes. No `;` at all is a verbatim tail.
+                match rest[range.start..].find(';') {
+                    Some(rel) => {
+                        let semi = range.start + rel;
+                        out.push_str(&rest[range.start..=semi]);
+                        rest = &rest[semi + 1..];
+                    }
+                    None => {
+                        out.push_str(&rest[range.start..]);
+                        return out;
+                    }
+                }
             }
             Err(_) => {
                 // An invalid character reference carries no range.
@@ -1821,7 +2415,10 @@ fn first_bad_char_ref(s: &str) -> Option<(usize, usize)> {
 }
 
 /// Escape text for an XML element or attribute value: the five XML
-/// specials, as the library escapes them.
+/// specials, as the library escapes them. A carriage return
+/// escapes as `&#13;` rather than staying raw: a raw CR in XML
+/// text normalizes to LF when the document is read back, so the
+/// reference is the spelling that round-trips.
 pub(crate) fn xml_escape(s: &str) -> String {
     quick_xml::escape::escape(s).into_owned()
 }
@@ -1839,11 +2436,17 @@ pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
                 Err(_) => return None,
             };
             match event {
-                Event::Text(_) | Event::GeneralRef(_) if xml_content_blank(&text[start..end]) => {
+                WalkEvent::Event(Event::Text(_) | Event::GeneralRef(_))
+                    if xml_content_blank(&text[start..end]) =>
+                {
                     continue;
                 }
-                Event::Comment(_) | Event::PI(_) | Event::Decl(_) => continue,
-                event => return Some((start, end, event.into_owned())),
+                WalkEvent::Event(Event::Comment(_) | Event::PI(_) | Event::Decl(_)) => continue,
+                WalkEvent::Event(event) => return Some((start, end, event.into_owned())),
+                // Markup, a bare fragment, or an invalid tag before
+                // the root is not misc to skip: the input is
+                // unplaceable and the strict parser refuses it.
+                _ => return None,
             }
         }
     }
@@ -1867,9 +2470,13 @@ pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
     loop {
         match walk.next_event() {
             None => return &text[root_start..root_end],
-            Some(Ok((start, end, Event::Text(_) | Event::GeneralRef(_))))
+            Some(Ok((start, end, WalkEvent::Event(Event::Text(_) | Event::GeneralRef(_)))))
                 if xml_content_blank(&text[start..end]) => {}
-            Some(Ok((_, _, Event::Comment(_) | Event::PI(_) | Event::Decl(_)))) => {}
+            Some(Ok((
+                _,
+                _,
+                WalkEvent::Event(Event::Comment(_) | Event::PI(_) | Event::Decl(_)),
+            ))) => {}
             _ => return text,
         }
     }
@@ -1894,14 +2501,20 @@ enum ScanElementEnd {
 }
 
 fn scan_element_end(walk: &mut EventWalk<'_>, name: &str) -> ScanElementEnd {
+    // The open-element stack, with each name's nearest open index
+    // linked so a close tag finds its element in one lookup: a
+    // scan back over the stack per close tag is quadratic in a
+    // deeply nested document full of mismatched closes.
     let mut stack: Vec<String> = vec![name.to_string()];
+    let mut prev: Vec<Option<usize>> = vec![None];
+    let mut top: HashMap<String, usize> = HashMap::from([(name.to_string(), 0)]);
     loop {
         let (event_start, end, event) = match walk.next_event() {
             Some(Ok(found)) => found,
             _ => return ScanElementEnd::Unterminated,
         };
         match event {
-            Event::Start(start) => {
+            WalkEvent::Event(Event::Start(start)) => {
                 let qname = start.name();
                 let nested = qname.as_ref();
                 if !is_valid_name(nested) || tag_has_bare_lt(&start) {
@@ -1912,19 +2525,36 @@ fn scan_element_end(walk: &mut EventWalk<'_>, name: &str) -> ScanElementEnd {
                     walk.resume_at(event_start + 1);
                     continue;
                 }
+                let index = stack.len();
+                match top.get_mut(nested) {
+                    Some(slot) => prev.push(Some(std::mem::replace(slot, index))),
+                    None => {
+                        top.insert(nested.to_string(), index);
+                        prev.push(None);
+                    }
+                }
                 stack.push(nested.to_string());
             }
-            Event::Empty(start) => {
+            WalkEvent::Event(Event::Empty(start)) => {
                 if !is_valid_name(start.name().as_ref()) || tag_has_bare_lt(&start) {
                     walk.resume_at(event_start + 1);
-                    continue;
                 }
             }
-            Event::End(close) => {
+            WalkEvent::Event(Event::End(close)) => {
                 let qname = close.name();
                 let close = qname.as_ref();
-                if let Some(at) = stack.iter().rposition(|open| open == close) {
-                    stack.truncate(at);
+                if let Some(&at) = top.get(close) {
+                    while stack.len() > at {
+                        let drained = stack.pop().unwrap();
+                        match prev.pop().unwrap() {
+                            Some(previous) => {
+                                top.insert(drained, previous);
+                            }
+                            None => {
+                                top.remove(&drained);
+                            }
+                        }
+                    }
                     if stack.is_empty() {
                         return ScanElementEnd::End(end);
                     }
@@ -1934,7 +2564,16 @@ fn scan_element_end(walk: &mut EventWalk<'_>, name: &str) -> ScanElementEnd {
             // is not content an edit can preserve, at any depth:
             // the element does not scan, so the strict parser
             // refuses it exactly as it refuses a direct child.
-            Event::Decl(_) | Event::DocType(_) => return ScanElementEnd::Declaration,
+            WalkEvent::Event(Event::Decl(_) | Event::DocType(_)) => {
+                return ScanElementEnd::Declaration;
+            }
+            // Other markup, a bare fragment, and an invalid or
+            // empty tag inside the element are character data the
+            // raw span preserves: the walk has already resumed
+            // past the `<` (or the whole construct), so the close
+            // tag after it still closes the element. A title
+            // carrying `</ b`, `<!x>`, or `<![CDATA` with no
+            // bracket reads verbatim, as it always did.
             _ => {}
         }
     }
@@ -2008,16 +2647,21 @@ impl XmlDoc {
         // exact `xml-stylesheet` target is the standard exception
         // and is accepted like any other instruction.
         match &event {
-            Some(Ok((_, _, Event::Decl(_)))) => {
+            Some(Ok((_, _, WalkEvent::Event(Event::Decl(_))))) => {
                 event = walk.next_event();
-                while let Some(Ok((start, end, Event::Text(_) | Event::GeneralRef(_)))) = &event {
+                while let Some(Ok((
+                    start,
+                    end,
+                    WalkEvent::Event(Event::Text(_) | Event::GeneralRef(_)),
+                ))) = &event
+                {
                     if !xml_content_blank(&text[*start..*end]) {
                         break;
                     }
                     event = walk.next_event();
                 }
             }
-            Some(Ok((start, end, Event::PI(_)))) => {
+            Some(Ok((start, end, WalkEvent::Event(Event::PI(_))))) => {
                 let target = text[*start + 2..*end]
                     .split(|c: char| c.is_whitespace() || c == '?')
                     .next()
@@ -2033,7 +2677,12 @@ impl XmlDoc {
                     return Err(malformed("no root element"));
                 }
                 event = walk.next_event();
-                while let Some(Ok((start, end, Event::Text(_) | Event::GeneralRef(_)))) = &event {
+                while let Some(Ok((
+                    start,
+                    end,
+                    WalkEvent::Event(Event::Text(_) | Event::GeneralRef(_)),
+                ))) = &event
+                {
                     if !xml_content_blank(&text[*start..*end]) {
                         break;
                     }
@@ -2044,18 +2693,23 @@ impl XmlDoc {
         }
         let (root_start, tag_end, root) = match event {
             Some(Ok(found)) => found,
-            Some(Err(_)) => return Err(malformed("unterminated root tag")),
+            // The refusal names the construct that failed: an
+            // unterminated comment before the root is not an
+            // unterminated root tag.
+            Some(Err(at)) => return Err(malformed(unterminated_construct_name(&text[at..]))),
             None => return Err(malformed("no root element")),
         };
         let (root_name, self_closing) = match &root {
-            Event::Start(start) => (start.name().as_ref().to_string(), false),
-            Event::Empty(start) => (start.name().as_ref().to_string(), true),
+            WalkEvent::Event(Event::Start(start)) => (start.name().as_ref().to_string(), false),
+            WalkEvent::Event(Event::Empty(start)) => (start.name().as_ref().to_string(), true),
+            // Markup before the root is no root element, as the
+            // former scanner read it.
             _ => return Err(malformed("no root element")),
         };
         if !is_valid_name(&root_name) {
             return Err(malformed("bad root name"));
         }
-        if let Event::Start(start) | Event::Empty(start) = &root {
+        if let WalkEvent::Event(Event::Start(start) | Event::Empty(start)) = &root {
             if tag_has_bare_lt(start) {
                 return Err(malformed("bad root tag"));
             }
@@ -2067,8 +2721,16 @@ impl XmlDoc {
         // (`<tag ... rev="42"/>`, not `<tag ...  rev="42"/>`).
         let mut root_open = text[root_start..tag_end - 1].to_string();
         if self_closing {
-            root_open.pop();
+            // The empty-element slash, however spaced (`<tag />`,
+            // `<tag / >`, `<tag//>`): drop it and the whitespace
+            // around it, so attribute edits render cleanly. A
+            // slash inside a quoted value is never the last
+            // character here — the quote after it is.
             root_open.truncate(root_open.trim_end_matches([' ', '\t', '\r', '\n']).len());
+            while root_open.ends_with('/') {
+                root_open.pop();
+                root_open.truncate(root_open.trim_end_matches([' ', '\t', '\r', '\n']).len());
+            }
         }
         if self_closing {
             return match walk.next_event() {
@@ -2085,11 +2747,13 @@ impl XmlDoc {
         loop {
             let (start, end, event) = match walk.next_event() {
                 Some(Ok(found)) => found,
-                Some(Err(_)) => return Err(malformed("unterminated element")),
+                Some(Err(at)) => {
+                    return Err(malformed(unterminated_construct_name(&text[at..])));
+                }
                 None => return Err(malformed("unclosed root element")),
             };
             match event {
-                Event::End(close) => {
+                WalkEvent::Event(Event::End(close)) => {
                     if close.name().as_ref() != root_name {
                         return Err(malformed("mismatched close tag"));
                     }
@@ -2103,7 +2767,7 @@ impl XmlDoc {
                         _ => Err(malformed("content after the root element")),
                     };
                 }
-                Event::Start(child) => {
+                WalkEvent::Event(Event::Start(child)) => {
                     let name = child.name().as_ref().to_string();
                     if !is_valid_name(&name) || tag_has_bare_lt(&child) {
                         return Err(malformed("bad element name"));
@@ -2123,7 +2787,7 @@ impl XmlDoc {
                         text: false,
                     });
                 }
-                Event::Empty(child) => {
+                WalkEvent::Event(Event::Empty(child)) => {
                     let name = child.name().as_ref().to_string();
                     if !is_valid_name(&name) || tag_has_bare_lt(&child) {
                         return Err(malformed("bad element name"));
@@ -2134,9 +2798,14 @@ impl XmlDoc {
                         text: false,
                     });
                 }
-                Event::Text(_) | Event::GeneralRef(_) => {
+                WalkEvent::Event(Event::Text(_) | Event::GeneralRef(_)) | WalkEvent::BareLt => {
                     // Character data, kept verbatim; adjacent text
                     // (an entity reference splits it) is one entry.
+                    // A bare `<` that starts no construct is text
+                    // the same way, so a title fragment at this
+                    // level survives an edit verbatim; the
+                    // stray-text gate is where typed readers refuse
+                    // it.
                     match children.last_mut() {
                         Some(last) if last.text => last.raw.push_str(&text[start..end]),
                         _ => children.push(XmlEntry {
@@ -2146,7 +2815,7 @@ impl XmlDoc {
                         }),
                     }
                 }
-                Event::Decl(_) | Event::DocType(_) => {
+                WalkEvent::Event(Event::Decl(_) | Event::DocType(_)) => {
                     // A declaration or DOCTYPE inside the root is
                     // not content an edit can preserve: rendering
                     // it back would produce a document no XML
@@ -2154,7 +2823,17 @@ impl XmlDoc {
                     // drop it silently. Fail closed.
                     return Err(malformed("declaration inside the root element"));
                 }
-                Event::Comment(_) | Event::PI(_) | Event::CData(_) => {
+                WalkEvent::Markup => {
+                    // Other `<!...>` markup as a direct child is
+                    // refused the same way, naming the construct;
+                    // nested inside a child element it is opaque
+                    // character data the raw span preserves.
+                    return Err(malformed("markup inside the root element"));
+                }
+                WalkEvent::InvalidTag | WalkEvent::EmptyTag => {
+                    return Err(malformed("bad element name"));
+                }
+                WalkEvent::Event(Event::Comment(_) | Event::PI(_) | Event::CData(_)) => {
                     // Opaque entries, kept verbatim: a comment, a
                     // processing instruction, a CDATA section. They
                     // carry no element name, so the name-based edits
@@ -2165,7 +2844,7 @@ impl XmlDoc {
                         text: false,
                     });
                 }
-                Event::Eof => return Err(malformed("unclosed root element")),
+                WalkEvent::Event(Event::Eof) => return Err(malformed("unclosed root element")),
             }
         }
     }
@@ -2455,20 +3134,27 @@ fn child_open_tag_attr(entry: &str, attr: &str) -> Option<String> {
 /// attribute value, if any. A `>` inside a value (e.g. in a `details`
 /// attribute) does not end the tag; scanning for it naively would
 /// truncate the tag and drop the attributes after it. `s` is the
-/// text after a tag name, or a whole tag's text.
+/// text after a tag name, or a whole tag's text. None when a bare
+/// `<` comes before the tag's `>`: that `>` belongs to a later
+/// construct, and reading it as this tag's end would hand the
+/// caller a tag text spanning both.
 pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
     // Scan `s` as the tail of a tag: a dummy name when `s` starts
     // with attribute text, the text itself when it starts with a
-    // name.
-    let (candidate, prefix) = if s.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>')
-    {
+    // name, and `s` as-is when it is a whole tag's text starting
+    // at its `<`.
+    let (candidate, prefix) = if s.starts_with('<') {
+        (s.to_string(), 0)
+    } else if s.starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
         (format!("<x{s}"), 2)
     } else {
         (format!("<{s}"), 1)
     };
     let mut walk = EventWalk::new(&candidate);
     match walk.next_event()? {
-        Ok((_, end, Event::Start(_) | Event::Empty(_) | Event::End(_))) => Some(end - prefix - 1),
+        Ok((_, end, WalkEvent::Event(Event::Start(_) | Event::Empty(_) | Event::End(_)))) => {
+            Some(end - prefix - 1)
+        }
         _ => None,
     }
 }
@@ -2496,7 +3182,7 @@ pub(crate) fn skip_xml_prolog(body: &str) -> Result<&str, ()> {
     }
     let mut walk = EventWalk::new(body);
     match walk.next_event() {
-        Some(Ok((_, end, Event::Decl(_)))) =>
+        Some(Ok((_, end, WalkEvent::Event(Event::Decl(_))))) =>
         // Only XML whitespace is formatting after the prolog: NBSP
         // there is junk the strict parser refuses, not whitespace
         // to drop silently.
@@ -2512,10 +3198,15 @@ pub(crate) fn skip_xml_prolog(body: &str) -> Result<&str, ()> {
 /// `>` (so `<resultlist>` never matches a search for `<result`). The
 /// search reads through the shared child walk, so an element hidden
 /// in a comment or a CDATA section is never found, and nested
-/// elements of the same name read as one whole element. An
-/// unterminated element is a server error: the scan fails instead of
-/// returning the partial list, so a truncated document never reads
-/// as a smaller matrix.
+/// elements of the same name read as one whole element. Markup
+/// (`<!FOO bar>`) is skipped whole and the search continues after
+/// it, so an element following markup is found, never silently
+/// dropped. An unterminated element is a server error: the scan
+/// fails instead of returning the partial list, so a truncated
+/// document never reads as a smaller matrix. An unterminated
+/// comment, CDATA section, or instruction is opaque to the end of
+/// the input — what it hides is inside it, not after it — so the
+/// elements before it are the complete list.
 pub(crate) fn xml_elements<'a>(body: &'a str, name: &str) -> Result<Vec<&'a str>, GeectlError> {
     let spans = xml_descendant_spans(body, name).map_err(|err| match err {
         XmlScanError::Unterminated { .. } => GeectlError::new(
@@ -2539,8 +3230,11 @@ pub(crate) fn xml_elements<'a>(body: &'a str, name: &str) -> Result<Vec<&'a str>
 
 /// The index just past the element starting at `start` (the `<` of
 /// its opening tag), honouring nesting of the same element name.
-/// None when the element is unterminated. The opening tag must not be
-/// self-closing: the caller checks that first.
+/// None when the element is unterminated, and None when `start` is
+/// not at that element's opening tag — a comment, a CDATA section,
+/// markup, or a bare `<` there is a refusal, not a scan to a later
+/// close tag. The opening tag must not be self-closing: the caller
+/// checks that first.
 pub(crate) fn xml_element_end(inner: &str, start: usize, name: &str) -> Option<usize> {
     let mut walk = EventWalk::from_offset(inner, start);
     let (_, _, event) = match walk.next_event()? {
@@ -2548,7 +3242,7 @@ pub(crate) fn xml_element_end(inner: &str, start: usize, name: &str) -> Option<u
         Err(_) => return None,
     };
     match event {
-        Event::Start(open) if open.name().as_ref() == name => {
+        WalkEvent::Event(Event::Start(open)) if open.name().as_ref() == name => {
             match scan_element_end(&mut walk, name) {
                 ScanElementEnd::End(end) => Some(end),
                 _ => None,
@@ -2559,34 +3253,20 @@ pub(crate) fn xml_element_end(inner: &str, start: usize, name: &str) -> Option<u
 }
 
 /// True when `span` (a tag's raw text, or an unscannable tail)
-/// carries `marker` outside a quoted attribute value. A comment or
+/// carries `marker` outside a quoted section. A comment or
 /// instruction inside a tag (`<arch <!-- x --> >`) is not an event
 /// of its own — the library scans the whole tag as one — but it is
 /// still content a typed rewrite drops, so the tag span itself is
-/// judged, quote-aware: inside quotes the marker is a value.
+/// judged, quote-aware: inside a quoted section the marker is
+/// quoted text, and garbage before it (`"a="junk <!-- x -->`)
+/// hides it no more than it hides the construct itself.
 fn span_has_marker(span: &str, marker: &str) -> bool {
-    let mut quote: Option<char> = None;
-    let mut prev_non_ws: Option<char> = None;
+    let mut tracker = QuoteTracker::new();
     for (at, c) in span.char_indices() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                    prev_non_ws = Some(c);
-                }
-            }
-            None => {
-                if span[at..].starts_with(marker) {
-                    return true;
-                }
-                if matches!(c, '\'' | '"') && quote_opens_value(prev_non_ws) {
-                    quote = Some(c);
-                }
-                if !c.is_whitespace() {
-                    prev_non_ws = Some(c);
-                }
-            }
+        if !tracker.in_quote() && span[at..].starts_with(marker) {
+            return true;
         }
+        tracker.feed(c);
     }
     false
 }
@@ -2602,19 +3282,26 @@ pub(crate) fn xml_has_markup(text: &str, marker: &str) -> bool {
     loop {
         match walk.next_event() {
             None => return false,
-            Some(Ok((_, _, Event::Comment(_)))) if marker == "<!--" => return true,
-            Some(Ok((_, _, Event::PI(_) | Event::Decl(_)))) if marker == "<?" => return true,
+            Some(Ok((_, _, WalkEvent::Event(Event::Comment(_))))) if marker == "<!--" => {
+                return true
+            }
+            Some(Ok((_, _, WalkEvent::Event(Event::PI(_) | Event::Decl(_))))) if marker == "<?" => {
+                return true;
+            }
             // A marker inside a tag, or inside a DOCTYPE internal
             // subset, is not an event of its own; the span itself
             // is judged, quote-aware.
             Some(Ok((
                 start,
                 end,
-                Event::Start(_)
-                | Event::Empty(_)
-                | Event::End(_)
-                | Event::DocType(_)
-                | Event::Decl(_),
+                WalkEvent::Event(
+                    Event::Start(_)
+                    | Event::Empty(_)
+                    | Event::End(_)
+                    | Event::DocType(_)
+                    | Event::Decl(_),
+                )
+                | WalkEvent::Markup,
             ))) => {
                 if span_has_marker(&text[start..end], marker) {
                     return true;
@@ -2660,9 +3347,16 @@ pub(crate) enum XmlChild<'a> {
     /// content. Its text is never read: every policy rejects a
     /// CDATA section where it appears, or skips it as opaque.
     Cdata { start: usize },
-    /// Other markup (`<!...>` that is neither a comment nor CDATA),
-    /// as its full text.
-    Markup { start: usize },
+    /// Other markup (`<!...>` that is neither a comment, a CDATA
+    /// section, nor a DOCTYPE), as its full text. The searches
+    /// skip it and keep scanning; the stray-text gate rejects only
+    /// a modeled tag hidden inside it.
+    Markup { start: usize, text: &'a str },
+    /// A declaration or DOCTYPE in element content, with its byte
+    /// offset: markup the typed model carries nowhere, refused by
+    /// the gate where other markup is only checked for a hidden
+    /// modeled tag.
+    Declaration { start: usize },
     /// A closing tag at this level, with its byte offset in the
     /// scanned content.
     CloseTag { start: usize },
@@ -2732,6 +3426,31 @@ impl<'a> Iterator for XmlChildren<'a> {
             }
         };
         let inner = self.inner;
+        // A bare `<` is character data; an invalid or empty tag
+        // is the scan fact, yielded once — the walk has already
+        // resumed past it, so a caller that skips the fact still
+        // finds the element after it.
+        let event = match event {
+            WalkEvent::BareLt => {
+                return Some(Ok(XmlChild::Text {
+                    start,
+                    text: &inner[start..end],
+                }));
+            }
+            WalkEvent::InvalidTag => {
+                return Some(Err(XmlScanError::InvalidName { at: start }));
+            }
+            WalkEvent::EmptyTag => {
+                return Some(Err(XmlScanError::EmptyName { at: start }));
+            }
+            WalkEvent::Markup => {
+                return Some(Ok(XmlChild::Markup {
+                    start,
+                    text: &inner[start..end],
+                }));
+            }
+            WalkEvent::Event(event) => event,
+        };
         Some(Ok(match event {
             Event::Text(_) | Event::GeneralRef(_) => XmlChild::Text {
                 start,
@@ -2749,7 +3468,7 @@ impl<'a> Iterator for XmlChildren<'a> {
             // A declaration or DOCTYPE in element content is
             // markup the typed model carries nowhere, not a
             // processing instruction to skip.
-            Event::Decl(_) | Event::DocType(_) => XmlChild::Markup { start },
+            Event::Decl(_) | Event::DocType(_) => XmlChild::Declaration { start },
             Event::End(_) => XmlChild::CloseTag { start },
             Event::Empty(open) => {
                 let qname = open.name();
@@ -2829,24 +3548,35 @@ pub(crate) fn xml_descendant_spans<'a>(
     // must not exhaust the call stack or the clock. The stack
     // tracks every open element, so an ancestor close while the
     // searched element is open is judged, and a match is captured
-    // whole and never descended into. A comment, CDATA section, or
-    // processing instruction is one opaque event, never a place a
-    // match can hide.
+    // whole and never descended into. Each name's nearest open
+    // index is linked, so a close tag finds its element in one
+    // lookup instead of scanning the stack — mismatched closes in
+    // a deeply nested document stay linear. A comment, CDATA
+    // section, processing instruction, or markup construct is one
+    // opaque step, never a place a match can hide and never the
+    // end of the search: an element after markup is found.
     struct Open<'a> {
         name: &'a str,
         /// The match this open element started, when it is the
         /// searched element: its start and open-tag end.
         matched: Option<(usize, usize)>,
+        /// The previous open element with the same name.
+        prev: Option<usize>,
     }
     let mut out = Vec::new();
     let mut stack: Vec<Open<'a>> = Vec::new();
-    let mut matched_open = false;
+    let mut top: HashMap<&'a str, usize> = HashMap::new();
+    // The stack index of the open match, when one is open: at
+    // most one, because a match is never descended into. The
+    // unterminated fact carries the match's own offset, where the
+    // element that never closed starts.
+    let mut matched_at: Option<usize> = None;
     let mut walk = EventWalk::new(inner);
     loop {
         let (start, end, event) = match walk.next_event() {
             None => {
                 // An open match at the end of input never closed.
-                if let Some(open) = stack.iter().find(|open| open.matched.is_some()) {
+                if let Some(open) = matched_at.map(|at| &stack[at]) {
                     return Err(XmlScanError::Unterminated {
                         at: open.matched.unwrap().0,
                         child: Some(open.name),
@@ -2857,11 +3587,14 @@ pub(crate) fn xml_descendant_spans<'a>(
             Some(Ok(found)) => found,
             Some(Err(at)) => {
                 // An unterminated comment, CDATA section,
-                // instruction, or DOCTYPE is opaque to its end:
-                // nothing after it is an element, and resuming
-                // inside it would find elements it hides.
+                // instruction, or DOCTYPE is opaque to the end of
+                // the input: nothing after it is outside it, and
+                // resuming inside it would find elements it hides.
+                // The elements already found are the complete
+                // list, unless the searched element itself is
+                // still open across it.
                 if inner[at..].starts_with("<!") || inner[at..].starts_with("<?") {
-                    if let Some(open) = stack.iter().find(|open| open.matched.is_some()) {
+                    if let Some(open) = matched_at.map(|at| &stack[at]) {
                         return Err(XmlScanError::Unterminated {
                             at: open.matched.unwrap().0,
                             child: Some(open.name),
@@ -2883,7 +3616,7 @@ pub(crate) fn xml_descendant_spans<'a>(
             }
         };
         match event {
-            Event::Empty(open) => {
+            WalkEvent::Event(Event::Empty(open)) => {
                 let qname = open.name();
                 let tag_name = qname.as_ref();
                 if !is_valid_name(tag_name) || tag_has_bare_lt(&open) {
@@ -2893,33 +3626,36 @@ pub(crate) fn xml_descendant_spans<'a>(
                     walk.resume_at(start + 1);
                     continue;
                 }
-                if tag_name == name && !matched_open {
+                if tag_name == name && matched_at.is_none() {
                     out.push((start, end, end, true));
                 }
             }
-            Event::Start(open) => {
+            WalkEvent::Event(Event::Start(open)) => {
                 let qname = open.name();
                 let tag_name = qname.as_ref();
                 if !is_valid_name(tag_name) || tag_has_bare_lt(&open) {
                     walk.resume_at(start + 1);
                     continue;
                 }
-                let matched = if tag_name == name && !matched_open {
-                    matched_open = true;
+                let matched = if tag_name == name && matched_at.is_none() {
+                    matched_at = Some(stack.len());
                     Some((start, end))
                 } else {
                     None
                 };
+                let element_name = &inner[start + 1..start + 1 + tag_name.len()];
+                let prev = top.insert(element_name, stack.len());
                 stack.push(Open {
-                    name: &inner[start + 1..start + 1 + tag_name.len()],
+                    name: element_name,
                     matched,
+                    prev,
                 });
             }
-            Event::End(close) => {
+            WalkEvent::Event(Event::End(close)) => {
                 let qname = close.name();
                 let close_name = qname.as_ref();
-                if let Some(at) = stack.iter().rposition(|open| open.name == close_name) {
-                    if stack[at + 1..].iter().any(|open| open.matched.is_some()) {
+                if let Some(&at) = top.get(close_name) {
+                    if matched_at.is_some_and(|matched| matched > at) {
                         // An ancestor above the searched element
                         // closes while it is still open: mismatched
                         // nesting, not a whole element. The searched
@@ -2927,24 +3663,40 @@ pub(crate) fn xml_descendant_spans<'a>(
                         // element stays lenient, as the OBS response
                         // fixtures pin (`<download><archfilter>x
                         // </download>`).
-                        let open = stack[at + 1..]
-                            .iter()
-                            .find(|open| open.matched.is_some())
-                            .unwrap();
+                        let open = &stack[matched_at.unwrap()];
                         return Err(XmlScanError::Unterminated {
                             at: open.matched.unwrap().0,
                             child: Some(open.name),
                         });
                     }
-                    let closed = stack.drain(at..).next().unwrap();
-                    if let Some((match_start, tag_end)) = closed.matched {
-                        matched_open = false;
+                    let mut closed_match = None;
+                    while stack.len() > at {
+                        let drained = stack.pop().unwrap();
+                        match drained.prev {
+                            Some(previous) => {
+                                top.insert(drained.name, previous);
+                            }
+                            None => {
+                                top.remove(drained.name);
+                            }
+                        }
+                        if drained.matched.is_some() {
+                            closed_match = drained.matched;
+                        }
+                    }
+                    if let Some((match_start, tag_end)) = closed_match {
+                        matched_at = None;
                         out.push((match_start, tag_end, end, false));
                     }
                 }
                 // A close tag matching nothing open is ignored, as
                 // the former scanner ignored it.
             }
+            // Markup, a bare fragment, and an invalid or empty
+            // tag are skipped: the walk has resumed past them, so
+            // the element after one is still found. One rule for
+            // every malformed shape — none of them ends the search
+            // with a silently partial list.
             _ => {}
         }
     }
@@ -2954,11 +3706,14 @@ pub(crate) fn xml_descendant_spans<'a>(
 /// between an element's open and close tags), as their full text
 /// including the tags. Unlike [`xml_elements`], this does not descend:
 /// a `<package>` inside a `<cycle>` is a grandchild, not a child, and
-/// is skipped. A malformed remainder — an unterminated child,
-/// comment, processing instruction, or markup, a missing tag end, an
-/// empty tag name, a missing element end, or a stray closing tag at
-/// this level — is a server error, never a partial list: like
-/// [`xml_elements`], the caller treats the missing content as malformed.
+/// is skipped. Markup (`<!FOO bar>`) and a declaration are skipped
+/// whole and the search continues after them, as in
+/// [`xml_elements`]. A malformed remainder — an unterminated child,
+/// comment, or processing instruction, a missing tag end, an
+/// empty or invalid tag name, a missing element end, or a stray
+/// closing tag at this level — is a server error, never a partial
+/// list: like [`xml_elements`], the caller treats the missing
+/// content as malformed.
 pub(crate) fn xml_child_elements<'a>(
     inner: &'a str,
     name: &str,
@@ -3016,7 +3771,10 @@ pub(crate) fn xml_child_elements<'a>(
 /// inside an attribute-only child is rejected too: the readers take
 /// its attributes only, so the text would vanish. A modeled
 /// tag hidden in skipped content is rejected as well: the descendant
-/// readers search raw text and would still find it there. Unmodeled
+/// readers search raw text and would still find it there. A
+/// declaration or DOCTYPE is rejected as markup; other `<!...>`
+/// markup is opaque preserved content, rejected only when a modeled
+/// tag hides inside it. Unmodeled
 /// children are skipped deliberately, not rejected: real meta carries
 /// settings outside the typed model, and the write path preserves
 /// them — the gate rejects only content the readers would misread.
@@ -3132,23 +3890,22 @@ pub(crate) fn xml_reject_stray_text(
         _ => &[],
     };
     // The offset of a modeled tag's open marker in `span`, if one
-    // occurs as a tag (not as a longer name like `<archx>`).
+    // occurs as a tag (not as a longer name like `<archx>`). One
+    // pass over the `<`s, judging each name token against the
+    // modeled list, instead of a rescan per modeled tag.
     let hidden_tag = |span: &str| -> Option<(&str, usize)> {
-        for &(tag, _) in modeled_children {
-            let marker = format!("<{tag}");
-            let mut from = 0;
-            while let Some(rel) = span[from..].find(&marker) {
-                let at = from + rel;
-                let after = &span[at + marker.len()..];
-                if after
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c.is_whitespace() || c == '/' || c == '>')
-                {
+        let mut from = 0;
+        while let Some(rel) = span[from..].find('<') {
+            let at = from + rel;
+            let after = &span[at + 1..];
+            let token = &after[..name_token_len(after)];
+            if let Some(&(tag, _)) = modeled_children.iter().find(|&&(tag, _)| tag == token) {
+                let boundary = after[token.len()..].chars().next();
+                if boundary.is_none_or(|c| c.is_whitespace() || c == '/' || c == '>') {
                     return Some((tag, at));
                 }
-                from = at + marker.len();
             }
+            from = at + 1;
         }
         None
     };
@@ -3205,8 +3962,15 @@ pub(crate) fn xml_reject_stray_text(
                 }
             }
             XmlChild::Cdata { start, .. } => return Err(cdata(start)),
-            XmlChild::Markup { start, .. } => return Err(markup(start)),
-            XmlChild::Comment { start, text } | XmlChild::Pi { start, text } => {
+            // A declaration or DOCTYPE is refused outright: the
+            // typed model carries it nowhere and a rewrite would
+            // drop it silently. Other markup is opaque content
+            // the write path preserves, checked only for a modeled
+            // tag hidden inside it, like a comment.
+            XmlChild::Declaration { start } => return Err(markup(start)),
+            XmlChild::Markup { start, text }
+            | XmlChild::Comment { start, text }
+            | XmlChild::Pi { start, text } => {
                 if let Some((tag, rel)) = hidden_tag(text) {
                     return Err(hidden_modeled_tag(tag, start + rel));
                 }
@@ -3281,10 +4045,11 @@ pub(crate) fn xml_reject_stray_text(
                             | Ok(XmlChild::CloseTag { start }) => {
                                 return Err(markup_in_child(tag_name, tag_end + start));
                             }
-                            Ok(XmlChild::Markup { start, .. }) => {
+                            Ok(XmlChild::Declaration { start }) => {
                                 return Err(markup_in_child(tag_name, tag_end + start));
                             }
-                            Ok(XmlChild::Comment { start, text })
+                            Ok(XmlChild::Markup { start, text })
+                            | Ok(XmlChild::Comment { start, text })
                             | Ok(XmlChild::Pi { start, text }) => {
                                 if let Some((tag, rel)) = hidden_tag(text) {
                                     return Err(hidden_modeled_tag(tag, tag_end + start + rel));
@@ -6179,5 +6944,364 @@ mod tests {
         // Inside a quoted value the marker stays literal.
         assert!(!xml_has_markup("<x a='<!--'/>", "<!--"));
         assert!(!xml_has_markup("<x a=\"<?\"/>", "<?"));
+    }
+
+    #[test]
+    fn markup_construct_never_drops_the_element_after_it() {
+        // A terminated `<!...>` construct that is neither a
+        // comment, a CDATA section, nor a DOCTYPE is opaque
+        // markup: the searches skip it whole and find the element
+        // after it, instead of returning a silently empty or
+        // partial list. A bracketed section hides its content the
+        // way a CDATA section does.
+        for inner in [
+            "<!FOO bar><b>x</b>",
+            "<!ENTITY x \"y\"><b>x</b>",
+            "<!ELEMENT b ANY><b>x</b>",
+            "<!ATTLIST b a CDATA \"v\"><b>x</b>",
+            "<!NOTATION n SYSTEM \"x\"><b>x</b>",
+            "<!x><b>x</b>",
+            "<![INCLUDE[<b>hidden</b>]]><b>x</b>",
+            "<![IGNORE[<b>hidden</b>]]><b>x</b>",
+            "<!FOO [ <b> ]><b>x</b>",
+            "<![C9D7TA[z]]><b>x</b>",
+            "<b>first</b><!FOO bar><b>x</b>",
+        ] {
+            let found = xml_elements(inner, "b").unwrap();
+            assert_eq!(found.last().copied(), Some("<b>x</b>"), "{inner:?}");
+            let children = xml_child_elements(inner, "b").unwrap();
+            assert_eq!(children.last().copied(), Some("<b>x</b>"), "{inner:?}");
+            // The gate preserves markup, rejecting only a modeled
+            // tag hidden inside it.
+            assert!(
+                xml_reject_stray_text(inner, "package", "probe").is_ok(),
+                "{inner:?}"
+            );
+        }
+        assert!(
+            xml_reject_stray_text("<![INCLUDE[<title>hidden</title>]]>", "package", "probe")
+                .is_err()
+        );
+        // A declaration or DOCTYPE is stricter: the gate refuses
+        // it as markup, and the document parser refuses markup as
+        // a direct child while preserving it nested in a child.
+        assert!(xml_reject_stray_text("<!DOCTYPE x><b>x</b>", "package", "probe").is_err());
+        let err = XmlDoc::parse("<package><!FOO bar><b>x</b></package>").unwrap_err();
+        assert!(
+            err.context.contains("markup inside the root element"),
+            "{}",
+            err.context
+        );
+        let xml = "<package><title><!FOO bar></title></package>";
+        assert_eq!(XmlDoc::parse(xml).unwrap().render(), xml);
+        // An unterminated comment, CDATA section, or instruction
+        // is opaque to the end of the input: the element it hides
+        // is inside it, and the elements before it are complete.
+        for inner in [
+            "<b>first</b><!-- never closed <b>x</b>",
+            "<b>first</b><![CDATA[never closed <b>x</b>",
+            "<b>first</b><?pi never closed <b>x</b>",
+        ] {
+            assert_eq!(
+                xml_elements(inner, "b").unwrap(),
+                vec!["<b>first</b>"],
+                "{inner:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_lt_fragments_in_element_text_parse_verbatim() {
+        // A `_service` parameter or title carrying a bare-`<`
+        // fragment is character data the raw span preserves,
+        // including close-tag-like and markup-like fragments with
+        // no terminator of their own.
+        for title in [
+            "a </ b",
+            "</b",
+            "</b ",
+            "<!x>",
+            "<!-",
+            "<![",
+            "<![CDATA",
+            "< b",
+            "<3",
+            "<= b",
+            "a </b junk> c",
+        ] {
+            let xml = format!("<package><title>{title}</title></package>");
+            assert_eq!(XmlDoc::parse(&xml).unwrap().render(), xml, "{title:?}");
+        }
+        // A close tag's name is its first name token: junk after
+        // it closes the element in both searches, instead of the
+        // element never closing.
+        for inner in [
+            "<b>x</b junk><b>y</b>",
+            "<b>x</b x=\"1\"><b>y</b>",
+            "<b>x</b\u{c}><b>y</b>",
+        ] {
+            assert_eq!(xml_elements(inner, "b").unwrap().len(), 2, "{inner:?}");
+            assert_eq!(
+                xml_child_elements(inner, "b").unwrap().len(),
+                2,
+                "{inner:?}"
+            );
+        }
+        assert_eq!(
+            xml_elements("</ b><b>x</b>", "b").unwrap(),
+            vec!["<b>x</b>"]
+        );
+    }
+
+    #[test]
+    fn malformed_empty_element_shapes_follow_one_rule() {
+        // A tag whose last unquoted token is a slash is an empty
+        // element however the slash is spaced or repeated: no
+        // shape errors while its sibling silently vanishes.
+        for inner in ["<b / ><b>x</b>", "<b//><b>x</b>", "<b x=\"1\" / ><b>x</b>"] {
+            assert_eq!(xml_elements(inner, "b").unwrap().len(), 2, "{inner:?}");
+            assert_eq!(
+                xml_child_elements(inner, "b").unwrap().len(),
+                2,
+                "{inner:?}"
+            );
+        }
+        // A slash abutting the name is a stray token after it,
+        // not part of the name.
+        assert_eq!(
+            xml_elements("<b/ x=\"1\">y</b>", "b").unwrap(),
+            vec!["<b/ x=\"1\">y</b>"]
+        );
+        // A spaced-slash root is self-closing and renders clean.
+        let mut doc = XmlDoc::parse("<package name=\"x\" / >").unwrap();
+        assert_eq!(doc.render(), "<package name=\"x\"/>");
+        doc.set_root_attr("name", "y");
+        assert_eq!(doc.render(), "<package name=\"y\"/>");
+    }
+
+    #[test]
+    fn xml_unescape_resumes_after_an_unterminated_entity() {
+        // The unterminated entity is kept verbatim up to the `;`
+        // it consumed; references after it still decode.
+        assert_eq!(xml_unescape("&foo&#65; &#66;"), "&foo&#65; B");
+        assert_eq!(xml_unescape("&ampb&#65;c&#x41;"), "&ampb&#65;cA");
+        assert_eq!(xml_unescape("&foo; &#65;"), "&foo; A");
+        // Non-standard reference spellings stay verbatim,
+        // deliberately stricter than the former decoder: NUL is
+        // not an XML character, and a signed number is not a
+        // character reference.
+        assert_eq!(xml_unescape("&#0;"), "&#0;");
+        assert_eq!(xml_unescape("&#+65;"), "&#+65;");
+        assert_eq!(xml_unescape("&#x+41;"), "&#x+41;");
+        // A carriage return escapes as a reference, the spelling
+        // that round-trips instead of normalizing to LF.
+        assert_eq!(xml_escape("a\rb"), "a&#13;b");
+        assert_eq!(xml_unescape(&xml_escape("a\rb")), "a\rb");
+    }
+
+    #[test]
+    fn find_attr_reads_past_a_construct_inside_the_tag() {
+        // A construct inside a tag is listed for the gate and its
+        // content is never read, but attributes after it are the
+        // tag's own and still read.
+        for (tag, listed) in [
+            ("<package name=\"x\" <!-- c --> project=\"p\"/>", "<!--"),
+            ("<package name=\"x\" <?pi?> project=\"p\"/>", "<?"),
+            (
+                "<package name=\"x\" <![CDATA[z]]> project=\"p\"/>",
+                "<![CDATA[",
+            ),
+            ("<package name=\"x\" <!FOO bar> project=\"p\"/>", "<!FOO"),
+            ("<package name=\"x\" < project=\"p\"/>", "<"),
+            ("name=\"x\" <!-- c --> project=\"p\"", "<!--"),
+        ] {
+            assert_eq!(find_attr(tag, "project").as_deref(), Some("p"), "{tag:?}");
+            assert_eq!(
+                xml_attr_names(tag),
+                vec![
+                    "name".to_string(),
+                    listed.to_string(),
+                    "project".to_string()
+                ],
+                "{tag:?}"
+            );
+        }
+        // An attribute inside the construct is not the tag's, and
+        // neither is one in a child element or after the close.
+        assert_eq!(
+            find_attr(
+                "<package name=\"x\" <!-- project='evil' --> project=\"p\"/>",
+                "project"
+            )
+            .as_deref(),
+            Some("p")
+        );
+        assert_eq!(
+            find_attr("<package name=\"x\" <b project=\"p\"/>", "project"),
+            None
+        );
+        assert_eq!(
+            xml_attr_names("<package name=\"x\" <b project=\"p\"/>"),
+            vec!["name".to_string(), "<b".to_string()]
+        );
+        assert_eq!(
+            find_attr("<package name=\"x\"/><!-- c --> project=\"p\"", "project"),
+            None
+        );
+        assert_eq!(
+            xml_attr_names("<package name=\"x\"/><!-- c --> project=\"p\""),
+            vec!["name".to_string()]
+        );
+    }
+
+    #[test]
+    fn garbage_before_a_construct_still_segments_at_it() {
+        // The two recoveries compose: garbage carrying a `="`
+        // sequence or an in-word quote before `=` resyncs, and a
+        // construct after that garbage still segments the tag —
+        // listed for the gate, its content never read, and the
+        // attributes after it still the tag's own. Judging the
+        // garbage's later quotes by the preceding `=` alone hid
+        // the construct and lost the following attribute, and a
+        // bare `<` after garbage read as part of the tag instead
+        // of the boundary it is without the garbage.
+        for (tag, listed) in [
+            (
+                "<package name='good' \"a=\"junk\"b=\"junk <!-- project='evil' --> other='v'/>",
+                "<!--",
+            ),
+            (
+                "<package name='good' \"a=\"junk <?pi project='evil'?> other='v'/>",
+                "<?",
+            ),
+            (
+                "<package name='good' \"a=\"junk <![CDATA[project='evil']]> other='v'/>",
+                "<![CDATA[",
+            ),
+            (
+                "<package name='good' \"a=\"junk <!FOO project='evil'> other='v'/>",
+                "<!FOO",
+            ),
+            ("<package name='good' \"a=\"junk < other='v'/>", "<"),
+            ("<package name=bad'a='junk <!-- c --> other='v'/>", "<!--"),
+            ("name='good' \"a=\"junk <!-- c --> other='v'", "<!--"),
+        ] {
+            assert_eq!(find_attr(tag, "other").as_deref(), Some("v"), "{tag:?}");
+            assert_eq!(find_attr(tag, "project"), None, "{tag:?}");
+            assert!(
+                xml_attr_names(tag).iter().any(|name| name == listed),
+                "{tag:?}: {:?}",
+                xml_attr_names(tag)
+            );
+        }
+        // A child element after garbage ends the tag's attributes
+        // the same way: its attributes never leak, and neither do
+        // the ones after it.
+        let tag = "<package name='good' \"a=\"junk <b other='evil'/> project='p'/>";
+        assert_eq!(find_attr(tag, "other"), None, "{tag:?}");
+        assert_eq!(find_attr(tag, "project"), None, "{tag:?}");
+        assert!(
+            xml_attr_names(tag).iter().any(|name| name == "<b"),
+            "{tag:?}"
+        );
+        // The marker scan shares the rule: a comment after
+        // garbage counts, one inside a quoted section — value or
+        // stray token — is quoted text.
+        assert!(xml_has_markup(
+            "<package \"a=\"junk <!-- c --> other='v'/>",
+            "<!--"
+        ));
+        assert!(!xml_has_markup(
+            "<package name='<!-- c -->' other='v'/>",
+            "<!--"
+        ));
+        assert!(!xml_has_markup("<package '<!-- c -->' other='v'/>", "<!--"));
+        // A stray quoted token is one token however its content
+        // reads: a `<` inside it starts no construct, and the
+        // attribute after it still reads.
+        for (tag, names) in [
+            (
+                "<package 'a <b> c' other='v'/>",
+                vec!["'a <b> c'".to_string(), "other".to_string()],
+            ),
+            (
+                "<package /'a <b> c' other='v'/>",
+                vec![
+                    "/".to_string(),
+                    "'a <b> c'".to_string(),
+                    "other".to_string(),
+                ],
+            ),
+        ] {
+            assert_eq!(xml_attr_names(tag), names, "{tag:?}");
+            assert_eq!(find_attr(tag, "other").as_deref(), Some("v"), "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn scan_tag_and_element_end_refuse_non_element_starts() {
+        // The contract: `start` is at a construct. Text, a bare
+        // `<`, and an invalid tag refuse instead of scanning to a
+        // later `>`; markup scans whole.
+        for s in ["name=\"a>b\">", "a>", "/>", "< b>", ""] {
+            assert_eq!(scan_tag(s, 0), None, "{s:?}");
+            assert_eq!(xml_element_end(s, 0, "b"), None, "{s:?}");
+        }
+        assert_eq!(scan_tag("<!FOO bar>", 0), Some((10, false)));
+        assert_eq!(scan_tag("<b / >", 0), Some((6, true)));
+        assert_eq!(scan_tag("<b//>", 0), Some((5, true)));
+        for s in ["<!--c-->", "<![CDATA[z]]>", "<!FOO bar>", "<?pi?>", "</b>"] {
+            assert_eq!(xml_element_end(s, 0, "b"), None, "{s:?}");
+        }
+        // `find_tag_end` reads the same tag in all three forms
+        // its callers pass: whole tag, name plus attributes, and
+        // attribute text after the name.
+        assert_eq!(find_tag_end("<service name=\"x\">rest"), Some(17));
+        assert_eq!(find_tag_end("service name=\"x\">rest"), Some(16));
+        assert_eq!(find_tag_end(" name=\"x\">rest"), Some(9));
+        assert_eq!(find_tag_end(" name=\"x\" <b>"), None);
+    }
+
+    #[test]
+    fn parse_errors_name_the_construct_that_failed() {
+        for (xml, named) in [
+            (
+                "<package><!-- never closed</package>",
+                "unterminated comment",
+            ),
+            (
+                "<package><![CDATA[never closed</package>",
+                "unterminated CDATA section",
+            ),
+            (
+                "<package><?pi never closed</package>",
+                "unterminated processing instruction",
+            ),
+            ("<!FOO bar><package/>", "no root element"),
+        ] {
+            let err = XmlDoc::parse(xml).unwrap_err();
+            assert!(err.context.contains(named), "{xml:?}: {}", err.context);
+        }
+    }
+
+    #[test]
+    fn large_bare_lt_and_malformed_attr_scans_stay_linear() {
+        // Correctness at a scale the quadratic scans made
+        // multi-second: a title full of bare `<`, a tag full of
+        // malformed attributes, and a long attribute list.
+        let xml = format!("<package><title>{}</title></package>", "< ".repeat(50_000));
+        assert_eq!(XmlDoc::parse(&xml).unwrap().render(), xml);
+        let xml = format!("<package><title>{}</title></package>", "<b ".repeat(20_000));
+        assert_eq!(XmlDoc::parse(&xml).unwrap().render(), xml);
+        let tag = format!("<package {}name=\"last\">", "x= ".repeat(20_000));
+        assert_eq!(find_attr(&tag, "name").as_deref(), Some("last"));
+        assert_eq!(find_attr(&tag, "absent"), None);
+        let mut tag = String::from("<package ");
+        for index in 0..8_000 {
+            tag.push_str(&format!("a{index}=\"v\" "));
+        }
+        tag.push('>');
+        assert_eq!(find_attr(&tag, "absent"), None);
+        assert_eq!(xml_attr_names(&tag).len(), 8_000);
     }
 }
