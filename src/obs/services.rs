@@ -333,6 +333,75 @@ pub struct ServiceTrigger {
     /// records no service state, so its outcome is the
     /// `_scmsync.obsinfo` `commit:` line, not `service_state`.
     pub scmsync: bool,
+    /// The defined services the server run does not execute:
+    /// their stored mode (`manual`, `disabled`, `localonly`,
+    /// `buildtime`) never runs server-side, so a queued trigger
+    /// says nothing about them. Empty on the scmsync path.
+    pub skipped: Vec<SkippedService>,
+}
+
+/// A defined service a server-side trigger does not run, with
+/// the stored mode that keeps it off the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedService {
+    /// The service name, as defined.
+    pub name: String,
+    /// The stored mode (`manual`, `disabled`, `localonly`, or
+    /// `buildtime`).
+    pub mode: String,
+}
+
+/// Whether a stored mode runs in a server-side service run: the
+/// default mode, `trylocal`, and `serveronly` run on the server;
+/// `manual`, `disabled`, and `localonly` run only locally, and
+/// `buildtime` runs at build time. An unrecognised mode counts
+/// as server-runnable: the server rejects unknown modes at
+/// upload, so one in a stored file is not this client's call to
+/// refuse.
+fn server_runs_mode(mode: &str) -> bool {
+    !matches!(mode, "manual" | "disabled" | "localonly" | "buildtime")
+}
+
+/// How a service the server never runs is run instead, for the
+/// refusal and warning text. `None` for a mode the server runs.
+fn local_run_hint(mode: &str) -> Option<&'static str> {
+    match mode {
+        "manual" => Some(
+            "run it locally in a checkout with `geectl --live local-build service-run --mode manualrun <directory>` and commit the generated files",
+        ),
+        "disabled" => Some(
+            "run it locally in a checkout with `geectl --live local-build service-run --mode disabledrun <directory>` and commit the generated files",
+        ),
+        "localonly" => Some(
+            "run it locally in a checkout with `geectl --live local-build service-run --mode localrun <directory>` and commit the generated files",
+        ),
+        "buildtime" => Some("it runs at build time; trigger a rebuild instead"),
+        _ => None,
+    }
+}
+
+/// The hints for every distinct non-server mode in `skipped`, in
+/// first-seen order, joined for one remediation line.
+fn skipped_hints(skipped: &[SkippedService]) -> String {
+    let mut hints: Vec<&'static str> = Vec::new();
+    for service in skipped {
+        if let Some(hint) = local_run_hint(&service.mode) {
+            if !hints.contains(&hint) {
+                hints.push(hint);
+            }
+        }
+    }
+    hints.join("; ")
+}
+
+/// The skipped services as `name (mode)` pairs, comma-joined,
+/// for the plan, warning, and refusal text.
+fn skipped_list(skipped: &[SkippedService]) -> String {
+    skipped
+        .iter()
+        .map(|service| format!("{} ({})", service.name, service.mode))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl ObsClient<'_> {
@@ -495,12 +564,21 @@ impl ObsClient<'_> {
     /// trigger is recorded in the plan and nothing is triggered,
     /// and the result is `None`.
     ///
-    /// The server runs the package's whole service set: there is no
-    /// per-service server-side run. `service`, when given, names the
+    /// The server runs the package's server-runnable services:
+    /// there is no per-service server-side run. `service`, when given, names the
     /// service the trigger is for: the name must be defined in the
     /// package's stored `_service` — a name that is not is a
     /// fail-closed [`ErrorKind::NotFound`], before any POST — but it
-    /// does not narrow the run. Without it, every service runs. A
+    /// does not narrow the run. Only the server-runnable modes run
+    /// (default, `trylocal`, `serveronly`): a named service whose
+    /// stored mode never runs on the server (`manual`, `disabled`,
+    /// `localonly`, `buildtime`) refuses locally with the local-run
+    /// hint, before any POST, and so does a package with no
+    /// server-runnable service at all — the server answers those
+    /// with a bare 404. A mixed package triggers the server-side
+    /// services and reports the rest in
+    /// [`ServiceTrigger::skipped`]; the dry-run plan names them
+    /// too. A
     /// package with no `_service` file is likewise
     /// [`ErrorKind::NotFound`]: the server has nothing to run —
     /// unless the package is git-backed (scmsync-managed): the
@@ -572,6 +650,7 @@ impl ObsClient<'_> {
         // `_service` file, git-backed package): the outcome read
         // differs there, so the trigger carries it.
         let mut scmsync_path = false;
+        let mut skipped: Vec<SkippedService> = Vec::new();
         match self.list_services_for_trigger(project, package) {
             Ok(None) => {
                 // No `_service` file. The backend routes runservice
@@ -604,22 +683,82 @@ impl ObsClient<'_> {
             }
             Ok(Some(services)) => {
                 if let Some(service) = service {
-                    if !services.iter().any(|defined| defined.name == service) {
+                    // Duplicate names decide the same way in any
+                    // element order: one non-server definition of
+                    // the named service refuses.
+                    let named_defs: Vec<&ServiceDef> = services
+                        .iter()
+                        .filter(|defined| defined.name == service)
+                        .collect();
+                    if named_defs.is_empty() {
                         return Err(GeectlError::new(
                             ErrorKind::NotFound,
                             format!("service {service} is not defined in {project}/{package}"),
                         ));
                     }
+                    if let Some(defined) = named_defs
+                        .iter()
+                        .find(|defined| !server_runs_mode(&defined.mode))
+                    {
+                        let named = vec![SkippedService {
+                            name: defined.name.clone(),
+                            mode: defined.mode.clone(),
+                        }];
+                        return Err(GeectlError::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "service {service} in {project}/{package} has mode {} and never runs on the server",
+                                defined.mode
+                            ),
+                        )
+                        .with_remediation(skipped_hints(&named)));
+                    }
+                }
+                skipped = services
+                    .iter()
+                    .filter(|defined| !server_runs_mode(&defined.mode))
+                    .map(|defined| SkippedService {
+                        name: defined.name.clone(),
+                        mode: defined.mode.clone(),
+                    })
+                    .collect();
+                if skipped.len() == services.len() {
+                    // Nothing the server can run: posting would
+                    // earn the server's bare 404. Refuse locally
+                    // with the path that does run them.
+                    let (context, remediation) = if services.is_empty() {
+                        (
+                            format!("package {project}/{package} defines no services"),
+                            "define a service in the package's _service file, or remove the file"
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            format!(
+                                "package {project}/{package} has no service the server can run: {}",
+                                skipped_list(&skipped)
+                            ),
+                            skipped_hints(&skipped),
+                        )
+                    };
+                    return Err(GeectlError::new(ErrorKind::InvalidInput, context)
+                        .with_remediation(remediation));
                 }
             }
             Err(err) => return Err(err),
         }
-        let action = match service {
+        let mut action = match service {
             Some(service) => {
                 format!("trigger services for {project}/{package} (service {service})")
             }
             None => format!("trigger services for {project}/{package}"),
         };
+        if !skipped.is_empty() {
+            action.push_str(&format!(
+                "; skipped (never run on the server): {}",
+                skipped_list(&skipped)
+            ));
+        }
         if !dry_run.allow(&action) {
             return Ok(None);
         }
@@ -646,6 +785,7 @@ impl ObsClient<'_> {
             code: parse_status_code(&body)
                 .expect("the status answer parsed ok, so it carries a code"),
             scmsync: scmsync_path,
+            skipped,
         }))
     }
 }
@@ -1597,6 +1737,25 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         ObsClient::with_credentials(http, basic_credentials()).unwrap()
     }
 
+    /// The services of `SV_MIXED_ALL` the server never runs, in
+    /// file order.
+    fn skipped_mixed() -> Vec<SkippedService> {
+        vec![
+            SkippedService {
+                name: "download_url".to_string(),
+                mode: "manual".to_string(),
+            },
+            SkippedService {
+                name: "tar_scm".to_string(),
+                mode: "disabled".to_string(),
+            },
+            SkippedService {
+                name: "obs_scm".to_string(),
+                mode: "buildtime".to_string(),
+            },
+        ]
+    }
+
     #[test]
     fn trigger_posts_runservice_and_returns_ok() {
         let http = fake_with_authed(DIR_WITH_SERVICE, Some(SV_MIXED_ALL))
@@ -1610,6 +1769,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 service: None,
                 code: "ok".to_string(),
                 scmsync: false,
+                skipped: skipped_mixed(),
             })
         );
         // The stored file is read first (authed reads: the client
@@ -1637,14 +1797,15 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 .trigger_service(
                     "openSUSE:Factory",
                     "foo",
-                    Some("download_url"),
+                    Some("format_spec_file"),
                     &DryRun::new(false),
                 )
                 .unwrap(),
             Some(ServiceTrigger {
-                service: Some("download_url".to_string()),
+                service: Some("format_spec_file".to_string()),
                 code: "ok".to_string(),
                 scmsync: false,
+                skipped: skipped_mixed(),
             })
         );
         // The stored file is read first (authed reads: the client
@@ -1746,6 +1907,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 service: None,
                 code: "ok".to_string(),
                 scmsync: true,
+                skipped: Vec::new(),
             })
         );
         // The meta read answers from `<scmsync>`, so no obsinfo
@@ -1780,6 +1942,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 service: None,
                 code: "ok".to_string(),
                 scmsync: true,
+                skipped: Vec::new(),
             })
         );
         assert_eq!(
@@ -1922,7 +2085,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         );
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would: trigger services for openSUSE:Factory/foo".to_string()]
+            vec!["[dry-run] would: trigger services for openSUSE:Factory/foo; skipped (never run on the server): download_url (manual), tar_scm (disabled), obs_scm (buildtime)".to_string()]
         );
         assert!(http.post_calls().is_empty());
         // The `_service` validation read runs for the unnamed
@@ -1940,14 +2103,19 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         let dry_run = DryRun::new(true);
         assert_eq!(
             client
-                .trigger_service("openSUSE:Factory", "foo", Some("download_url"), &dry_run,)
+                .trigger_service(
+                    "openSUSE:Factory",
+                    "foo",
+                    Some("format_spec_file"),
+                    &dry_run,
+                )
                 .unwrap(),
             None
         );
         assert_eq!(
             dry_run.plan(),
             vec![
-                "[dry-run] would: trigger services for openSUSE:Factory/foo (service download_url)"
+                "[dry-run] would: trigger services for openSUSE:Factory/foo (service format_spec_file); skipped (never run on the server): download_url (manual), tar_scm (disabled), obs_scm (buildtime)"
                     .to_string()
             ]
         );
@@ -2124,14 +2292,19 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         let dry_run = DryRun::new(true);
         assert_eq!(
             client
-                .trigger_service("openSUSE:Factory", "foo", Some("download_url"), &dry_run,)
+                .trigger_service(
+                    "openSUSE:Factory",
+                    "foo",
+                    Some("format_spec_file"),
+                    &dry_run,
+                )
                 .unwrap(),
             None
         );
         assert_eq!(
             dry_run.plan(),
             vec![
-                "[dry-run] would: trigger services for openSUSE:Factory/foo (service download_url)"
+                "[dry-run] would: trigger services for openSUSE:Factory/foo (service format_spec_file); skipped (never run on the server): download_url (manual), tar_scm (disabled), obs_scm (buildtime)"
                     .to_string()
             ]
         );
@@ -2172,7 +2345,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         let _ = client.trigger_service(
             "openSUSE:Factory",
             "foo",
-            Some("download_url"),
+            Some("format_spec_file"),
             &DryRun::new(false),
         );
         assert_eq!(
@@ -2181,7 +2354,7 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
                 "list_services openSUSE:Factory/foo: 6 service(s)".to_string(),
                 "trigger_service openSUSE:Factory/foo: ok".to_string(),
                 "list_services openSUSE:Factory/foo: 6 service(s)".to_string(),
-                "trigger_service openSUSE:Factory/foo: ok (service download_url)".to_string(),
+                "trigger_service openSUSE:Factory/foo: ok (service format_spec_file)".to_string(),
             ]
         );
     }
@@ -2264,5 +2437,154 @@ line2</pre> --><!-- <ul><li>one<ul><li>inner</li></ul></li><li>two</li></ul> -->
         let _ = client.service_state("openSUSE:Factory", "foo");
         let _ = client.list_services("openSUSE:Factory", "foo");
         assert!(captured_lines(&lines).is_empty());
+    }
+
+    #[test]
+    fn trigger_manual_only_package_refuses_locally_with_the_manualrun_hint() {
+        // Every service is manual: the server answers runservice
+        // with a bare 404, so the trigger refuses before any POST
+        // and names the local path instead.
+        let http = fake_with_authed(
+            DIR_WITH_SERVICE,
+            Some("<services><service name=\"tar_scm\" mode=\"manual\"/><service name=\"cargo_vendor\" mode=\"manual\"/></services>"),
+        )
+        .with_post(TRIGGER_URL, "<status code=\"ok\"/>");
+        let client = authed_client(&http);
+        let err = client
+            .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("no service the server can run")
+                && err.context.contains("tar_scm (manual)")
+                && err.context.contains("cargo_vendor (manual)"),
+            "context names the skipped services: {}",
+            err.context
+        );
+        assert!(
+            err.remediation()
+                .contains("local-build service-run --mode manualrun"),
+            "remediation names the manualrun path: {}",
+            err.remediation()
+        );
+        assert!(http.post_calls().is_empty());
+        // Dry-run refuses the same way and records no plan.
+        let dry_run = DryRun::new(true);
+        let err = client
+            .trigger_service("openSUSE:Factory", "foo", None, &dry_run)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(dry_run.plan().is_empty());
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn trigger_without_server_runnable_services_refuses_for_every_local_mode() {
+        // Disabled, localonly, buildtime, and an empty file take
+        // the same local refusal; each names its own way to run.
+        for (body, hint) in [
+            (
+                "<services><service name=\"tar_scm\" mode=\"disabled\"/></services>",
+                "--mode disabledrun",
+            ),
+            (
+                "<services><service name=\"tar_scm\" mode=\"localonly\"/></services>",
+                "--mode localrun",
+            ),
+            (
+                "<services><service name=\"obs_scm\" mode=\"buildtime\"/></services>",
+                "runs at build time",
+            ),
+            ("<services></services>", "remove the file"),
+        ] {
+            let http = fake_with_authed(DIR_WITH_SERVICE, Some(body))
+                .with_post(TRIGGER_URL, "<status code=\"ok\"/>");
+            let client = authed_client(&http);
+            let err = client
+                .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "body {body}");
+            assert!(
+                err.remediation().contains(hint),
+                "remediation for {body} names {hint}: {}",
+                err.remediation()
+            );
+            assert!(http.post_calls().is_empty(), "body {body}");
+        }
+    }
+
+    #[test]
+    fn trigger_named_manual_service_refuses_even_on_a_mixed_package() {
+        // Naming a manual service asks for that service; the
+        // server would silently run the others instead.
+        let http = fake_with_authed(DIR_WITH_SERVICE, Some(SV_MIXED_ALL))
+            .with_post(TRIGGER_URL, "<status code=\"ok\"/>");
+        let client = authed_client(&http);
+        let err = client
+            .trigger_service(
+                "openSUSE:Factory",
+                "foo",
+                Some("download_url"),
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.context.contains("download_url")
+                && err.context.contains("mode manual")
+                && err.context.contains("never runs on the server"),
+            "context: {}",
+            err.context
+        );
+        assert!(
+            err.remediation()
+                .contains("local-build service-run --mode manualrun"),
+            "remediation: {}",
+            err.remediation()
+        );
+        assert!(http.post_calls().is_empty());
+    }
+
+    #[test]
+    fn trigger_named_duplicate_service_refuses_in_any_element_order() {
+        // One manual definition of the named service refuses,
+        // whichever element comes first.
+        for body in [
+            "<services><service name=\"dupsvc\" mode=\"manual\"/><service name=\"dupsvc\"/></services>",
+            "<services><service name=\"dupsvc\"/><service name=\"dupsvc\" mode=\"manual\"/></services>",
+        ] {
+            let http = fake_with_authed(DIR_WITH_SERVICE, Some(body))
+                .with_post(TRIGGER_URL, "<status code=\"ok\"/>");
+            let client = authed_client(&http);
+            let err = client
+                .trigger_service(
+                    "openSUSE:Factory",
+                    "foo",
+                    Some("dupsvc"),
+                    &DryRun::new(false),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "body {body}");
+            assert!(http.post_calls().is_empty(), "body {body}");
+        }
+    }
+
+    #[test]
+    fn trigger_mixed_package_posts_and_reports_the_skipped_services() {
+        // The server-side services trigger; the manual, disabled,
+        // and buildtime ones are reported as skipped, never
+        // silently dropped.
+        let http = fake_with_authed(DIR_WITH_SERVICE, Some(SV_MIXED_ALL))
+            .with_post(TRIGGER_URL, "<status code=\"ok\"/>");
+        let client = authed_client(&http);
+        let triggered = client
+            .trigger_service("openSUSE:Factory", "foo", None, &DryRun::new(false))
+            .unwrap()
+            .expect("the trigger queued");
+        assert_eq!(triggered.skipped, skipped_mixed());
+        assert_eq!(
+            http.post_calls(),
+            vec![(TRIGGER_URL.to_string(), String::new(), true)]
+        );
     }
 }

@@ -96,7 +96,7 @@ use geectl::obs::{
     PrjconfFindingKind, ReleaseOptions, ReleasePayload, ReleaseTarget, Repository,
     RepositoryDownload, Request, RequestAction, RequestSearch, RequestState, ResultsQuery,
     ReviewState, ReviewTarget, RevisionRange, RevisionSpec, RoleGrant, ScmsyncProjectList,
-    SourceUpdate, SrFiling, SrPayload, StagingReadOptions,
+    SkippedService, SourceUpdate, SrFiling, SrPayload, StagingReadOptions,
 };
 use geectl::pull_request::{
     OpinionState, PullRequestClient, PullRequestRef, PullRequestStatus, SubmitTarget,
@@ -7933,6 +7933,25 @@ const LIVE_SERVICE_MIXED: &str = r#"<services>
 </services>
 "#;
 
+/// The services in [`LIVE_SERVICE_MIXED`] a server-side trigger
+/// does not run, in definition order.
+fn live_mixed_skipped() -> Vec<SkippedService> {
+    vec![
+        SkippedService {
+            name: "download_url".to_string(),
+            mode: "manual".to_string(),
+        },
+        SkippedService {
+            name: "tar_scm".to_string(),
+            mode: "disabled".to_string(),
+        },
+        SkippedService {
+            name: "obs_scm".to_string(),
+            mode: "buildtime".to_string(),
+        },
+    ]
+}
+
 /// The `osc` invalid-`_service` fixture, exact bytes: well-formed
 /// XML whose "invalid" is execution-time, so the typed view returns
 /// the definition.
@@ -8141,7 +8160,10 @@ fn live_service_state_on_project_probe() {
 /// live instance. The trigger only queues the run — the service
 /// binaries the instance ships do not matter here — so the positive
 /// cases assert the trigger is accepted, never the run's eventual
-/// state. A package with no `_service` file fails closed before any trigger goes out.
+/// state. A mixed package reports the services whose mode never
+/// runs on the server as skipped, and naming one of those refuses
+/// locally with the local-run hint. A package with no `_service`
+/// file fails closed before any trigger goes out.
 #[test]
 fn live_trigger_service_runs_on_live_instance() {
     let Some(base) = live_url() else {
@@ -8166,10 +8188,12 @@ fn live_trigger_service_runs_on_live_instance() {
         .expect("a live trigger returns a result");
     assert_eq!(triggered.code, "ok");
     assert_eq!(triggered.service, None);
+    assert_eq!(triggered.skipped, live_mixed_skipped());
 }
 
-/// The named form triggers when the service is defined in the
-/// stored `_service`.
+/// The named form triggers for a server-runnable service defined
+/// in the stored `_service`, and refuses locally for a named
+/// service whose mode never runs on the server.
 #[test]
 fn live_trigger_service_with_named_service_runs_on_live_instance() {
     let Some(base) = live_url() else {
@@ -8188,17 +8212,41 @@ fn live_trigger_service_with_named_service_runs_on_live_instance() {
             DevelGuardBypass::Enforce,
         )
         .expect("upload _service on the live instance");
-    let triggered = authed
+    let err = authed
         .trigger_service(
             &source_project,
             &package,
             Some("download_url"),
             &DryRun::new(false),
         )
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(
+        err.context.contains("service download_url in ")
+            && err
+                .context
+                .contains(" has mode manual and never runs on the server"),
+        "unexpected refusal context: {}",
+        err.context
+    );
+    assert!(
+        err.remediation()
+            .contains("geectl --live local-build service-run --mode manualrun"),
+        "unexpected refusal remediation: {}",
+        err.remediation()
+    );
+    let triggered = authed
+        .trigger_service(
+            &source_project,
+            &package,
+            Some("format_spec_file"),
+            &DryRun::new(false),
+        )
         .expect("trigger a named service on the live instance")
         .expect("a live trigger returns a result");
     assert_eq!(triggered.code, "ok");
-    assert_eq!(triggered.service.as_deref(), Some("download_url"));
+    assert_eq!(triggered.service.as_deref(), Some("format_spec_file"));
+    assert_eq!(triggered.skipped, live_mixed_skipped());
 }
 
 /// A service the stored `_service` does not define fails closed
@@ -8255,10 +8303,12 @@ fn live_trigger_service_without_service_file_is_not_found() {
 }
 
 /// A dry-run trigger sends nothing to the server: no run is
-/// queued and the plan names the trigger. Both forms validate
-/// against the stored file before planning: the unnamed form fails
-/// closed on a package with no `_service` file, and plans once the
-/// file is there.
+/// queued and the plan names the trigger and the skipped
+/// non-server services. Both forms validate against the stored
+/// file before planning: the unnamed form fails closed on a
+/// package with no `_service` file, and plans once the file is
+/// there; naming a manual service refuses exactly where `--live`
+/// would.
 #[test]
 fn live_trigger_service_dry_run_sends_nothing() {
     let Some(base) = live_url() else {
@@ -8298,21 +8348,37 @@ fn live_trigger_service_dry_run_sends_nothing() {
     assert_eq!(
         dry_run.plan(),
         vec![format!(
-            "[dry-run] would: trigger services for {source_project}/{package}"
+            "[dry-run] would: trigger services for {source_project}/{package}; skipped (never run on the server): download_url (manual), tar_scm (disabled), obs_scm (buildtime)"
         )]
     );
-    // The named form validates against the stored file, then plans the trigger without posting it.
+    // Naming a manual service refuses in dry-run exactly where
+    // `--live` would, and plans nothing.
     let dry_run = DryRun::new(true);
     assert_eq!(
         authed
             .trigger_service(&source_project, &package, Some("download_url"), &dry_run)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(dry_run.plan().is_empty());
+    // The named form validates against the stored file, then plans the trigger without posting it.
+    let dry_run = DryRun::new(true);
+    assert_eq!(
+        authed
+            .trigger_service(
+                &source_project,
+                &package,
+                Some("format_spec_file"),
+                &dry_run,
+            )
             .expect("a named dry-run trigger returns without error"),
         None
     );
     assert_eq!(
         dry_run.plan(),
         vec![format!(
-            "[dry-run] would: trigger services for {source_project}/{package} (service download_url)"
+            "[dry-run] would: trigger services for {source_project}/{package} (service format_spec_file); skipped (never run on the server): download_url (manual), tar_scm (disabled), obs_scm (buildtime)"
         )]
     );
     // An unknown name fails in dry-run exactly where `--live` would.

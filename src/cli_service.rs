@@ -67,7 +67,12 @@ pub enum ServiceCommand {
     /// dry-run is the default (only the plan is printed); `--live`
     /// performs the trigger. The trigger only queues the run: the
     /// server runs the services asynchronously, so a successful
-    /// trigger says the run was queued. How the outcome is checked
+    /// trigger says the run was queued. Only the server-runnable
+    /// modes run: manual, disabled, localonly, and buildtime
+    /// services are skipped and reported, and a package with no
+    /// server-runnable service refuses locally with the local-run
+    /// path instead of earning the server's bare 404. How the
+    /// outcome is checked
     /// depends on what ran: `service state` for a service run, or
     /// the `_scmsync.obsinfo` `commit:` line matching the pushed
     /// head for a git-backed package with no `_service` file. That
@@ -81,8 +86,9 @@ pub enum ServiceCommand {
         package: String,
         /// The service the trigger is for: it must be defined in the
         /// package's `_service`, and the trigger fails closed when it
-        /// is not. The server runs the whole service set either way;
-        /// without this flag, every service runs.
+        /// is not, or when its mode never runs on the server. The
+        /// server runs the whole server-runnable set either way;
+        /// without this flag, every server-runnable service runs.
         #[arg(long)]
         service: Option<String>,
     },
@@ -147,6 +153,18 @@ pub fn run_service(
                 "queued": triggered.is_some(),
                 "code": triggered.as_ref().map(|trigger| trigger.code.as_str()),
                 "scmsync": triggered.as_ref().map(|trigger| trigger.scmsync),
+                "skipped": triggered.as_ref().map(|trigger| {
+                    trigger
+                        .skipped
+                        .iter()
+                        .map(|skipped| {
+                            json!({
+                                "name": skipped.name,
+                                "mode": skipped.mode,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                }),
                 "dry_run": dry_run.enabled(),
             });
             if dry_run.enabled() {
@@ -311,9 +329,11 @@ fn render_service_state(state: &Option<ServiceState>) -> String {
 /// reads `yes (queued)` and points at `service state` for the
 /// outcome — or at the `_scmsync.obsinfo` `commit:` line when the
 /// trigger took the scmsync re-sync path; `--service` only validates
-/// the name — the whole service
-/// set runs — so a named trigger carries a warning line. In dry-run
-/// the plan lines follow the `dry_run` line.
+/// the name — the whole server-runnable set runs — so a named
+/// trigger carries a warning line, and so does a trigger that
+/// skipped services whose mode never runs on the server. In dry-run
+/// the plan lines follow the `dry_run` line and name the skipped
+/// services the same way.
 fn render_trigger(
     triggered: &Option<ServiceTrigger>,
     service: &Option<String>,
@@ -332,9 +352,30 @@ fn render_trigger(
     lines.push(format!("service: {}", service.as_deref().unwrap_or("all")));
     if service.is_some() {
         lines.push(
-            "warning: --service only validates the name; the server runs the whole service set"
+            "warning: --service only validates the name; the server runs the whole server-runnable set"
                 .to_string(),
         );
+    }
+    if let Some(trigger) = triggered {
+        if !trigger.skipped.is_empty() {
+            let skipped = trigger
+                .skipped
+                .iter()
+                .map(|skipped| format!("{} ({})", skipped.name, skipped.mode))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut warning = format!("warning: skipped (never run on the server): {skipped}");
+            if trigger
+                .skipped
+                .iter()
+                .any(|skipped| skipped.mode == "manual")
+            {
+                warning.push_str(
+                    "; manual services need a local `local-build service-run --mode manualrun` and a commit",
+                );
+            }
+            lines.push(warning);
+        }
     }
     if let Some(trigger) = triggered {
         lines.push(format!("code: {}", trigger.code));
@@ -537,6 +578,7 @@ mod tests {
             service: Some("download_url".to_string()),
             code: "ok".to_string(),
             scmsync: false,
+            skipped: Vec::new(),
         });
         let text = render_trigger(
             &triggered,
@@ -548,7 +590,7 @@ mod tests {
         assert!(text.contains("triggered: yes (queued)"));
         assert!(text.contains("service: download_url"));
         assert!(text.contains(
-            "warning: --service only validates the name; the server runs the whole service set"
+            "warning: --service only validates the name; the server runs the whole server-runnable set"
         ));
         assert!(text.contains("code: ok"));
         assert!(text.contains("dry_run: false"));
@@ -560,6 +602,7 @@ mod tests {
                 service: None,
                 code: "ok".to_string(),
                 scmsync: false,
+                skipped: Vec::new(),
             }),
             &None,
             &dry_run,
@@ -578,6 +621,7 @@ mod tests {
                 service: None,
                 code: "ok".to_string(),
                 scmsync: true,
+                skipped: Vec::new(),
             }),
             &None,
             &dry_run,
@@ -598,12 +642,41 @@ mod tests {
         assert!(text.contains("triggered: no"));
         assert!(text.contains("service: download_url"));
         assert!(text.contains(
-            "warning: --service only validates the name; the server runs the whole service set"
+            "warning: --service only validates the name; the server runs the whole server-runnable set"
         ));
         assert!(!text.contains("code:"));
         assert!(text.contains("dry_run: true"));
         assert!(!text.contains("state: check the run"));
         assert!(text.contains("[dry-run] would: trigger services for P/K (service download_url)"));
+    }
+
+    #[test]
+    fn trigger_renders_the_skipped_services_warning() {
+        // A mixed package triggers the server-side services; the
+        // manual one is named as skipped, with the local path.
+        let dry_run = DryRun::new(false);
+        let triggered = Some(ServiceTrigger {
+            service: None,
+            code: "ok".to_string(),
+            scmsync: false,
+            skipped: vec![
+                crate::obs::SkippedService {
+                    name: "download_url".to_string(),
+                    mode: "manual".to_string(),
+                },
+                crate::obs::SkippedService {
+                    name: "obs_scm".to_string(),
+                    mode: "buildtime".to_string(),
+                },
+            ],
+        });
+        let text = render_trigger(&triggered, &None, &dry_run, "P", "K");
+        assert!(text.contains(
+            "warning: skipped (never run on the server): download_url (manual), obs_scm (buildtime)"
+        ));
+        assert!(text.contains(
+            "manual services need a local `local-build service-run --mode manualrun` and a commit"
+        ));
     }
 
     /// The agreement test: every identifying field the JSON payload
@@ -705,6 +778,7 @@ mod tests {
             service: Some("download_url".to_string()),
             code: "ok".to_string(),
             scmsync: false,
+            skipped: Vec::new(),
         });
         let payload = json!({
             "service": "download_url",
