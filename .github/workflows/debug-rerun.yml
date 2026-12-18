@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: geckonia/shared-ci-actions/debug-rerun@4876390f05bdc7298b4da633ad926248ca07eb33 # v1.2.0
+      - uses: geckonia/shared-ci-actions/debug-rerun@f1bc1ef5c0e536af74336112baba7d852abb0298 # v1.2.0
         with:
           token: ${{ github.token }}
           repository: ${{ github.repository }}
