@@ -6866,7 +6866,37 @@ fn convert_poll_sync(
     timeout: Duration,
     poll: Duration,
 ) -> Result<(f64, String), GeectlError> {
-    let started = Instant::now();
+    convert_poll_sync_with_clock(
+        client,
+        project,
+        package,
+        head,
+        expected_scmsync,
+        is_current,
+        timeout,
+        poll,
+        &Instant::now,
+        &std::thread::sleep,
+    )
+}
+
+/// [`convert_poll_sync`] with the clock and sleep injected, so
+/// deadline schedules are driven deterministically in tests
+/// instead of racing real sleeps against the deadline.
+#[allow(clippy::too_many_arguments)]
+fn convert_poll_sync_with_clock(
+    client: &ObsClient,
+    project: &str,
+    package: &str,
+    head: &str,
+    expected_scmsync: &str,
+    is_current: &dyn Fn(&str) -> bool,
+    timeout: Duration,
+    poll: Duration,
+    now: &dyn Fn() -> Instant,
+    sleep: &dyn Fn(Duration),
+) -> Result<(f64, String), GeectlError> {
+    let started = now();
     let deadline = started + timeout;
     let mut last_err: Option<String>;
     let mut last_seen: Option<String> = None;
@@ -6936,7 +6966,7 @@ fn convert_poll_sync(
                 }
             }
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(now());
         if named_wait.is_some_and(|named| named > remaining) {
             // The named wait itself cannot fit before the
             // deadline (the poll floor alone never triggers
@@ -6945,7 +6975,7 @@ fn convert_poll_sync(
             // followed by a read would re-ask sooner than
             // the server asked, and the timeout's wire
             // re-read would too, so it is skipped here.
-            std::thread::sleep(remaining);
+            sleep(remaining);
             return Err(convert_poll_timeout(
                 client,
                 project,
@@ -6971,10 +7001,10 @@ fn convert_poll_sync(
                 true,
             ));
         }
-        std::thread::sleep(wait.min(remaining));
+        sleep(wait.min(remaining));
     };
     Ok((
-        (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        (now().duration_since(started).as_secs_f64() * 10.0).round() / 10.0,
         synced,
     ))
 }
@@ -17875,25 +17905,40 @@ mod tests {
         // A named wait shorter than the poll interval does
         // not trigger the no-read timeout: the poll floor
         // governs, and the final deadline read still runs.
-        let http = FakeHttp::new().with_get_error_retry_after_signal(
-            "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
-            ErrorKind::RateLimited,
-            crate::error::RetryAfterSignal::Wait(Duration::from_millis(50)),
-        );
-        let (obs, _) = convert_clients(&http);
-        let err = convert_poll_sync(
-            &obs,
-            "home:alice",
-            "foo",
-            "abcdef1234567890abcdef1234567890abcdef12",
-            "https://example.com/foo#main",
-            &|_| false,
-            Duration::from_millis(500),
-            Duration::from_millis(200),
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Timeout);
-        assert_eq!(http.get_calls().len(), 4);
+        // Driven on a controlled clock: with exact sleeps the
+        // reads land at 0/200/400/500ms (four GETs); when
+        // sleeps overshoot by 30ms the third read lands at
+        // 460ms, the remaining 40ms cannot fit the 50ms named
+        // wait, and the correct stop is three GETs. Real
+        // sleeps raced those schedules against each other.
+        for (overshoot, expected_gets) in [(Duration::ZERO, 4), (Duration::from_millis(30), 3)] {
+            let http = FakeHttp::new().with_get_error_retry_after_signal(
+                "https://api.opensuse.org/source/home:alice/foo/_scmsync.obsinfo",
+                ErrorKind::RateLimited,
+                crate::error::RetryAfterSignal::Wait(Duration::from_millis(50)),
+            );
+            let (obs, _) = convert_clients(&http);
+            let clock = std::cell::Cell::new(Instant::now());
+            let err = convert_poll_sync_with_clock(
+                &obs,
+                "home:alice",
+                "foo",
+                "abcdef1234567890abcdef1234567890abcdef12",
+                "https://example.com/foo#main",
+                &|_| false,
+                Duration::from_millis(500),
+                Duration::from_millis(200),
+                &|| clock.get(),
+                &|duration| clock.set(clock.get() + duration + overshoot),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Timeout);
+            assert_eq!(
+                http.get_calls().len(),
+                expected_gets,
+                "overshoot {overshoot:?}"
+            );
+        }
     }
 
     #[test]
