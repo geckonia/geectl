@@ -8058,15 +8058,12 @@ fn convert_to_gitea(
     // applies the same check before it downloads.
     let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
     check_file_names(&names)?;
-    let workdir = tempfile::Builder::new()
-        .prefix("geectl-convert-")
-        .tempdir()
-        .map_err(|e| {
-            GeectlError::new(
-                ErrorKind::InternalError,
-                format!("failed to create the conversion work directory: {e}"),
-            )
-        })?;
+    let workdir = crate::env::scratch_dir_with_prefix("geectl-convert-").map_err(|e| {
+        GeectlError::new(
+            ErrorKind::InternalError,
+            format!("failed to create the conversion work directory: {e}"),
+        )
+    })?;
     let root = workdir.path();
     // The downloads are pinned to the listing's srcmd5 and each
     // file is md5-verified, like the checkout: a revision landing

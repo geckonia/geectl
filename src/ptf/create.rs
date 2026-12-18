@@ -188,9 +188,9 @@ pub fn create(
         if client.package_meta(&project, package)?.scmsync.is_some() {
             return Err(invalid("existing PTF package is managed in git"));
         }
-        let scratch = tempfile::tempdir().map_err(|err| {
-            super::spec_io("create temporary checkout in", &crate::env::temp_dir(), err)
-        })?;
+        let scratch_parent = crate::env::temp_dir();
+        let scratch = tempfile::tempdir_in(&scratch_parent)
+            .map_err(|err| super::spec_io("create temporary checkout in", &scratch_parent, err))?;
         let mut checkout =
             working_copy::checkout(client, &project, package, None, scratch.path(), None, mode)
                 .map_err(|err| at_step(err, "check out the PTF package"))?

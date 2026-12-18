@@ -1722,7 +1722,7 @@ pub(crate) fn check_url_sources(
                 urls.push(url.clone());
             }
         }
-        let temp = tempfile::tempdir().map_err(|e| {
+        let temp = crate::env::scratch_dir().map_err(|e| {
             GeectlError::new(
                 ErrorKind::InternalError,
                 format!("cannot create the source-urls download directory: {e}"),

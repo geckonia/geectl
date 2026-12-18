@@ -1,11 +1,12 @@
 //! Environment access: the one place the library reads process
 //! environment variables, builds child-process commands, and
 //! spawns threads. The binary entry points (`src/main.rs`,
-//! `src/bin/`) read argv and their startup variables directly,
-//! and `tempfile` resolves its own temporary directory inside
-//! the dependency; everything else in the library goes through
-//! here. Clippy's `disallowed_methods` (`clippy.toml`) bans
-//! the direct calls in library code — the lint resolves
+//! `src/bin/`) read argv and their startup variables directly;
+//! everything else in the library goes through here.
+//! Production scratch directories are created under
+//! [`temp_dir`] (see [`scratch_dir`]). Clippy's
+//! `disallowed_methods`
+//! (`clippy.toml`) bans the direct calls in library code — the lint resolves
 //! aliases, re-exports, macro expansion, and included files
 //! to the same definition — and the scan in
 //! `crate::test_scan` catches the plain shapes under
@@ -215,6 +216,22 @@ pub(crate) fn temp_dir() -> PathBuf {
         }
     }
     std::env::temp_dir()
+}
+
+/// A scratch directory under [`temp_dir`], so a test pin on
+/// the temporary directory decides where it is created.
+/// `tempfile::tempdir` resolves the parent inside the
+/// dependency from the process environment and would ignore
+/// the pin.
+pub(crate) fn scratch_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir_in(temp_dir())
+}
+
+/// [`scratch_dir`] with a name prefix.
+pub(crate) fn scratch_dir_with_prefix(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(temp_dir())
 }
 
 /// True when a test pin names a variable the Windows
@@ -452,13 +469,34 @@ mod tests {
         let outer = set_override(name, Some(OsString::from("outer")));
         let inner = set_override(name, Some(OsString::from("inner")));
         // Restoring the outer guard while the inner is live
-        // panics and leaves the inner pin in place.
+        // panics before the pop and consumes the outer token,
+        // so keep its parts to restore the outer pin last.
+        let outer_parts = (outer.previous, outer.id, outer.thread);
         let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            restore_override(name, outer);
+            restore_override(
+                name,
+                PreviousOverride {
+                    previous: outer_parts.0,
+                    id: outer_parts.1,
+                    thread: outer_parts.2,
+                    _not_send: std::marker::PhantomData,
+                },
+            );
         }));
         assert!(restored.is_err());
         assert_eq!(var(name).unwrap(), "inner");
         restore_override(name, inner);
+        assert_eq!(var(name).unwrap(), "outer");
+        restore_override(
+            name,
+            PreviousOverride {
+                previous: None,
+                id: outer_parts.1,
+                thread: outer_parts.2,
+                _not_send: std::marker::PhantomData,
+            },
+        );
+        assert_eq!(var_os(name), std::env::var_os(name));
     }
 
     #[test]
@@ -518,6 +556,31 @@ mod tests {
         let unset = set_override("TMPDIR", None);
         assert_eq!(temp_dir(), PathBuf::from("/tmp"));
         restore_override("TMPDIR", unset);
+    }
+
+    #[test]
+    fn scratch_dir_is_created_under_the_pinned_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let pin_name = "TMPDIR";
+        #[cfg(windows)]
+        let pin_name = "TMP";
+        let pinned = set_override(pin_name, Some(parent.path().as_os_str().to_os_string()));
+        let scratch = scratch_dir().unwrap();
+        assert_eq!(scratch.path().parent(), Some(parent.path()));
+        let prefixed = scratch_dir_with_prefix("geectl-scratch-test-").unwrap();
+        assert_eq!(prefixed.path().parent(), Some(parent.path()));
+        assert!(
+            prefixed
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("geectl-scratch-test-")
+        );
+        drop(scratch);
+        drop(prefixed);
+        restore_override(pin_name, pinned);
     }
 
     #[test]
