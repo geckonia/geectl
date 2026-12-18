@@ -18,8 +18,13 @@ Usage:
 Without --base, the scan covers origin/main...HEAD plus uncommitted
 changes; an unresolvable origin/main fails closed, like an
 unresolvable --base. With --all, every tracked file with a known
-comment syntax is scanned. Markdown and plain-text prose, lockfiles,
-snapshot files, and the verbatim Tumbleweed fixture named in
+comment syntax is scanned, including extensionless scripts whose
+shebang names a known interpreter and shell startup files. Lexical
+state for a committed diff comes from the HEAD blob, so a dirty
+worktree neither hides committed narration nor invents it; state
+for uncommitted and untracked files comes from the worktree.
+Markdown and plain-text prose, lockfiles, snapshot files, compressed
+man pages, and the verbatim Tumbleweed fixture named in
 VERBATIM_PATHS are not scanned. A tracked or untracked path that
 cannot be read as a regular file (a symlink, an unreadable file) is
 reported on stderr and skipped. Exit status is 1 when a finding is
@@ -221,24 +226,25 @@ PATTERNS = [
         "interim",
         r"\binterim\b(?!\s+`?1xx\b)(?!\s+heads?\b)"
         r"(?!\s+responses?\b)(?!\s+certificates?\b)"
-        r"(?![-\s]free\b)(?![-](?:dir|directory|file|path|name)\b)",
+        r"(?![-\s]free\b)"
+        r"(?![-](?:dirs?|director(?:y|ies)|files?|paths?|names?)\b)",
     ),
     (
         "interim",
-        r"\bwork[\s-]?around\b(?![-\s]free\b)(?!\s+flag\b)",
+        r"\bwork[\s-]?arounds?\b(?![-\s]free\b)(?!\s+flags?\b)",
     ),
-    ("interim", r"\bstop[\s-]?gap\b(?![-\s]free\b)"),
-    ("interim", r"\bband[\s-]?aid\b(?![-\s]free\b)"),
+    ("interim", r"\bstop[\s-]?gaps?\b(?![-\s]free\b)"),
+    ("interim", r"\bband[\s-]?aids?\b(?![-\s]free\b)"),
     ("interim", r"\b(?:just|simply|keep|keeps|keeping)\s+paper(?:s|ing)?\s+over\b"),
     (
         "interim",
         # Program Temporary Fix is a product term, not narration.
-        r"(?<!program )\btemporary\s+(?:fix|hack|patch|solution|work[\s-]?around|measure|shim|code|pin|exception|override|allowlist|branch(?!\s+name\b)|check|flag|gate|rule)\b",
+        r"(?<!program )\btemporary\s+(?:fix(?:e?s)?|hacks?|patch(?:e?s)?|solutions?|work[\s-]?arounds?|measures?|shims?|code|pins?|exceptions?|overrides?|allowlists?|branch(?:e?s)?(?!\s+names?\b)|checks?|flags?|gates?|rules?)\b",
     ),
     ("interim", r"\b(?:is|are|was|were)\s+temporary\b"),
     ("interim", r"\btemporary\s+until\b"),
     # A filesystem path is a domain noun; a route through code is not.
-    ("interim", r"\btemporary\s+path\s+(?:through|via)\b"),
+    ("interim", r"\btemporary\s+paths?\s+(?:through|via)\b"),
     (
         "interim",
         r"(?:^|[.;:]\s*)"
@@ -254,11 +260,14 @@ PATTERNS = [
         r"\b(?:disabled|skipped|allowed|kept|pinned|bypassed|ignored|"
         r"removed|dropped)\s+temporarily\b",
     ),
-    ("interim", r"\btemp\s+(?:fix|hack|patch)\b"),
-    ("interim", r"\bquick\s+(?:hack|fix)\b"),
-    ("interim", r"\bdirty\s+hack\b"),
-    ("interim", r"\b(?:a\s+)?hack\s+for\b"),
-    ("interim", r"\bshort[-\s]term\s+(?:fix|hack|patch|solution)\b"),
+    ("interim", r"\btemp\s+(?:fix(?:e?s)?|hacks?|patch(?:e?s)?)\b"),
+    ("interim", r"\bquick\s+(?:hacks?|fix(?:e?s)?)\b"),
+    ("interim", r"\bdirty\s+hacks?\b"),
+    ("interim", r"\b(?:a\s+)?hacks?\s+for\b"),
+    (
+        "interim",
+        r"\bshort[-\s]term\s+(?:fix(?:e?s)?|hacks?|patch(?:e?s)?|solutions?)\b",
+    ),
     (
         "process-story",
         r"(?:^|[/!]\s*|[.;:]\s*|\(\s*)"
@@ -365,6 +374,7 @@ HASH_LANG = {
     ".service": "systemd",
     ".timer": "systemd",
     ".conf": "conf",
+    ".ini": "conf",
 }
 HASH_NAME_LANG = {
     "dockerfile": "dockerfile",
@@ -374,6 +384,21 @@ HASH_NAME_LANG = {
     ".gitattributes": "ignore",
     ".dockerignore": "ignore",
     "cmakelists.txt": "cmake",
+    ".editorconfig": "conf",
+    # Shell startup files carry shell comments.
+    ".bashrc": "sh",
+    ".bash_profile": "sh",
+    ".bash_login": "sh",
+    ".bash_logout": "sh",
+    ".bash_aliases": "sh",
+    ".zshrc": "sh",
+    ".zprofile": "sh",
+    ".zlogin": "sh",
+    ".zlogout": "sh",
+    ".zshenv": "sh",
+    ".profile": "sh",
+    ".kshrc": "sh",
+    ".shrc": "sh",
 }
 SLASH_LANG = {
     ".rs": "rust",
@@ -456,11 +481,62 @@ OPERATOR_KEYWORDS = {
 }
 
 
-def comment_kind(path):
+SHEBANG_LANG = {
+    "sh": "hash:sh",
+    "bash": "hash:sh",
+    "zsh": "hash:sh",
+    "ksh": "hash:sh",
+    "dash": "hash:sh",
+    "ash": "hash:sh",
+    "mksh": "hash:sh",
+    "fish": "hash:fish",
+    "python": "hash:py",
+    "perl": "hash:pl",
+    "ruby": "hash:rb",
+    "awk": "hash:awk",
+    "gawk": "hash:awk",
+    "mawk": "hash:awk",
+    "node": "slash:js",
+    "deno": "slash:ts",
+    "bun": "slash:js",
+    "php": "slash:php",
+}
+
+
+def _shebang_kind(first_line):
+    """Comment kind from a shebang line, or None.
+
+    The interpreter is the first word, or the first non-option,
+    non-assignment word after env. A version suffix on the
+    interpreter name (python3.11, perl5) is not part of the name.
+    """
+    if not first_line:
+        return None
+    line = first_line.lstrip("\ufeff")
+    if not line.startswith("#!"):
+        return None
+    words = line[2:].split()
+    if not words:
+        return None
+    interpreter = words[0].rsplit("/", 1)[-1]
+    if interpreter == "env":
+        interpreter = ""
+        for word in words[1:]:
+            if word.startswith("-") or re.fullmatch(r"[A-Za-z_]\w*=.*", word):
+                continue
+            interpreter = word.rsplit("/", 1)[-1]
+            break
+    interpreter = re.sub(r"[\d.]+$", "", interpreter).lower()
+    return SHEBANG_LANG.get(interpreter)
+
+
+def comment_kind(path, first_line=None):
     """Return a language-tagged comment kind, or None to skip the path.
 
     The tag carries the string syntax of the language, so a JS string,
     a Rust lifetime, and a Dart string each lex by their own rules.
+    An extensionless path scans only when its first line is a shebang
+    naming a known interpreter; prose such as LICENSE stays unscanned.
     """
     if path in VERBATIM_PATHS:
         return None
@@ -482,8 +558,13 @@ def comment_kind(path):
         return "slash:" + SLASH_LANG[suffix]
     if suffix in XML_SUFFIXES or lower in XML_NAMES:
         return "xml:xml"
-    if re.fullmatch(r"\.[1-9]", suffix):
+    # Roff man pages: a section digit with an optional letter suffix
+    # (.1, .10, .3pm, .1p), or a roff source suffix. A compressed
+    # page (.1.gz) is binary and stays unscanned.
+    if re.fullmatch(r"\.\d+[a-z]*", suffix) or suffix in (".man", ".roff"):
         return "roff:roff"
+    if not suffix:
+        return _shebang_kind(first_line)
     return None
 
 
@@ -1124,6 +1205,7 @@ def _heredoc_at(lang, family, line, i, prev):
         return frame, j + width - i, True
     return None
 
+
 def _hash_comment_at(lang, line, i):
     """True when a # at i starts a comment in this hash language."""
     if i == 0 and line.startswith("#!"):
@@ -1193,10 +1275,11 @@ def _lex_line(line, family, lang, state):
             state["prev"] = "operand"
         return segments, state
     if family == "roff":
-        # A roff comment line; a mid-line \" is literal text here.
-        stripped = line.lstrip()
-        if stripped.startswith(('.\\"', "'\\\"")):
-            return [stripped[2:]], state
+        # A \" escape starts a comment to the end of the line,
+        # at the line start (.\" and '\") and mid-line alike.
+        at = line.find('\\"')
+        if at >= 0:
+            return [line[at + 2 :]], state
         return segments, state
     i = 0
     while i < len(line):
@@ -1470,7 +1553,34 @@ def _lex_line(line, family, lang, state):
         if family == "xml":
             # Only <!-- --> is a comment. CDATA, processing
             # instructions, declarations, and quoted attribute
-            # values are literal text.
+            # values are literal text. Quotes delimit only inside
+            # a tag or a declaration; a quote in element text is
+            # text and does not hide a following comment.
+            if top is not None and top["t"] in ("xml_tag", "xml_decl"):
+                if line[i] in "\"'":
+                    stack.append(
+                        _string_frame(line[i], esc=False, multi=True)
+                    )
+                    i += 1
+                    continue
+                if top["t"] == "xml_decl":
+                    if line.startswith("<!--", i):
+                        # A comment inside a DTD internal subset.
+                        stack.append({"t": "block_end", "end": "-->"})
+                        i += 4
+                        continue
+                    if line.startswith("<!", i):
+                        # A nested declaration in the subset ends
+                        # at its own >, quoted > included.
+                        stack.append({"t": "xml_decl"})
+                        i += 2
+                        continue
+                if line[i] == ">":
+                    stack.pop()
+                    i += 1
+                    continue
+                i += 1
+                continue
             if line.startswith("<!--", i):
                 stack.append({"t": "block_end", "end": "-->"})
                 i += 4
@@ -1484,13 +1594,13 @@ def _lex_line(line, family, lang, state):
                 i += 2
                 continue
             if line.startswith("<!", i):
-                stack.append(_string_frame(">", esc=False, multi=True))
+                stack.append({"t": "xml_decl"})
                 i += 2
                 continue
-            if line[i] in "\"'":
-                stack.append(
-                    _string_frame(line[i], esc=False, multi=True)
-                )
+            if line[i] == "<" and i + 1 < len(line) and (
+                line[i + 1].isalpha() or line[i + 1] in "_/"
+            ):
+                stack.append({"t": "xml_tag"})
                 i += 1
                 continue
             i += 1
@@ -1648,9 +1758,20 @@ def _lex_line(line, family, lang, state):
             if ch == "#" and _hash_comment_at(lang, line, i):
                 segments.append(line[i + 1 :])
                 return segments, state
-            if lang in ("systemd", "conf") and ch == ";" and not line[:i].strip():
+            if lang == "systemd" and ch == ";" and not line[:i].strip():
                 segments.append(line[i + 1 :])
                 return segments, state
+            if lang == "conf" and ch == ";":
+                # An INI semicolon comment sits at the line start or
+                # inline after a value. A semicolon inside a quoted
+                # value is string content, handled by the string
+                # frame; a semicolon glued to value text on both
+                # sides (a;b) is value text.
+                before = line[i - 1] if i else ""
+                after = line[i + 1] if i + 1 < len(line) else ""
+                if not before or before in " \t" or not after or after in " \t":
+                    segments.append(line[i + 1 :])
+                    return segments, state
             if lang in SHELL_HASH_LANGS or lang in ("fish", "cmake"):
                 if ch == "\\" and i + 1 < len(line):
                     i += 2
@@ -1831,6 +1952,9 @@ def comment_text(line, kind, state):
     inside an existing literal is judged in context.
     """
     family, _, lang = kind.partition(":")
+    # A byte-order mark before a comment is not comment text and
+    # does not hide the comment behind it.
+    line = line.lstrip("\ufeff")
     segments, state = _lex_line(line, family, lang, state)
     cleaned = []
     for segment in segments:
@@ -1844,7 +1968,6 @@ def comment_text(line, kind, state):
         return text, state
     # A blank comment line joins a wrapped phrase; no comment does not.
     return ("" if segments else None), state
-
 
 
 def _diff_path(target):
@@ -2038,6 +2161,11 @@ def scan_diff(diff, contents=None):
             # looks like a file header (`+++ name;`).
             if raw.startswith("+"):
                 remaining_new -= 1
+                if kind is None and line_no == 1 and path:
+                    # An added shebang line names the syntax of an
+                    # extensionless script when no target content
+                    # was available at the file header.
+                    kind = comment_kind(path, raw[1:])
                 added.append((line_no, raw[1:]))
                 line_no += 1
             elif raw.startswith("-"):
@@ -2054,7 +2182,12 @@ def scan_diff(diff, contents=None):
         if raw.startswith("+++ "):
             flush()
             path = _diff_path(raw[4:])
-            kind = comment_kind(path) if path else None
+            lines = contents.get(path) if contents and path else None
+            kind = (
+                comment_kind(path, lines[0] if lines else None)
+                if path
+                else None
+            )
             continue
         if raw.startswith("@@"):
             flush()
@@ -2085,17 +2218,76 @@ def _read_lines(path):
         return None
 
 
-def _contents_for(diff):
-    """Target-file lines for every path named by a diff."""
+def _extensionless(path):
+    """True when the file name carries no suffix to classify by."""
+    return path.rsplit("/", 1)[-1].rfind(".") <= 0
+
+
+def _tree_entries(ref):
+    """Path to (mode, oid) for every entry in a tree, or {}."""
+    result = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", ref],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return {}
+    entries = {}
+    for entry in result.stdout.split("\0"):
+        meta, tab, path = entry.partition("\t")
+        fields = meta.split()
+        if tab and len(fields) == 3:
+            entries[path] = (fields[0], fields[2])
+    return entries
+
+
+def _blob_lines(entries, path):
+    """Committed lines for a regular file in a tree, or None.
+
+    A symlink or gitlink entry is not a regular file; its blob is
+    a link target or a commit id, not comment-bearing text.
+    """
+    entry = entries.get(path)
+    if entry is None or entry[0] not in ("100644", "100755"):
+        return None
+    result = subprocess.run(
+        ["git", "cat-file", "blob", entry[1]],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.splitlines()
+
+
+def _contents_for(diff, ref=None):
+    """Target-file lines for every path named by a diff.
+
+    With a ref, lines come from that committed tree, so lexical
+    state for a committed diff is the committed state and a dirty
+    worktree cannot change it in either direction. Without a ref,
+    lines come from the worktree, the target of an uncommitted
+    diff.
+    """
     contents = {}
+    seen = set()
+    entries = _tree_entries(ref) if ref else {}
     for raw in diff.splitlines():
         if raw.startswith("+++ "):
             path = _diff_path(raw[4:])
-            if path and path not in contents:
-                lines = _read_lines(path)
+            if path and path not in seen:
+                seen.add(path)
+                if ref:
+                    lines = _blob_lines(entries, path)
+                else:
+                    lines = _read_lines(path)
                 if lines is not None:
                     contents[path] = lines
-                elif comment_kind(path) is not None:
+                elif entries.get(path, ("", ""))[0] == "160000":
+                    continue
+                elif comment_kind(path) is not None or _extensionless(path):
                     # Lexical state comes from the diff alone for
                     # this path; say so instead of scanning narrower
                     # than the diff without a word.
@@ -2118,7 +2310,6 @@ def _ls_files(args):
         print(result.stderr.strip(), file=sys.stderr)
         raise SystemExit(2)
     return [path for path in result.stdout.split("\0") if path]
-
 
 
 def git_diff(args):
@@ -2144,6 +2335,8 @@ def resolvable(ref):
 
 
 def collect_diff(base):
+    """(diff, contents) scans; committed state from HEAD, the rest
+    from the worktree, each diff judged against its own target."""
     if base:
         if base.startswith("-"):
             print(f"invalid --base ref: {base}", file=sys.stderr)
@@ -2152,7 +2345,7 @@ def collect_diff(base):
             # A push with no prior commit diffs against the parent, if any.
             if not resolvable("HEAD^"):
                 diff = git_diff(["4b825dc642cb6eb9a060e54bf8d69288fbee4904", "HEAD"])
-                return diff, _contents_for(diff)
+                return [(diff, _contents_for(diff, "HEAD"))]
             base = "HEAD^"
         elif not resolvable(base):
             # Fail closed: scanning a narrower diff than asked for
@@ -2160,19 +2353,20 @@ def collect_diff(base):
             print(f"--base ref does not resolve: {base}", file=sys.stderr)
             raise SystemExit(2)
         diff = git_diff([f"{base}...HEAD"])
-        return diff, _contents_for(diff)
+        return [(diff, _contents_for(diff, "HEAD"))]
     if not resolvable("origin/main"):
         # Fail closed, as --base does: scanning only uncommitted
         # changes would report clean on commits never checked.
         print("origin/main does not resolve", file=sys.stderr)
         raise SystemExit(2)
-    parts = [git_diff(["origin/main...HEAD"])]
-    parts.append(git_diff(["HEAD"]))
-    untracked, contents = untracked_diff()
-    parts.append(untracked)
-    diff = "\n".join(parts)
-    contents.update(_contents_for(diff))
-    return diff, contents
+    committed = git_diff(["origin/main...HEAD"])
+    uncommitted = git_diff(["HEAD"])
+    untracked, untracked_contents = untracked_diff()
+    return [
+        (committed, _contents_for(committed, "HEAD")),
+        (uncommitted, _contents_for(uncommitted)),
+        (untracked, untracked_contents),
+    ]
 
 
 def untracked_diff():
@@ -2182,7 +2376,7 @@ def untracked_diff():
     for path in _ls_files(["--others", "--exclude-standard"]):
         lines = _read_lines(path)
         if lines is None:
-            if comment_kind(path) is not None:
+            if comment_kind(path) is not None or _extensionless(path):
                 print(
                     f"not scanned (symlink or unreadable): {path}",
                     file=sys.stderr,
@@ -2193,14 +2387,35 @@ def untracked_diff():
     return "\n".join(parts), contents
 
 
+def _first_line(path):
+    """First line of a regular file, or None when unreadable."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.readline().rstrip("\n")
+    except OSError:
+        return None
+
+
 def collect_all():
     """Synthesize an added-file diff for every tracked file with a
-    known comment syntax."""
+    known comment syntax, extensionless shebang scripts included."""
     parts = []
     contents = {}
     for path in _ls_files([]):
         if comment_kind(path) is None:
-            continue
+            if not _extensionless(path):
+                continue
+            first = _first_line(path)
+            if first is None:
+                print(
+                    f"not scanned (symlink or unreadable): {path}",
+                    file=sys.stderr,
+                )
+                continue
+            if comment_kind(path, first) is None:
+                continue
         lines = _read_lines(path)
         if lines is None:
             print(
@@ -2210,7 +2425,7 @@ def collect_all():
             continue
         contents[path] = lines
         parts.append(sample_diff(path, lines))
-    return "\n".join(parts), contents
+    return [("\n".join(parts), contents)]
 
 
 def _diff_header_path(prefix, path):
@@ -2388,6 +2603,52 @@ def self_test():
         ("packaging/x.xml", ['<a b="x"/><!-- for now -->']),
         ("man/geectl.1", ['.\\" for now']),
         ("man/geectl.1", [".TH geectl 1", '.\\" for now']),
+        # Extensionless shebang scripts and shell startup files.
+        ("scripts/tool", ["#!/bin/sh", "# for now"]),
+        ("scripts/tool", ["#!/usr/bin/env python3", "# for now"]),
+        ("scripts/tool", ["#!/usr/bin/env -S python3 -u", "# for now"]),
+        ("scripts/tool", ["#!/usr/bin/env FOO=bar ruby", "# for now"]),
+        ("scripts/tool", ["#!/usr/bin/node", "// for now"]),
+        (".bashrc", ["# for now"]),
+        (".zshrc", ["# for now"]),
+        # Roff section suffixes and mid-line comments.
+        ("man/x.3pm", ['.\\" for now']),
+        ("man/x.1p", ['.\\" for now']),
+        ("man/x.10", ['.\\" for now']),
+        ("man/x.man", ['.\\" for now']),
+        ("man/geectl.1", [r'geectl \- foo \" for now']),
+        ("man/geectl.1", [r'.B foo \" for now']),
+        # A byte-order mark does not hide a comment.
+        ("scripts/tool.sh", ["\ufeff# for now"]),
+        ("config/x.conf", ["\ufeff# for now"]),
+        ("config/x.conf", ["\ufeff; for now"]),
+        ("man/geectl.1", ['\ufeff.\\" for now']),
+        # XML quotes delimit inside tags and declarations only.
+        ("packaging/x.xml", ["<a>don't <!-- for now --></a>"]),
+        ("packaging/x.xml", ['<a>say "hi <!-- for now --></a>']),
+        ("packaging/x.xml", ["<a>", "don't", "<!-- for now -->", "</a>"]),
+        ("packaging/x.xml", ['<!ENTITY x "a>b"> <!-- for now -->']),
+        (
+            "packaging/x.xml",
+            ['<!DOCTYPE a [ <!ENTITY x "a>b"> ]> <!-- for now -->'],
+        ),
+        ("packaging/x.xml", ["<!DOCTYPE a [", "<!-- for now -->", "]>"]),
+        ("packaging/x.xml", ['<a b="x', 'y"><!-- for now --></a>']),
+        # INI semicolon comments, inline and after a section.
+        ("config/x.conf", ["key = 1 ; for now"]),
+        ("config/x.conf", ["key = 1; for now"]),
+        ("config/x.conf", ["[section] ; for now"]),
+        ("config/x.conf", ['key = "a;b" ; for now']),
+        ("config/x.ini", ["key = 1 ; for now"]),
+        # Plural flagged shapes flag like the singular.
+        ("src/lib.rs", ["// Temporary fixes for the missing leaf."]),
+        ("src/lib.rs", ["// Temporary branches are kept until merged."]),
+        ("src/lib.rs", ["// Workarounds for the missing leaf."]),
+        ("src/lib.rs", ["// Quick fixes for the missing leaf."]),
+        ("src/lib.rs", ["// Temp patches for the missing leaf."]),
+        ("src/lib.rs", ["// Stopgaps for the missing leaf."]),
+        ("src/lib.rs", ["// Band-aids for the missing leaf."]),
+        ("src/lib.rs", ["// Temporary flags disable the check."]),
     ]
     flagged_diffs = [
         # An added line that looks like a file header is content.
@@ -2542,6 +2803,35 @@ def self_test():
         ("packaging/x.xml", ["<a>for now</a>"]),
         ("man/geectl.1", [".SH NAME", "geectl \\- for now"]),
         ("tests/local_build_e2e/tumbleweed.conf", ["# for now"]),
+        # No shebang, no known syntax: prose stays unscanned, and a
+        # compressed man page is binary.
+        ("LICENSE", ["# for now"]),
+        ("scripts/tool", ["# for now"]),
+        ("man/geectl.1.gz", ['.\\" for now']),
+        ("scripts/tool", ["#!/bin/sh", "# Print the label."]),
+        ("scripts/tool.sh", ["\ufeff#!/bin/sh", "# Print the label."]),
+        # Plural domain shapes stay clean like the singular.
+        ("src/lib.rs", ["// The workaround flags disable the check."]),
+        ("src/lib.rs", ["// Temporary branch names are generated."]),
+        ("src/lib.rs", ["// The interim-dirs are cleaned on drop."]),
+        ("src/lib.rs", ["// The interim-files are cleaned on drop."]),
+        ("src/lib.rs", ["// The interim-directories are cleaned on drop."]),
+        ("src/lib.rs", ["/// Program Temporary Fixes operations."]),
+        ("src/lib.rs", ["// The temporary directories are removed on drop."]),
+        ("src/lib.rs", ["// The temporary files are removed on drop."]),
+        # XML text quotes and declaration values are literal text.
+        ("packaging/x.xml", ["<a>don't</a>"]),
+        ("packaging/x.xml", ['<a>say "hi" for now</a>']),
+        ("packaging/x.xml", ['<!ENTITY x "a>b">']),
+        ("packaging/x.xml", ['<!DOCTYPE a [ <!ENTITY x "a>b"> ]>']),
+        ("packaging/x.xml", ["<a b='x>y'>for now</a>"]),
+        # A semicolon glued into a conf value is value text, and a
+        # quoted semicolon is string content. Systemd takes a
+        # semicolon comment at the line start only.
+        ("config/x.conf", ["key = a;b"]),
+        ("config/x.conf", ['key = "a ; for now"']),
+        ("config/x.conf", ["key = 'a ; for now'"]),
+        ("units/x.service", ["ExecStart=/bin/echo ; for now"]),
     ]
     clean_diffs = [
         # Block state does not leak into the next hunk.
@@ -2985,6 +3275,75 @@ def self_test():
             failures.append("invalid UTF-8 file not flagged")
     finally:
         os.unlink(probe_path)
+    # A committed diff takes lexical state from HEAD: a dirty
+    # worktree neither invents nor hides committed narration.
+    # The whole-tree scan covers extensionless shebang scripts
+    # and shell startup files.
+    import shutil
+
+    def scan_scans(scans):
+        found = []
+        for diff, contents in scans:
+            found.extend(scan_diff(diff, contents))
+        return found
+
+    repo = tempfile.mkdtemp()
+    cwd = os.getcwd()
+    saved_env = {key: os.environ.get(key) for key in ("HOME", "GIT_CONFIG_NOSYSTEM")}
+    try:
+        os.environ["HOME"] = repo
+        os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+
+        def git(*args):
+            subprocess.run(
+                ["git", *args], cwd=repo, check=True, capture_output=True
+            )
+
+        def write(path, text):
+            full = os.path.join(repo, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as handle:
+                handle.write(text)
+
+        git("init", "-q")
+        git("config", "user.name", "Self Test")
+        git("config", "user.email", "self-test@example.invalid")
+        write("README", "base\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "base")
+        write("c.rs", 'let s = r#"line\n// for now\n"#;\n')
+        git("add", ".")
+        git("commit", "-q", "-m", "raw string")
+        os.chdir(repo)
+        if scan_scans(collect_diff("HEAD^")):
+            failures.append("committed raw string flagged")
+        write("c.rs", "// for now\n")
+        if scan_scans(collect_diff("HEAD^")):
+            failures.append("dirty worktree invented committed narration")
+        git("checkout", "-q", "--", "c.rs")
+        write("c.rs", "// temporary fix\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "narration")
+        if not scan_scans(collect_diff("HEAD^")):
+            failures.append("committed narration not flagged")
+        write("c.rs", 'let s = r#"line\n// temporary fix\n"#;\n')
+        if not scan_scans(collect_diff("HEAD^")):
+            failures.append("dirty worktree hid committed narration")
+        git("checkout", "-q", "--", "c.rs")
+        write("scripts/tool", "#!/bin/sh\n# for now\n")
+        write(".bashrc", "# for now\n")
+        git("add", ".")
+        found_paths = {finding[0] for finding in scan_scans(collect_all())}
+        if not {"scripts/tool", ".bashrc"} <= found_paths:
+            failures.append(f"whole-tree scan missed shebang files: {found_paths}")
+    finally:
+        os.chdir(cwd)
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(repo, ignore_errors=True)
     for path, lines in flagged:
         if not scan_diff(sample_diff(path, lines), {path: lines}):
             failures.append(f"not flagged: {path}: {lines[0]}")
@@ -3044,8 +3403,10 @@ def main(argv=None):
         parser.error("--self-test scans nothing; combine it with no scan mode")
     if args.self_test:
         return self_test()
-    diff, contents = collect_all() if args.all else collect_diff(args.base)
-    findings = scan_diff(diff, contents)
+    scans = collect_all() if args.all else collect_diff(args.base)
+    findings = []
+    for diff, contents in scans:
+        findings.extend(scan_diff(diff, contents))
     seen = set()
     unique = []
     for finding in findings:
