@@ -35,7 +35,21 @@
 //! (`</b junk>` closes `b`), and a tag whose last unquoted token
 //! is a slash is an empty element however the slash is spaced or
 //! repeated (`<b / >`, `<b//>`): one rule for every scan, instead
-//! of one shape erroring and the next silently vanishing.
+//! of one shape erroring and the next silently vanishing. A name
+//! token abutting a non-ASCII character is a longer, invalid name
+//! (`<titleé/>`, `</päcke>`), never the ASCII prefix
+//! element, in the empty and close-tag shapes exactly as in the
+//! non-empty shape. The descendant search fails on a malformed
+//! tag that names the searched element (a construct inside its
+//! tag, a non-XML-whitespace separator, junk abutting its name)
+//! instead of silently dropping it, matching the child search,
+//! the gate, and the document parser; malformed content naming
+//! some other element is still skipped. A `<!...>` span whose
+//! bracket or quote section never closes properly is still
+//! markup when its `>` comes before any `<` of its own
+//! (`<!FOO don't>`, `<!FOO [x>`), so the classification does not
+//! flip between consumers; a construct that never terminates as
+//! markup at all is a bare fragment everywhere.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -215,19 +229,124 @@ fn name_token_len(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
-/// The end of a `<!...>` markup construct at the start of `rest`
-/// (neither a comment, a CDATA section, nor a DOCTYPE — the library
-/// scans those), just past its closing `>`. A bracketed section
-/// (`<![INCLUDE[...]]>`, `<!FOO [ <b> ]>`) runs to the `>` after
-/// its matching `]`, and a quoted section may carry `<` and `>`.
-/// None when the construct never terminates as markup: a `<`
-/// outside brackets and quotes, or the end of input, makes the
-/// opener a bare fragment (`<!-`, `<![CDATA` with no bracket)
-/// instead of a construct that swallows what follows it.
-fn markup_construct_end(rest: &str) -> Option<usize> {
+/// True when `c` abutting a name token makes the name longer
+/// than the token: a non-ASCII, non-whitespace character
+/// (`titleé`, `päcke`, a combining mark). The name is then a
+/// different, invalid name, never the ASCII prefix element.
+fn is_name_continuation(c: char) -> bool {
+    !c.is_ascii() && !c.is_whitespace()
+}
+
+/// The length of the whole name run at the start of `text`: the
+/// ASCII name token plus any non-ASCII continuation, so a gate
+/// listing reads `<titleé`, never the modeled prefix `<title`.
+fn name_run_len(text: &str) -> usize {
+    text.char_indices()
+        .find(|(_, c)| {
+            !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':') || is_name_continuation(*c))
+        })
+        .map(|(at, _)| at)
+        .unwrap_or(text.len())
+}
+
+/// True when the tag at `at` (its `<`) purports to be element
+/// `name` but is malformed: the name token is exactly `name`
+/// and what abuts it is a separator or junk (whitespace of any
+/// kind, `=`, `?`, a quote), not a name continuation that
+/// would make it a longer, different name.
+fn purported_element(inner: &str, at: usize, name: &str) -> bool {
+    let Some(after) = inner.get(at + 1..).and_then(|rest| rest.strip_prefix(name)) else {
+        return false;
+    };
+    match after.chars().next() {
+        Some(c) => {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+                && !is_name_continuation(c)
+        }
+        None => true,
+    }
+}
+
+/// True when the invalid tag at `at` carries a construct or a
+/// bare fragment before its `>` (`<title <!-- c --> >`,
+/// `<title < >`), rather than an element or close tag
+/// (`<b c</b>`, `<x <b>`). The latter was never a tag: the
+/// bare `<` is text and the element inside it is real, the
+/// recovery the descendant search has always made. The former
+/// is the searched element's own tag carrying content the
+/// typed model drops, which the search refuses.
+fn invalid_tag_hides_construct(inner: &str, at: usize) -> bool {
+    match first_tag_boundary(&inner[at..], 1) {
+        Some((rel, '<')) => {
+            let rest = &inner[at + rel..];
+            !(rest[1..].starts_with(is_name_start_char)
+                || (rest.starts_with("</") && rest[2..].starts_with(is_name_start_char)))
+        }
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// One direct scan of the `<!...>` markup construct at `at`:
+/// where it ends, where the proper scan stopped, and whether
+/// it terminated properly as markup.
+struct MarkupScan {
+    /// Just past the construct's closing `>`, or None when it
+    /// is a bare fragment.
+    end: Option<usize>,
+    /// Where the proper scan stopped: the closing `>`, the
+    /// `<` that aborted it, or the end of input.
+    scan_end: usize,
+    /// True when a bracket or quote section closed properly
+    /// and the construct ended at its own `>`.
+    proper: bool,
+}
+
+/// The fallback end of a markup construct whose bracket or
+/// quote section never closes properly: a `<!...>` span whose
+/// `>` comes before any `<` of its own is markup ending at
+/// that `>` (`<!FOO don't>`, `<!FOO [x>`), so an apostrophe
+/// or an unbalanced bracket does not flip the construct to
+/// text in one consumer and markup in another. None when a
+/// `<` comes first, and none when the span carries an
+/// assignment or a closed quoted section
+/// (`<!FOO [x name="last">` inside a tag): that span is
+/// attribute text the attribute scan reads, not a declaration
+/// swallowing the attributes after it. Either way the
+/// classification is the shared walk's, so no consumer flips.
+fn markup_fallback_end(text: &str, at: usize) -> Option<usize> {
+    let rel = text[at + 2..].find(['<', '>'])?;
+    let pos = at + 2 + rel;
+    if text.as_bytes()[pos] != b'>' {
+        return None;
+    }
+    let span = &text[at + 2..pos];
+    if span.contains('=') {
+        return None;
+    }
+    let mut quote: Option<char> = None;
+    for c in span.chars() {
+        match quote {
+            Some(q) if c == q => return None,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            None => {}
+        }
+    }
+    Some(pos + 1)
+}
+
+/// Scan the markup construct at `at` directly. A bracketed
+/// section (`<![INCLUDE[...]]>`, `<!FOO [ <b> ]>`) runs to
+/// the `>` after its matching `]`, and a quoted section may
+/// carry `<` and `>`. A `<` outside brackets and quotes, or
+/// the end of input, means the construct never terminates
+/// properly; the fallback then judges the span's own shape.
+fn markup_scan_direct(text: &str, at: usize) -> MarkupScan {
     let mut quote: Option<char> = None;
     let mut depth = 0usize;
-    for (at, c) in rest.char_indices().skip(2) {
+    for (rel, c) in text[at + 2..].char_indices() {
+        let pos = at + 2 + rel;
         match quote {
             Some(q) => {
                 if c == q {
@@ -238,13 +357,281 @@ fn markup_construct_end(rest: &str) -> Option<usize> {
                 '\'' | '"' => quote = Some(c),
                 '[' => depth += 1,
                 ']' => depth = depth.saturating_sub(1),
-                '>' if depth == 0 => return Some(at + 1),
-                '<' if depth == 0 => return None,
+                '>' if depth == 0 => {
+                    return MarkupScan {
+                        end: Some(pos + 1),
+                        scan_end: pos + 1,
+                        proper: true,
+                    }
+                }
+                '<' if depth == 0 => {
+                    return MarkupScan {
+                        end: markup_fallback_end(text, at),
+                        scan_end: pos,
+                        proper: false,
+                    }
+                }
                 _ => {}
             },
         }
     }
-    None
+    MarkupScan {
+        end: markup_fallback_end(text, at),
+        scan_end: text.len(),
+        proper: false,
+    }
+}
+
+/// One unquoted `<` or `>` in a markup scan profile, with the
+/// end of the last position before it whose bracket depth was
+/// lower than the depth at the boundary itself, plus one
+/// (zero when there is none). A later construct starting at
+/// `at` reaches this boundary at relative depth zero exactly
+/// when that value is at most `at + 2`: its depth at the
+/// boundary is then the minimum since its own start, which
+/// the saturating bracket walk reads as zero.
+struct MarkupBoundary {
+    pos: u32,
+    prev_lower_plus1: u32,
+    is_gt: bool,
+}
+
+/// The boundary profile of one markup scan trajectory: every
+/// unquoted `<` and `>` with its record-low fact, indexed by
+/// a segment tree over the fact so the first boundary a later
+/// construct reaches is one search, not a rescan.
+struct MarkupProfile {
+    events: Vec<MarkupBoundary>,
+    seg: Vec<u32>,
+    seg_size: usize,
+}
+
+impl MarkupProfile {
+    /// Simulate one scan trajectory over the cached region,
+    /// starting in quote state `initial` at the region's
+    /// construct opener. The trajectory a later construct
+    /// follows is the one whose quote state is closed at its
+    /// own opener: quote transitions are a permutation of the
+    /// three states (closed, in `'`, in `"`), so exactly one
+    /// trajectory is closed at any position, and from there
+    /// its future is the later construct's own scan.
+    fn build(
+        text: &str,
+        region_start: usize,
+        region_end: usize,
+        initial: Option<char>,
+        mut quote_positions: Option<&mut Vec<u32>>,
+    ) -> Self {
+        let start = region_start + 2;
+        let end = if region_end < text.len() {
+            region_end + 1
+        } else {
+            region_end
+        };
+        let mut quote = initial;
+        let mut depth = 0usize;
+        // Closed segments of constant depth, as (depth, end
+        // exclusive) with strictly increasing depth: a segment
+        // a later lower-or-equal segment follows can never be
+        // the last lower position again.
+        let mut closed: Vec<(usize, usize)> = Vec::new();
+        let mut events = Vec::new();
+        for (rel, c) in text[start..end].char_indices() {
+            let pos = start + rel;
+            if matches!(c, '\'' | '"') {
+                if let Some(positions) = quote_positions.as_deref_mut() {
+                    positions.push(pos as u32);
+                }
+            }
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' => quote = Some(c),
+                '[' | ']' => {
+                    let next = if c == '[' {
+                        depth + 1
+                    } else {
+                        depth.saturating_sub(1)
+                    };
+                    if next != depth {
+                        while closed.last().is_some_and(|&(d, _)| d >= depth) {
+                            closed.pop();
+                        }
+                        closed.push((depth, pos + 1));
+                        depth = next;
+                    }
+                }
+                '<' | '>' => {
+                    let lower = closed.partition_point(|&(d, _)| d < depth);
+                    let prev_lower_plus1 = if lower == 0 {
+                        0
+                    } else {
+                        closed[lower - 1].1 as u32
+                    };
+                    events.push(MarkupBoundary {
+                        pos: pos as u32,
+                        prev_lower_plus1,
+                        is_gt: c == '>',
+                    });
+                }
+                _ => {}
+            }
+        }
+        let seg_size = events.len().next_power_of_two().max(1);
+        let mut seg = vec![u32::MAX; 2 * seg_size];
+        for (index, event) in events.iter().enumerate() {
+            seg[seg_size + index] = event.prev_lower_plus1;
+        }
+        for index in (1..seg_size).rev() {
+            seg[index] = seg[2 * index].min(seg[2 * index + 1]);
+        }
+        MarkupProfile {
+            events,
+            seg,
+            seg_size,
+        }
+    }
+
+    /// The first boundary at or after `from` whose record-low
+    /// fact is at most `threshold`: the boundary a construct
+    /// starting at `threshold - 2` reaches first.
+    fn first_boundary(&self, from: usize, threshold: u32) -> Option<&MarkupBoundary> {
+        let start = self
+            .events
+            .partition_point(|event| (event.pos as usize) < from);
+        fn search(
+            profile: &MarkupProfile,
+            node: usize,
+            lo: usize,
+            hi: usize,
+            start: usize,
+            threshold: u32,
+        ) -> Option<usize> {
+            if hi <= start || profile.seg[node] > threshold {
+                return None;
+            }
+            if hi - lo == 1 {
+                return Some(lo);
+            }
+            let mid = (lo + hi) / 2;
+            search(profile, 2 * node, lo, mid, start, threshold)
+                .or_else(|| search(profile, 2 * node + 1, mid, hi, start, threshold))
+        }
+        let index = search(self, 1, 0, self.seg_size, start, threshold)?;
+        self.events.get(index)
+    }
+}
+
+/// The cached profile of a failed markup scan, answering
+/// later constructs inside the scanned region without
+/// rescanning it. Without it, unbalanced-bracket markup
+/// repeated before an element (`<!FOO [x ` over and over)
+/// rescans to the end of input from every construct: each
+/// scan fails, the walk resumes past its `<` alone, and the
+/// next construct rescans the rest — quadratic in a response
+/// a server controls. With it, each construct inside the
+/// region is one profile search, and a fresh scan only ever
+/// starts past the previous region or extends it, so the
+/// walk stays linear. The two hypothetical quote trajectories
+/// build lazily, only when a construct actually follows one.
+struct MarkupCache {
+    region_start: usize,
+    region_end: usize,
+    profiles: [Option<MarkupProfile>; 3],
+    /// Every quote character in the region, and the composed
+    /// quote-state transition of the quotes before each one,
+    /// so the trajectory closed at a later opener is one
+    /// lookup. States are 0 closed, 1 in `'`, 2 in `"`.
+    quote_positions: Vec<u32>,
+    quote_prefix: Vec<[u8; 3]>,
+}
+
+impl MarkupCache {
+    fn build(text: &str, at: usize, scan_end: usize) -> Self {
+        let mut quote_positions = Vec::new();
+        let profile = MarkupProfile::build(text, at, scan_end, None, Some(&mut quote_positions));
+        let mut quote_prefix = vec![[0u8, 1, 2]];
+        for &pos in &quote_positions {
+            let code = if text.as_bytes()[pos as usize] == b'\'' {
+                1
+            } else {
+                2
+            };
+            let prev = *quote_prefix.last().unwrap();
+            quote_prefix.push(prev.map(|state| {
+                if state == code {
+                    0
+                } else if state == 0 {
+                    code
+                } else {
+                    state
+                }
+            }));
+        }
+        MarkupCache {
+            region_start: at,
+            region_end: scan_end,
+            profiles: [Some(profile), None, None],
+            quote_positions,
+            quote_prefix,
+        }
+    }
+
+    /// The construct end at `at` from the cached profile, as
+    /// the outer option; None when the cache cannot answer
+    /// (outside the region, or the construct's scan extends
+    /// past it) and a fresh scan must judge.
+    fn query(&mut self, text: &str, at: usize) -> Option<Option<usize>> {
+        if at <= self.region_start || at >= self.region_end {
+            return None;
+        }
+        let quotes = self
+            .quote_positions
+            .partition_point(|&pos| (pos as usize) < at + 2);
+        let states = self.quote_prefix[quotes];
+        let tracker = states.iter().position(|&state| state == 0)?;
+        if self.profiles[tracker].is_none() {
+            let initial = [None, Some('\''), Some('"')][tracker];
+            self.profiles[tracker] = Some(MarkupProfile::build(
+                text,
+                self.region_start,
+                self.region_end,
+                initial,
+                None,
+            ));
+        }
+        let profile = self.profiles[tracker].as_ref().unwrap();
+        match profile.first_boundary(at + 2, (at + 2) as u32) {
+            Some(event) if event.is_gt => Some(Some(event.pos as usize + 1)),
+            Some(_) => Some(markup_fallback_end(text, at)),
+            None if self.region_end == text.len() => Some(markup_fallback_end(text, at)),
+            None => None,
+        }
+    }
+}
+
+/// The end of the markup construct at `at`, just past its
+/// closing `>`, or None when it is a bare fragment. A failed
+/// scan long enough to matter leaves its profile in `cache`
+/// for the constructs inside it; a short failed scan is
+/// bounded work however often it repeats.
+fn markup_end(cache: &mut Option<MarkupCache>, text: &str, at: usize) -> Option<usize> {
+    if let Some(cached) = cache.as_mut() {
+        if let Some(answer) = cached.query(text, at) {
+            return answer;
+        }
+    }
+    let scan = markup_scan_direct(text, at);
+    if scan.proper {
+        *cache = None;
+    } else if scan.scan_end - at > 512 && text.len() <= u32::MAX as usize {
+        *cache = Some(MarkupCache::build(text, at, scan.scan_end));
+    }
+    scan.end
 }
 
 /// The first unquoted `<` or `>` in `rest` at or after `from`, as
@@ -321,6 +708,9 @@ struct EventWalk<'a> {
     /// a construct that failed to scan.
     base: usize,
     reader: Reader<&'a [u8]>,
+    /// The profile of the last failed markup scan, answering
+    /// later constructs inside its region without a rescan.
+    markup_cache: Option<MarkupCache>,
 }
 
 impl<'a> EventWalk<'a> {
@@ -346,12 +736,22 @@ impl<'a> EventWalk<'a> {
         config.check_end_names = false;
         config.allow_dangling_amp = true;
         config.allow_unmatched_ends = true;
-        EventWalk { xml, base, reader }
+        EventWalk {
+            xml,
+            base,
+            reader,
+            markup_cache: None,
+        }
     }
 
     /// Resume scanning at `offset`, past a construct that failed.
     fn resume_at(&mut self, offset: usize) {
+        // The markup profile is keyed by absolute offset in the
+        // same input, so it survives the resume: dropping it
+        // would rescan the region it already profiled.
+        let cache = self.markup_cache.take();
         *self = Self::from_offset(self.xml, offset);
+        self.markup_cache = cache;
     }
 
     /// The next event and its raw span, None at the end of input, or
@@ -360,7 +760,7 @@ impl<'a> EventWalk<'a> {
         let start = self.base + self.reader.buffer_position() as usize;
         let rest = &self.xml[start..];
         if rest.starts_with('<') {
-            if let Some((len, event)) = Self::synthetic_event(rest) {
+            if let Some((len, event)) = self.synthetic_event(start) {
                 let end = start + len;
                 self.resume_at(end);
                 return Some(Ok((start, end, event)));
@@ -387,7 +787,8 @@ impl<'a> EventWalk<'a> {
     /// resume (quadratic in a title full of `< `), and reads a
     /// junk-carrying close tag's name as the whole junk, so the
     /// element it closes never closes.
-    fn synthetic_event(rest: &'a str) -> Option<(usize, WalkEvent<'a>)> {
+    fn synthetic_event(&mut self, start: usize) -> Option<(usize, WalkEvent<'a>)> {
+        let rest: &'a str = &self.xml[start..];
         let after = &rest[1..];
         let Some(first) = after.chars().next() else {
             return Some((1, WalkEvent::BareLt));
@@ -405,8 +806,8 @@ impl<'a> EventWalk<'a> {
                 {
                     return None;
                 }
-                match markup_construct_end(rest) {
-                    Some(end) => Some((end, WalkEvent::Markup)),
+                match markup_end(&mut self.markup_cache, self.xml, start) {
+                    Some(end) => Some((end - start, WalkEvent::Markup)),
                     None => Some((1, WalkEvent::BareLt)),
                 }
             }
@@ -415,6 +816,18 @@ impl<'a> EventWalk<'a> {
                 let name_at = 2;
                 let name_len = name_token_len(&rest[name_at..]);
                 let name = &rest[name_at..name_at + name_len];
+                // A non-ASCII character abutting the token makes
+                // the name longer and invalid (`</päcke>`): it
+                // closes nothing, and the strict consumers refuse
+                // it as an invalid tag instead of reading the
+                // ASCII prefix element's close.
+                if rest[name_at + name_len..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_name_continuation)
+                {
+                    return Some((1, WalkEvent::InvalidTag));
+                }
                 if is_valid_name(name) {
                     return match first_tag_boundary(rest, name_at + name_len) {
                         Some((at, '>')) => {
@@ -494,7 +907,21 @@ impl<'a> EventWalk<'a> {
             return event;
         };
         let name_len = name_token_len(content);
-        if !is_valid_name(&content[..name_len]) {
+        // The token is the whole name only when a separator or
+        // the empty-element slash abuts it. Anything else — a
+        // non-ASCII continuation (`<titleé/>`), junk (`<build?>`,
+        // `<b=x>`) — makes a longer, invalid name the consumers
+        // refuse or skip, never the ASCII prefix element the
+        // rebuild below would mint. Whitespace of any kind
+        // counts as the separator here so the spaced-slash
+        // empty form (`<b\u{c}/>`) keeps its one rule; the
+        // non-empty form separated the same way stays invalid
+        // because no rebuild below applies to it.
+        let boundary_ok = content[name_len..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '/');
+        if !is_valid_name(&content[..name_len]) || !boundary_ok {
             return event;
         }
         // The last unquoted, non-whitespace character: a slash
@@ -538,14 +965,30 @@ impl<'a> EventWalk<'a> {
 pub(crate) fn scan_tag(xml: &str, start: usize) -> Option<(usize, bool)> {
     let mut walk = EventWalk::from_offset(xml, start);
     match walk.next_event()? {
-        Ok((_, end, WalkEvent::Event(Event::Empty(_)))) => Some((end, true)),
+        // An element tag scans only under a valid name: an
+        // invalid-name tag (`<7>`, `<-b>`, `<b\u{c}>`,
+        // `<päcke/>`) is a refusal, exactly as the searches
+        // and the parser judge it, not a scan to its `>`.
+        Ok((_, end, WalkEvent::Event(Event::Empty(open))))
+            if is_valid_name(open.name().as_ref()) =>
+        {
+            Some((end, true))
+        }
+        Ok((_, end, WalkEvent::Event(Event::Start(open))))
+            if is_valid_name(open.name().as_ref()) =>
+        {
+            Some((end, false))
+        }
+        Ok((_, end, WalkEvent::Event(Event::End(close))))
+            if is_valid_name(close.name().as_ref()) =>
+        {
+            Some((end, false))
+        }
         Ok((
             _,
             end,
             WalkEvent::Event(
-                Event::Start(_)
-                | Event::End(_)
-                | Event::Comment(_)
+                Event::Comment(_)
                 | Event::PI(_)
                 | Event::Decl(_)
                 | Event::CData(_)
@@ -697,27 +1140,31 @@ fn scan_attributes(tag: &str) -> Vec<AttrOccurrence> {
         return occurrences;
     }
     let mut occurrences = Vec::new();
-    let mut rest = tag;
-    let mut shift = 0usize;
+    let mut from = 0usize;
+    // The markup profile carries across boundaries in this
+    // tag, so unbalanced-bracket markup repeated inside it
+    // answers from the profile instead of rescanning the tag
+    // from every construct.
+    let mut markup_cache: Option<MarkupCache> = None;
     loop {
-        let Some(boundary) = attr_boundary(rest) else {
-            for mut occurrence in scan_attributes_segment(rest) {
-                occurrence.span.0 += shift;
-                occurrence.span.1 += shift;
+        let Some(boundary) = attr_boundary(tag, from, &mut markup_cache) else {
+            for mut occurrence in scan_attributes_segment(&tag[from..]) {
+                occurrence.span.0 += from;
+                occurrence.span.1 += from;
                 if let Some(value) = &mut occurrence.value {
-                    value.0 += shift;
-                    value.1 += shift;
+                    value.0 += from;
+                    value.1 += from;
                 }
                 occurrences.push(occurrence);
             }
             return occurrences;
         };
-        for mut occurrence in scan_attributes_segment(&rest[..boundary.at]) {
-            occurrence.span.0 += shift;
-            occurrence.span.1 += shift;
+        for mut occurrence in scan_attributes_segment(&tag[from..boundary.at]) {
+            occurrence.span.0 += from;
+            occurrence.span.1 += from;
             if let Some(value) = &mut occurrence.value {
-                value.0 += shift;
-                value.1 += shift;
+                value.0 += from;
+                value.1 += from;
             }
             occurrences.push(occurrence);
         }
@@ -725,15 +1172,14 @@ fn scan_attributes(tag: &str) -> Vec<AttrOccurrence> {
             occurrences.push(AttrOccurrence {
                 name,
                 value: None,
-                span: (shift + boundary.at, shift + boundary.end),
+                span: (boundary.at, boundary.end),
                 has_eq: true,
             });
         }
         if !boundary.resume {
             return occurrences;
         }
-        shift += boundary.end;
-        rest = &rest[boundary.end..];
+        from = boundary.end;
     }
 }
 
@@ -753,19 +1199,29 @@ struct AttrBoundary {
     resume: bool,
 }
 
-/// The first construct boundary in a tag's text, if any: the first
-/// `<` outside a quoted section that is not the tag's own opener.
-/// A `<` inside a quoted section is quoted text, and a quote
-/// closed only by a following construct's quote keeps that
-/// construct inside the quote here, so the crossing-quote
-/// recovery in the segment scan still judges it. Garbage before
-/// the construct (`"a="junk <!-- c -->`) opens no section at its
-/// later quotes, so the construct still segments and the
-/// attributes after it still read.
-fn attr_boundary(tag: &str) -> Option<AttrBoundary> {
+/// The first construct boundary in a tag's text at or after
+/// `from`, if any: the first `<` outside a quoted section
+/// that is not the tag's own opener. A `<` inside a quoted
+/// section is quoted text, and a quote closed only by a
+/// following construct's quote keeps that construct inside
+/// the quote here, so the crossing-quote recovery in the
+/// segment scan still judges it. Garbage before the construct
+/// (`"a="junk <!-- c -->`) opens no section at its later
+/// quotes, so the construct still segments and the attributes
+/// after it still read. A child or close tag is listed under
+/// its whole name run (`<titleé`, `</titleé`, `<7devel`),
+/// never a modeled prefix, and ends the tag's attributes
+/// whatever its name's validity: its attributes are never
+/// this tag's.
+fn attr_boundary(
+    tag: &str,
+    from: usize,
+    markup_cache: &mut Option<MarkupCache>,
+) -> Option<AttrBoundary> {
     let mut tracker = QuoteTracker::new();
     let mut tag_closed = false;
-    for (at, c) in tag.char_indices() {
+    for (rel, c) in tag[from..].char_indices() {
+        let at = from + rel;
         if !tracker.in_quote() {
             if c == '<' && !(at == 0 && tag[1..].starts_with(is_name_start_char)) {
                 let rest = &tag[at..];
@@ -805,33 +1261,33 @@ fn attr_boundary(tag: &str) -> Option<AttrBoundary> {
                     return Some(boundary(end, "<?".to_string(), true));
                 }
                 if let Some(after) = rest.strip_prefix("<!") {
-                    if let Some(len) = markup_construct_end(rest) {
-                        let token = name_token_len(after);
-                        let name = if token > 0 {
-                            rest[..2 + token].to_string()
+                    if let Some(end) = markup_end(markup_cache, tag, at) {
+                        let run = name_run_len(after);
+                        let name = if run > 0 {
+                            rest[..2 + run].to_string()
                         } else {
                             rest[..3.min(rest.len())].to_string()
                         };
-                        return Some(boundary(at + len, name, true));
+                        return Some(boundary(end, name, true));
                     }
                     return Some(boundary(at + 1, "<".to_string(), true));
                 }
                 if let Some(after) = rest.strip_prefix("</") {
-                    let token = name_token_len(after);
-                    if is_valid_name(&after[..token]) {
+                    let run = name_run_len(after);
+                    if run > 0 {
                         return Some(boundary(
-                            at + 2 + token,
-                            format!("</{}", &after[..token]),
+                            at + 2 + run,
+                            format!("</{}", &after[..run]),
                             false,
                         ));
                     }
                     return Some(boundary(at + 1, "<".to_string(), true));
                 }
-                if rest[1..].starts_with(is_name_start_char) {
-                    let token = name_token_len(&rest[1..]);
+                let run = name_run_len(&rest[1..]);
+                if run > 0 {
                     return Some(boundary(
-                        at + 1 + token,
-                        format!("<{}", &rest[1..1 + token]),
+                        at + 1 + run,
+                        format!("<{}", &rest[1..1 + run]),
                         false,
                     ));
                 }
@@ -2497,6 +2953,10 @@ pub(crate) fn strip_xml_misc_around_root(text: &str) -> &str {
 enum ScanElementEnd {
     End(usize),
     Unterminated,
+    /// A construct inside the element never terminated, named
+    /// with its offset, so the refusal names the construct
+    /// that failed instead of the element around it.
+    UnterminatedConstruct(&'static str, usize),
     Declaration,
 }
 
@@ -2511,7 +2971,13 @@ fn scan_element_end(walk: &mut EventWalk<'_>, name: &str) -> ScanElementEnd {
     loop {
         let (event_start, end, event) = match walk.next_event() {
             Some(Ok(found)) => found,
-            _ => return ScanElementEnd::Unterminated,
+            Some(Err(at)) => {
+                return ScanElementEnd::UnterminatedConstruct(
+                    unterminated_construct_name(&walk.xml[at..]),
+                    at,
+                )
+            }
+            None => return ScanElementEnd::Unterminated,
         };
         match event {
             WalkEvent::Event(Event::Start(start)) => {
@@ -2702,8 +3168,27 @@ impl XmlDoc {
         let (root_name, self_closing) = match &root {
             WalkEvent::Event(Event::Start(start)) => (start.name().as_ref().to_string(), false),
             WalkEvent::Event(Event::Empty(start)) => (start.name().as_ref().to_string(), true),
-            // Markup before the root is no root element, as the
-            // former scanner read it.
+            // A tag naming the root but carrying a construct or
+            // a bare `<` before its `>` is a bad root tag, not
+            // a missing root; an invalid name run is a bad root
+            // name. Markup or text before the root is no root
+            // element, as the former scanner read it.
+            WalkEvent::InvalidTag => {
+                let token = name_token_len(&text[root_start + 1..]);
+                let name = &text[root_start + 1..root_start + 1 + token];
+                return Err(malformed(
+                    if is_valid_name(name)
+                        && !text[root_start + 1 + token..]
+                            .chars()
+                            .next()
+                            .is_some_and(is_name_continuation)
+                    {
+                        "bad root tag"
+                    } else {
+                        "bad root name"
+                    },
+                ));
+            }
             _ => return Err(malformed("no root element")),
         };
         if !is_valid_name(&root_name) {
@@ -2777,6 +3262,9 @@ impl XmlDoc {
                         ScanElementEnd::Declaration => {
                             return Err(malformed("declaration inside the root element"));
                         }
+                        ScanElementEnd::UnterminatedConstruct(named, _) => {
+                            return Err(malformed(named));
+                        }
                         ScanElementEnd::Unterminated => {
                             return Err(malformed("unterminated element"));
                         }
@@ -2830,7 +3318,27 @@ impl XmlDoc {
                     // character data the raw span preserves.
                     return Err(malformed("markup inside the root element"));
                 }
-                WalkEvent::InvalidTag | WalkEvent::EmptyTag => {
+                WalkEvent::InvalidTag => {
+                    // A tag naming the child but carrying a
+                    // construct before its `>` is a bad element
+                    // tag; an invalid name run is a bad element
+                    // name, as for the root.
+                    let token = name_token_len(&text[start + 1..]);
+                    let name = &text[start + 1..start + 1 + token];
+                    return Err(malformed(
+                        if is_valid_name(name)
+                            && !text[start + 1 + token..]
+                                .chars()
+                                .next()
+                                .is_some_and(is_name_continuation)
+                        {
+                            "bad element tag"
+                        } else {
+                            "bad element name"
+                        },
+                    ));
+                }
+                WalkEvent::EmptyTag => {
                     return Err(malformed("bad element name"));
                 }
                 WalkEvent::Event(Event::Comment(_) | Event::PI(_) | Event::CData(_)) => {
@@ -3152,7 +3660,16 @@ pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
     };
     let mut walk = EventWalk::new(&candidate);
     match walk.next_event()? {
-        Ok((_, end, WalkEvent::Event(Event::Start(_) | Event::Empty(_) | Event::End(_)))) => {
+        // The same valid-name rule as `scan_tag`: an
+        // invalid-name tag has no tag end to read.
+        Ok((_, end, WalkEvent::Event(Event::Start(open) | Event::Empty(open))))
+            if is_valid_name(open.name().as_ref()) =>
+        {
+            Some(end - prefix - 1)
+        }
+        Ok((_, end, WalkEvent::Event(Event::End(close))))
+            if is_valid_name(close.name().as_ref()) =>
+        {
             Some(end - prefix - 1)
         }
         _ => None,
@@ -3321,9 +3838,19 @@ pub(crate) fn xml_has_markup(text: &str, marker: &str) -> bool {
 /// `child` names the element whose end was missing, when the scan
 /// got that far.
 pub(crate) enum XmlScanError<'a> {
-    Unterminated { at: usize, child: Option<&'a str> },
-    EmptyName { at: usize },
-    InvalidName { at: usize },
+    Unterminated {
+        at: usize,
+        child: Option<&'a str>,
+        /// The unterminated construct inside the child, named
+        /// with its offset, when the scan got that far.
+        construct: Option<(&'static str, usize)>,
+    },
+    EmptyName {
+        at: usize,
+    },
+    InvalidName {
+        at: usize,
+    },
 }
 
 /// One direct child of element content, as the shared child walk
@@ -3378,11 +3905,16 @@ pub(crate) enum XmlChild<'a> {
 /// truncated document as a smaller list.
 fn construct_name(inner: &str, at: usize) -> Option<&str> {
     let after_lt = inner.get(at + 1..)?;
-    let name_len = after_lt
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
-        .unwrap_or(after_lt.len());
+    let name_len = name_token_len(after_lt);
     let name = &after_lt[..name_len];
-    is_valid_name(name).then_some(name)
+    // A non-ASCII continuation makes a longer, invalid name:
+    // the construct names no element this layer reads, never
+    // the ASCII prefix.
+    let longer = after_lt[name_len..]
+        .chars()
+        .next()
+        .is_some_and(is_name_continuation);
+    (is_valid_name(name) && !longer).then_some(name)
 }
 
 /// The shared child walk over element content: each direct child in
@@ -3422,6 +3954,10 @@ impl<'a> Iterator for XmlChildren<'a> {
                 return Some(Err(XmlScanError::Unterminated {
                     at,
                     child: construct_name(self.inner, at),
+                    construct: match unterminated_construct_name(&self.inner[at..]) {
+                        "unterminated element" => None,
+                        named => Some((named, at)),
+                    },
                 }));
             }
         };
@@ -3511,11 +4047,20 @@ impl<'a> Iterator for XmlChildren<'a> {
                         elem_end,
                         self_closing: false,
                     },
+                    ScanElementEnd::UnterminatedConstruct(named, at) => {
+                        self.walk.resume_at(start + 1);
+                        return Some(Err(XmlScanError::Unterminated {
+                            at: start,
+                            child: Some(name),
+                            construct: Some((named, at)),
+                        }));
+                    }
                     _ => {
                         self.walk.resume_at(start + 1);
                         return Some(Err(XmlScanError::Unterminated {
                             at: start,
                             child: Some(name),
+                            construct: None,
                         }));
                     }
                 }
@@ -3580,6 +4125,7 @@ pub(crate) fn xml_descendant_spans<'a>(
                     return Err(XmlScanError::Unterminated {
                         at: open.matched.unwrap().0,
                         child: Some(open.name),
+                        construct: None,
                     });
                 }
                 return Ok(out);
@@ -3598,6 +4144,7 @@ pub(crate) fn xml_descendant_spans<'a>(
                         return Err(XmlScanError::Unterminated {
                             at: open.matched.unwrap().0,
                             child: Some(open.name),
+                            construct: None,
                         });
                     }
                     return Ok(out);
@@ -3609,6 +4156,7 @@ pub(crate) fn xml_descendant_spans<'a>(
                     return Err(XmlScanError::Unterminated {
                         at,
                         child: Some(found),
+                        construct: None,
                     });
                 }
                 walk.resume_at(at + 1);
@@ -3620,9 +4168,16 @@ pub(crate) fn xml_descendant_spans<'a>(
                 let qname = open.name();
                 let tag_name = qname.as_ref();
                 if !is_valid_name(tag_name) || tag_has_bare_lt(&open) {
-                    // A bare or invalid construct is text: resume
-                    // past its `<` so it cannot swallow the
-                    // element after it.
+                    // A malformed tag naming the searched
+                    // element fails the search, as the child
+                    // search and the gate refuse it: silently
+                    // dropping it would read as a smaller list.
+                    // Any other bare or invalid construct is
+                    // text: resume past its `<` so it cannot
+                    // swallow the element after it.
+                    if purported_element(inner, start, name) {
+                        return Err(XmlScanError::InvalidName { at: start });
+                    }
                     walk.resume_at(start + 1);
                     continue;
                 }
@@ -3634,6 +4189,9 @@ pub(crate) fn xml_descendant_spans<'a>(
                 let qname = open.name();
                 let tag_name = qname.as_ref();
                 if !is_valid_name(tag_name) || tag_has_bare_lt(&open) {
+                    if purported_element(inner, start, name) {
+                        return Err(XmlScanError::InvalidName { at: start });
+                    }
                     walk.resume_at(start + 1);
                     continue;
                 }
@@ -3667,6 +4225,7 @@ pub(crate) fn xml_descendant_spans<'a>(
                         return Err(XmlScanError::Unterminated {
                             at: open.matched.unwrap().0,
                             child: Some(open.name),
+                            construct: None,
                         });
                     }
                     let mut closed_match = None;
@@ -3692,11 +4251,26 @@ pub(crate) fn xml_descendant_spans<'a>(
                 // A close tag matching nothing open is ignored, as
                 // the former scanner ignored it.
             }
-            // Markup, a bare fragment, and an invalid or empty
-            // tag are skipped: the walk has resumed past them, so
-            // the element after one is still found. One rule for
-            // every malformed shape — none of them ends the search
-            // with a silently partial list.
+            // A tag naming the searched element but carrying
+            // a construct or a bare `<` before its `>`
+            // (`<title <!-- c --> >`) fails the search
+            // instead of silently dropping the element, at
+            // any depth: nested inside an open match it
+            // would otherwise truncate the match at the
+            // next close tag. An invalid tag naming some
+            // other element is skipped past its `<`, so the
+            // element after it is still found.
+            WalkEvent::InvalidTag
+                if purported_element(inner, start, name)
+                    && invalid_tag_hides_construct(inner, start) =>
+            {
+                return Err(XmlScanError::InvalidName { at: start });
+            }
+            // Markup, a bare fragment, and an empty tag are
+            // skipped: the walk has resumed past them, so the
+            // element after one is still found. One rule for
+            // every malformed shape — none of them ends the
+            // search with a silently partial list.
             _ => {}
         }
     }
@@ -3932,10 +4506,22 @@ pub(crate) fn xml_reject_stray_text(
     for child in XmlChildren::new(inner) {
         let child = match child {
             Ok(child) => child,
-            Err(XmlScanError::Unterminated { at, child }) => {
-                return Err(match child {
-                    Some(child) => unterminated_child(child, at),
-                    None => unterminated(at),
+            Err(XmlScanError::Unterminated {
+                at,
+                child,
+                construct,
+            }) => {
+                return Err(match construct {
+                    Some((named, construct_at)) if child.is_some() => GeectlError::new(
+                        ErrorKind::ServerError,
+                        format!(
+                            "unexpected OBS response: {named} in <{element}> at offset {construct_at}"
+                        ),
+                    ),
+                    _ => match child {
+                        Some(child) => unterminated_child(child, at),
+                        None => unterminated(at),
+                    },
                 });
             }
             Err(XmlScanError::EmptyName { at }) => {
@@ -4055,10 +4641,25 @@ pub(crate) fn xml_reject_stray_text(
                                     return Err(hidden_modeled_tag(tag, tag_end + start + rel));
                                 }
                             }
-                            Err(XmlScanError::Unterminated { at, child }) => {
-                                return Err(match child {
-                                    Some(child) => unterminated_child(child, tag_end + at),
-                                    None => unterminated(tag_end + at),
+                            Err(XmlScanError::Unterminated {
+                                at,
+                                child,
+                                construct,
+                            }) => {
+                                return Err(match construct {
+                                    Some((named, construct_at)) if child.is_some() => GeectlError::new(
+                                        ErrorKind::ServerError,
+                                        format!(
+                                            "unexpected OBS response: {named} in <{element}> at offset {}",
+                                            tag_end + construct_at
+                                        ),
+                                    ),
+                                    _ => match child {
+                                        Some(child) => {
+                                            unterminated_child(child, tag_end + at)
+                                        }
+                                        None => unterminated(tag_end + at),
+                                    },
                                 });
                             }
                             Err(XmlScanError::EmptyName { at }) => {
@@ -7303,5 +7904,472 @@ mod tests {
         tag.push('>');
         assert_eq!(find_attr(&tag, "absent"), None);
         assert_eq!(xml_attr_names(&tag).len(), 8_000);
+    }
+
+    #[test]
+    fn non_ascii_name_suffix_never_truncates_to_the_ascii_prefix() {
+        // A name token abutting a non-ASCII character is a longer,
+        // invalid name, never the ASCII prefix element: the empty
+        // and close-tag shapes judge exactly as the non-empty
+        // shape always did.
+        for inner in [
+            "<title\u{e9}/>",
+            "<title\u{e9} project=\"x\"/>",
+            "<title\u{e9} / >",
+            "<title\u{e9}>x</title\u{e9}>",
+        ] {
+            assert_eq!(
+                xml_elements(inner, "title").unwrap(),
+                Vec::<&str>::new(),
+                "{inner:?}"
+            );
+            assert!(xml_child_elements(inner, "title").is_err(), "{inner:?}");
+            assert!(
+                xml_reject_stray_text(inner, "package", "probe").is_err(),
+                "{inner:?}"
+            );
+        }
+        // The element after an invalid longer name is still found.
+        assert_eq!(
+            xml_elements("<title\u{e9}/><title>x</title>", "title").unwrap(),
+            vec!["<title>x</title>"]
+        );
+        assert_eq!(
+            xml_elements(
+                "<devel\u{e9} project=\"x\"/><devel project=\"p\"/>",
+                "devel"
+            )
+            .unwrap(),
+            vec!["<devel project=\"p\"/>"]
+        );
+        // A modeled element is never misidentified, removed, or
+        // rendered under the truncated name.
+        assert!(XmlDoc::parse("<p\u{e4}ckage/>").is_err());
+        assert!(XmlDoc::parse("<p\u{e4}ckage></p\u{e4}ckage>").is_err());
+        assert!(
+            XmlDoc::parse("<package><title\u{e9}/><devel\u{e9} project=\"x\"/></package>").is_err()
+        );
+        let mut doc = XmlDoc::parse("<package/>").unwrap();
+        assert!(doc.append_element("<title\u{e9}/>").is_err());
+        assert_eq!(doc.render(), "<package/>");
+        // A close tag with a longer invalid name closes nothing.
+        assert!(xml_elements("<p>x</p\u{e4}cke>", "p").is_err());
+        assert!(XmlDoc::parse("<package>x</package\u{e9}>").is_err());
+        let xml = "<package><title>x</title\u{e9}>y</title></package>";
+        assert_eq!(XmlDoc::parse(xml).unwrap().render(), xml);
+        assert_eq!(
+            xml_elements("<title>x</title\u{e9}>y</title>", "title").unwrap(),
+            vec!["<title>x</title\u{e9}>y</title>"]
+        );
+        // An unterminated longer name names no searched element.
+        assert_eq!(
+            xml_elements("<title\u{e9}", "title").unwrap(),
+            Vec::<&str>::new()
+        );
+        // The gate's hidden-tag check and the attribute boundary
+        // read the whole invalid name, never the modeled prefix.
+        assert!(xml_reject_stray_text("<!-- <title\u{e9}/> -->", "package", "probe").is_ok());
+        let tag = "<package <title\u{e9} project=\"p\"/> other=\"v\">";
+        assert_eq!(find_attr(tag, "project"), None, "{tag:?}");
+        assert_eq!(xml_attr_names(tag), vec!["<title\u{e9}".to_string()]);
+        let tag = "<package </title\u{e9}> project=\"p\">";
+        assert_eq!(find_attr(tag, "project"), None, "{tag:?}");
+        assert_eq!(xml_attr_names(tag), vec!["</title\u{e9}".to_string()]);
+        // Combining marks and symbols continue the name the
+        // same way; an invalid child or close name in a tag
+        // ends its attributes under the whole run.
+        for inner in ["<title\u{301}/>", "<title\u{20ac}/>"] {
+            assert_eq!(
+                xml_elements(inner, "title").unwrap(),
+                Vec::<&str>::new(),
+                "{inner:?}"
+            );
+            assert!(xml_child_elements(inner, "title").is_err(), "{inner:?}");
+            assert_eq!(scan_tag(inner, 0), None, "{inner:?}");
+        }
+        let tag = "<package <7devel project=\"p\"/>";
+        assert_eq!(find_attr(tag, "project"), None, "{tag:?}");
+        assert_eq!(xml_attr_names(tag), vec!["<7devel".to_string()]);
+        let tag = "<package </7> project=\"p\">";
+        assert_eq!(find_attr(tag, "project"), None, "{tag:?}");
+        assert_eq!(xml_attr_names(tag), vec!["</7".to_string()]);
+    }
+
+    #[test]
+    fn descendant_search_fails_on_a_malformed_searched_tag() {
+        // The searched element's own tag carrying a construct, a
+        // non-XML-whitespace separator, or junk abutting its name
+        // fails the descendant search exactly as the child search,
+        // the gate, and the document parser refuse it: never a
+        // silently empty or partial list.
+        for inner in [
+            "<title <!-- c --> >x</title>",
+            "<title <?pi?> >x</title>",
+            "<title <![CDATA[z]]> >x</title>",
+            "<title <!FOO bar> >x</title>",
+            "<title <!-- c --> />",
+            "<b \"a=\"junk <!-- c --> >x</b>",
+            "<b\u{c}>x</b>",
+            "<b\u{b}>x</b>",
+            "<b\u{a0}>x</b>",
+            "<build?>x</build>",
+            "<b=x>x</b>",
+            "<title><title <!-- c --> >x</title>y</title>",
+            "<title><title\u{c}>x</title>y</title>",
+        ] {
+            let name = if inner.contains("build") {
+                "build"
+            } else if inner.contains("title") {
+                "title"
+            } else {
+                "b"
+            };
+            assert!(xml_elements(inner, name).is_err(), "{inner:?}");
+            assert!(xml_child_elements(inner, name).is_err(), "{inner:?}");
+        }
+        assert!(xml_reject_stray_text("<title <!-- c --> >x</title>", "package", "probe").is_err());
+        assert!(XmlDoc::parse("<package><title <!-- c --> >x</title></package>").is_err());
+        // A malformed tag that is not the searched element is
+        // skipped and the element after it is found, as before.
+        assert_eq!(
+            xml_elements("<x <!-- c --> ><b>y</b></x>", "b").unwrap(),
+            vec!["<b>y</b>"]
+        );
+        assert_eq!(
+            xml_elements("<x\u{c}><b>y</b></x>", "b").unwrap(),
+            vec!["<b>y</b>"]
+        );
+        // A tag interrupted by an element or close tag was
+        // never a tag: the recovery finds the element inside.
+        assert_eq!(
+            xml_elements("<b c</b><b>x</b>", "b").unwrap(),
+            vec!["<b>x</b>"]
+        );
+        assert_eq!(
+            xml_elements("<title <b>x</b></title>", "b").unwrap(),
+            vec!["<b>x</b>"]
+        );
+        assert!(xml_elements("<title < >x</title>", "title").is_err());
+        // The spaced-slash empty rule keeps its pinned shape: a
+        // form-feed before the slash is spacing, so the empty
+        // element is found in both searches.
+        assert_eq!(xml_elements("<b\u{c}/><b>x</b>", "b").unwrap().len(), 2);
+        assert_eq!(
+            xml_child_elements("<b\u{c}/><b>x</b>", "b").unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn markup_classification_is_one_rule_for_every_consumer() {
+        // An apostrophe or an unbalanced bracket inside a
+        // `<!...>` span with no `<` of its own does not flip the
+        // construct to text in one consumer and markup in
+        // another: it is markup everywhere.
+        for markup in [
+            "<!FOO don't>",
+            "<!FOO [x>",
+            "<!FOO a'b'c>",
+            "<!ENTITY x 'y'>",
+            "<!ENTITY x \"a>b\">",
+            "<!FOO 'x>",
+        ] {
+            let inner = format!("{markup}<b>x</b>");
+            assert_eq!(
+                xml_elements(&inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{inner:?}"
+            );
+            assert_eq!(
+                xml_child_elements(&inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{inner:?}"
+            );
+            assert!(
+                xml_reject_stray_text(&inner, "package", "probe").is_ok(),
+                "{inner:?}"
+            );
+            let xml = format!("<package>{inner}</package>");
+            let err = XmlDoc::parse(&xml).unwrap_err();
+            assert!(
+                err.context.contains("markup inside the root element"),
+                "{xml:?}: {}",
+                err.context
+            );
+            assert_eq!(
+                scan_tag(markup, 0),
+                Some((markup.len(), false)),
+                "{markup:?}"
+            );
+            // Nested inside a child the markup is preserved
+            // verbatim, and inside a tag it is listed for the
+            // gate with the attributes after it still readable.
+            let xml = format!("<package><title>{markup}</title></package>");
+            assert_eq!(XmlDoc::parse(&xml).unwrap().render(), xml, "{xml:?}");
+            let tag = format!("<package {markup} project=\"p\"/>");
+            assert_eq!(find_attr(&tag, "project").as_deref(), Some("p"), "{tag:?}");
+        }
+        // A bracketed section that closes properly still hides
+        // its content whole, nested declarations included.
+        for inner in [
+            "<![INCLUDE[<!ENTITY x \"y\">]]><b>x</b>",
+            "<![INCLUDE[<![INCLUDE[<b>hidden</b>]]>]]><b>x</b>",
+            "<!FOO [ <b>hidden</b> ]><b>x</b>",
+        ] {
+            assert_eq!(
+                xml_elements(inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{inner:?}"
+            );
+            assert!(
+                xml_reject_stray_text(inner, "package", "probe").is_ok(),
+                "{inner:?}"
+            );
+        }
+        assert!(
+            xml_reject_stray_text("<![INCLUDE[<title>hidden</title>]]>", "package", "probe")
+                .is_err()
+        );
+        // A construct that never terminates as markup is a bare
+        // fragment everywhere: the search finds the element
+        // after it, the gate refuses the stray text, and the
+        // parser preserves it nested as character data.
+        for inner in [
+            "<!FOO [x <b>x</b>",
+            "<![INCLUDE[ x <b>x</b>",
+            "<!FOO [x a=\"b\"><b>x</b>",
+        ] {
+            assert_eq!(
+                xml_elements(inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{inner:?}"
+            );
+            assert!(
+                xml_reject_stray_text(inner, "package", "probe").is_err(),
+                "{inner:?}"
+            );
+            let xml = format!("<package><title>{inner}</title></package>");
+            assert_eq!(XmlDoc::parse(&xml).unwrap().render(), xml, "{xml:?}");
+        }
+    }
+
+    #[test]
+    fn parse_errors_name_nested_and_root_constructs() {
+        for (xml, named) in [
+            (
+                "<package><title><!-- never</title></package>",
+                "unterminated comment",
+            ),
+            (
+                "<package><title><![CDATA[never</title></package>",
+                "unterminated CDATA section",
+            ),
+            (
+                "<package><title><?pi never</title></package>",
+                "unterminated processing instruction",
+            ),
+            (
+                "<package><a><b><!-- never</b></a></package>",
+                "unterminated comment",
+            ),
+            (
+                "<package name=\"x\" <!-- c --> project=\"p\"/>",
+                "bad root tag",
+            ),
+            ("<package <!-- c --> >x</package>", "bad root tag"),
+            (
+                "<package><title <!-- c --> >x</title></package>",
+                "bad element tag",
+            ),
+        ] {
+            let err = XmlDoc::parse(xml).unwrap_err();
+            assert!(err.context.contains(named), "{xml:?}: {}", err.context);
+        }
+        // The gate names the nested construct too, at its offset.
+        let err =
+            xml_reject_stray_text("<title><!-- never</title>", "package", "probe").unwrap_err();
+        assert!(
+            err.context.contains("unterminated comment"),
+            "{}",
+            err.context
+        );
+    }
+
+    #[test]
+    fn scan_tag_refuses_invalid_name_tags() {
+        for s in [
+            "<7>",
+            "<-b>",
+            "<b\u{c}>",
+            "<p\u{e4}cke/>",
+            "<title\u{e9}/>",
+            "<build?>",
+            "</>",
+            "</ >",
+            "</p\u{e4}cke>",
+            "<>",
+            "< >",
+        ] {
+            assert_eq!(scan_tag(s, 0), None, "{s:?}");
+        }
+        // The valid shapes keep scanning whole, the spaced-slash
+        // empty form included.
+        assert_eq!(scan_tag("<b\u{c}/>", 0), Some((5, true)));
+        assert_eq!(scan_tag("<b x=\"1\"/>", 0), Some((10, true)));
+        assert_eq!(scan_tag("</b junk>", 0), Some((9, false)));
+        assert_eq!(scan_tag("<!FOO don't>", 0), Some((12, false)));
+        assert_eq!(scan_tag("<!FOO [x>", 0), Some((9, false)));
+        assert_eq!(find_tag_end("<title\u{e9} name=\"x\">rest"), None);
+        assert_eq!(find_tag_end("title\u{e9} name=\"x\">rest"), None);
+    }
+
+    #[test]
+    fn unbalanced_bracket_markup_scans_stay_linear() {
+        // Correctness at a scale the rescanning walk made
+        // multi-second: unbalanced-bracket markup repeated
+        // before the element, in every consumer that walks it.
+        for construct in ["<!FOO [x ", "<![INCLUDE[ x ", "<!FOO [ 'x "] {
+            let inner = format!("{}<b>x</b>", construct.repeat(20_000));
+            assert_eq!(
+                xml_elements(&inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{construct:?}"
+            );
+            assert_eq!(
+                xml_child_elements(&inner, "b").unwrap(),
+                vec!["<b>x</b>"],
+                "{construct:?}"
+            );
+            assert!(!xml_has_markup(&inner, "<!--"), "{construct:?}");
+            let xml = format!("<package><title>{inner}</title></package>");
+            assert_eq!(XmlDoc::parse(&xml).unwrap().render(), xml, "{construct:?}");
+            if !construct.contains('\'') {
+                let tag = format!("<package {}name=\"last\">", construct.repeat(20_000));
+                assert_eq!(
+                    find_attr(&tag, "name").as_deref(),
+                    Some("last"),
+                    "{construct:?}"
+                );
+            }
+        }
+        // Balanced brackets far apart aborting at a later `<`
+        // stay linear the same way.
+        let inner = format!("{}<x>", "<!FOO [ ".repeat(10_000) + &"] ".repeat(10_000));
+        assert_eq!(xml_elements(&inner, "b").unwrap(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn markup_profile_answers_match_direct_scans() {
+        // The cached profile must answer every later construct
+        // exactly as a direct scan would: bracket depth, quote
+        // pairing, abort, and fallback included. A deterministic
+        // corpus of construct fragments, queried in walk order.
+        let pieces = [
+            "<!FOO ",
+            "<!ENTITY x ",
+            "<![INCLUDE[",
+            "'",
+            "\"",
+            "[",
+            "]",
+            "<b>",
+            "</b>",
+            ">",
+            "<",
+            "x ",
+            "don't",
+            "]]>",
+            "<!-- c -->",
+            "<?pi?>",
+            " ",
+            "=",
+            "y",
+            "<!BAR [",
+            "'v'",
+            "\"a>b\"",
+            "</title>",
+            "<title>",
+        ];
+        let mut state = 0x9e37_79b9u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize
+        };
+        for _ in 0..300 {
+            let mut text = String::new();
+            for _ in 0..80 {
+                text.push_str(pieces[next() % pieces.len()]);
+            }
+            let mut cache: Option<MarkupCache> = None;
+            for (at, _) in text.match_indices("<!") {
+                let rest = &text[at..];
+                if rest.starts_with("<!--")
+                    || rest.starts_with("<![CDATA[")
+                    || rest
+                        .get(2..9)
+                        .is_some_and(|word| word.eq_ignore_ascii_case("doctype"))
+                {
+                    continue;
+                }
+                let direct = markup_scan_direct(&text, at);
+                let answered = match cache.as_mut().and_then(|cached| cached.query(&text, at)) {
+                    Some(answer) => answer,
+                    None => {
+                        if direct.proper {
+                            cache = None;
+                        } else {
+                            cache = Some(MarkupCache::build(&text, at, direct.scan_end));
+                        }
+                        direct.end
+                    }
+                };
+                assert_eq!(answered, direct.end, "{text:?} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_searched_tag_siblings_fail_closed() {
+        // A malformed searched tag after a good element fails
+        // the whole search, never a partial list; the same
+        // shape nested inside an open match fails too.
+        for inner in [
+            "<title>y</title><title <!-- c --> >x</title>",
+            "<title><title <!-- c --> /></title>",
+            "<b\u{7f}>x</b>",
+        ] {
+            let name = if inner.contains("title") {
+                "title"
+            } else {
+                "b"
+            };
+            assert!(xml_elements(inner, name).is_err(), "{inner:?}");
+        }
+        // A longer invalid name nested inside a match is
+        // character data the span preserves whole.
+        assert_eq!(
+            xml_elements("<title><title\u{e9}>x</title\u{e9}></title>", "title").unwrap(),
+            vec!["<title><title\u{e9}>x</title\u{e9}></title>"]
+        );
+        // Attribute text after an unbalanced construct inside
+        // a tag still reads: the construct is a bare fragment
+        // there, not a declaration swallowing the attributes.
+        let tag = "<package <!FOO [x name=\"last\" project=\"p\">";
+        assert_eq!(find_attr(tag, "name").as_deref(), Some("last"));
+        assert_eq!(find_attr(tag, "project").as_deref(), Some("p"));
+        // Root and element naming for the invalid shapes.
+        for (xml, named) in [
+            ("<package\u{e9}/>", "bad root name"),
+            ("<package <b>", "bad root tag"),
+            ("<7devel <b>", "bad root name"),
+        ] {
+            let err = XmlDoc::parse(xml).unwrap_err();
+            assert!(err.context.contains(named), "{xml:?}: {}", err.context);
+        }
+        assert_eq!(xml_element_end("<b\u{c}>x</b>", 0, "b"), None);
+        assert_eq!(
+            xml_element_end("<title\u{e9}>x</title\u{e9}>", 0, "title"),
+            None
+        );
     }
 }
